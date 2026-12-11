@@ -5,6 +5,12 @@
 //! hosts that match `NO_PROXY` (falling back to `no_proxy`), and to `localhost`, `127.0.0.1`
 //! and `::1`, go through a second client that has no proxies.
 //! Redirects are never followed (see `Client.open`).
+//!
+//! `Client.fetchWeb` is the `web_fetch` path: no credentials, and unless private
+//! addresses are allowed it resolves the host once, refuses any non-public address
+//! (`resolvePublic`), and connects to the exact address it checked, so DNS cannot answer
+//! with a public address for the check and a private one for the connection. Through a
+//! proxy the proxy resolves the name (see `fetchWebFn`).
 const std = @import("std");
 const build_options = @import("build_options");
 const secret = @import("secret.zig");
@@ -34,6 +40,9 @@ pub const Client = struct {
             self.no_proxy = try self.arena.allocator().dupe(u8, list);
         return self;
     }
+
+    /// See `fetchWebFn`.
+    pub const fetchWeb = fetchWebFn;
 
     pub fn deinit(self: *Client) void {
         self.http.deinit();
@@ -112,6 +121,310 @@ pub const Client = struct {
 };
 
 pub const Fetched = struct { status: u16, body: []u8 };
+
+// ---------------------------------------------------------------- web_fetch
+
+pub const WebOptions = struct {
+    /// Most body bytes kept; the rest is dropped and `truncated` set.
+    limit: usize,
+    /// Skip the public-address check (global config `web_fetch.allow_private` only).
+    allow_private: bool = false,
+};
+
+/// One `fetchWeb` response. Free with `deinit`.
+pub const WebResponse = struct {
+    status: u16,
+    body: []u8,
+    /// The Content-Type header, or empty.
+    content_type: []u8,
+    /// The Location header (raw, maybe relative), or empty.
+    location: []u8,
+    /// The server sent a Content-Encoding other than identity; `body` is still encoded.
+    encoded: bool,
+    truncated: bool,
+
+    pub fn deinit(self: *WebResponse, gpa: std.mem.Allocator) void {
+        gpa.free(self.body);
+        gpa.free(self.content_type);
+        gpa.free(self.location);
+    }
+};
+
+pub const WebError = error{ UnsupportedScheme, CredentialsInUrl, PrivateAddress, NonCanonicalAddress };
+
+/// GETs `url` for `web_fetch`. Only http and https. Sends no credentials (a URL with
+/// userinfo is refused, `authorization` is omitted, there is no cookie jar) and asks for
+/// an identity encoding. A 3xx is returned with its `location`, never followed: the
+/// caller re-checks each hop by calling this again.
+///
+/// Unless `allow_private`:
+/// - Direct connections resolve the host once with `resolvePublicAddress`, refuse when
+///   any address is not public, and connect to the checked address while TLS (SNI and
+///   certificate checks) and the Host header keep the name. Nothing resolves it again.
+/// - Through a proxy (`HTTP(S)_PROXY`, host not in `NO_PROXY`) the proxy resolves the
+///   name, so the check can only be local: literal and numeric hosts are refused as
+///   above, and a name this machine resolves to a non-public address is refused. A name
+///   this machine cannot resolve is passed to the proxy. What the proxy can reach is
+///   the proxy's policy; the user chose to route traffic through it.
+pub fn fetchWebFn(self: *Client, gpa: std.mem.Allocator, url: []const u8, opts: WebOptions) !WebResponse {
+    const io = self.http.io;
+    const uri = try std.Uri.parse(url);
+    const protocol: std.http.Client.Protocol = if (std.ascii.eqlIgnoreCase(uri.scheme, "http"))
+        .plain
+    else if (std.ascii.eqlIgnoreCase(uri.scheme, "https"))
+        .tls
+    else
+        return error.UnsupportedScheme;
+    if (uri.user != null or uri.password != null) return error.CredentialsInUrl;
+    var host_buf: [std.Io.net.HostName.max_len]u8 = undefined;
+    const host = try hostOf(uri, &host_buf);
+    const port = uri.port orelse @as(u16, if (protocol == .tls) 443 else 80);
+    const client = self.pick(uri);
+    const proxied = switch (protocol) {
+        .plain => client.http_proxy != null,
+        .tls => client.https_proxy != null,
+    };
+    var pin: ?std.Io.net.IpAddress = null;
+    if (!opts.allow_private) {
+        if (proxied) {
+            _ = resolvePublicAddress(io, host, port) catch |e| switch (e) {
+                error.PrivateAddress, error.NonCanonicalAddress, error.Canceled => return e,
+                else => {}, // the proxy may resolve names this machine cannot
+            };
+        } else pin = try resolvePublicAddress(io, host, port);
+    }
+    return getWeb(client, gpa, uri, protocol, host, port, pin, opts.limit);
+}
+
+/// The URI's host without IPv6 brackets or a trailing dot.
+fn hostOf(uri: std.Uri, buf: *[std.Io.net.HostName.max_len]u8) ![]const u8 {
+    const component = uri.host orelse return error.UriMissingHost;
+    var host = component.toRaw(buf) catch return error.InvalidHostName;
+    if (host.len >= 2 and host[0] == '[' and host[host.len - 1] == ']') host = host[1 .. host.len - 1];
+    host = std.mem.trimEnd(u8, host, ".");
+    if (host.len == 0) return error.InvalidHostName;
+    return host;
+}
+
+/// Sends the GET, over a connection to `pin` when set (named `host` for TLS and pooling).
+fn getWeb(client: *std.http.Client, gpa: std.mem.Allocator, uri: std.Uri, protocol: std.http.Client.Protocol, host: []const u8, port: u16, pin: ?std.Io.net.IpAddress, limit: usize) !WebResponse {
+    const io = client.io;
+    var conn: ?*std.http.Client.Connection = null;
+    if (pin) |addr| {
+        if (protocol == .tls) try ensureCaBundle(client);
+        var ip_buf: [64]u8 = undefined;
+        // An IP literal: connecting resolves nothing.
+        const ip = ipText(addr, &ip_buf);
+        conn = try client.connectTcpOptions(.{
+            .host = .{ .bytes = ip },
+            .port = port,
+            .protocol = protocol,
+            .proxied_host = .{ .bytes = host },
+            .proxied_port = port,
+        });
+    }
+    var req = client.request(.GET, uri, .{
+        .connection = conn,
+        .keep_alive = false,
+        .redirect_behavior = .unhandled,
+        .headers = .{
+            .user_agent = .{ .override = user_agent },
+            .accept_encoding = .{ .override = "identity" },
+            .authorization = .omit,
+        },
+        .extra_headers = &.{.{ .name = "accept", .value = "text/html,application/xhtml+xml,text/plain;q=0.9,*/*;q=0.8" }},
+    }) catch |e| {
+        if (conn) |c| {
+            c.closing = true;
+            client.connection_pool.release(c, io);
+        }
+        return e;
+    };
+    defer req.deinit();
+    try req.sendBodiless();
+    var resp = try req.receiveHead(&.{});
+    const content_type = try gpa.dupe(u8, resp.head.content_type orelse "");
+    errdefer gpa.free(content_type);
+    const location = try gpa.dupe(u8, resp.head.location orelse "");
+    errdefer gpa.free(location);
+    const encoded = resp.head.content_encoding != .identity;
+    const status: u16 = @backingInt(resp.head.status);
+    const transfer = try gpa.alloc(u8, 16 * 1024);
+    defer gpa.free(transfer);
+    var body: std.ArrayList(u8) = .empty;
+    errdefer body.deinit(gpa);
+    var truncated = false;
+    resp.reader(transfer).appendRemaining(gpa, &body, .limited(limit)) catch |e| switch (e) {
+        error.StreamTooLong => truncated = true,
+        else => |x| return x,
+    };
+    return .{
+        .status = status,
+        .body = try body.toOwnedSlice(gpa),
+        .content_type = content_type,
+        .location = location,
+        .encoded = encoded,
+        .truncated = truncated,
+    };
+}
+
+/// Loads the system CA bundle into `client` the way `std.http.Client.request` does; a
+/// pinned TLS connection is opened before `request` would load it.
+fn ensureCaBundle(client: *std.http.Client) !void {
+    const io = client.io;
+    {
+        try client.ca_bundle_lock.lockShared(io);
+        defer client.ca_bundle_lock.unlockShared(io);
+        if (client.now != null) return;
+    }
+    var bundle: std.crypto.Certificate.Bundle = .empty;
+    defer bundle.deinit(client.allocator);
+    const now = std.Io.Clock.real.now(io);
+    bundle.rescan(client.allocator, io, now) catch |err| switch (err) {
+        error.Canceled => |e| return e,
+        else => return error.CertificateBundleLoadFailure,
+    };
+    try client.ca_bundle_lock.lock(io);
+    defer client.ca_bundle_lock.unlock(io);
+    if (client.now != null) return;
+    client.now = now;
+    std.mem.swap(std.crypto.Certificate.Bundle, &client.ca_bundle, &bundle);
+}
+
+/// `addr` without its port, in a form `std.Io.net` parses back.
+fn ipText(addr: std.Io.net.IpAddress, buf: *[64]u8) []const u8 {
+    return switch (addr) {
+        .ip4 => |a| std.fmt.bufPrint(buf, "{d}.{d}.{d}.{d}", .{ a.bytes[0], a.bytes[1], a.bytes[2], a.bytes[3] }) catch unreachable,
+        .ip6 => |a| blk: {
+            var w: std.Io.Writer = .fixed(buf);
+            for (0..8) |g| {
+                if (g > 0) w.writeByte(':') catch unreachable;
+                w.print("{x}", .{std.mem.readInt(u16, a.bytes[g * 2 ..][0..2], .big)}) catch unreachable;
+            }
+            break :blk w.buffered();
+        },
+    };
+}
+
+/// Fails with `error.PrivateAddress` when `host` (a name, or an IPv4/IPv6 literal with or
+/// without brackets) is or resolves to any address that is not public: loopback,
+/// unspecified, private (10/8, 172.16/12, 192.168/16, fc00::/7), link-local (169.254/16,
+/// fe80::/10), carrier-grade NAT, multicast, reserved or documentation ranges, and IPv6
+/// forms that embed such an IPv4 address (`::ffff:127.0.0.1`, `::127.0.0.1`, NAT64,
+/// 6to4). A numeric host that is not a canonical dotted quad (`2130706433`, `0x7f.1`,
+/// `127.1`, `0177.0.0.1`) fails with `error.NonCanonicalAddress`: resolvers disagree
+/// on what those mean.
+pub fn resolvePublic(io: std.Io, host: []const u8) !void {
+    _ = try resolvePublicAddress(io, host, 0);
+}
+
+/// `resolvePublic`, returning the first address (with `port`) to connect to.
+fn resolvePublicAddress(io: std.Io, host_in: []const u8, port: u16) !std.Io.net.IpAddress {
+    var host = host_in;
+    if (host.len >= 2 and host[0] == '[' and host[host.len - 1] == ']') host = host[1 .. host.len - 1];
+    host = std.mem.trimEnd(u8, host, ".");
+    if (host.len == 0) return error.InvalidHostName;
+    if (std.mem.indexOfScalar(u8, host, ':') != null) {
+        // Only an IPv6 literal has a colon; a zone id (`fe80::1%en0`) is link-local.
+        const addr = std.Io.net.IpAddress.parse(host, port) catch
+            return if (std.mem.indexOfScalar(u8, host, '%') != null) error.PrivateAddress else error.InvalidHostName;
+        if (!isPublic(addr)) return error.PrivateAddress;
+        return addr;
+    }
+    if (numericLastLabel(host)) {
+        if (!canonicalIp4(host)) return error.NonCanonicalAddress;
+        const addr = std.Io.net.IpAddress.parse(host, port) catch return error.NonCanonicalAddress;
+        if (!isPublic(addr)) return error.PrivateAddress;
+        return addr;
+    }
+    try std.Io.net.HostName.validate(host);
+    const name: std.Io.net.HostName = .{ .bytes = host };
+    var buf: [64]std.Io.net.HostName.LookupResult = undefined;
+    var queue: std.Io.Queue(std.Io.net.HostName.LookupResult) = .init(&buf);
+    var lookup = io.async(std.Io.net.HostName.lookup, .{ name, io, &queue, .{ .port = port } });
+    defer lookup.cancel(io) catch {};
+    var first: ?std.Io.net.IpAddress = null;
+    var private = false;
+    while (queue.getOne(io)) |res| switch (res) {
+        .address => |a| {
+            if (!isPublic(a)) private = true;
+            if (first == null) first = a;
+        },
+        .canonical_name => {},
+    } else |err| switch (err) {
+        error.Canceled => |e| return e,
+        error.Closed => try lookup.await(io),
+    }
+    if (private) return error.PrivateAddress;
+    return first orelse error.UnknownHostName;
+}
+
+/// True when the last label is all digits or `0x` hex: WHATWG URL parsing (and most
+/// resolvers) then read the whole host as an IPv4 number.
+fn numericLastLabel(host: []const u8) bool {
+    const label = host[(if (std.mem.lastIndexOfScalar(u8, host, '.')) |d| d + 1 else 0)..];
+    if (label.len == 0) return false;
+    if (label.len >= 2 and label[0] == '0' and (label[1] == 'x' or label[1] == 'X')) {
+        for (label[2..]) |b| if (!std.ascii.isHex(b)) return false;
+        return true;
+    }
+    for (label) |b| if (!std.ascii.isDigit(b)) return false;
+    return true;
+}
+
+/// Four decimal octets 0-255 without leading zeros.
+fn canonicalIp4(host: []const u8) bool {
+    var it = std.mem.splitScalar(u8, host, '.');
+    var n: usize = 0;
+    while (it.next()) |part| : (n += 1) {
+        if (n == 4 or part.len == 0 or part.len > 3) return false;
+        if (part.len > 1 and part[0] == '0') return false;
+        const v = std.fmt.parseInt(u16, part, 10) catch return false;
+        if (v > 255) return false;
+    }
+    return n == 4;
+}
+
+fn isPublic(addr: std.Io.net.IpAddress) bool {
+    return switch (addr) {
+        .ip4 => |a| publicIp4(a.bytes),
+        .ip6 => |a| publicIp6(a.bytes),
+    };
+}
+
+fn publicIp4(b: [4]u8) bool {
+    return !(b[0] == 0 or // "this network", 0.0.0.0
+        b[0] == 10 or
+        (b[0] == 100 and b[1] & 0xc0 == 64) or // 100.64/10 carrier-grade NAT
+        b[0] == 127 or
+        (b[0] == 169 and b[1] == 254) or
+        (b[0] == 172 and b[1] & 0xf0 == 16) or
+        (b[0] == 192 and b[1] == 0 and (b[2] == 0 or b[2] == 2)) or
+        (b[0] == 192 and b[1] == 168) or
+        (b[0] == 198 and b[1] & 0xfe == 18) or // 198.18/15 benchmarking
+        (b[0] == 198 and b[1] == 51 and b[2] == 100) or
+        (b[0] == 203 and b[1] == 0 and b[2] == 113) or
+        b[0] >= 224); // multicast, reserved, broadcast
+}
+
+fn publicIp6(b: [16]u8) bool {
+    const zero10 = std.mem.allEqual(u8, b[0..10], 0);
+    // ::ffff:a.b.c.d (mapped) and ::a.b.c.d (compatible, also :: and ::1).
+    if (zero10 and ((b[10] == 0xff and b[11] == 0xff) or (b[10] == 0 and b[11] == 0)))
+        return publicIp4(b[12..16].*);
+    // 64:ff9b::/96 NAT64 embeds an IPv4 address; 64:ff9b:1::/48 is local use.
+    if (b[0] == 0 and b[1] == 0x64 and b[2] == 0xff and b[3] == 0x9b) {
+        if (std.mem.allEqual(u8, b[4..12], 0)) return publicIp4(b[12..16].*);
+        return false;
+    }
+    if (b[0] == 0x20 and b[1] == 0x02) return publicIp4(b[2..6].*); // 6to4
+    if (b[0] & 0xfe == 0xfc) return false; // fc00::/7 unique local
+    if (b[0] == 0xfe and b[1] & 0x80 == 0x80) return false; // fe80::/10 link-local, fec0::/10 site-local
+    if (b[0] == 0xff) return false; // multicast
+    if (b[0] == 0x20 and b[1] == 0x01 and b[2] == 0x0d and b[3] == 0xb8) return false; // documentation
+    if (b[0] == 0x01 and b[1] == 0x00 and std.mem.allEqual(u8, b[2..8], 0)) return false; // 100::/64 discard
+    return true;
+}
 
 /// One request read by `Loopback.acceptRequest`. Free it with `deinit`.
 pub const Request = struct {
@@ -557,4 +870,125 @@ test "postForm sends one form Content-Type and the form body" {
     try std.testing.expectEqual(@as(usize, 1), req.content_type_count);
     try std.testing.expectEqualStrings("application/x-www-form-urlencoded", req.content_type);
     try std.testing.expectEqualStrings("a=1&b=x%20y", req.body);
+}
+
+test "resolvePublic refuses non-public literals, embedded IPv4 and localhost" {
+    const io = std.testing.io;
+    var dog = try io.concurrent(watchdog, .{io});
+    defer dog.cancel(io);
+    for ([_][]const u8{
+        "127.0.0.1",       "0.0.0.0",         "10.1.2.3",       "172.16.0.1",       "172.31.255.255",
+        "192.168.1.1",     "169.254.169.254", "100.64.0.1",     "224.0.0.1",        "255.255.255.255",
+        "::1",             "[::1]",           "::",             "::ffff:127.0.0.1", "[::ffff:7f00:1]",
+        "::ffff:10.0.0.1", "::127.0.0.1",     "64:ff9b::a00:1", "2002:c0a8:101::1", "fc00::1",
+        "fd12:3456::1",    "fe80::1",         "fe80::1%lo0",    "ff02::1",          "localhost",
+        "localhost.",      "LOCALHOST",
+    }) |host| {
+        resolvePublic(io, host) catch |e| {
+            std.testing.expectEqual(error.PrivateAddress, e) catch |x| {
+                std.debug.print("host={s}\n", .{host});
+                return x;
+            };
+            continue;
+        };
+        std.debug.print("host={s} was accepted\n", .{host});
+        return error.TestExpectedError;
+    }
+}
+
+test "resolvePublic refuses non-canonical numeric hosts" {
+    const io = std.testing.io;
+    for ([_][]const u8{ "2130706433", "0x7f.1", "127.1", "0177.0.0.1", "017700000001", "0x7f000001", "1.2.3.4.5", "8.8.8.256", "example.0x10" }) |host| {
+        std.testing.expectError(error.NonCanonicalAddress, resolvePublic(io, host)) catch |x| {
+            std.debug.print("host={s}\n", .{host});
+            return x;
+        };
+    }
+}
+
+test "resolvePublic accepts public literals without a lookup" {
+    const io = std.testing.io;
+    for ([_][]const u8{ "8.8.8.8", "1.1.1.1", "172.32.0.1", "100.128.0.1", "2606:4700::1111", "[2606:4700::1111]", "::ffff:8.8.8.8", "2002:808:808::1" }) |host| {
+        resolvePublic(io, host) catch |x| {
+            std.debug.print("host={s}\n", .{host});
+            return x;
+        };
+    }
+}
+
+test "fetchWeb refuses private hosts, other schemes and userinfo before connecting" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var dog = try io.concurrent(watchdog, .{io});
+    defer dog.cancel(io);
+    var proxy = try Loopback.listen(io);
+    defer proxy.deinit(io);
+    var env: std.process.Environ.Map = .init(gpa);
+    defer env.deinit();
+    const proxy_url = try std.fmt.allocPrint(gpa, "http://127.0.0.1:{d}", .{proxy.port()});
+    defer gpa.free(proxy_url);
+    try env.put("HTTP_PROXY", proxy_url);
+    var c = try Client.init(gpa, io, &env);
+    defer c.deinit();
+    const opts: WebOptions = .{ .limit = 1024 };
+    try std.testing.expectError(error.PrivateAddress, c.fetchWeb(gpa, "http://127.0.0.1:1/", opts));
+    try std.testing.expectError(error.PrivateAddress, c.fetchWeb(gpa, "http://localhost:1/", opts));
+    // Proxied (not loopback, not NO_PROXY): the literal is still checked locally.
+    try std.testing.expectError(error.PrivateAddress, c.fetchWeb(gpa, "http://10.0.0.1/", opts));
+    try std.testing.expectError(error.PrivateAddress, c.fetchWeb(gpa, "http://[::ffff:192.168.0.1]/", opts));
+    try std.testing.expectError(error.NonCanonicalAddress, c.fetchWeb(gpa, "http://2130706433/", opts));
+    try std.testing.expectError(error.UnsupportedScheme, c.fetchWeb(gpa, "file:///etc/passwd", opts));
+    try std.testing.expectError(error.UnsupportedScheme, c.fetchWeb(gpa, "ftp://example.com/", opts));
+    try std.testing.expectError(error.CredentialsInUrl, c.fetchWeb(gpa, "http://user:pw@example.com/", opts));
+}
+
+test "a pinned connection goes to the checked address and keeps the host name" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var dog = try io.concurrent(watchdog, .{io});
+    defer dog.cancel(io);
+    var lb = try Loopback.listen(io);
+    defer lb.deinit(io);
+    const Server = struct {
+        fn serve(l: *Loopback, i: std.Io, got: *?Request) void {
+            const req = l.acceptRequest(std.testing.allocator, i, 4096) catch return;
+            got.* = req;
+            l.respondRaw(i, "HTTP/1.1 302 Found\r\nLocation: /next\r\nContent-Type: text/plain\r\nContent-Length: 10\r\nConnection: close\r\n\r\n0123456789") catch {};
+        }
+    };
+    var got: ?Request = null;
+    defer if (got) |*r| r.deinit(gpa);
+    var fut = try io.concurrent(Server.serve, .{ &lb, io, &got });
+    var env: std.process.Environ.Map = .init(gpa);
+    defer env.deinit();
+    var c = try Client.init(gpa, io, &env);
+    defer c.deinit();
+    // No resolver knows this name; only the pin can reach the server.
+    const url = try std.fmt.allocPrint(gpa, "http://pinned.invalid:{d}/x", .{lb.port()});
+    defer gpa.free(url);
+    const pin = try std.Io.net.IpAddress.parse("127.0.0.1", lb.port());
+    var r = try getWeb(&c.direct, gpa, try std.Uri.parse(url), .plain, "pinned.invalid", lb.port(), pin, 4);
+    defer r.deinit(gpa);
+    fut.await(io);
+    try std.testing.expectEqual(@as(u16, 302), r.status);
+    try std.testing.expectEqualStrings("/next", r.location);
+    try std.testing.expectEqualStrings("text/plain", r.content_type);
+    try std.testing.expectEqualStrings("0123", r.body);
+    try std.testing.expect(r.truncated);
+    const req = got orelse return error.NoRequest;
+    try std.testing.expectEqualStrings("/x", req.target);
+    const host_line = try std.fmt.allocPrint(gpa, "host: pinned.invalid:{d}\n", .{lb.port()});
+    defer gpa.free(host_line);
+    try std.testing.expect(std.ascii.findIgnoreCase(req.head, host_line) != null);
+    try std.testing.expect(std.ascii.findIgnoreCase(req.head, "authorization") == null);
+    try std.testing.expect(std.ascii.findIgnoreCase(req.head, "cookie") == null);
+}
+
+test "ipText round-trips through IpAddress.parse" {
+    var buf: [64]u8 = undefined;
+    for ([_][]const u8{ "8.8.8.8", "2606:4700::1111", "::ffff:1.2.3.4" }) |text| {
+        const a = try std.Io.net.IpAddress.parse(text, 0);
+        const b = try std.Io.net.IpAddress.parse(ipText(a, &buf), 0);
+        try std.testing.expect(a.eql(&b));
+    }
 }

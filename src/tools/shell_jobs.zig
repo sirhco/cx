@@ -1,7 +1,414 @@
-//! Stub until Task 26 replaces it (same `init`/`deinit` signatures).
-pub const ShellJobs = struct {
-    pub fn init(_: @import("std").mem.Allocator) ShellJobs {
-        return .{};
-    }
-    pub fn deinit(_: *ShellJobs, _: @import("std").Io) void {}
+//! Background shell jobs for the `shell` tool. Each job runs in its own process group
+//! with `AI_AGENT=cx` (see `shared.process.childEnv`). Its stdout and stderr share one
+//! pipe that a pump task copies into the job's log file, so the log has a hard size
+//! cap: past `max_log_bytes` the oldest output is dropped and the newest
+//! `rotate_keep_bytes` kept. A second task reaps the direct child as soon as it exits,
+//! so no job is left a zombie.
+//!
+//! Job ids are small integers assigned here; ids from the model are only looked up,
+//! never used to build paths. `stop` and `deinit` signal the whole group (SIGTERM, then
+//! SIGKILL) and wait for the reap.
+//!
+//! A group is signalled only while the job's direct child is running or something in
+//! the group still holds the log pipe open. A background member that exited its parent
+//! and redirected its output elsewhere is not tracked once both are done; signalling a
+//! group id long after its last known member could hit an unrelated group that reused
+//! the id.
+const std = @import("std");
+const Io = std.Io;
+const File = Io.File;
+const Child = std.process.Child;
+const shared = @import("../shared/shared.zig");
+
+/// Most jobs at once. When all slots are taken, the oldest finished job is forgotten
+/// (its log stays); with eight still running, `start` fails with `error.TooManyJobs`.
+pub const max_jobs = 8;
+/// Hard cap on one job's log file.
+pub const max_log_bytes: u64 = 8 << 20;
+/// Newest bytes kept when the log reaches the cap.
+pub const rotate_keep_bytes: u64 = 1 << 20;
+/// SIGTERM to SIGKILL.
+pub const stop_grace_ms = 300;
+const poll_ms = 20;
+const pump_chunk = 64 * 1024;
+const rotated_notice = "[cx: earlier output dropped; the log is capped at 8 MiB]\n";
+
+pub const Status = struct {
+    running: bool,
+    /// Set once the job exited normally; null while running or after a signal.
+    exit_code: ?u8,
+    /// The last `tail_bytes` of the log. Owned by the `gpa` passed to `status`.
+    output_tail: []u8,
 };
+
+const Job = struct {
+    id: u32,
+    pid: std.posix.pid_t,
+    child: Child,
+    log: File,
+    log_len: u64 = 0,
+    log_mutex: Io.Mutex = .init,
+    pipe: File,
+    term: ?Child.Term = null,
+    exited: std.atomic.Value(bool) = .init(false),
+    drained: std.atomic.Value(bool) = .init(false),
+    reaper: ?Io.Future(void) = null,
+    pump: ?Io.Future(void) = null,
+    /// Set once the reaper and pump were joined and the files closed.
+    joined: bool = false,
+    gpa: std.mem.Allocator,
+
+    fn reap(job: *Job, io: Io) void {
+        defer job.exited.store(true, .release);
+        job.term = job.child.wait(io) catch null;
+    }
+
+    fn pumpLog(job: *Job, io: Io) void {
+        defer job.drained.store(true, .release);
+        var buf: [pump_chunk]u8 = undefined;
+        while (true) {
+            const n = job.pipe.readStreaming(io, &.{&buf}) catch return;
+            if (n == 0) continue;
+            job.append(io, buf[0..n]) catch {}; // a full disk loses output, not the job
+        }
+    }
+
+    fn append(job: *Job, io: Io, bytes: []const u8) !void {
+        try job.log_mutex.lock(io);
+        defer job.log_mutex.unlock(io);
+        if (job.log_len + bytes.len > max_log_bytes) try job.rotate(io);
+        try job.log.writePositionalAll(io, bytes, job.log_len);
+        job.log_len += bytes.len;
+    }
+
+    /// Keeps the newest `rotate_keep_bytes` behind a notice. Holds `log_mutex`.
+    fn rotate(job: *Job, io: Io) !void {
+        const keep = @min(job.log_len, rotate_keep_bytes);
+        const buf = try job.gpa.alloc(u8, rotated_notice.len + keep);
+        defer job.gpa.free(buf);
+        @memcpy(buf[0..rotated_notice.len], rotated_notice);
+        const got = try job.log.readPositionalAll(io, buf[rotated_notice.len..], job.log_len - keep);
+        const total = rotated_notice.len + got;
+        try job.log.writePositionalAll(io, buf[0..total], 0);
+        try job.log.setLength(io, total);
+        job.log_len = total;
+    }
+
+    fn tail(job: *Job, io: Io, gpa: std.mem.Allocator, tail_bytes: usize) ![]u8 {
+        try job.log_mutex.lock(io);
+        defer job.log_mutex.unlock(io);
+        const n: usize = @intCast(@min(job.log_len, tail_bytes));
+        const out = try gpa.alloc(u8, n);
+        errdefer gpa.free(out);
+        const got = try job.log.readPositionalAll(io, out, job.log_len - n);
+        return gpa.realloc(out, got);
+    }
+
+    /// True while the direct child runs or a group member still holds the log pipe.
+    fn live(job: *const Job) bool {
+        return !job.exited.load(.acquire) or !job.drained.load(.acquire);
+    }
+
+    /// Kills what is left, reaps, stops the pump and closes the pipe. The log stays open
+    /// for `status` until `destroy`. Idempotent.
+    fn join(job: *Job, io: Io) void {
+        if (job.joined) return;
+        if (job.live()) killGroup(job.pid, .KILL);
+        if (job.reaper) |*f| f.await(io);
+        // Give the pump a moment to copy what the pipe still holds, then interrupt a
+        // read that a process outside the group keeps open.
+        var waited: u32 = 0;
+        while (!job.drained.load(.acquire) and waited < 200) : (waited += poll_ms)
+            io.sleep(.fromMilliseconds(poll_ms), .awake) catch break;
+        if (job.pump) |*f| f.cancel(io);
+        job.pipe.close(io);
+        job.joined = true;
+    }
+
+    fn destroy(job: *Job, io: Io) void {
+        job.join(io);
+        job.log.close(io);
+        job.gpa.destroy(job);
+    }
+};
+
+pub const ShellJobs = struct {
+    gpa: std.mem.Allocator,
+    /// The id the next `start` will return.
+    next_id: u32 = 1,
+    jobs: std.ArrayList(*Job) = .empty,
+    mutex: Io.Mutex = .init,
+
+    pub fn init(gpa: std.mem.Allocator) ShellJobs {
+        return .{ .gpa = gpa };
+    }
+
+    /// Kills every job's process group and reaps it.
+    pub fn deinit(self: *ShellJobs, io: Io) void {
+        for (self.jobs.items) |job| job.destroy(io);
+        self.jobs.deinit(self.gpa);
+    }
+
+    /// Starts `command` (an argv) in `cwd` with its output in `log_path`, which is
+    /// created or truncated. Returns the job id.
+    pub fn start(self: *ShellJobs, io: Io, env: *const std.process.Environ.Map, cwd: []const u8, command: []const []const u8, log_path: []const u8) !u32 {
+        try self.mutex.lock(io);
+        defer self.mutex.unlock(io);
+        return self.startLocked(io, env, cwd, command, log_path);
+    }
+
+    /// `start` with the log at `<session_dir>/blobs/job-<id>.log`, the id and path picked
+    /// under the lock so concurrent starts never share a log.
+    pub fn startInSession(self: *ShellJobs, io: Io, env: *const std.process.Environ.Map, cwd: []const u8, command: []const []const u8, session_dir: []const u8) !u32 {
+        try self.mutex.lock(io);
+        defer self.mutex.unlock(io);
+        var buf: [std.fs.max_path_bytes]u8 = undefined;
+        const log_path = try std.fmt.bufPrint(&buf, "{s}/blobs/job-{d}.log", .{ session_dir, self.next_id });
+        return self.startLocked(io, env, cwd, command, log_path);
+    }
+
+    fn startLocked(self: *ShellJobs, io: Io, env: *const std.process.Environ.Map, cwd: []const u8, command: []const []const u8, log_path: []const u8) !u32 {
+        try self.makeRoom(io);
+        const gpa = self.gpa;
+        try self.jobs.ensureUnusedCapacity(gpa, 1);
+
+        const log = try Io.Dir.cwd().createFile(io, log_path, .{ .read = true, .truncate = true, .permissions = log_perm });
+        errdefer log.close(io);
+        const fds = try Io.Threaded.pipe2(.{ .CLOEXEC = true });
+        const pipe_r: File = .{ .handle = fds[0], .flags = .{ .nonblocking = false } };
+        const pipe_w: File = .{ .handle = fds[1], .flags = .{ .nonblocking = false } };
+        errdefer pipe_r.close(io);
+        var child_env = shared.process.childEnv(gpa, env) catch |e| {
+            pipe_w.close(io);
+            return e;
+        };
+        defer child_env.deinit();
+        const child = std.process.spawn(io, .{
+            .argv = command,
+            .cwd = .{ .path = cwd },
+            .environ_map = &child_env,
+            .stdin = .ignore,
+            .stdout = .{ .file = pipe_w },
+            .stderr = .{ .file = pipe_w },
+            .pgid = 0,
+        });
+        pipe_w.close(io);
+        const spawned = try child;
+
+        const job = gpa.create(Job) catch |e| {
+            var c = spawned;
+            killGroup(c.id.?, .KILL);
+            _ = c.wait(io) catch {};
+            return e;
+        };
+        job.* = .{ .id = self.next_id, .pid = spawned.id.?, .child = spawned, .log = log, .pipe = pipe_r, .gpa = gpa };
+        errdefer gpa.destroy(job);
+        job.reaper = io.concurrent(Job.reap, .{ job, io }) catch |e| {
+            killGroup(job.pid, .KILL);
+            _ = job.child.wait(io) catch {};
+            return e;
+        };
+        job.pump = io.concurrent(Job.pumpLog, .{ job, io }) catch |e| {
+            killGroup(job.pid, .KILL);
+            job.reaper.?.await(io);
+            return e;
+        };
+        self.jobs.appendAssumeCapacity(job);
+        self.next_id += 1;
+        return job.id;
+    }
+
+    /// Frees a slot by forgetting the oldest finished job; fails when all are running.
+    fn makeRoom(self: *ShellJobs, io: Io) !void {
+        if (self.jobs.items.len < max_jobs) return;
+        for (self.jobs.items, 0..) |job, i| {
+            if (job.live()) continue;
+            job.destroy(io);
+            _ = self.jobs.orderedRemove(i);
+            return;
+        }
+        return error.TooManyJobs;
+    }
+
+    fn find(self: *ShellJobs, id: u32) !*Job {
+        for (self.jobs.items) |job| if (job.id == id) return job;
+        return error.UnknownJob;
+    }
+
+    pub fn status(self: *ShellJobs, io: Io, gpa: std.mem.Allocator, id: u32, tail_bytes: usize) !Status {
+        try self.mutex.lock(io);
+        defer self.mutex.unlock(io);
+        const job = try self.find(id);
+        const running = !job.exited.load(.acquire);
+        const code: ?u8 = if (running) null else if (job.term) |t| switch (t) {
+            .exited => |c| c,
+            else => null,
+        } else null;
+        return .{ .running = running, .exit_code = code, .output_tail = try job.tail(io, gpa, tail_bytes) };
+    }
+
+    /// SIGTERM to the job's group, SIGKILL after `stop_grace_ms`, then reap. Stopping a
+    /// finished job only kills group members that still hold its log open.
+    pub fn stop(self: *ShellJobs, io: Io, id: u32) !void {
+        try self.mutex.lock(io);
+        defer self.mutex.unlock(io);
+        const job = try self.find(id);
+        if (job.joined) return;
+        if (!job.exited.load(.acquire)) {
+            killGroup(job.pid, .TERM);
+            var waited: u32 = 0;
+            while (!job.exited.load(.acquire) and waited < stop_grace_ms) : (waited += poll_ms)
+                try io.sleep(.fromMilliseconds(poll_ms), .awake);
+        }
+        job.join(io);
+    }
+};
+
+const log_perm: File.Permissions = if (@hasDecl(File.Permissions, "fromMode")) .fromMode(0o600) else .default_file;
+
+fn killGroup(pid: std.posix.pid_t, sig: std.posix.SIG) void {
+    std.posix.kill(-pid, sig) catch {};
+}
+
+fn testEnv(gpa: std.mem.Allocator) !std.process.Environ.Map {
+    var env: std.process.Environ.Map = .init(gpa);
+    errdefer env.deinit();
+    try env.put("PATH", "/usr/bin:/bin");
+    return env;
+}
+
+fn waitExited(jobs: *ShellJobs, io: Io, id: u32) !Status {
+    var i: usize = 0;
+    while (i < 200) : (i += 1) {
+        const s = try jobs.status(io, std.testing.allocator, id, 4096);
+        if (!s.running) return s;
+        std.testing.allocator.free(s.output_tail);
+        try io.sleep(.fromMilliseconds(20), .awake);
+    }
+    return error.JobStillRunning;
+}
+
+fn expectGone(io: Io, pid: std.posix.pid_t) !void {
+    var i: usize = 0;
+    while (i < 100) : (i += 1) {
+        std.posix.kill(pid, @fromBackingInt(@intCast(0))) catch |err| switch (err) {
+            error.ProcessNotFound => return,
+            else => |e| return e,
+        };
+        try io.sleep(.fromMilliseconds(20), .awake);
+    }
+    return error.ProcessStillRunning;
+}
+
+test "a job's output, exit code and AI_AGENT reach status" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var env = try testEnv(gpa);
+    defer env.deinit();
+    const dir = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(dir);
+    const log = try std.fs.path.join(gpa, &.{ dir, "job.log" });
+    defer gpa.free(log);
+    var jobs = ShellJobs.init(gpa);
+    defer jobs.deinit(io);
+    const id = try jobs.start(io, &env, dir, &.{ "/bin/sh", "-c", "echo $AI_AGENT; pwd; echo err >&2; exit 3" }, log);
+    try std.testing.expectEqual(@as(u32, 1), id);
+    try std.testing.expectEqual(@as(u32, 2), jobs.next_id);
+    const s = try waitExited(&jobs, io, id);
+    defer gpa.free(s.output_tail);
+    try std.testing.expectEqual(@as(?u8, 3), s.exit_code);
+    try std.testing.expect(std.mem.startsWith(u8, s.output_tail, "cx\n"));
+    try std.testing.expect(std.mem.indexOf(u8, s.output_tail, "err\n") != null);
+    try std.testing.expectError(error.UnknownJob, jobs.status(io, gpa, 99, 10));
+    try std.testing.expectError(error.UnknownJob, jobs.stop(io, 99));
+}
+
+test "stop and deinit kill the whole group, even a member ignoring SIGTERM" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var env = try testEnv(gpa);
+    defer env.deinit();
+    const dir = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(dir);
+    try tmp.dir.createDirPath(io, "blobs");
+    var jobs = ShellJobs.init(gpa);
+    var pids: [2]std.posix.pid_t = undefined;
+    for (&pids) |*pid| {
+        const id = try jobs.startInSession(io, &env, dir, &.{ "/bin/sh", "-c", "trap '' TERM; sleep 30 & echo $!; wait" }, dir);
+        var i: usize = 0;
+        const line = while (i < 100) : (i += 1) {
+            const s = try jobs.status(io, gpa, id, 64);
+            defer gpa.free(s.output_tail);
+            if (std.mem.indexOfScalar(u8, s.output_tail, '\n')) |nl| {
+                pid.* = try std.fmt.parseInt(std.posix.pid_t, s.output_tail[0..nl], 10);
+                break true;
+            }
+            try io.sleep(.fromMilliseconds(20), .awake);
+        } else false;
+        try std.testing.expect(line);
+    }
+    // Each log is named by its internal id.
+    try tmp.dir.access(io, "blobs/job-1.log", .{});
+    try tmp.dir.access(io, "blobs/job-2.log", .{});
+    try jobs.stop(io, 1);
+    const s = try jobs.status(io, gpa, 1, 10);
+    gpa.free(s.output_tail);
+    try std.testing.expect(!s.running);
+    try expectGone(io, pids[0]);
+    jobs.deinit(io);
+    try expectGone(io, pids[1]);
+}
+
+test "the log stays under its cap and keeps the newest output" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var env = try testEnv(gpa);
+    defer env.deinit();
+    const dir = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(dir);
+    const log = try std.fs.path.join(gpa, &.{ dir, "big.log" });
+    defer gpa.free(log);
+    var jobs = ShellJobs.init(gpa);
+    defer jobs.deinit(io);
+    const id = try jobs.start(io, &env, dir, &.{ "/bin/sh", "-c", "head -c 20000000 /dev/zero; echo END" }, log);
+    const s = try waitExited(&jobs, io, id);
+    gpa.free(s.output_tail);
+    try jobs.stop(io, id); // joins the pump, so the log is complete
+    const st = try tmp.dir.statFile(io, "big.log", .{});
+    try std.testing.expect(st.size <= max_log_bytes);
+    const t = try jobs.status(io, gpa, id, 4);
+    defer gpa.free(t.output_tail);
+    try std.testing.expectEqualStrings("END\n", t.output_tail);
+}
+
+test "at most max_jobs run at once; finished jobs make room" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var env = try testEnv(gpa);
+    defer env.deinit();
+    const dir = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(dir);
+    var jobs = ShellJobs.init(gpa);
+    defer jobs.deinit(io);
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const quick = try jobs.start(io, &env, dir, &.{ "/bin/sh", "-c", "exit 0" }, try std.fmt.bufPrint(&path_buf, "{s}/q.log", .{dir}));
+    gpa.free((try waitExited(&jobs, io, quick)).output_tail);
+    for (1..max_jobs) |k| {
+        const p = try std.fmt.bufPrint(&path_buf, "{s}/s{d}.log", .{ dir, k });
+        _ = try jobs.start(io, &env, dir, &.{ "/bin/sleep", "30" }, p);
+    }
+    // Eight records, one finished: the finished one is forgotten.
+    const p9 = try std.fmt.bufPrint(&path_buf, "{s}/s9.log", .{dir});
+    _ = try jobs.start(io, &env, dir, &.{ "/bin/sleep", "30" }, p9);
+    try std.testing.expectError(error.UnknownJob, jobs.status(io, gpa, quick, 1));
+    const p10 = try std.fmt.bufPrint(&path_buf, "{s}/s10.log", .{dir});
+    try std.testing.expectError(error.TooManyJobs, jobs.start(io, &env, dir, &.{ "/bin/sleep", "30" }, p10));
+}

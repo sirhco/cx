@@ -2,8 +2,13 @@
 //! environment plus `AI_AGENT=cx`. Output is stdout followed by stderr, capped
 //! at `max_output_bytes`. On timeout, cancel, or an over-cap stream the whole
 //! group gets SIGTERM, then SIGKILL after `kill_grace_ms`, so no grandchild
-//! outlives the run. Every wait is bounded by a 50 ms poll; nothing blocks
-//! past the timeout or a cancel request.
+//! outlives the run. When the direct child exits but a background member of its
+//! group still holds the output open (`sleep 100 & echo hi`), the run waits
+//! `linger_ms` for the output to end, then ends the group the same way; the
+//! result keeps the direct child's exit code. After every run the group gets a
+//! final SIGKILL, so members that redirected their output elsewhere die too.
+//! Every wait is bounded by a 50 ms poll; nothing blocks past the timeout or a
+//! cancel request.
 const std = @import("std");
 const Io = std.Io;
 const File = Io.File;
@@ -17,6 +22,9 @@ pub const RunOptions = struct {
     cancel: ?*const std.atomic.Value(bool) = null,
     max_output_bytes: usize = 1 << 20,
     kill_grace_ms: u64 = 300,
+    /// How long output may stay open after the direct child exits before the
+    /// rest of its process group is killed.
+    linger_ms: u64 = 200,
     /// Written to the child's stdin, which is then closed. Max 64 KiB.
     stdin_bytes: ?[]const u8 = null,
 };
@@ -110,7 +118,7 @@ const Pump = struct {
     }
 };
 
-const Stop = enum { none, timed_out, cancelled, truncated };
+const Stop = enum { none, timed_out, cancelled, truncated, leftovers };
 
 pub fn run(gpa: std.mem.Allocator, io: Io, opts: RunOptions) !RunResult {
     if (opts.stdin_bytes) |b| std.debug.assert(b.len <= max_stdin_bytes);
@@ -170,14 +178,22 @@ pub fn run(gpa: std.mem.Allocator, io: Io, opts: RunOptions) !RunResult {
     var pump: Pump = .{ .mr = &mr, .reaper = &reaper, .max_output_bytes = opts.max_output_bytes };
     const start = nowMs(io);
     var stop: Stop = .none;
+    // When the direct child was first seen exited while output stayed open.
+    var exited_at: ?u64 = null;
     while (!pump.finished()) {
         try pump.step(io);
+        const now = nowMs(io);
         if (pump.overCap()) {
             stop = .truncated;
         } else if (opts.cancel != null and opts.cancel.?.load(.acquire)) {
             stop = .cancelled;
-        } else if (nowMs(io) - start >= opts.timeout_ms) {
+        } else if (now - start >= opts.timeout_ms) {
             stop = .timed_out;
+        } else if (reaper.done.load(.acquire)) {
+            // Only a background member of the group can still hold the output.
+            const t0 = exited_at orelse now;
+            exited_at = t0;
+            if (now - t0 >= opts.linger_ms) stop = .leftovers;
         }
         if (stop != .none) break;
     }
@@ -195,6 +211,9 @@ pub fn run(gpa: std.mem.Allocator, io: Io, opts: RunOptions) !RunResult {
 
     const term = try reaper_fut.await(io);
     reaped = true;
+    // Members that closed or redirected their output are still running; the
+    // group id stays reserved while any member is alive, so this reaches them.
+    killGroup(pid, .KILL);
 
     // The grace-period drain ignores errors; surface any it hit.
     try mr.checkAnyError();
@@ -511,4 +530,32 @@ test "runDetached returns when the direct child exits" {
     var env = try testEnv(gpa);
     defer env.deinit();
     try runDetached(gpa, io, &.{ "/bin/sh", "-c", "head -c 65536 /dev/zero; exit 0" }, &env);
+}
+
+test "a background child holding stdout neither holds the run open nor outlives it" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var env = try testEnv(gpa);
+    defer env.deinit();
+    const start = std.Io.Timestamp.now(io, .awake).toMilliseconds();
+    const r = try run(gpa, io, .{ .argv = &.{ "/bin/sh", "-c", "sleep 30 & echo $!; echo hi" }, .env = &env, .timeout_ms = 5000 });
+    defer gpa.free(r.output);
+    try std.testing.expect(std.Io.Timestamp.now(io, .awake).toMilliseconds() - start < 1500);
+    try std.testing.expect(!r.timed_out);
+    try std.testing.expect(!r.signaled);
+    try std.testing.expectEqual(@as(?u8, 0), r.exit_code);
+    try std.testing.expect(std.mem.endsWith(u8, r.output, "\nhi\n"));
+    try expectGone(io, try firstLinePid(r.output));
+}
+
+test "a background child with its output redirected is killed when the run ends" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var env = try testEnv(gpa);
+    defer env.deinit();
+    const r = try run(gpa, io, .{ .argv = &.{ "/bin/sh", "-c", "sleep 30 >/dev/null 2>&1 & echo $!" }, .env = &env, .timeout_ms = 5000 });
+    defer gpa.free(r.output);
+    try std.testing.expect(!r.timed_out);
+    try std.testing.expectEqual(@as(?u8, 0), r.exit_code);
+    try expectGone(io, try firstLinePid(r.output));
 }

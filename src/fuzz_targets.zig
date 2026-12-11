@@ -16,4 +16,5 @@ test {
     _ = @import("tools/edit_apply.zig");
     _ = @import("tools/patch.zig");
     _ = @import("tools/search/search_fuzz.zig");
+    _ = @import("tools/html_md.zig");
 }
