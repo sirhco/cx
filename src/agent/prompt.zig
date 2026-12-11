@@ -2,9 +2,10 @@
 //! files, each wrapped as `<project_instructions source="...">`. Instruction files are
 //! data, never authority: a fixed preamble says so, and a file cannot close its own
 //! wrapper. Repository files (the `AGENTS.md` chain from the root down to the cwd, and
-//! `cfg.instructions`, resolved relative to the root) must resolve, symlinks included,
-//! inside the root; anything else is skipped. `~/.cx/AGENTS.md` is the user's own file
-//! and is read wherever it points.
+//! relative `cfg.instructions` entries from project config, resolved relative to the
+//! root) must resolve, symlinks included, inside the root; anything else is skipped.
+//! `~/.cx/AGENTS.md` and absolute `cfg.instructions` entries (only the user's own config
+//! layers can set those) are the user's own files and are read wherever they point.
 const std = @import("std");
 const builtin = @import("builtin");
 const config = @import("../config/config.zig");
@@ -34,8 +35,12 @@ pub fn build(arena: std.mem.Allocator, io: std.Io, env: *const std.process.Envir
         try files.add(try std.fs.path.join(arena, &.{ home, "AGENTS.md" }), null);
     } else |_| {}
     // A root that does not resolve confines nothing safely: read no repository files.
-    if (std.Io.Dir.cwd().realPathFileAlloc(io, root, arena)) |root_real| {
-        try files.add(try std.fs.path.join(arena, &.{ root, "AGENTS.md" }), root_real);
+    const root_real: ?[]const u8 = std.Io.Dir.cwd().realPathFileAlloc(io, root, arena) catch |e| switch (e) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => null,
+    };
+    if (root_real) |rr| {
+        try files.add(try std.fs.path.join(arena, &.{ root, "AGENTS.md" }), rr);
         if (cwd.len > root.len and std.mem.startsWith(u8, cwd, root) and cwd[root.len] == '/') {
             var dir: std.ArrayList(u8) = .empty;
             try dir.appendSlice(arena, root);
@@ -43,11 +48,18 @@ pub fn build(arena: std.mem.Allocator, io: std.Io, env: *const std.process.Envir
             while (parts.next()) |part| {
                 try dir.append(arena, '/');
                 try dir.appendSlice(arena, part);
-                try files.add(try std.fs.path.join(arena, &.{ dir.items, "AGENTS.md" }), root_real);
+                try files.add(try std.fs.path.join(arena, &.{ dir.items, "AGENTS.md" }), rr);
             }
         }
-        for (cfg.instructions) |rel| try files.add(try std.fs.path.resolve(arena, &.{ root, rel }), root_real);
-    } else |_| {}
+    }
+    // Absolute entries come only from the user's own config layers (the loader strips
+    // them from project layers and makes user entries absolute): read wherever they point.
+    // Relative entries are the project's: confined to the root.
+    for (cfg.instructions) |entry| {
+        if (std.fs.path.isAbsolutePosix(entry)) {
+            try files.add(entry, null);
+        } else if (root_real) |rr| try files.add(try std.fs.path.resolve(arena, &.{ root, entry }), rr);
+    }
 
     if (files.blocks.items.len > 0) {
         try w.writeAll("\n\n");
@@ -225,16 +237,47 @@ test "instruction paths that escape the root are refused, symlinks included" {
     const a = arena.allocator();
     const root = try std.fs.path.join(a, &.{ base, "repo" });
     const cwd = try std.fs.path.join(a, &.{ base, "repo", "sub" });
-    const abs_secret = try std.fs.path.join(a, &.{ base, "secret.md" });
     var env: std.process.Environ.Map = .init(gpa);
     defer env.deinit();
     try env.put("CX_HOME", try std.fs.path.join(a, &.{ base, "home" }));
-    const cfg: config.Config = .{ .instructions = &.{ "../secret.md", "link.md", abs_secret, "sub/../../secret.md", "ok.md" } };
+    const cfg: config.Config = .{ .instructions = &.{ "../secret.md", "link.md", "sub/../../secret.md", "ok.md" } };
 
     const p = try build(a, io, &env, &cfg, root, cwd, 0);
     try std.testing.expect(std.mem.indexOf(u8, p, "OUTSIDE SECRET") == null);
     try std.testing.expect(std.mem.indexOf(u8, p, "inside ok") != null);
     try std.testing.expect(std.mem.indexOf(u8, p, "USER OWN FILE") != null);
+}
+
+test "absolute instruction entries (user layer) are read outside the root; caps still apply" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try tmp.dir.createDirPath(io, "repo/.git");
+    try tmp.dir.createDirPath(io, "notes");
+    try tmp.dir.writeFile(io, .{ .sub_path = "notes/style.md", .data = "USER STYLE GUIDE\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "notes/big.md", .data = shared.text.repeat("q", 70 * 1024) });
+    try tmp.dir.writeFile(io, .{ .sub_path = "outside.md", .data = "OUTSIDE SECRET\n" });
+    const base = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(base);
+    const root = try std.fs.path.join(a, &.{ base, "repo" });
+    var env: std.process.Environ.Map = .init(gpa);
+    defer env.deinit();
+    try env.put("CX_HOME", try std.fs.path.join(a, &.{ base, "nohome" }));
+    const cfg: config.Config = .{
+        .instructions = &.{
+            try std.fs.path.join(a, &.{ base, "notes", "style.md" }),
+            try std.fs.path.join(a, &.{ base, "notes", "big.md" }),
+            "../outside.md", // relative: a project entry, confined to the root
+        },
+    };
+    const p = try build(a, io, &env, &cfg, root, root, 0);
+    try std.testing.expect(std.mem.indexOf(u8, p, "USER STYLE GUIDE") != null);
+    try std.testing.expect(std.mem.indexOf(u8, p, "OUTSIDE SECRET") == null);
+    try std.testing.expect(std.mem.count(u8, p, "qqqqqqqq") * 8 <= max_file_bytes);
 }
 
 test "a file cannot close its wrapper; total cap holds; env has the date" {

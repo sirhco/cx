@@ -30,6 +30,9 @@ pub const Config = struct {
     /// "provider/model"
     model: ?[]const u8 = null,
     provider: std.json.ArrayHashMap(ProviderConfig) = .{},
+    /// Instruction files for the system prompt. After loading, entries from the user's
+    /// layers are absolute and entries from project layers are relative to the root
+    /// (absolute ones are stripped there); `agent.prompt` relies on this split.
     instructions: []const []const u8 = &.{},
     max_steps: u32 = 200,
     tool_output: ToolOutput = .{},

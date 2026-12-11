@@ -35,7 +35,8 @@ pub fn load(gpa: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.
     var warnings: std.ArrayList([]const u8) = .empty;
 
     const home = try shared.paths.cxHome(a, env);
-    try mergeFile(a, io, &merged, try std.fs.path.join(a, &.{ home, "config.jsonc" }), false, &warnings);
+    const user: Layer = .{ .user = env.get("HOME") };
+    try mergeFile(a, io, &merged, try std.fs.path.join(a, &.{ home, "config.jsonc" }), user, &warnings);
 
     const root = try shared.paths.projectRoot(a, io, cwd_abs);
     var dirs: std.ArrayList([]const u8) = .empty;
@@ -47,10 +48,10 @@ pub fn load(gpa: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.
     }
     std.mem.reverse([]const u8, dirs.items);
     for (dirs.items) |dir| {
-        try mergeFile(a, io, &merged, try std.fs.path.join(a, &.{ dir, "cx.jsonc" }), true, &warnings);
-        try mergeFile(a, io, &merged, try std.fs.path.join(a, &.{ dir, ".cx", "config.jsonc" }), true, &warnings);
+        try mergeFile(a, io, &merged, try std.fs.path.join(a, &.{ dir, "cx.jsonc" }), .project, &warnings);
+        try mergeFile(a, io, &merged, try std.fs.path.join(a, &.{ dir, ".cx", "config.jsonc" }), .project, &warnings);
     }
-    if (env.get("CX_CONFIG_CONTENT")) |content| try mergeText(a, &merged, "CX_CONFIG_CONTENT", content, false, &warnings);
+    if (env.get("CX_CONFIG_CONTENT")) |content| try mergeText(a, &merged, "CX_CONFIG_CONTENT", content, user, &warnings);
 
     const value = std.json.parseFromValueLeaky(types.Config, a, merged, parse_opts) catch |e| {
         setError("merged config:1:1: {t} (check field types)", .{e});
@@ -59,7 +60,12 @@ pub fn load(gpa: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.
     return .{ .arena = arena, .value = value, .warnings = warnings.items };
 }
 
-fn mergeFile(a: std.mem.Allocator, io: std.Io, merged: *std.json.Value, path: []const u8, is_project: bool, warnings: *std.ArrayList([]const u8)) !void {
+/// Where a layer came from. A project layer is repo-sourced data and is sanitized; a
+/// user layer (`<cxHome>/config.jsonc`, `CX_CONFIG_CONTENT`) carries the user's `HOME`,
+/// against which its `instructions` entries are made absolute.
+const Layer = union(enum) { project, user: ?[]const u8 };
+
+fn mergeFile(a: std.mem.Allocator, io: std.Io, merged: *std.json.Value, path: []const u8, layer: Layer, warnings: *std.ArrayList([]const u8)) !void {
     const text = std.Io.Dir.cwd().readFileAlloc(io, path, a, .limited(max_config_bytes)) catch |e| switch (e) {
         // NotDir: a regular file named `.cx` means there is no `.cx/config.jsonc`.
         error.FileNotFound, error.NotDir => return,
@@ -69,10 +75,10 @@ fn mergeFile(a: std.mem.Allocator, io: std.Io, merged: *std.json.Value, path: []
             return error.ConfigInvalid;
         },
     };
-    try mergeText(a, merged, path, text, is_project, warnings);
+    try mergeText(a, merged, path, text, layer, warnings);
 }
 
-fn mergeText(a: std.mem.Allocator, merged: *std.json.Value, path: []const u8, text: []const u8, is_project: bool, warnings: *std.ArrayList([]const u8)) !void {
+fn mergeText(a: std.mem.Allocator, merged: *std.json.Value, path: []const u8, text: []const u8, layer: Layer, warnings: *std.ArrayList([]const u8)) !void {
     // toJson errors carry no position; report them at 1:1.
     const json = jsonc.toJson(a, text) catch |e| {
         setError("{s}:1:1: {t}", .{ path, e });
@@ -91,7 +97,10 @@ fn mergeText(a: std.mem.Allocator, merged: *std.json.Value, path: []const u8, te
     }
     try validateTypes(a, path, json, v);
     try validateLocations(a, path, json, v);
-    if (is_project) try sanitizeProject(a, &v, path, warnings);
+    switch (layer) {
+        .project => try sanitizeProject(a, &v, path, warnings),
+        .user => |home| try absoluteUserInstructions(a, &v, path, home, warnings),
+    }
     try mergeValues(a, merged, v);
 }
 
@@ -202,6 +211,32 @@ pub fn sanitizeProject(a: std.mem.Allocator, v: *std.json.Value, path: []const u
         }
         ins.array.shrinkRetainingCapacity(keep);
     };
+}
+
+/// Makes a user layer's `instructions` entries absolute: `~` and `~/x` expand to `home`,
+/// other relative entries resolve against it, absolute ones stay. Only user layers set
+/// absolute entries (`sanitizeProject` strips them from project layers), which is how the
+/// prompt builder tells the user's entries, read anywhere, from project entries, confined
+/// to the root. Without `home` a relative entry is dropped with a warning.
+fn absoluteUserInstructions(a: std.mem.Allocator, v: *std.json.Value, path: []const u8, home: ?[]const u8, warnings: *std.ArrayList([]const u8)) !void {
+    const ins = v.object.getPtr("instructions") orelse return;
+    if (ins.* != .array) return;
+    var keep: usize = 0;
+    for (ins.array.items) |item| {
+        var out = item;
+        if (item == .string and !std.fs.path.isAbsolutePosix(item.string)) {
+            const h = home orelse {
+                try warnings.append(a, try std.fmt.allocPrint(a, "{s}: ignored instructions entry \"{s}\" (relative to HOME, which is not set)", .{ path, item.string }));
+                continue;
+            };
+            const s = item.string;
+            const rel = if (std.mem.eql(u8, s, "~")) "" else if (std.mem.startsWith(u8, s, "~/")) s[2..] else s;
+            out = .{ .string = try std.fs.path.resolvePosix(a, &.{ h, rel }) };
+        }
+        ins.array.items[keep] = out;
+        keep += 1;
+    }
+    ins.array.shrinkRetainingCapacity(keep);
 }
 
 /// True when `p` is relative and normalizing it never climbs above its base directory.
@@ -437,6 +472,30 @@ test "project config cannot set provider.<id>.project; global and CX_CONFIG_CONT
     var env_loaded = try f.load_();
     defer env_loaded.deinit();
     try std.testing.expectEqualStrings("env-proj", env_loaded.value.provider.map.get("google-cloud").?.project.?);
+}
+
+test "user-layer instructions become absolute (~/ and relative to HOME); project entries stay relative" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    try f.env.put("HOME", "/u/me");
+    try f.write("home/config.jsonc", "{\"instructions\":[\"~/notes/a.md\",\"rel/b.md\",\"/abs/c.md\",\"~\"]}");
+    try f.write("repo/cx.jsonc", "{\"instructions\":[\"p.md\",\"/etc/passwd\"]}");
+    try f.env.put("CX_CONFIG_CONTENT", "{\"instructions\":[\"env/d.md\"]}");
+    var loaded = try f.load_();
+    defer loaded.deinit();
+    const ins = loaded.value.instructions;
+    const want = [_][]const u8{ "/u/me/notes/a.md", "/u/me/rel/b.md", "/abs/c.md", "/u/me", "p.md", "/u/me/env/d.md" };
+    try std.testing.expectEqual(want.len, ins.len);
+    for (want, ins) |w, got| try std.testing.expectEqualStrings(w, got);
+
+    // Without HOME a relative user entry cannot be placed: it is dropped with a warning.
+    _ = f.env.swapRemove("HOME");
+    var no_home = try f.load_();
+    defer no_home.deinit();
+    for (no_home.value.instructions) |e| try std.testing.expect(!std.mem.endsWith(u8, e, "b.md"));
+    var warned = false;
+    for (no_home.warnings) |w| warned = warned or std.mem.indexOf(u8, w, "rel/b.md") != null;
+    try std.testing.expect(warned);
 }
 
 test "invalid location is rejected in global and project layers" {
