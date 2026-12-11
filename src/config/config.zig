@@ -1,5 +1,22 @@
 const std = @import("std");
 pub const jsonc = @import("jsonc.zig");
+pub const schema = @import("schema.zig");
+const types = @import("types.zig");
+const load_mod = @import("load.zig");
+
+pub const Config = types.Config;
+pub const ProviderConfig = types.ProviderConfig;
+pub const ConfigError = load_mod.ConfigError;
+pub const Loaded = load_mod.Loaded;
+pub const load = load_mod.load;
+pub const lastError = load_mod.lastError;
+pub const mergeValues = load_mod.mergeValues;
+pub const sanitizeProject = load_mod.sanitizeProject;
+
 test {
     std.testing.refAllDecls(@This());
+    _ = @import("jsonc.zig");
+    _ = @import("types.zig");
+    _ = @import("load.zig");
+    _ = @import("schema.zig");
 }

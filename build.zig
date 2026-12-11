@@ -59,6 +59,13 @@ pub fn build(b: *std.Build) void {
         m.addImport("fuzz_seed", fuzz_seed);
     }
 
+    const schema_mod = b.createModule(.{ .root_source_file = b.path("src/config/schema_main.zig"), .target = b.graph.host, .optimize = .debug });
+    const schema_exe = b.addExecutable(.{ .name = "cx-schema", .root_module = schema_mod });
+    const run_schema = b.addRunArtifact(schema_exe);
+    run_schema.addPassthruArgs();
+    run_schema.setCwd(b.path("."));
+    b.step("schema", "Generate (or --check) schema/config.json").dependOn(&run_schema.step);
+
     const unit_tests = b.addTest(.{ .root_module = test_mod });
     const test_step = b.step("test", "Run unit tests");
     test_step.dependOn(&b.addRunArtifact(unit_tests).step);
