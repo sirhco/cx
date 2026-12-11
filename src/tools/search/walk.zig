@@ -6,9 +6,11 @@
 //! walk cannot leave `root_abs/sub` or loop. Unreadable directories and `.gitignore` files
 //! are skipped, not fatal. Each directory is listed in full and closed before its children
 //! are visited, so a deep tree holds no open descriptors. At most `max_entries` names are
-//! read; after that the walk ends with `truncated = true`.
+//! read; after that the walk ends with `truncated = true`. With a `guard`, entries that
+//! are cx's private state are skipped (and never entered) and `skipped_private` is set.
 const std = @import("std");
 const ignore = @import("ignore.zig");
+const state_guard = @import("../state_guard.zig");
 
 /// Most directory entries read in one walk.
 pub const max_entries: usize = 200_000;
@@ -56,6 +58,14 @@ pub const Walker = struct {
     ignore_work: u64 = 0,
     /// The walk stopped because `max_ignore_work` ran out.
     ignore_limit: bool = false,
+    /// Skips cx's private state; see `state_guard`.
+    guard: ?*const state_guard.Guard = null,
+    /// An entry was skipped because `guard` covers it.
+    skipped_private: bool = false,
+    /// Real path of `root_abs/sub`, set at start when `guard` is set. Nothing below the
+    /// start is a followed symlink, so an entry's real path is this plus its rel past `sub`.
+    real_start: []const u8 = "",
+    real_buf: std.ArrayList(u8) = .empty,
 
     stack: std.ArrayList(Frame) = .empty,
     lists: std.ArrayList(*const ignore.PatternList) = .empty,
@@ -110,6 +120,10 @@ pub const Walker = struct {
             };
             if (decision == .excluded) continue;
             if (self.root_abs.len + 1 + rel.len > std.Io.Dir.max_path_bytes) continue;
+            if (self.guard) |g| if (g.coversReal(try self.realOf(rel))) {
+                self.skipped_private = true;
+                continue;
+            };
             if (child.kind == .dir) {
                 const owned = try self.arena.dupe(u8, rel);
                 try self.enterDir(owned);
@@ -123,6 +137,7 @@ pub const Walker = struct {
 
     fn start(self: *Walker) !void {
         self.started = true;
+        if (self.guard != null) self.real_start = try state_guard.realish(self.arena, self.io, try self.arena.dupe(u8, try self.absOf(self.sub)));
         try self.loadIgnore(".git/info/exclude", "");
         // Lists run from lowest to highest precedence: info/exclude, then the root and each
         // directory down to `sub` (whose own list `enterDir` loads).
@@ -137,6 +152,18 @@ pub const Walker = struct {
         // never entered, so it gives the same answer, and an explicitly requested `sub` is
         // still searched when an ancestor rule excludes it.
         try self.enterDir(try self.arena.dupe(u8, self.sub));
+    }
+
+    /// The real path of entry `rel` (which starts with `sub`).
+    fn realOf(self: *Walker, rel: []const u8) ![]const u8 {
+        self.real_buf.clearRetainingCapacity();
+        try self.real_buf.appendSlice(self.arena, self.real_start);
+        const below = std.mem.trimStart(u8, rel[self.sub.len..], "/");
+        if (below.len > 0) {
+            if (self.real_start.len == 0 or self.real_start[self.real_start.len - 1] != '/') try self.real_buf.append(self.arena, '/');
+            try self.real_buf.appendSlice(self.arena, below);
+        }
+        return self.real_buf.items;
     }
 
     fn absOf(self: *Walker, rel: []const u8) ![]const u8 {

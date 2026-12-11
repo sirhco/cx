@@ -88,6 +88,13 @@ pub fn invalid(ctx: *Context, comptime fmt: []const u8, args: anytype) error{Inv
     return error.InvalidArguments;
 }
 
+/// Sets `ctx.arg_error` to the formatted message and returns `error.PathDenied`; the
+/// registry reports it as a `.denied` result.
+pub fn denied(ctx: *Context, comptime fmt: []const u8, args: anytype) error{PathDenied} {
+    ctx.arg_error = std.fmt.allocPrint(ctx.arena, fmt, args) catch "denied";
+    return error.PathDenied;
+}
+
 /// U+FFFD, written in place of each byte that does not start a valid UTF-8 sequence.
 pub const replacement = "\u{fffd}";
 

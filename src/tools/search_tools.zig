@@ -10,6 +10,7 @@ const file_tools = @import("file_tools.zig");
 const regex = @import("search/regex.zig");
 const wildmatch = @import("search/wildmatch.zig");
 const walk = @import("search/walk.zig");
+const state_guard = @import("state_guard.zig");
 const chat = shared.chat;
 
 const Context = tool.Context;
@@ -137,9 +138,11 @@ fn globWith(ctx: *Context, args: std.json.Value, limits: Limits) anyerror!Output
     if (st.kind != .directory) return file_tools.failed(ctx, "{s} is not a directory", .{shown_path});
     const base = baseOf(ctx, abs);
 
+    const guard = try state_guard.Guard.init(ctx.arena, ctx.io, ctx.env);
     var w = walk.Walker.init(ctx.arena, ctx.gpa, ctx.io, base.walk_root, base.sub);
     w.cancel = ctx.cancel;
     w.max_ignore_work = limits.ignore_work;
+    w.guard = &guard;
     var gm: GlobMeter = .{ .limit = limits.glob_work };
     var hits: std.ArrayList(Hit) = .empty;
     const cwd = std.Io.Dir.cwd();
@@ -176,8 +179,9 @@ fn walkNotes(wr: *std.Io.Writer, w: *const walk.Walker) !void {
     if (w.cancelled) try wr.writeAll("[cancelled]\n");
 }
 
-/// Why a walk ended early, if it did.
+/// Why a walk ended early or left entries out, if it did.
 fn limitNotes(wr: *std.Io.Writer, w: *const walk.Walker) !void {
+    if (w.skipped_private) try wr.writeAll("[skipped " ++ state_guard.private_state ++ " under CX_HOME: credentials and session logs]\n");
     if (w.ignore_limit) {
         try wr.writeAll("[stopped: .gitignore matching limit reached; narrow the path]\n");
     } else if (w.truncated) {
@@ -343,12 +347,14 @@ fn grepWith(ctx: *Context, args: std.json.Value, limits: Limits) anyerror!Output
     var gm: GlobMeter = .{ .limit = limits.glob_work };
     defer s.line_buf.deinit(ctx.gpa);
 
+    const guard = try state_guard.Guard.init(ctx.arena, ctx.io, ctx.env);
     var w: ?walk.Walker = null;
     if (st.kind == .directory) {
         const base = baseOf(ctx, abs);
         w = walk.Walker.init(ctx.arena, ctx.gpa, ctx.io, base.walk_root, base.sub);
         w.?.cancel = ctx.cancel;
         w.?.max_ignore_work = limits.ignore_work;
+        w.?.guard = &guard;
         while (try w.?.next()) |e| {
             if (e.kind != .file) continue;
             if (a.include) |inc| if (!includeMatches(&gm, inc, relToStart(base, e.rel))) {

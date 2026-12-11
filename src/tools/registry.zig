@@ -53,6 +53,10 @@ pub const Registry = struct {
         ctx.arg_error = "";
         const out = tool.run(ctx, args) catch |e| {
             if (e == error.InvalidArguments) return fail(ctx, call, if (ctx.arg_error.len > 0) ctx.arg_error else "invalid arguments");
+            if (e == error.PathDenied) {
+                const r = fail(ctx, call, if (ctx.arg_error.len > 0) ctx.arg_error else "denied");
+                return .{ .call_id = r.call_id, .name = r.name, .content = r.content, .status = .denied };
+            }
             return fail(ctx, call, std.fmt.allocPrint(ctx.arena, "{s} failed: {t}", .{ call.name, e }) catch "tool failed");
         };
         const content = capOutput(ctx, out.text) catch |e| unstoredPreview(ctx, out.text, e);

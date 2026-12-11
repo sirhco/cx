@@ -79,6 +79,7 @@ test {
     _ = @import("read_tracker.zig");
     _ = @import("edit_apply.zig");
     _ = @import("file_tools.zig");
+    _ = @import("state_guard.zig");
     _ = @import("patch.zig");
     _ = @import("shell_jobs.zig");
     _ = @import("shell_tool.zig");

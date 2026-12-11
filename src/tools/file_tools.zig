@@ -8,6 +8,7 @@ const tool = @import("tool.zig");
 const edit_apply = @import("edit_apply.zig");
 const read_tracker = @import("read_tracker.zig");
 const patch = @import("patch.zig");
+const state_guard = @import("state_guard.zig");
 
 const Context = tool.Context;
 const Output = tool.Output;
@@ -24,8 +25,9 @@ pub const list = [_]Tool{ read, write, edit, patch.apply_patch };
 
 /// The absolute, normalized form of the model-supplied `path` (`.` and `..` resolved
 /// lexically; symlinks are not followed). A relative path is joined to `ctx.root`. Paths
-/// outside the root are allowed in M1a. Empty paths, paths with a NUL byte, and paths
-/// longer than the OS limit are invalid arguments. The result lives in `ctx.arena`.
+/// outside the root are allowed in M1a, except cx's private state (`state_guard`), which
+/// gives `error.PathDenied` even through symlinks. Empty paths, paths with a NUL byte,
+/// and paths longer than the OS limit are invalid arguments. The result lives in `ctx.arena`.
 pub fn resolve(ctx: *Context, path: []const u8) ![]const u8 {
     if (path.len == 0) return tool.invalid(ctx, "invalid arguments: path is empty", .{});
     if (std.mem.indexOfScalar(u8, path, 0) != null) return tool.invalid(ctx, "invalid arguments: path contains a NUL byte", .{});
@@ -37,6 +39,9 @@ pub fn resolve(ctx: *Context, path: []const u8) ![]const u8 {
         try std.fs.path.resolvePosix(ctx.arena, &.{ ctx.root, path });
     if (out.len > std.Io.Dir.max_path_bytes)
         return tool.invalid(ctx, "invalid arguments: path is longer than {d} bytes", .{std.Io.Dir.max_path_bytes});
+    const guard = try state_guard.Guard.init(ctx.arena, ctx.io, ctx.env);
+    if (try guard.covers(ctx.arena, ctx.io, out))
+        return tool.denied(ctx, "denied: {s} is " ++ state_guard.private_state ++ " (credentials and session logs under CX_HOME); tools cannot read or change it", .{tool.sanitized(ctx.arena, path, 512)});
     return out;
 }
 
