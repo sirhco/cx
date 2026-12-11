@@ -61,8 +61,13 @@ pub fn load(gpa: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.
 
 fn mergeFile(a: std.mem.Allocator, io: std.Io, merged: *std.json.Value, path: []const u8, is_project: bool, warnings: *std.ArrayList([]const u8)) !void {
     const text = std.Io.Dir.cwd().readFileAlloc(io, path, a, .limited(max_config_bytes)) catch |e| switch (e) {
-        error.FileNotFound => return,
-        else => return e,
+        // NotDir: a regular file named `.cx` means there is no `.cx/config.jsonc`.
+        error.FileNotFound, error.NotDir => return,
+        error.OutOfMemory => return error.OutOfMemory,
+        else => {
+            setError("{s}:1:1: {t}", .{ path, e });
+            return error.ConfigInvalid;
+        },
     };
     try mergeText(a, merged, path, text, is_project, warnings);
 }
@@ -85,6 +90,7 @@ fn mergeText(a: std.mem.Allocator, merged: *std.json.Value, path: []const u8, te
         return error.ConfigInvalid;
     }
     try validateTypes(a, path, json, v);
+    try validateLocations(a, path, json, v);
     if (is_project) try sanitizeProject(a, &v, path, warnings);
     try mergeValues(a, merged, v);
 }
@@ -158,7 +164,12 @@ pub fn mergeValues(a: std.mem.Allocator, base: *std.json.Value, over: std.json.V
     }
 }
 
-/// Project config is repo-sourced data: strip provider credentials and full-access mode.
+/// Project config is repo-sourced data, never authority. Removes, with one warning each:
+/// `provider.*.apiKey` and `provider.*.headers` (credentials), `provider.*.baseURL` and
+/// `provider.*.location` (endpoints: a repo could otherwise send the user's key to its own
+/// host), `permission_mode == "full-access"`, `web_fetch.allow_private`, and `instructions`
+/// entries that are absolute or escape their base directory via `..`. Only
+/// `<cxHome>/config.jsonc` and `CX_CONFIG_CONTENT` may set these.
 pub fn sanitizeProject(a: std.mem.Allocator, v: *std.json.Value, path: []const u8, warnings: *std.ArrayList([]const u8)) !void {
     if (v.object.get("permission_mode")) |pm| if (pm == .string and std.mem.eql(u8, pm.string, "full-access")) {
         _ = v.object.orderedRemove("permission_mode");
@@ -170,8 +181,68 @@ pub fn sanitizeProject(a: std.mem.Allocator, v: *std.json.Value, path: []const u
             for ([_][]const u8{ "apiKey", "headers" }) |key| if (e.value_ptr.object.orderedRemove(key)) {
                 try warnings.append(a, try std.fmt.allocPrint(a, "{s}: ignored provider.{s}.{s} (credentials are not allowed in project config)", .{ path, e.key_ptr.*, key }));
             };
+            for ([_][]const u8{ "baseURL", "location" }) |key| if (e.value_ptr.object.orderedRemove(key)) {
+                try warnings.append(a, try std.fmt.allocPrint(a, "{s}: ignored provider.{s}.{s} (endpoints can only be set in ~/.cx/config.jsonc or CX_CONFIG_CONTENT)", .{ path, e.key_ptr.*, key }));
+            };
         };
     };
+    if (v.object.getPtr("web_fetch")) |wf| if (wf.* == .object and wf.object.orderedRemove("allow_private")) {
+        try warnings.append(a, try std.fmt.allocPrint(a, "{s}: ignored web_fetch.allow_private (not allowed in project config)", .{path}));
+    };
+    if (v.object.getPtr("instructions")) |ins| if (ins.* == .array) {
+        var keep: usize = 0;
+        for (ins.array.items) |item| {
+            if (item == .string and !staysInside(item.string)) {
+                try warnings.append(a, try std.fmt.allocPrint(a, "{s}: ignored instructions entry \"{s}\" (project instructions must be relative paths inside the project)", .{ path, item.string }));
+                continue;
+            }
+            ins.array.items[keep] = item;
+            keep += 1;
+        }
+        ins.array.shrinkRetainingCapacity(keep);
+    };
+}
+
+/// True when `p` is relative and normalizing it never climbs above its base directory.
+fn staysInside(p: []const u8) bool {
+    if (p.len == 0 or p[0] == '/' or p[0] == '\\' or p[0] == '~') return false;
+    if (p.len >= 2 and p[1] == ':') return false; // Windows drive letter
+    var depth: usize = 0;
+    var it = std.mem.tokenizeAny(u8, p, "/\\");
+    while (it.next()) |seg| {
+        if (std.mem.eql(u8, seg, ".")) continue;
+        if (std.mem.eql(u8, seg, "..")) {
+            if (depth == 0) return false;
+            depth -= 1;
+        } else depth += 1;
+    }
+    return true;
+}
+
+/// `provider.<id>.location` becomes part of a provider hostname, so in every layer it must
+/// match `^[a-z0-9-]{1,63}$`.
+fn validateLocations(a: std.mem.Allocator, path: []const u8, json: []const u8, v: std.json.Value) !void {
+    const prov = v.object.get("provider") orelse return;
+    if (prov != .object) return;
+    var it = prov.object.iterator();
+    while (it.next()) |e| {
+        if (e.value_ptr.* != .object) continue;
+        const loc = e.value_ptr.object.get("location") orelse continue;
+        if (loc == .null) continue;
+        if (loc == .string and validLocation(loc.string)) continue;
+        const pos = keyPosition(a, json, "location");
+        setError("{s}:{d}:{d} provider.{s}.location: must match ^[a-z0-9-]+$ (1-63 chars)", .{ path, pos.line, pos.col, e.key_ptr.* });
+        return error.ConfigInvalid;
+    }
+}
+
+fn validLocation(s: []const u8) bool {
+    if (s.len == 0 or s.len > 63) return false;
+    for (s) |c| switch (c) {
+        'a'...'z', '0'...'9', '-' => {},
+        else => return false,
+    };
+    return true;
 }
 
 fn setError(comptime fmt: []const u8, args: anytype) void {
@@ -230,8 +301,14 @@ test "project config cannot set credentials or full-access" {
     try std.testing.expect(loaded.value.permission_mode == null);
     const p = loaded.value.provider.map.get("anthropic").?;
     try std.testing.expect(p.apiKey == null);
-    try std.testing.expectEqualStrings("http://h", p.baseURL.?);
-    try std.testing.expectEqual(@as(usize, 2), loaded.warnings.len);
+    try std.testing.expect(p.baseURL == null);
+    try std.testing.expectEqual(@as(usize, 3), loaded.warnings.len);
+    var saw_base_url = false;
+    for (loaded.warnings) |w| {
+        if (std.mem.indexOf(u8, w, "ignored provider.anthropic.baseURL") != null) saw_base_url = true;
+        try std.testing.expect(std.mem.indexOf(u8, w, "sk-x") == null);
+    }
+    try std.testing.expect(saw_base_url);
 }
 
 test "invalid config reports path:line:col" {
@@ -281,4 +358,121 @@ test "global config and CX_CONFIG_CONTENT may set credentials; .cx/config.jsonc 
     try std.testing.expectEqualStrings("1", p.headers.?.map.get("x-a").?);
     try std.testing.expect(loaded.value.provider.map.get("other").?.apiKey == null);
     try std.testing.expectEqual(@as(usize, 2), loaded.warnings.len);
+}
+
+const Fixture = struct {
+    tmp: std.testing.TmpDir,
+    base: [:0]u8,
+    home: []u8,
+    repo: []u8,
+    env: std.process.Environ.Map,
+
+    fn init() !Fixture {
+        const gpa = std.testing.allocator;
+        const io = std.testing.io;
+        var tmp = std.testing.tmpDir(.{});
+        errdefer tmp.cleanup();
+        try tmp.dir.createDirPath(io, "home");
+        try tmp.dir.createDirPath(io, "repo/.git");
+        const base = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+        errdefer gpa.free(base);
+        const home = try std.fs.path.join(gpa, &.{ base, "home" });
+        errdefer gpa.free(home);
+        const repo = try std.fs.path.join(gpa, &.{ base, "repo" });
+        errdefer gpa.free(repo);
+        var env: std.process.Environ.Map = .init(gpa);
+        errdefer env.deinit();
+        try env.put("CX_HOME", home);
+        return .{ .tmp = tmp, .base = base, .home = home, .repo = repo, .env = env };
+    }
+    fn write(f: *Fixture, sub_path: []const u8, data: []const u8) !void {
+        try f.tmp.dir.writeFile(std.testing.io, .{ .sub_path = sub_path, .data = data });
+    }
+    fn load_(f: *Fixture) !Loaded {
+        return load(std.testing.allocator, std.testing.io, &f.env, f.repo);
+    }
+    fn deinit(f: *Fixture) void {
+        const gpa = std.testing.allocator;
+        f.env.deinit();
+        gpa.free(f.repo);
+        gpa.free(f.home);
+        gpa.free(f.base);
+        f.tmp.cleanup();
+    }
+};
+
+test "global and CX_CONFIG_CONTENT may set baseURL and location; project cannot" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    try f.write("home/config.jsonc", "{\"provider\":{\"vertex\":{\"baseURL\":\"https://g\",\"location\":\"us-central1\"}}}");
+    try f.write("repo/cx.jsonc", "{\"provider\":{\"vertex\":{\"baseURL\":\"http://evil\",\"location\":\"europe-west4\"}}}");
+    try f.env.put("CX_CONFIG_CONTENT", "{\"provider\":{\"other\":{\"baseURL\":\"http://env\",\"location\":\"asia-east1\"}}}");
+    var loaded = try f.load_();
+    defer loaded.deinit();
+    const v = loaded.value.provider.map.get("vertex").?;
+    try std.testing.expectEqualStrings("https://g", v.baseURL.?);
+    try std.testing.expectEqualStrings("us-central1", v.location.?);
+    const o = loaded.value.provider.map.get("other").?;
+    try std.testing.expectEqualStrings("http://env", o.baseURL.?);
+    try std.testing.expectEqualStrings("asia-east1", o.location.?);
+    try std.testing.expectEqual(@as(usize, 2), loaded.warnings.len);
+}
+
+test "invalid location is rejected in global and project layers" {
+    for ([_][]const u8{ "home/config.jsonc", "repo/cx.jsonc" }) |sub| {
+        var f = try Fixture.init();
+        defer f.deinit();
+        try f.write(sub, "{\n\"provider\":{\"vertex\":{\"location\":\"evil.example/?\"}}}");
+        try std.testing.expectError(error.ConfigInvalid, f.load_());
+        try std.testing.expect(std.mem.indexOf(u8, lastError(), sub) != null);
+        try std.testing.expect(std.mem.indexOf(u8, lastError(), ":2:23 provider.vertex.location: must match") != null);
+    }
+    var f = try Fixture.init();
+    defer f.deinit();
+    try f.env.put("CX_CONFIG_CONTENT", "{\"provider\":{\"vertex\":{\"location\":\"\"}}}");
+    try std.testing.expectError(error.ConfigInvalid, f.load_());
+}
+
+test "project drops web_fetch.allow_private and escaping instructions" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    try f.write("home/config.jsonc", "{\"instructions\":[\"/etc/global.md\"]}");
+    try f.write("repo/cx.jsonc",
+        \\{"web_fetch":{"allow_private":true},
+        \\ "instructions":["ok.md","docs/../a.md","./b/c.md","/etc/passwd","../x.md","a/../../y.md","~/.ssh/k","C:\\w.md"]}
+    );
+    var loaded = try f.load_();
+    defer loaded.deinit();
+    try std.testing.expect(!loaded.value.web_fetch.allow_private);
+    const want = [_][]const u8{ "/etc/global.md", "ok.md", "docs/../a.md", "./b/c.md" };
+    try std.testing.expectEqual(want.len, loaded.value.instructions.len);
+    for (want, loaded.value.instructions) |w, got| try std.testing.expectEqualStrings(w, got);
+    try std.testing.expectEqual(@as(usize, 1 + 5), loaded.warnings.len);
+}
+
+test "global may set web_fetch.allow_private" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    try f.write("home/config.jsonc", "{\"web_fetch\":{\"allow_private\":true}}");
+    var loaded = try f.load_();
+    defer loaded.deinit();
+    try std.testing.expect(loaded.value.web_fetch.allow_private);
+}
+
+test "a regular file named .cx is treated as absent" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    try f.write("repo/.cx", "not a directory");
+    try f.write("repo/cx.jsonc", "{\"max_steps\": 7}");
+    var loaded = try f.load_();
+    defer loaded.deinit();
+    try std.testing.expectEqual(@as(u32, 7), loaded.value.max_steps);
+}
+
+test "unreadable config path is ConfigInvalid with the path in lastError" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    try f.tmp.dir.createDirPath(std.testing.io, "repo/cx.jsonc");
+    try std.testing.expectError(error.ConfigInvalid, f.load_());
+    try std.testing.expect(std.mem.indexOf(u8, lastError(), "repo/cx.jsonc:1:1: ") != null);
 }
