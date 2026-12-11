@@ -98,7 +98,10 @@ pub const Reader = struct {
                         std.mem.swap(std.ArrayList(u8), &self.line, &self.data);
                     } else try self.data.appendSlice(alloc, value);
                     saw_data = true;
-                    if (self.line_events) return self.data.items;
+                    if (self.line_events) {
+                        if (self.progress) |progress| progress.mark_fn(progress.context);
+                        return self.data.items;
+                    }
                 },
             }
         }
@@ -324,4 +327,23 @@ test "line_events splits data lines without blank separators (Vertex quirk)" {
     try std.testing.expectEqualStrings("{\"a\":1}", (try r.next(alloc, &src, &cancelled)).?);
     try std.testing.expectEqualStrings("{\"b\":2}", (try r.next(alloc, &src, &cancelled)).?);
     try std.testing.expectEqual(null, try r.next(alloc, &src, &cancelled));
+}
+
+test "line_events marks progress on every delivered event" {
+    const alloc = std.testing.allocator;
+    const Count = struct {
+        n: u32 = 0,
+        fn mark(ctx: *anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.n += 1;
+        }
+    };
+    var count: Count = .{};
+    var src = std.Io.Reader.fixed("data: {\"a\":1}\ndata: {\"b\":2}\n");
+    var r = Reader{ .max_event_bytes = 1024, .line_events = true, .progress = .{ .context = &count, .mark_fn = Count.mark } };
+    defer r.deinit(alloc);
+    const cancelled = std.atomic.Value(bool).init(false);
+    _ = (try r.next(alloc, &src, &cancelled)).?;
+    _ = (try r.next(alloc, &src, &cancelled)).?;
+    try std.testing.expectEqual(@as(u32, 2), count.n);
 }

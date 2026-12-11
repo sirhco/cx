@@ -121,12 +121,16 @@ pub const Request = struct {
     content_type: []u8,
     content_type_count: usize,
     body: []u8,
+    /// The header lines, each ending in `\n`, without the request line. Headers
+    /// may carry credentials, so `deinit` wipes them.
+    head: []u8,
 
     pub fn deinit(self: *Request, gpa: std.mem.Allocator) void {
         gpa.free(self.method);
         gpa.free(self.target);
         gpa.free(self.content_type);
         secret.zeroAndFree(gpa, self.body);
+        secret.zeroAndFree(gpa, self.head);
     }
 };
 
@@ -216,11 +220,17 @@ pub const Loopback = struct {
         errdefer gpa.free(target);
         var content_type: []u8 = try gpa.alloc(u8, 0);
         errdefer gpa.free(content_type);
+        var wiping: secret.Wiping = .init(gpa);
+        var head: std.ArrayList(u8) = .empty;
+        errdefer head.deinit(wiping.allocator());
         var count: usize = 0;
         var length: usize = 0;
         while (try r.interface.takeDelimiter('\n')) |raw| {
             const h = std.mem.trimEnd(u8, raw, "\r");
             if (h.len == 0) break;
+            if (head.items.len + h.len + 1 > buf.len) return error.BadRequest;
+            try head.appendSlice(wiping.allocator(), h);
+            try head.append(wiping.allocator(), '\n');
             const colon = std.mem.indexOfScalar(u8, h, ':') orelse return error.BadRequest;
             const name = h[0..colon];
             const value = std.mem.trim(u8, h[colon + 1 ..], " \t");
@@ -234,13 +244,27 @@ pub const Loopback = struct {
         }
         if (length > limit) return error.StreamTooLong;
         const body = try r.interface.readAllocAll(gpa, length);
-        return .{ .method = method, .target = target, .content_type = content_type, .content_type_count = count, .body = body };
+        errdefer secret.zeroAndFree(gpa, body);
+        const head_owned = try gpa.alloc(u8, head.items.len);
+        @memcpy(head_owned, head.items);
+        head.deinit(wiping.allocator());
+        return .{ .method = method, .target = target, .content_type = content_type, .content_type_count = count, .body = body, .head = head_owned };
     }
 
     /// Writes `bytes` as the whole response and closes the connection.
     pub fn respondRaw(self: *Loopback, io: std.Io, bytes: []const u8) !void {
         const s = self.conn orelse return error.NoConnection;
         defer self.closeConn(io);
+        var buf: [1024]u8 = undefined;
+        var w = s.writer(io, &buf);
+        try w.interface.writeAll(bytes);
+        try w.interface.flush();
+    }
+
+    /// Writes `bytes` and keeps the connection open, so a test server can send
+    /// a response in parts or stall mid-stream. `respondRaw` or `deinit` closes it.
+    pub fn send(self: *Loopback, io: std.Io, bytes: []const u8) !void {
+        const s = self.conn orelse return error.NoConnection;
         var buf: [1024]u8 = undefined;
         var w = s.writer(io, &buf);
         try w.interface.writeAll(bytes);

@@ -7,6 +7,7 @@ test {
     _ = @import("auth/google_cloud.zig");
     _ = @import("config/jsonc.zig");
     _ = @import("gateway/sse.zig");
+    _ = @import("gateway/fake.zig");
     _ = @import("gateway/protocols/anthropic.zig");
     _ = @import("gateway/protocols/openai_chat.zig");
     _ = @import("gateway/protocols/gemini.zig");

@@ -4,6 +4,8 @@ pub const sse = @import("sse.zig");
 pub const recovery = @import("recovery.zig");
 pub const models = @import("models.zig");
 pub const providers = @import("providers.zig");
+pub const stream = @import("stream.zig");
+pub const fake = @import("fake.zig");
 pub const protocols = struct {
     pub const anthropic = @import("protocols/anthropic.zig");
     pub const openai_chat = @import("protocols/openai_chat.zig");
@@ -14,6 +16,8 @@ pub const Event = event.Event;
 pub const Sink = event.Sink;
 pub const Request = event.Request;
 pub const Accumulator = event.Accumulator;
+pub const Gateway = stream.Gateway;
+pub const Outcome = stream.Outcome;
 test {
     std.testing.refAllDecls(@This());
     _ = @import("event.zig");
@@ -21,6 +25,8 @@ test {
     _ = @import("recovery.zig");
     _ = @import("models.zig");
     _ = @import("providers.zig");
+    _ = @import("stream.zig");
+    _ = @import("fake.zig");
     _ = @import("protocols/anthropic.zig");
     _ = @import("protocols/openai_chat.zig");
     _ = @import("protocols/gemini.zig");

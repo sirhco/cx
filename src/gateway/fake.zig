@@ -1,0 +1,153 @@
+//! The `fake` provider: plays model steps from a JSONL script so tests and the
+//! e2e suite can drive the gateway without a network. See `Script.play`.
+const std = @import("std");
+const shared = @import("../shared/shared.zig");
+const event = @import("event.zig");
+
+/// The most bytes `play` reads from `CX_FAKE_SCRIPT`.
+pub const max_script_bytes = 8 << 20;
+
+pub const Step = struct {
+    text: []const u8 = "",
+    reasoning: []const u8 = "",
+    tool_calls: []const struct { name: []const u8, args: ?std.json.Value = null } = &.{},
+    finish: []const u8 = "",
+    fail: ?struct { status: u16, retry_after_ms: ?u64 = null } = null,
+    sleep_ms: u64 = 0,
+    usage: ?shared.chat.Usage = null,
+};
+
+pub const Result = union(enum) { ok, cancelled, http: struct { status: u16, retry_after_ms: ?u64 } };
+
+/// Parses one script line. `a` should be an arena: the result borrows from it.
+pub fn parseStep(a: std.mem.Allocator, line: []const u8) !Step {
+    return std.json.parseFromSliceLeaky(Step, a, line, .{ .ignore_unknown_fields = true });
+}
+
+pub const Script = struct {
+    next_in_memory: usize = 0,
+
+    /// Plays the next step of the script named by env `CX_FAKE_SCRIPT` into `sink`.
+    /// The step index lives in the file named by `CX_FAKE_STATE` when set, so it
+    /// persists across processes; otherwise it lives in `self`.
+    pub fn play(self: *Script, gpa: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.Map, req: event.Request, sink: event.Sink, cancel: *const std.atomic.Value(bool)) !Result {
+        var arena = std.heap.ArenaAllocator.init(gpa);
+        defer arena.deinit();
+        const a = arena.allocator();
+        if (env.get("CX_FAKE_LOG")) |p| try appendLog(a, io, p, req);
+        const script_path = env.get("CX_FAKE_SCRIPT") orelse return error.NoFakeScript;
+        const text = try std.Io.Dir.cwd().readFileAlloc(io, script_path, a, .limited(max_script_bytes));
+        const idx = try self.takeIndex(a, io, env);
+        var lines = std.mem.splitScalar(u8, text, '\n');
+        var i: usize = 0;
+        const line = while (lines.next()) |l| : (i += 1) {
+            if (i == idx) break l;
+        } else return error.FakeScriptExhausted;
+        if (std.mem.trim(u8, line, " \t\r").len == 0) return error.FakeScriptExhausted;
+        const step = try parseStep(a, line);
+        var slept: u64 = 0;
+        while (slept < step.sleep_ms) : (slept += 50) {
+            if (cancel.load(.acquire)) return .cancelled;
+            try io.sleep(.fromMilliseconds(@min(50, step.sleep_ms - slept)), .awake);
+        }
+        if (cancel.load(.acquire)) return .cancelled;
+        if (step.fail) |f| return .{ .http = .{ .status = f.status, .retry_after_ms = f.retry_after_ms } };
+        if (step.reasoning.len > 0) try sink.emit(.{ .reasoning_delta = step.reasoning });
+        if (step.text.len > 0) try sink.emit(.{ .text_delta = step.text });
+        for (step.tool_calls, 0..) |c, ci| {
+            const id = try std.fmt.allocPrint(a, "fake_{d}_{d}", .{ idx, ci });
+            try sink.emit(.{ .tool_call_start = .{ .index = @intCast(ci), .id = id, .name = c.name } });
+            const args = if (c.args) |v| try std.json.Stringify.valueAlloc(a, v, .{}) else "{}";
+            try sink.emit(.{ .tool_call_delta = .{ .index = @intCast(ci), .args_fragment = args } });
+            try sink.emit(.{ .tool_call_end = .{ .index = @intCast(ci) } });
+        }
+        if (step.usage) |u| try sink.emit(.{ .usage = u });
+        try sink.emit(.{ .finish = finishReason(step) });
+        return .ok;
+    }
+
+    fn takeIndex(self: *Script, a: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.Map) !usize {
+        const state = env.get("CX_FAKE_STATE") orelse {
+            defer self.next_in_memory += 1;
+            return self.next_in_memory;
+        };
+        const cur = blk: {
+            const t = std.Io.Dir.cwd().readFileAlloc(io, state, a, .limited(64)) catch break :blk 0;
+            break :blk std.fmt.parseInt(usize, std.mem.trim(u8, t, " \r\n"), 10) catch 0;
+        };
+        const next = try std.fmt.allocPrint(a, "{d}\n", .{cur +| 1});
+        try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = state, .data = next });
+        return cur;
+    }
+
+    fn appendLog(a: std.mem.Allocator, io: std.Io, path: []const u8, req: event.Request) !void {
+        var names: std.ArrayList([]const u8) = .empty;
+        for (req.tools) |t| try names.append(a, t.name);
+        var last_user: []const u8 = "";
+        for (req.messages) |m| if (m.role == .user) {
+            last_user = m.text;
+        };
+        const line = try std.json.Stringify.valueAlloc(a, .{ .model = req.model, .system_len = req.system.len, .messages = req.messages.len, .tools = names.items, .last_user = last_user }, .{});
+        var f = try std.Io.Dir.cwd().createFile(io, path, .{ .truncate = false });
+        defer f.close(io);
+        const end = try f.length(io);
+        try f.writePositionalAll(io, line, end);
+        try f.writePositionalAll(io, "\n", end + line.len);
+    }
+};
+
+fn finishReason(step: Step) shared.chat.FinishReason {
+    if (std.mem.eql(u8, step.finish, "length")) return .length;
+    if (step.tool_calls.len > 0 or std.mem.eql(u8, step.finish, "tool_calls")) return .tool_calls;
+    return .stop;
+}
+
+test "persisted step index survives a new Script" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "s.jsonl", .data = "{\"text\":\"one\"}\n{\"text\":\"two\"}\n" });
+    const base = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(base);
+    const script = try std.fs.path.join(gpa, &.{ base, "s.jsonl" });
+    defer gpa.free(script);
+    const state = try std.fs.path.join(gpa, &.{ base, "state" });
+    defer gpa.free(state);
+    var env: std.process.Environ.Map = .init(gpa);
+    defer env.deinit();
+    try env.put("CX_FAKE_SCRIPT", script);
+    try env.put("CX_FAKE_STATE", state);
+    const cancel = std.atomic.Value(bool).init(false);
+    const req: event.Request = .{ .model = "m", .system = "", .messages = &.{}, .tools = &.{} };
+    for ([_][]const u8{ "one", "two" }) |want| {
+        var acc = event.Accumulator.init(gpa);
+        defer acc.deinit();
+        var s: Script = .{};
+        try std.testing.expectEqual(Result.ok, try s.play(gpa, io, &env, req, acc.sink(), &cancel));
+        try std.testing.expectEqualStrings(want, (try acc.message()).text);
+        try std.testing.expectEqual(shared.chat.FinishReason.stop, acc.finish.?);
+    }
+    var s: Script = .{};
+    var acc = event.Accumulator.init(gpa);
+    defer acc.deinit();
+    try std.testing.expectError(error.FakeScriptExhausted, s.play(gpa, io, &env, req, acc.sink(), &cancel));
+}
+
+test "fuzz: fake_step" {
+    const Probe = struct {
+        fn run(_: void, smith: *std.testing.Smith) !void {
+            var buf: [512]u8 = undefined;
+            const n = smith.slice(&buf);
+            var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+            defer arena.deinit();
+            const step = parseStep(arena.allocator(), buf[0..n]) catch return;
+            _ = finishReason(step);
+        }
+    };
+    try std.testing.fuzz({}, Probe.run, .{ .corpus = &(@import("fuzz_seed").slices(.{
+        "{\"text\":\"hi\",\"finish\":\"stop\"}",
+        "{\"tool_calls\":[{\"name\":\"read\",\"args\":{\"path\":\"a\"}}],\"finish\":\"tool_calls\"}",
+        "{\"fail\":{\"status\":429,\"retry_after_ms\":10},\"sleep_ms\":5,\"usage\":{\"input_tokens\":1}}",
+    }) ++ @import("fuzz_corpus").fake_step.*) });
+}
