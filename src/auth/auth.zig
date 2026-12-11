@@ -4,6 +4,7 @@
 const std = @import("std");
 pub const store = @import("store.zig");
 pub const keychain = @import("keychain.zig");
+pub const oauth = @import("oauth.zig");
 pub const Store = store.Store;
 pub const Credential = store.Credential;
 pub const OAuth = store.OAuth;
@@ -13,4 +14,5 @@ test {
     std.testing.refAllDecls(@This());
     _ = @import("store.zig");
     _ = @import("keychain.zig");
+    _ = @import("oauth.zig");
 }

@@ -7,6 +7,7 @@
 //! Redirects are never followed (see `Client.open`).
 const std = @import("std");
 const build_options = @import("build_options");
+const secret = @import("secret.zig");
 
 pub const Header = std.http.Header;
 const user_agent = "cx/" ++ build_options.version;
@@ -60,6 +61,11 @@ pub const Client = struct {
     /// resend `headers` (credentials included) to whatever host the `Location` names,
     /// so a caller that wants a redirect must check the target and follow it itself.
     pub fn open(self: *Client, method: std.http.Method, url: []const u8, headers: []const Header, body: ?[]const u8) !Stream {
+        return self.openTyped(method, url, headers, body, "application/json");
+    }
+
+    /// `open` with the Content-Type sent for `body` (ignored when there is none).
+    fn openTyped(self: *Client, method: std.http.Method, url: []const u8, headers: []const Header, body: ?[]const u8, content_type: []const u8) !Stream {
         const gpa = self.http.allocator;
         const uri = try std.Uri.parse(url);
         const client = self.pick(uri);
@@ -70,7 +76,7 @@ pub const Client = struct {
             .extra_headers = headers,
             .headers = .{
                 .user_agent = .{ .override = user_agent },
-                .content_type = if (body != null) .{ .override = "application/json" } else .default,
+                .content_type = if (body != null) .{ .override = content_type } else .default,
             },
             .keep_alive = false,
             .redirect_behavior = .unhandled,
@@ -78,7 +84,7 @@ pub const Client = struct {
         errdefer st.req.deinit();
         if (body) |b| {
             const owned = try gpa.dupe(u8, b); // sendBodyComplete takes []u8
-            defer gpa.free(owned);
+            defer secret.zeroAndFree(gpa, owned); // a body may hold a credential
             try st.req.sendBodyComplete(owned);
         } else try st.req.sendBodiless();
         st.resp = try st.req.receiveHead(&.{}); // redirects are unhandled, so no buffer
@@ -92,9 +98,37 @@ pub const Client = struct {
         const bytes = try s.reader().allocRemaining(gpa, .limited(limit));
         return .{ .status = s.status, .body = bytes };
     }
+    /// POSTs `form` (already `application/x-www-form-urlencoded`) and reads the whole
+    /// response body, up to `limit` bytes. For OAuth token endpoints: the form holds
+    /// codes and secrets, and the body holds tokens, so the body is read through
+    /// `secret.Wiping` and the caller frees it with `secret.zeroAndFree(gpa, body)`.
+    /// A 3xx is returned as its status, never followed.
+    pub fn postForm(self: *Client, gpa: std.mem.Allocator, url: []const u8, form: []const u8, limit: usize) !Fetched {
+        var s = try self.openTyped(.POST, url, &.{.{ .name = "accept", .value = "application/json" }}, form, "application/x-www-form-urlencoded");
+        defer s.deinit();
+        const bytes = try secret.allocRemaining(gpa, s.reader(), .limited(limit));
+        return .{ .status = s.status, .body = bytes };
+    }
 };
 
 pub const Fetched = struct { status: u16, body: []u8 };
+
+/// One request read by `Loopback.acceptRequest`. Free it with `deinit`.
+pub const Request = struct {
+    method: []u8,
+    target: []u8,
+    /// The last Content-Type header, or empty.
+    content_type: []u8,
+    content_type_count: usize,
+    body: []u8,
+
+    pub fn deinit(self: *Request, gpa: std.mem.Allocator) void {
+        gpa.free(self.method);
+        gpa.free(self.target);
+        gpa.free(self.content_type);
+        secret.zeroAndFree(gpa, self.body);
+    }
+};
 
 const State = struct {
     gpa: std.mem.Allocator,
@@ -161,6 +195,46 @@ pub const Loopback = struct {
         _ = parts.next() orelse return error.BadRequest; // method
         const target = parts.next() orelse return error.BadRequest;
         return gpa.dupe(u8, target);
+    }
+
+    /// Accepts one connection and reads its whole request: method, target,
+    /// Content-Type and a `Content-Length` body of at most `limit` bytes. For local
+    /// test servers (a mock token endpoint). The connection stays open for
+    /// `respondRaw`/`respondHtml`; on error it is closed. No timeout, as above.
+    pub fn acceptRequest(self: *Loopback, gpa: std.mem.Allocator, io: std.Io, limit: usize) !Request {
+        self.closeConn(io);
+        const stream = try self.server.accept(io);
+        self.conn = stream;
+        errdefer self.closeConn(io);
+        var buf: [8 * 1024]u8 = undefined;
+        var r = stream.reader(io, &buf);
+        const line = (try r.interface.takeDelimiter('\n')) orelse return error.BadRequest;
+        var parts = std.mem.tokenizeScalar(u8, std.mem.trimEnd(u8, line, "\r"), ' ');
+        const method = try gpa.dupe(u8, parts.next() orelse return error.BadRequest);
+        errdefer gpa.free(method);
+        const target = try gpa.dupe(u8, parts.next() orelse return error.BadRequest);
+        errdefer gpa.free(target);
+        var content_type: []u8 = try gpa.alloc(u8, 0);
+        errdefer gpa.free(content_type);
+        var count: usize = 0;
+        var length: usize = 0;
+        while (try r.interface.takeDelimiter('\n')) |raw| {
+            const h = std.mem.trimEnd(u8, raw, "\r");
+            if (h.len == 0) break;
+            const colon = std.mem.indexOfScalar(u8, h, ':') orelse return error.BadRequest;
+            const name = h[0..colon];
+            const value = std.mem.trim(u8, h[colon + 1 ..], " \t");
+            if (std.ascii.eqlIgnoreCase(name, "content-type")) {
+                count += 1;
+                gpa.free(content_type);
+                content_type = try gpa.dupe(u8, value);
+            } else if (std.ascii.eqlIgnoreCase(name, "content-length")) {
+                length = std.fmt.parseInt(usize, value, 10) catch return error.BadRequest;
+            }
+        }
+        if (length > limit) return error.StreamTooLong;
+        const body = try r.interface.readAllocAll(gpa, length);
+        return .{ .method = method, .target = target, .content_type = content_type, .content_type_count = count, .body = body };
     }
 
     /// Writes `bytes` as the whole response and closes the connection.
@@ -423,4 +497,40 @@ test "noProxyMatch" {
             return err;
         };
     }
+}
+
+test "postForm sends one form Content-Type and the form body" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var dog = try io.concurrent(watchdog, .{io});
+    defer dog.cancel(io);
+    var lb = try Loopback.listen(io);
+    defer lb.deinit(io);
+    const Server = struct {
+        fn serve(l: *Loopback, i: std.Io, got: *?Request) void {
+            const req = l.acceptRequest(std.testing.allocator, i, 4096) catch return;
+            got.* = req;
+            l.respondRaw(i, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok") catch {};
+        }
+    };
+    var got: ?Request = null;
+    defer if (got) |*r| r.deinit(gpa);
+    var fut = try io.concurrent(Server.serve, .{ &lb, io, &got });
+    var env: std.process.Environ.Map = .init(gpa);
+    defer env.deinit();
+    var c = try Client.init(gpa, io, &env);
+    defer c.deinit();
+    const url = try std.fmt.allocPrint(gpa, "http://127.0.0.1:{d}/token", .{lb.port()});
+    defer gpa.free(url);
+    const f = try c.postForm(gpa, url, "a=1&b=x%20y", 4096);
+    defer secret.zeroAndFree(gpa, f.body);
+    fut.await(io);
+    try std.testing.expectEqual(@as(u16, 200), f.status);
+    try std.testing.expectEqualStrings("ok", f.body);
+    const req = got orelse return error.NoRequest;
+    try std.testing.expectEqualStrings("POST", req.method);
+    try std.testing.expectEqualStrings("/token", req.target);
+    try std.testing.expectEqual(@as(usize, 1), req.content_type_count);
+    try std.testing.expectEqualStrings("application/x-www-form-urlencoded", req.content_type);
+    try std.testing.expectEqualStrings("a=1&b=x%20y", req.body);
 }
