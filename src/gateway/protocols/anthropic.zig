@@ -44,7 +44,7 @@ pub fn buildRequest(gpa: std.mem.Allocator, req: event.Request) ![]u8 {
             try js.objectField("description");
             try js.write(t.description);
             try js.objectField("input_schema");
-            try rawjson.writeObjectOrEmpty(&js, t.schema_json);
+            try rawjson.writeObjectOrEmpty(gpa, &js, t.schema_json);
             try js.endObject();
         }
         try js.endArray();
@@ -86,7 +86,7 @@ pub fn buildRequest(gpa: std.mem.Allocator, req: event.Request) ![]u8 {
                     try js.objectField("name");
                     try js.write(c.name);
                     try js.objectField("input");
-                    try rawjson.writeObjectOrEmpty(&js, c.args_json);
+                    try rawjson.writeObjectOrEmpty(gpa, &js, c.args_json);
                     try js.endObject();
                 }
                 try js.endArray();
