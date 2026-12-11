@@ -83,6 +83,10 @@ const Pump = struct {
             error.Timeout => {},
             else => |e| return e,
         };
+        // `fill` reports only batch-level errors. A failed read or buffer
+        // growth on one stream stops that stream silently, and the run would
+        // otherwise end looking like a clean EOF with output missing.
+        try p.mr.checkAnyError();
     }
 };
 
@@ -172,6 +176,8 @@ pub fn run(gpa: std.mem.Allocator, io: Io, opts: RunOptions) !RunResult {
     const term = try reaper_fut.await(io);
     reaped = true;
 
+    // The grace-period drain ignores errors; surface any it hit.
+    try mr.checkAnyError();
     // Interrupt reads still pending after a kill before taking the buffers.
     mr.batch.cancel(io);
     const out_bytes = try mr.toOwnedSlice(0);
@@ -403,4 +409,23 @@ test "childEnv copies env and adds AI_AGENT" {
     try std.testing.expectEqualStrings("cx", child_env.get("AI_AGENT").?);
     try std.testing.expectEqualStrings("/usr/bin:/bin", child_env.get("PATH").?);
     try std.testing.expect(env.get("AI_AGENT") == null);
+}
+
+test "a read error on one stream fails the run instead of losing output" {
+    const io = std.testing.io;
+    var env = try testEnv(std.testing.allocator);
+    defer env.deinit();
+    // Count the allocations made before the output buffers, so the first
+    // buffer allocation (stdout's) is the one that fails.
+    var probe: std.testing.FailingAllocator = .init(std.testing.allocator, .{});
+    var probe_env = try childEnv(probe.allocator(), &env);
+    probe_env.deinit();
+    var failing: std.testing.FailingAllocator = .init(std.testing.allocator, .{ .fail_index = probe.alloc_index });
+    const start = std.Io.Timestamp.now(io, .awake).toMilliseconds();
+    const result = run(failing.allocator(), io, .{ .argv = &.{ "/bin/sh", "-c", "echo hi; sleep 30" }, .env = &env, .timeout_ms = 5000 });
+    if (result) |r| {
+        failing.allocator().free(r.output);
+        return error.TestExpectedError;
+    } else |err| try std.testing.expectEqual(error.OutOfMemory, err);
+    try std.testing.expect(std.Io.Timestamp.now(io, .awake).toMilliseconds() - start < 1500);
 }
