@@ -1,4 +1,10 @@
 //! The only file allowed to use std.http / std.Io.net (scripts/check-network-egress.sh).
+//!
+//! Proxies come from `HTTPS_PROXY`/`HTTP_PROXY`/`ALL_PROXY` (and lowercase forms) through
+//! std's `initDefaultProxies`. std ignores `NO_PROXY`, so this file applies it: requests to
+//! hosts that match `NO_PROXY` (falling back to `no_proxy`), and to `localhost`, `127.0.0.1`
+//! and `::1`, go through a second client that has no proxies.
+//! Redirects are never followed (see `Client.open`).
 const std = @import("std");
 const build_options = @import("build_options");
 
@@ -6,37 +12,68 @@ pub const Header = std.http.Header;
 const user_agent = "cx/" ++ build_options.version;
 
 pub const Client = struct {
+    /// Uses the proxies from the environment.
     http: std.http.Client,
+    /// Never uses a proxy: loopback and `NO_PROXY` hosts.
+    direct: std.http.Client,
+    /// Owns the proxy settings and the copy of `NO_PROXY`.
     arena: std.heap.ArenaAllocator,
+    no_proxy: []const u8,
 
-    /// Proxies come from `HTTPS_PROXY`/`HTTP_PROXY`/`ALL_PROXY` (and lowercase forms) in `env`.
     pub fn init(gpa: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.Map) !Client {
-        var self: Client = .{ .http = .{ .allocator = gpa, .io = io }, .arena = .init(gpa) };
+        var self: Client = .{
+            .http = .{ .allocator = gpa, .io = io },
+            .direct = .{ .allocator = gpa, .io = io },
+            .arena = .init(gpa),
+            .no_proxy = "",
+        };
         errdefer self.arena.deinit();
         try self.http.initDefaultProxies(self.arena.allocator(), env);
+        if (env.get("NO_PROXY") orelse env.get("no_proxy")) |list|
+            self.no_proxy = try self.arena.allocator().dupe(u8, list);
         return self;
     }
 
     pub fn deinit(self: *Client) void {
         self.http.deinit();
+        self.direct.deinit();
         self.arena.deinit();
+    }
+
+    /// The client for `uri`: `direct` for loopback and `NO_PROXY` hosts, else `http`.
+    fn pick(self: *Client, uri: std.Uri) *std.http.Client {
+        const component = uri.host orelse return &self.http;
+        var buf: [std.Io.net.HostName.max_len]u8 = undefined;
+        var host = component.toRaw(&buf) catch return &self.http;
+        if (host.len >= 2 and host[0] == '[' and host[host.len - 1] == ']') host = host[1 .. host.len - 1];
+        host = std.mem.trimEnd(u8, host, ".");
+        for ([_][]const u8{ "localhost", "127.0.0.1", "::1" }) |lo| {
+            if (std.ascii.eqlIgnoreCase(host, lo)) return &self.direct;
+        }
+        return if (noProxyMatch(self.no_proxy, host)) &self.direct else &self.http;
     }
 
     /// Sends the request and waits for the response head. The Stream is heap-allocated
     /// so the Response and its reader can point into stable buffers.
+    ///
+    /// Redirects are never followed: a 3xx comes back as `Stream.status`. std would
+    /// resend `headers` (credentials included) to whatever host the `Location` names,
+    /// so a caller that wants a redirect must check the target and follow it itself.
     pub fn open(self: *Client, method: std.http.Method, url: []const u8, headers: []const Header, body: ?[]const u8) !Stream {
         const gpa = self.http.allocator;
         const uri = try std.Uri.parse(url);
+        const client = self.pick(uri);
         const st = try gpa.create(State);
         errdefer gpa.destroy(st);
         st.gpa = gpa;
-        st.req = try self.http.request(method, uri, .{
+        st.req = try client.request(method, uri, .{
             .extra_headers = headers,
             .headers = .{
                 .user_agent = .{ .override = user_agent },
                 .content_type = if (body != null) .{ .override = "application/json" } else .default,
             },
             .keep_alive = false,
+            .redirect_behavior = .unhandled,
         });
         errdefer st.req.deinit();
         if (body) |b| {
@@ -44,7 +81,7 @@ pub const Client = struct {
             defer gpa.free(owned);
             try st.req.sendBodyComplete(owned);
         } else try st.req.sendBodiless();
-        st.resp = try st.req.receiveHead(&st.redirect_buf);
+        st.resp = try st.req.receiveHead(&.{}); // redirects are unhandled, so no buffer
         return .{ .state = st, .status = @backingInt(st.resp.head.status) };
     }
 
@@ -63,7 +100,6 @@ const State = struct {
     gpa: std.mem.Allocator,
     req: std.http.Client.Request,
     resp: std.http.Client.Response,
-    redirect_buf: [8 * 1024]u8,
     transfer_buf: [64 * 1024]u8,
 };
 
@@ -111,6 +147,8 @@ pub const Loopback = struct {
 
     /// Accepts one connection and returns the target of its request line. The
     /// connection stays open for `respondRaw`/`respondHtml`; on error it is closed.
+    /// It has no timeout: it waits until a request arrives. A caller that needs a
+    /// bound cancels it, for example by racing it against `io.sleep`.
     pub fn acceptRequestTarget(self: *Loopback, gpa: std.mem.Allocator, io: std.Io) ![]u8 {
         self.closeConn(io);
         const stream = try self.server.accept(io);
@@ -159,6 +197,36 @@ pub const Loopback = struct {
     }
 };
 
+/// True when `host` matches an entry of `no_proxy`, a comma-separated `NO_PROXY` list.
+/// An entry matches when it is `*`, equals the host, or is a domain suffix of it:
+/// `.example.com` and `example.com` both match `api.example.com`, but not
+/// `badexample.com`. Comparison ignores case; an entry's `:port` is ignored.
+fn noProxyMatch(no_proxy: []const u8, host: []const u8) bool {
+    var entries = std.mem.splitScalar(u8, no_proxy, ',');
+    while (entries.next()) |raw| {
+        const entry = stripPort(std.mem.trim(u8, raw, " \t"));
+        if (entry.len == 0) continue;
+        if (std.mem.eql(u8, entry, "*")) return true;
+        if (std.ascii.eqlIgnoreCase(host, entry)) return true;
+        if (entry[0] == '.') {
+            if (std.ascii.endsWithIgnoreCase(host, entry)) return true;
+        } else if (host.len > entry.len and host[host.len - entry.len - 1] == '.' and
+            std.ascii.endsWithIgnoreCase(host, entry)) return true;
+    }
+    return false;
+}
+
+/// `host:port` -> `host`, `[v6]:port` and `[v6]` -> `v6`. A bare IPv6 address is kept.
+fn stripPort(entry: []const u8) []const u8 {
+    if (entry.len > 0 and entry[0] == '[') {
+        const close = std.mem.indexOfScalar(u8, entry, ']') orelse return entry;
+        return entry[1..close];
+    }
+    const colon = std.mem.indexOfScalar(u8, entry, ':') orelse return entry;
+    if (std.mem.indexOfScalarPos(u8, entry, colon + 1, ':') != null) return entry;
+    return entry[0..colon];
+}
+
 /// Fails a test that blocks on a socket for longer than 10 s instead of hanging
 /// the suite. Run it with `io.concurrent` and cancel it when the test ends.
 fn watchdog(io: std.Io) void {
@@ -166,7 +234,7 @@ fn watchdog(io: std.Io) void {
     @panic("net test timed out after 10 s");
 }
 
-test "fetchAll reads a loopback response and Retry-After" {
+test "open returns the status and Retry-After of a loopback response" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
     var dog = try io.concurrent(watchdog, .{io});
@@ -219,4 +287,140 @@ test "acceptRequestTarget returns the request target" {
     defer gpa.free(target);
     try lb.respondHtml(io, "<p>ok</p>");
     try std.testing.expectEqualStrings("/callback?code=abc&state=s1", target);
+}
+
+test "fetchAll reads the body and stops at the limit" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var dog = try io.concurrent(watchdog, .{io});
+    defer dog.cancel(io);
+    var lb = try Loopback.listen(io);
+    defer lb.deinit(io);
+    const Server = struct {
+        fn serve(l: *Loopback, i: std.Io) void {
+            for (0..2) |_| {
+                const target = l.acceptRequestTarget(std.testing.allocator, i) catch return;
+                std.testing.allocator.free(target);
+                l.respondRaw(i, "HTTP/1.1 200 OK\r\nContent-Length: 11\r\nConnection: close\r\n\r\nhello world") catch {};
+            }
+        }
+    };
+    var fut = try io.concurrent(Server.serve, .{ &lb, io });
+    defer fut.cancel(io);
+    var env: std.process.Environ.Map = .init(gpa);
+    defer env.deinit();
+    var c = try Client.init(gpa, io, &env);
+    defer c.deinit();
+    const url = try std.fmt.allocPrint(gpa, "http://127.0.0.1:{d}/x", .{lb.port()});
+    defer gpa.free(url);
+    const f = try c.fetchAll(gpa, .GET, url, &.{}, null, 4096);
+    defer gpa.free(f.body);
+    try std.testing.expectEqual(@as(u16, 200), f.status);
+    try std.testing.expectEqualStrings("hello world", f.body);
+    try std.testing.expectError(error.StreamTooLong, c.fetchAll(gpa, .GET, url, &.{}, null, 5));
+}
+
+test "open returns a redirect instead of following it" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var dog = try io.concurrent(watchdog, .{io});
+    defer dog.cancel(io);
+    var a = try Loopback.listen(io);
+    defer a.deinit(io);
+    var b = try Loopback.listen(io);
+    defer b.deinit(io);
+    const Servers = struct {
+        fn redirect(l: *Loopback, i: std.Io, to_port: u16) void {
+            const target = l.acceptRequestTarget(std.testing.allocator, i) catch return;
+            std.testing.allocator.free(target);
+            var buf: [160]u8 = undefined;
+            const resp = std.fmt.bufPrint(&buf, "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{d}/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", .{to_port}) catch return;
+            l.respondRaw(i, resp) catch {};
+        }
+        fn record(l: *Loopback, i: std.Io, contacted: *std.atomic.Value(bool)) void {
+            const target = l.acceptRequestTarget(std.testing.allocator, i) catch return;
+            std.testing.allocator.free(target);
+            contacted.store(true, .seq_cst);
+            l.closeConn(i);
+        }
+    };
+    var contacted: std.atomic.Value(bool) = .init(false);
+    var fa = try io.concurrent(Servers.redirect, .{ &a, io, b.port() });
+    defer fa.cancel(io);
+    var fb = try io.concurrent(Servers.record, .{ &b, io, &contacted });
+    defer fb.cancel(io);
+    var env: std.process.Environ.Map = .init(gpa);
+    defer env.deinit();
+    var c = try Client.init(gpa, io, &env);
+    defer c.deinit();
+    const url = try std.fmt.allocPrint(gpa, "http://127.0.0.1:{d}/start", .{a.port()});
+    defer gpa.free(url);
+    var s = try c.open(.POST, url, &.{.{ .name = "authorization", .value = "Bearer sk-test" }}, "{}");
+    defer s.deinit();
+    try std.testing.expectEqual(@as(u16, 302), s.status);
+    try std.testing.expect(!contacted.load(.seq_cst));
+}
+
+test "loopback hosts bypass a configured proxy" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var dog = try io.concurrent(watchdog, .{io});
+    defer dog.cancel(io);
+    var lb = try Loopback.listen(io);
+    defer lb.deinit(io);
+    var proxy = try Loopback.listen(io);
+    defer proxy.deinit(io);
+    const Servers = struct {
+        fn serve(l: *Loopback, i: std.Io) void {
+            const target = l.acceptRequestTarget(std.testing.allocator, i) catch return;
+            std.testing.allocator.free(target);
+            l.respondRaw(i, "HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n") catch {};
+        }
+        fn refuse(l: *Loopback, i: std.Io) void {
+            const target = l.acceptRequestTarget(std.testing.allocator, i) catch return;
+            std.testing.allocator.free(target);
+            l.respondRaw(i, "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n") catch {};
+        }
+    };
+    var fs = try io.concurrent(Servers.serve, .{ &lb, io });
+    defer fs.cancel(io);
+    var fp = try io.concurrent(Servers.refuse, .{ &proxy, io });
+    defer fp.cancel(io);
+    var env: std.process.Environ.Map = .init(gpa);
+    defer env.deinit();
+    const proxy_url = try std.fmt.allocPrint(gpa, "http://127.0.0.1:{d}", .{proxy.port()});
+    defer gpa.free(proxy_url);
+    try env.put("HTTP_PROXY", proxy_url);
+    var c = try Client.init(gpa, io, &env);
+    defer c.deinit();
+    const url = try std.fmt.allocPrint(gpa, "http://127.0.0.1:{d}/x", .{lb.port()});
+    defer gpa.free(url);
+    var s = try c.open(.GET, url, &.{}, null);
+    defer s.deinit();
+    try std.testing.expectEqual(@as(u16, 204), s.status);
+}
+
+test "noProxyMatch" {
+    const cases = [_]struct { list: []const u8, host: []const u8, want: bool }{
+        .{ .list = "example.com", .host = "example.com", .want = true },
+        .{ .list = "example.com", .host = "api.example.com", .want = true },
+        .{ .list = "example.com", .host = "badexample.com", .want = false },
+        .{ .list = ".example.com", .host = "api.example.com", .want = true },
+        .{ .list = ".example.com", .host = "badexample.com", .want = false },
+        .{ .list = "*", .host = "anything.dev", .want = true },
+        .{ .list = "example.com:8443", .host = "example.com", .want = true },
+        .{ .list = "[fd00::1]:8443", .host = "fd00::1", .want = true },
+        .{ .list = "EXAMPLE.com", .host = "Api.Example.COM", .want = true },
+        .{ .list = " other.org , ,example.com ", .host = "example.com", .want = true },
+        .{ .list = "other.org,example.net", .host = "example.com", .want = false },
+        .{ .list = "", .host = "example.com", .want = false },
+        .{ .list = ",,", .host = "example.com", .want = false },
+        .{ .list = "10.0.0.1", .host = "10.0.0.1", .want = true },
+    };
+    for (cases) |tc| {
+        std.testing.expectEqual(tc.want, noProxyMatch(tc.list, tc.host)) catch |err| {
+            std.debug.print("list=\"{s}\" host=\"{s}\"\n", .{ tc.list, tc.host });
+            return err;
+        };
+    }
 }
