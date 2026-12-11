@@ -1,12 +1,13 @@
 //! Tools front door: the tool interface, the registry with its output cap, the meta
 //! tools (`todo`, `question`, `read_tool_result`), and the file tools (`read`, `write`,
-//! `edit`).
+//! `edit`, `apply_patch`).
 const std = @import("std");
 const tool = @import("tool.zig");
 const registry = @import("registry.zig");
 pub const meta_tools = @import("meta_tools.zig");
 pub const file_tools = @import("file_tools.zig");
 pub const edit_apply = @import("edit_apply.zig");
+pub const patch = @import("patch.zig");
 
 pub const Context = tool.Context;
 pub const Asker = tool.Asker;
@@ -26,5 +27,6 @@ test {
     _ = @import("read_tracker.zig");
     _ = @import("edit_apply.zig");
     _ = @import("file_tools.zig");
+    _ = @import("patch.zig");
     _ = @import("shell_jobs.zig");
 }

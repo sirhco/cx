@@ -14,4 +14,5 @@ test {
     _ = @import("session/replay.zig");
     _ = @import("tools/registry.zig");
     _ = @import("tools/edit_apply.zig");
+    _ = @import("tools/patch.zig");
 }

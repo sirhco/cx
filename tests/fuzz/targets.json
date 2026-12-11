@@ -6,6 +6,7 @@
   {"name": "oauth_token_response", "module": "cx", "test": "fuzz: oauth_token_response", "iterations": 200000},
   {"name": "openai_chat_decode", "module": "cx", "test": "fuzz: openai_chat_decode", "iterations": 300000},
   {"name": "edit_apply", "module": "cx", "test": "fuzz: edit_apply", "iterations": 300000},
+  {"name": "patch_apply", "module": "cx", "test": "fuzz: patch_apply", "iterations": 300000},
   {"name": "fake_step", "module": "cx", "test": "fuzz: fake_step", "iterations": 100000},
   {"name": "gemini_decode", "module": "cx", "test": "fuzz: gemini_decode", "iterations": 300000},
   {"name": "jsonc_config", "module": "cx", "test": "fuzz: jsonc_config", "iterations": 200000},

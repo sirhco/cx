@@ -1,11 +1,13 @@
-//! File tools: `read` (numbered lines), `write` (whole file), and `edit` (replace text,
-//! with fuzzy fallbacks from `edit_apply`). `write` and `edit` refuse to touch an existing
-//! file the model has not read, or that changed on disk since it was read (`ReadTracker`).
+//! File tools: `read` (numbered lines), `write` (whole file), `edit` (replace text, with
+//! fuzzy fallbacks from `edit_apply`), and `apply_patch` (in `patch.zig`). The writers
+//! refuse to touch an existing file the model has not read, or that changed on disk since
+//! it was read (`ReadTracker`).
 //! Paths and arguments are model-supplied and untrusted.
 const std = @import("std");
 const tool = @import("tool.zig");
 const edit_apply = @import("edit_apply.zig");
 const read_tracker = @import("read_tracker.zig");
+const patch = @import("patch.zig");
 
 const Context = tool.Context;
 const Output = tool.Output;
@@ -18,7 +20,7 @@ pub const binary_probe_bytes = 8 << 10;
 /// Default and largest `read` line count.
 pub const default_read_lines = 2000;
 
-pub const list = [_]Tool{ read, write, edit };
+pub const list = [_]Tool{ read, write, edit, patch.apply_patch };
 
 /// The absolute, normalized form of the model-supplied `path` (`.` and `..` resolved
 /// lexically; symlinks are not followed). A relative path is joined to `ctx.root`. Paths
@@ -38,7 +40,7 @@ pub fn resolve(ctx: *Context, path: []const u8) ![]const u8 {
     return out;
 }
 
-fn failed(ctx: *Context, comptime fmt: []const u8, args: anytype) !Output {
+pub fn failed(ctx: *Context, comptime fmt: []const u8, args: anytype) !Output {
     return .{ .text = try std.fmt.allocPrint(ctx.arena, fmt, args), .status = .failed };
 }
 
@@ -162,7 +164,7 @@ pub const write: Tool = .{
 const WriteArgs = struct { path: []const u8, content: []const u8 };
 
 /// Fails with the standard refusal if `abs` exists and is unread or stale.
-fn refusal(ctx: *Context, verb: []const u8, path: []const u8, err: anyerror) !Output {
+pub fn refusal(ctx: *Context, verb: []const u8, path: []const u8, err: anyerror) !Output {
     return switch (err) {
         error.NotRead => failed(ctx, "refusing to {s} {s}: read it first", .{ verb, path }),
         error.ChangedSinceRead => failed(ctx, "refusing to {s} {s}: it changed on disk since you read it; read it again", .{ verb, path }),
