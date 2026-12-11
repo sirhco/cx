@@ -9,5 +9,6 @@
   {"name": "gemini_decode", "module": "cx", "test": "fuzz: gemini_decode", "iterations": 300000},
   {"name": "jsonc_config", "module": "cx", "test": "fuzz: jsonc_config", "iterations": 200000},
   {"name": "session_replay", "module": "cx", "test": "fuzz: session_replay", "iterations": 200000},
+  {"name": "tool_args", "module": "cx", "test": "fuzz: tool_args", "iterations": 200000},
   {"name": "sse_frames", "module": "cx", "test": "fuzz: sse_frames", "iterations": 500000}
 ] }

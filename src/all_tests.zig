@@ -3,6 +3,8 @@ test {
     _ = @import("cli/cli.zig");
     _ = @import("config/config.zig");
     _ = @import("gateway/gateway.zig");
+    _ = @import("permissions/permissions.zig");
     _ = @import("session/session.zig");
     _ = @import("shared/shared.zig");
+    _ = @import("tools/tools.zig");
 }

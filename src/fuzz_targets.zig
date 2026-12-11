@@ -12,4 +12,5 @@ test {
     _ = @import("gateway/protocols/openai_chat.zig");
     _ = @import("gateway/protocols/gemini.zig");
     _ = @import("session/replay.zig");
+    _ = @import("tools/registry.zig");
 }

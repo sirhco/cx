@@ -55,6 +55,17 @@ fn completeLength(io: std.Io, log: std.Io.File) !u64 {
     return 0;
 }
 
+/// Blob handles are `putBlob` output: "b" followed by exactly 16 lowercase hex chars.
+/// Anything else (path separators, "..", NUL, other lengths) cannot name a blob.
+pub fn validBlobHandle(handle: []const u8) bool {
+    if (handle.len != 17 or handle[0] != 'b') return false;
+    for (handle[1..]) |c| switch (c) {
+        '0'...'9', 'a'...'f' => {},
+        else => return false,
+    };
+    return true;
+}
+
 pub const Store = struct {
     gpa: std.mem.Allocator,
     io: std.Io,
@@ -150,6 +161,8 @@ pub const Session = struct {
     lock: std.Io.File,
     /// Blob handles returned by `putBlob`; freed in `close`.
     handles: std.ArrayList([]u8) = .empty,
+    /// Serializes `putBlob`: concurrent tool calls may store blobs at once.
+    blob_mutex: std.Io.Mutex = .init,
 
     fn openAt(gpa: std.mem.Allocator, io: std.Io, dir_path: []const u8, id: []const u8) !*Session {
         std.debug.assert(id.len <= 20);
@@ -222,7 +235,10 @@ pub const Session = struct {
     }
 
     /// Stores `bytes` and returns a handle ("b" ++ 16 hex) valid until `close`.
+    /// Safe to call from concurrent tasks.
     pub fn putBlob(self: *Session, bytes: []const u8) ![]const u8 {
+        try self.blob_mutex.lock(self.io);
+        defer self.blob_mutex.unlock(self.io);
         var r: [8]u8 = undefined;
         self.io.random(&r);
         const hex = std.fmt.bytesToHex(r, .lower);
@@ -241,17 +257,7 @@ pub const Session = struct {
 
     /// Up to `limit` bytes of blob `handle` starting at `offset`. Caller owns the result.
     pub fn readBlob(self: *Session, gpa: std.mem.Allocator, handle: []const u8, offset: usize, limit: usize) ![]u8 {
-        if (handle.len != 17 or handle[0] != 'b') return error.BlobNotFound;
-        for (handle[1..]) |c| switch (c) {
-            '0'...'9', 'a'...'f' => {},
-            else => return error.BlobNotFound,
-        };
-        const p = try std.fs.path.join(gpa, &.{ self.dir_path, "blobs", handle });
-        defer gpa.free(p);
-        var f = std.Io.Dir.cwd().openFile(self.io, p, .{}) catch |e| switch (e) {
-            error.FileNotFound => return error.BlobNotFound,
-            else => return e,
-        };
+        var f = try self.openBlob(handle);
         defer f.close(self.io);
         const size = try f.length(self.io);
         const start: u64 = @min(offset, size);
@@ -261,6 +267,25 @@ pub const Session = struct {
         const n = try f.readPositionalAll(self.io, buf, start);
         if (n == want) return buf;
         return gpa.realloc(buf, n);
+    }
+
+    /// Total byte length of blob `handle`.
+    pub fn blobSize(self: *Session, handle: []const u8) !u64 {
+        var f = try self.openBlob(handle);
+        defer f.close(self.io);
+        return f.length(self.io);
+    }
+
+    /// Opens blob `handle` read-only. `error.BlobNotFound` for a malformed handle (it
+    /// can then never name a path outside `blobs/`) or a missing blob.
+    fn openBlob(self: *Session, handle: []const u8) !std.Io.File {
+        if (!validBlobHandle(handle)) return error.BlobNotFound;
+        var buf: [std.fs.max_path_bytes]u8 = undefined;
+        const p = std.fmt.bufPrint(&buf, "{s}/blobs/{s}", .{ self.dir_path, handle }) catch return error.NameTooLong;
+        return std.Io.Dir.cwd().openFile(self.io, p, .{}) catch |e| switch (e) {
+            error.FileNotFound => error.BlobNotFound,
+            else => e,
+        };
     }
 
     /// Replaces `meta.json` atomically: write + fsync a temp file, then rename.
@@ -345,6 +370,29 @@ test "blobs round-trip with offset and limit" {
     defer gpa.free(part);
     try std.testing.expectEqualStrings("3456", part);
     try std.testing.expectError(error.BlobNotFound, s.readBlob(gpa, "bdeadbeefdeadbeef", 0, 1));
+    try std.testing.expectEqual(@as(u64, 10), try s.blobSize(h));
+    try std.testing.expectError(error.BlobNotFound, s.blobSize("bdeadbeefdeadbeef"));
+}
+
+test "malformed blob handles never reach the filesystem" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(home);
+    var store = Store.init(gpa, io, home);
+    const s = try store.create("/proj", "m");
+    defer s.close();
+    // A real file one level up from blobs/ that a traversal would reach.
+    const bad = [_][]const u8{ "../meta.json", "b/../../meta.js", "b..............." ++ "/", "b000000000000000\x00", "bABCDEF0123456789", "b0123456789abcdef0", "b0123456789abcde", "", "../../../../etc/passwd", "c0123456789abcdef", "b0123456789abcd/." };
+    for (bad) |h| {
+        try std.testing.expect(!validBlobHandle(h));
+        try std.testing.expectError(error.BlobNotFound, s.readBlob(gpa, h, 0, 16));
+        try std.testing.expectError(error.BlobNotFound, s.blobSize(h));
+    }
+    try std.testing.expect(!validBlobHandle("b0123456789abcd\x00e"[0..17]));
+    try std.testing.expect(validBlobHandle("b0123456789abcdef"));
 }
 
 test "open of a missing or malformed id is SessionNotFound" {
