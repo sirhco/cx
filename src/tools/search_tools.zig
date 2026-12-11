@@ -30,10 +30,44 @@ pub const max_line_bytes = 300;
 pub const default_max_results = 200;
 pub const max_max_results = 5000;
 /// Regex work units one `grep` call may spend (see `regex.Regex.matchesBounded`). Ordinary
-/// patterns spend ~3 units per byte searched (so ~90 MB of text fits); a hostile pattern up
-/// to ~2 * 4096. Measured at 4-12 ns per unit (ReleaseSmall, Apple M-series), so this caps
-/// one call near 3 s of CPU.
+/// patterns spend ~3 units per byte and per line searched (so ~90 MB of text fits); a
+/// hostile pattern up to ~2 * 4096 per byte and per line, empty lines included. Measured
+/// at 4-12 ns per unit (ReleaseSmall, Apple M-series), so this caps one call near 3.3 s.
+/// A whole grep call is bounded by this plus `max_glob_work` (include) plus
+/// `walk.max_ignore_work`: ~6.5 s of matching CPU in the worst case, plus file reads.
 pub const max_regex_work: u64 = 1 << 28;
+
+/// Wildmatch work (`wildmatch.matchCounted` units, each O(1)) one call may spend matching
+/// the model's `glob` pattern or grep `include` against walked paths. Measured worst case
+/// ~3.8 ns per unit (ReleaseSmall, Apple M-series), so ~1 s; an ordinary pattern costs a
+/// few hundred units per path, so all `walk.max_entries` paths fit. A whole glob call is
+/// bounded by this plus `walk.max_ignore_work`: ~3 s of matching CPU in the worst case,
+/// plus listing and stat calls for at most `walk.max_entries` entries.
+pub const max_glob_work: u64 = 1 << 28;
+
+/// Per-call work limits; tests lower them.
+const Limits = struct {
+    glob_work: u64 = max_glob_work,
+    ignore_work: u64 = walk.max_ignore_work,
+    regex_work: u64 = max_regex_work,
+};
+
+/// Meters the model's glob across one call's matches.
+const GlobMeter = struct {
+    work: u64 = 0,
+    limit: u64,
+    over: bool = false,
+
+    /// False when the limit is passed (then `over` is set and the call should stop).
+    fn match(m: *GlobMeter, pattern: []const u8, text: []const u8) bool {
+        return wildmatch.matchCounted(pattern, text, .{ .pathname = true }, &m.work, m.limit) orelse {
+            m.over = true;
+            return false;
+        };
+    }
+};
+
+const glob_limit_note = "[stopped: glob matching limit reached; use a simpler pattern or a narrower path]\n";
 
 /// Where a search starts: the walker's root and the relative start below it.
 const Base = struct {
@@ -86,6 +120,10 @@ const GlobArgs = struct { pattern: []const u8, path: ?[]const u8 = null };
 const Hit = struct { path: []const u8, mtime: i96 };
 
 fn runGlob(ctx: *Context, args: std.json.Value) anyerror!Output {
+    return globWith(ctx, args, .{});
+}
+
+fn globWith(ctx: *Context, args: std.json.Value, limits: Limits) anyerror!Output {
     const a = try tool.decodeArgs(GlobArgs, ctx, args);
     if (a.pattern.len == 0) return tool.invalid(ctx, "invalid arguments: pattern is empty", .{});
     if (a.pattern.len > max_glob_pattern_bytes)
@@ -101,10 +139,15 @@ fn runGlob(ctx: *Context, args: std.json.Value) anyerror!Output {
 
     var w = walk.Walker.init(ctx.arena, ctx.gpa, ctx.io, base.walk_root, base.sub);
     w.cancel = ctx.cancel;
+    w.max_ignore_work = limits.ignore_work;
+    var gm: GlobMeter = .{ .limit = limits.glob_work };
     var hits: std.ArrayList(Hit) = .empty;
     const cwd = std.Io.Dir.cwd();
     while (try w.next()) |e| {
-        if (!wildmatch.match(a.pattern, relToStart(base, e.rel), .{ .pathname = true })) continue;
+        if (!gm.match(a.pattern, relToStart(base, e.rel))) {
+            if (gm.over) break;
+            continue;
+        }
         const mtime: i96 = if (cwd.statFile(ctx.io, e.abs, .{ .follow_symlinks = false })) |s| s.mtime.nanoseconds else |_| 0;
         const shown = display(base, e);
         const p = if (e.kind == .dir) try std.fmt.allocPrint(ctx.arena, "{s}/", .{shown}) else try ctx.arena.dupe(u8, shown);
@@ -121,7 +164,8 @@ fn runGlob(ctx: *Context, args: std.json.Value) anyerror!Output {
     const shown_n = @min(hits.items.len, max_glob_results);
     for (hits.items[0..shown_n]) |h| try out.writer.print("{s}\n", .{h.path});
     if (hits.items.len > shown_n) try out.writer.print("[{d} more not shown]\n", .{hits.items.len - shown_n});
-    if (hits.items.len == 0) try out.writer.print("no paths match {s}\n", .{a.pattern});
+    if (hits.items.len == 0 and !gm.over) try out.writer.print("no paths match {s}\n", .{a.pattern});
+    if (gm.over) try out.writer.writeAll(glob_limit_note);
     try walkNotes(&out.writer, &w);
     if (w.cancelled) return .{ .text = out.written(), .status = .cancelled };
     return .{ .text = out.written() };
@@ -187,7 +231,15 @@ const Search = struct {
             else => return,
         }) orelse return;
         defer gpa.free(bytes);
-        if (std.mem.indexOfScalar(u8, bytes[0..@min(bytes.len, file_tools.binary_probe_bytes)], 0) != null) return;
+        if (std.mem.indexOfScalar(u8, bytes[0..@min(bytes.len, file_tools.binary_probe_bytes)], 0) != null) {
+            // A skipped binary file was still read: one unit per byte keeps the bytes one
+            // call reads bounded too (text bytes are charged by the matcher).
+            if (s.budget < bytes.len) {
+                s.budget = 0;
+                s.out_of_budget = true;
+            } else s.budget -= bytes.len;
+            return;
+        }
         var it = std.mem.splitScalar(u8, bytes, '\n');
         var lineno: usize = 0;
         while (it.next()) |raw| {
@@ -249,13 +301,17 @@ fn problemText(kind: regex.ProblemKind) []const u8 {
     };
 }
 
-fn includeMatches(include: []const u8, rel_to_start: []const u8) bool {
-    if (std.mem.indexOfScalar(u8, include, '/') != null) return wildmatch.match(include, rel_to_start, .{ .pathname = true });
+fn includeMatches(gm: *GlobMeter, include: []const u8, rel_to_start: []const u8) bool {
+    if (std.mem.indexOfScalar(u8, include, '/') != null) return gm.match(include, rel_to_start);
     const name = if (std.mem.lastIndexOfScalar(u8, rel_to_start, '/')) |i| rel_to_start[i + 1 ..] else rel_to_start;
-    return wildmatch.match(include, name, .{ .pathname = true });
+    return gm.match(include, name);
 }
 
 fn runGrep(ctx: *Context, args: std.json.Value) anyerror!Output {
+    return grepWith(ctx, args, .{});
+}
+
+fn grepWith(ctx: *Context, args: std.json.Value, limits: Limits) anyerror!Output {
     const a = try tool.decodeArgs(GrepArgs, ctx, args);
     if (a.pattern.len == 0) return tool.invalid(ctx, "invalid arguments: pattern is empty", .{});
     const max_results = a.max_results orelse default_max_results;
@@ -283,7 +339,8 @@ fn runGrep(ctx: *Context, args: std.json.Value) anyerror!Output {
     };
 
     var out: std.Io.Writer.Allocating = .init(ctx.arena);
-    var s: Search = .{ .ctx = ctx, .re = &re, .fold = a.case_insensitive, .max_results = @intCast(max_results), .out = &out.writer };
+    var s: Search = .{ .ctx = ctx, .re = &re, .fold = a.case_insensitive, .max_results = @intCast(max_results), .out = &out.writer, .budget = limits.regex_work };
+    var gm: GlobMeter = .{ .limit = limits.glob_work };
     defer s.line_buf.deinit(ctx.gpa);
 
     var w: ?walk.Walker = null;
@@ -291,9 +348,13 @@ fn runGrep(ctx: *Context, args: std.json.Value) anyerror!Output {
         const base = baseOf(ctx, abs);
         w = walk.Walker.init(ctx.arena, ctx.gpa, ctx.io, base.walk_root, base.sub);
         w.?.cancel = ctx.cancel;
+        w.?.max_ignore_work = limits.ignore_work;
         while (try w.?.next()) |e| {
             if (e.kind != .file) continue;
-            if (a.include) |inc| if (!includeMatches(inc, relToStart(base, e.rel))) continue;
+            if (a.include) |inc| if (!includeMatches(&gm, inc, relToStart(base, e.rel))) {
+                if (gm.over) break;
+                continue;
+            };
             try s.file(e.abs, display(base, e));
             if (s.done()) break;
         }
@@ -303,7 +364,8 @@ fn runGrep(ctx: *Context, args: std.json.Value) anyerror!Output {
         try s.file(abs, shown);
     }
 
-    if (s.results == 0 and !s.was_cancelled and !s.out_of_budget) try out.writer.print("no matches for {s}\n", .{a.pattern});
+    if (gm.over) try out.writer.writeAll(glob_limit_note);
+    if (s.results == 0 and !s.was_cancelled and !s.out_of_budget and !gm.over) try out.writer.print("no matches for {s}\n", .{a.pattern});
     if (s.results >= s.max_results) try out.writer.print("[stopped at {d} results; narrow the pattern or path, or raise max_results]\n", .{s.max_results});
     if (s.out_of_budget) try out.writer.writeAll("[search stopped: regex work limit reached; use a simpler pattern or a narrower path]\n");
     if (w) |*wk| try limitNotes(&out.writer, wk);
@@ -455,4 +517,44 @@ test "a hostile .gitignore stops the walk with a visible note" {
     var out: std.Io.Writer.Allocating = .init(t.ctx.arena);
     try walkNotes(&out.writer, &w);
     try std.testing.expectEqualStrings("[stopped: .gitignore matching limit reached; narrow the path]\n", out.written());
+}
+
+fn testArgs(t: *TestEnv, json: []const u8) !std.json.Value {
+    return std.json.parseFromSliceLeaky(std.json.Value, t.ctx.arena, json, .{});
+}
+
+test "a hostile glob or include stops at the glob work limit with a visible note" {
+    const t = try TestEnv.init(1 << 16);
+    defer t.deinit();
+    const dir = "a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/";
+    var name_buf: [64]u8 = undefined;
+    for (0..50) |i| try t.writeProjectFile(try std.fmt.bufPrint(&name_buf, dir ++ "x{d}.txt", .{i}), "x\n");
+    // Chained `**/` backtracks over every directory split until wildmatch's per-match limit.
+    var pattern: std.ArrayList(u8) = .empty;
+    for (0..20) |_| try pattern.appendSlice(t.ctx.arena, "**/");
+    try pattern.append(t.ctx.arena, 'b');
+    const limits: Limits = .{ .glob_work = 200_000 };
+    // Unmetered, every entry would cost far more than the limit.
+    var full: u64 = 0;
+    _ = wildmatch.matchCounted(pattern.items, dir ++ "x0.txt", .{ .pathname = true }, &full, std.math.maxInt(u64));
+    try std.testing.expect(full * 50 > 10 * limits.glob_work);
+
+    const g = try globWith(&t.ctx, try testArgs(t, try std.fmt.allocPrint(t.ctx.arena, "{{\"pattern\":\"{s}\"}}", .{pattern.items})), limits);
+    try std.testing.expectEqualStrings(glob_limit_note, g.text);
+    const r = try grepWith(&t.ctx, try testArgs(t, try std.fmt.allocPrint(t.ctx.arena, "{{\"pattern\":\"x\",\"include\":\"{s}\"}}", .{pattern.items})), limits);
+    try std.testing.expectEqualStrings(glob_limit_note, r.text);
+}
+
+test "grep charges empty lines, so an epsilon-heavy pattern over many empty lines hits the regex limit" {
+    const t = try TestEnv.init(1 << 16);
+    defer t.deinit();
+    const empties: [100_000]u8 = @splat('\n');
+    try t.writeProjectFile("blank.txt", &empties);
+    var pattern: [1024]u8 = undefined;
+    pattern[0] = '(';
+    @memset(pattern[1..1022], '|');
+    @memcpy(pattern[1022..1024], ")z");
+    const args = try std.fmt.allocPrint(t.ctx.arena, "{{\"pattern\":\"{s}\"}}", .{&pattern});
+    const r = try grepWith(&t.ctx, try testArgs(t, args), .{ .regex_work = 10_000_000 });
+    try std.testing.expect(std.mem.indexOf(u8, r.text, "regex work limit reached") != null);
 }

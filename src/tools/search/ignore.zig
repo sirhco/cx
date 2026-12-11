@@ -127,30 +127,35 @@ pub const Decision = enum {
 /// tree stop at excluded directories, as git does.
 pub fn decide(lists: []const *const PatternList, path: []const u8, is_dir: bool, fold_case: bool) Decision {
     var work: u64 = 0;
-    return decideCounted(lists, path, is_dir, fold_case, &work);
+    return decideCounted(lists, path, is_dir, fold_case, &work, std.math.maxInt(u64)).?;
 }
 
-/// Like `decide`, and adds the work done to `work.*` (cx addition): one unit per list and
-/// pattern tried, per byte compared, and per `wildmatch.matchCounted` unit. A walker sums
-/// it over every entry to cap the cost of repo-supplied patterns.
-pub fn decideCounted(lists: []const *const PatternList, path: []const u8, is_dir: bool, fold_case: bool, work: *u64) Decision {
+/// Like `decide`, with metered work (cx addition): one unit per list and pattern tried, per
+/// byte compared, and per `wildmatch.matchCounted` unit, added to the running total
+/// `work.*`. Returns null as soon as the total passes `limit` (mid-pattern, not only
+/// between entries). A walker shares one total over every entry to cap the cost of
+/// repo-supplied patterns. When the limit is not passed the result equals `decide`.
+pub fn decideCounted(lists: []const *const PatternList, path: []const u8, is_dir: bool, fold_case: bool, work: *u64, limit: u64) ?Decision {
     const basename = if (std.mem.findScalarLast(u8, path, '/')) |slash| path[slash + 1 ..] else path;
     var result: Decision = .none;
     for (lists) |list| {
         work.* +|= 1 + list.base.len;
+        if (work.* > limit) return null;
         if (list.base.len > 0) {
             if (path.len <= list.base.len or !eqlFold(path[0..list.base.len], list.base, fold_case)) continue;
         }
         for (list.patterns) |*pattern| {
             work.* +|= 1;
+            if (work.* > limit) return null;
             if (pattern.must_be_dir and !is_dir) continue;
-            const matched = if (pattern.basename_only)
-                matchBasename(pattern, basename, fold_case, work)
+            const matched = (if (pattern.basename_only)
+                matchBasename(pattern, basename, fold_case, work, limit)
             else
-                matchPathname(pattern, path, list.base, fold_case, work);
+                matchPathname(pattern, path, list.base, fold_case, work, limit)) orelse return null;
             if (matched) result = if (pattern.negative) .included else .excluded;
         }
     }
+    if (work.* > limit) return null;
     return result;
 }
 
@@ -165,18 +170,18 @@ pub fn isPathExcluded(lists: []const *const PatternList, path: []const u8, is_di
 }
 
 /// git's match_basename. Basenames contain no slash, so WM_PATHNAME is moot.
-fn matchBasename(pattern: *const Pattern, basename: []const u8, fold_case: bool, work: *u64) bool {
+fn matchBasename(pattern: *const Pattern, basename: []const u8, fold_case: bool, work: *u64, limit: u64) ?bool {
     if (pattern.literal_len == pattern.text.len) {
         work.* +|= @min(pattern.text.len, basename.len);
         return eqlFold(pattern.text, basename, fold_case);
     }
-    return wildmatch.matchCounted(pattern.text, basename, .{ .casefold = fold_case }, work);
+    return wildmatch.matchCounted(pattern.text, basename, .{ .casefold = fold_case }, work, limit);
 }
 
 /// git's match_pathname, keeping its literal-prefix split: the literal head
 /// is compared directly and only the remainder goes through wildmatch, so a
 /// remainder that starts with `**` is treated as a leading `**`.
-fn matchPathname(pattern: *const Pattern, path: []const u8, base: []const u8, fold_case: bool, work: *u64) bool {
+fn matchPathname(pattern: *const Pattern, path: []const u8, base: []const u8, fold_case: bool, work: *u64, limit: u64) ?bool {
     var text = pattern.text;
     var literal_len = pattern.literal_len;
     if (text.len > 0 and text[0] == '/') {
@@ -193,7 +198,7 @@ fn matchPathname(pattern: *const Pattern, path: []const u8, base: []const u8, fo
         name = name[literal_len..];
         if (text.len == 0 and name.len == 0) return true;
     }
-    return wildmatch.matchCounted(text, name, .{ .pathname = true, .casefold = fold_case }, work);
+    return wildmatch.matchCounted(text, name, .{ .pathname = true, .casefold = fold_case }, work, limit);
 }
 
 fn eqlFold(a: []const u8, b: []const u8, fold_case: bool) bool {

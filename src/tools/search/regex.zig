@@ -103,7 +103,9 @@ pub const Regex = struct {
     /// asserts included), plus one per live thread, taken from `budget.*`. Every unit is
     /// O(1) work. Returns null when the budget runs out or when `cancel` is set (checked
     /// every `cancel_check_bytes` bytes); `budget.*` keeps what is left, so one budget can
-    /// cover many calls. A hostile pattern costs up to ~2 * `max_program_insts` units per byte.
+    /// cover many calls. A hostile pattern costs up to ~2 * `max_program_insts` units per byte
+    /// and per call (an empty `text` pays for one closure). Cancel is read at the start of
+    /// every call and every `cancel_check_bytes` bytes after.
     pub fn matchesBounded(self: *const Regex, text: []const u8, budget: *u64, cancel: ?*const std.atomic.Value(bool)) ?bool {
         // The two lists swap by pointer each byte; copying them would move ~8 KiB per byte.
         var lists: [2]StateList = undefined;
@@ -118,11 +120,8 @@ pub const Regex = struct {
         var pos: usize = 0;
         while (true) {
             addState(self.program, current, &stack, 0, pos, text.len, &visits);
-            for (current.states[0..current.count]) |pc| {
-                if (self.program[pc] == .match) return true;
-            }
-            if (pos == text.len) return false;
-
+            // Charged before any return, so every position (the first and the end of text
+            // included) pays for its closure: an empty `text` still costs `visits + 1`.
             const cost: u64 = visits + current.count + 1;
             visits = 0;
             if (budget.* < cost) {
@@ -131,6 +130,10 @@ pub const Regex = struct {
             }
             budget.* -= cost;
             if (cancel) |c| if (pos % cancel_check_bytes == 0 and c.load(.monotonic)) return null;
+            for (current.states[0..current.count]) |pc| {
+                if (self.program[pc] == .match) return true;
+            }
+            if (pos == text.len) return false;
 
             next.count = 0;
             next.seen = StateSet.empty;
@@ -1078,4 +1081,30 @@ test "matchesBounded charges epsilon-closure work, so empty alternations trip th
     budget = std.math.maxInt(u64);
     try std.testing.expectEqual(@as(?bool, false), re.matchesBounded(text[0..1000], &budget, null));
     try std.testing.expect(std.math.maxInt(u64) - budget >= 1000 * 1000);
+}
+
+test "matchesBounded charges the closure at the end of text, so empty lines trip the budget and cancel" {
+    const alloc = std.testing.allocator;
+    var pattern: [1024]u8 = undefined;
+    pattern[0] = '(';
+    @memset(pattern[1..1022], '|');
+    @memcpy(pattern[1022..1024], ")z");
+    var re = try compile(alloc, &pattern);
+    defer re.deinit(alloc);
+    var budget: u64 = std.math.maxInt(u64);
+    try std.testing.expectEqual(@as(?bool, false), re.matchesBounded("", &budget, null));
+    const per_empty = std.math.maxInt(u64) - budget;
+    try std.testing.expect(per_empty >= 1000);
+    // As grep would: one call per empty line until the budget runs out.
+    budget = 100 * per_empty;
+    var calls: usize = 0;
+    while (re.matchesBounded("", &budget, null)) |m| : (calls += 1) try std.testing.expect(!m);
+    try std.testing.expectEqual(@as(usize, 100), calls);
+    // One-byte lines pay for both closures.
+    budget = std.math.maxInt(u64);
+    _ = re.matchesBounded("a", &budget, null);
+    try std.testing.expect(std.math.maxInt(u64) - budget >= 2 * per_empty - 2);
+    var cancel = std.atomic.Value(bool).init(true);
+    budget = std.math.maxInt(u64);
+    try std.testing.expectEqual(@as(?bool, null), re.matchesBounded("", &budget, &cancel));
 }

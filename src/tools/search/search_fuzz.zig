@@ -110,7 +110,14 @@ fn fuzzIgnore(_: void, smith: *testing.Smith) !void {
         if (decision == .excluded) try testing.expect(excluded);
         // The metered form decides the same and always charges for the lists it tried.
         var work: u64 = 0;
-        try testing.expectEqual(decision, ignore.decideCounted(&lists, path, is_dir, fold, &work));
+        try testing.expectEqual(@as(?ignore.Decision, decision), ignore.decideCounted(&lists, path, is_dir, fold, &work, std.math.maxInt(u64)));
         try testing.expect(work >= lists.len);
+        // Under a smaller limit it either agrees or gives up, having passed the limit.
+        const limit = work / 2;
+        var part: u64 = 0;
+        if (ignore.decideCounted(&lists, path, is_dir, fold, &part, limit)) |d| {
+            try testing.expectEqual(decision, d);
+            try testing.expect(part <= limit);
+        } else try testing.expect(part > limit);
     }
 }

@@ -18,8 +18,9 @@ pub const max_ignore_patterns: usize = 10_000;
 /// Ignore-matching work one walk may spend (`ignore.decideCounted` units, each O(1)).
 /// Measured worst case ~3.8 ns per unit (ReleaseSmall, Apple M-series, class-heavy
 /// patterns), so ~2 s; an ordinary `.gitignore` costs under 100 units per entry, so
-/// `max_entries` of them fit many times over. When it runs out the walk ends with
-/// `truncated` and `ignore_limit` set.
+/// `max_entries` of them fit many times over. The check runs inside matching, so a single
+/// hostile entry stops within a few units of the limit. When it runs out the walk ends
+/// with `truncated` and `ignore_limit` set.
 pub const max_ignore_work: u64 = 1 << 29;
 /// Largest `.gitignore` read, as in fx.
 pub const max_ignore_file_bytes = ignore.max_pattern_file_bytes;
@@ -101,13 +102,12 @@ pub const Walker = struct {
             }
             try self.rel_buf.appendSlice(self.arena, child.name);
             const rel = self.rel_buf.items;
-            const decision = ignore.decideCounted(self.lists.items, rel, child.kind == .dir, false, &self.ignore_work);
-            if (self.ignore_work > self.max_ignore_work) {
+            const decision = ignore.decideCounted(self.lists.items, rel, child.kind == .dir, false, &self.ignore_work, self.max_ignore_work) orelse {
                 self.ignore_limit = true;
                 self.truncated = true;
                 self.stack.clearRetainingCapacity();
                 return null;
-            }
+            };
             if (decision == .excluded) continue;
             if (self.root_abs.len + 1 + rel.len > std.Io.Dir.max_path_bytes) continue;
             if (child.kind == .dir) {
@@ -386,5 +386,8 @@ test "walker stops with ignore_limit when hostile .gitignore patterns exhaust th
     w.max_ignore_work = 5_000_000;
     _ = try collect(t.arena.allocator(), &w);
     try testing.expect(w.ignore_limit and w.truncated);
+    // Stops mid-entry, within one wildmatch scan of the limit, not after a whole entry
+    // (which costs ~20x this budget here).
     try testing.expect(w.ignore_work > w.max_ignore_work);
+    try testing.expect(w.ignore_work < w.max_ignore_work + 1000);
 }
