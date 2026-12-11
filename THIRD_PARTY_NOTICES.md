@@ -9,3 +9,4 @@ Each ported file starts with `// Ported from vercel-labs/fx <path> (Apache-2.0).
 | `src/shared/secret.zig` | `src/core/auth/secret.zig` (tests using fx `testing_allocator.zig` dropped; `redact` is cx-only) |
 | `src/shared/text.zig` | `repeat` from `src/core/shared/text_utils.zig` |
 | `src/shared/deadlines.zig` | `src/gateway/request_deadlines.zig` |
+| `src/gateway/sse.zig` | `src/gateway/sse.zig` (adds `line_events`; tests using fx `testing_allocator.ReleaseScan` dropped) |

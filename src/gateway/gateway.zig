@@ -1,0 +1,12 @@
+const std = @import("std");
+pub const event = @import("event.zig");
+pub const sse = @import("sse.zig");
+pub const Event = event.Event;
+pub const Sink = event.Sink;
+pub const Request = event.Request;
+pub const Accumulator = event.Accumulator;
+test {
+    std.testing.refAllDecls(@This());
+    _ = @import("event.zig");
+    _ = @import("sse.zig");
+}
