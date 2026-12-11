@@ -38,14 +38,21 @@ pub fn step(state: *State, ev: Event, now_ms: u64) Plan {
                     state.first_failure_ms = now_ms;
                     break :blk now_ms;
                 };
-                if (now_ms -| first >= state.budget_ms) return .fail;
+                const elapsed = now_ms -| first;
+                if (elapsed >= state.budget_ms) return .fail;
+                const remaining = state.budget_ms - elapsed; // > 0 after the check above
                 var delay = schedule_ms[@min(state.attempts, schedule_ms.len - 1)];
                 if (state.jitter_seed) |seed| {
                     var prng = std.Random.DefaultPrng.init(seed +% state.attempts);
                     const pct = prng.random().intRangeAtMost(u64, 80, 120);
                     delay = delay * pct / 100; // delay <= 30_000, no overflow
                 }
-                if (f.retry_after_ms) |ra| delay = @max(delay, ra);
+                if (f.retry_after_ms) |ra| {
+                    // Untrusted server hint: a wait past the budget would only end in failure.
+                    if (ra > remaining) return .fail;
+                    delay = @max(delay, ra);
+                }
+                delay = @min(delay, remaining);
                 state.attempts +|= 1;
                 return .{ .retry_after_ms = delay };
             },
@@ -130,13 +137,43 @@ test "clock skew and extreme values never panic" {
     var st: State = .{};
     try std.testing.expectEqual(Plan{ .retry_after_ms = 1000 }, step(&st, .{ .failure = .{ .kind = .transport } }, 50_000));
     try std.testing.expectEqual(Plan{ .retry_after_ms = 2000 }, step(&st, .{ .failure = .{ .kind = .transport } }, 10));
-    // Huge server Retry-After passes through unchanged.
+    // Huge server Retry-After exceeds the remaining budget: fail fast.
     var st2: State = .{};
     const max = std.math.maxInt(u64);
-    try std.testing.expectEqual(Plan{ .retry_after_ms = max }, step(&st2, .{ .failure = .{ .kind = .rate_limited, .retry_after_ms = max } }, max));
+    try std.testing.expectEqual(Plan.fail, step(&st2, .{ .failure = .{ .kind = .rate_limited, .retry_after_ms = max } }, max));
     // Saturated attempt counter and seed wrap.
     var st3: State = .{ .attempts = std.math.maxInt(u32), .jitter_seed = max, .budget_ms = max };
     const p = step(&st3, .{ .failure = .{ .kind = .server_error } }, 0).retry_after_ms;
     try std.testing.expect(p >= 24_000 and p <= 36_000);
     try std.testing.expectEqual(std.math.maxInt(u32), st3.attempts);
+}
+
+test "Retry-After within the remaining budget is honored" {
+    var st: State = .{ .budget_ms = 300_000 };
+    _ = step(&st, .{ .failure = .{ .kind = .server_error } }, 0);
+    // elapsed 200 s, remaining 100 s; 90 s Retry-After fits.
+    try std.testing.expectEqual(Plan{ .retry_after_ms = 90_000 }, step(&st, .{ .failure = .{ .kind = .rate_limited, .retry_after_ms = 90_000 } }, 200_000));
+    // Exactly the remaining time is still honored.
+    var st2: State = .{ .budget_ms = 300_000 };
+    try std.testing.expectEqual(Plan{ .retry_after_ms = 300_000 }, step(&st2, .{ .failure = .{ .kind = .rate_limited, .retry_after_ms = 300_000 } }, 0));
+}
+
+test "Retry-After past the remaining budget fails fast" {
+    var st: State = .{ .budget_ms = 300_000 };
+    _ = step(&st, .{ .failure = .{ .kind = .server_error } }, 0);
+    // elapsed 200 s, remaining 100 s; 100.001 s Retry-After cannot fit.
+    try std.testing.expectEqual(Plan.fail, step(&st, .{ .failure = .{ .kind = .rate_limited, .retry_after_ms = 100_001 } }, 200_000));
+    var st2: State = .{};
+    try std.testing.expectEqual(Plan.fail, step(&st2, .{ .failure = .{ .kind = .rate_limited, .retry_after_ms = 86_400_000 } }, 0));
+}
+
+test "scheduled delay near the end of the budget is clamped to the remaining time" {
+    var st: State = .{ .budget_ms = 300_000, .attempts = 10 };
+    _ = step(&st, .{ .failure = .{ .kind = .server_error } }, 0);
+    // Failure at 299 s would get 30 s from the schedule; only 1 s remains.
+    try std.testing.expectEqual(Plan{ .retry_after_ms = 1_000 }, step(&st, .{ .failure = .{ .kind = .server_error } }, 299_000));
+    // Jittered delay is clamped too.
+    var j: State = .{ .budget_ms = 300_000, .attempts = 10, .jitter_seed = 7 };
+    _ = step(&j, .{ .failure = .{ .kind = .transport } }, 0);
+    try std.testing.expectEqual(Plan{ .retry_after_ms = 500 }, step(&j, .{ .failure = .{ .kind = .transport } }, 299_500));
 }
