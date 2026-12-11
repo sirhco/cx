@@ -10,14 +10,18 @@
 //!   `mailto`, and everything before the first `:` (or `/`, `?`, `#`) is plain scheme
 //!   characters, so `javascript&colon;`, `java&Tab;script:`, `%6Aavascript:` and the like
 //!   keep only the link text.
-//! - Page text cannot forge markdown: a text `]` directly before `(` or `:` is written
-//!   `\]`, and outside `pre` a text `<` before a letter is written `&lt;`.
 //! - Block elements (`p`, `div`, `li`, `tr`, ...) and `br` become line breaks, `li`
-//!   becomes `- `, `pre` becomes a fenced block and inline `code` gets backticks.
+//!   becomes `- `, `pre` becomes a fenced block and inline `code` a code span.
+//! - Page text cannot form markdown or HTML syntax: as each byte is written, `<` becomes
+//!   `&lt;`, `]`, backticks and `\` are backslash-escaped, and a `~` after `~` is
+//!   escaped. Nothing already written is changed later (only a link's `[` is inserted,
+//!   at an offset that is always a boundary).
+//! - `pre` and inline `code` text is buffered and written inside a backtick fence or run
+//!   longer than any backtick run in it, so code can never close its own fence or span.
 //! - Entities `&amp; &lt; &gt; &quot; &#39; &apos; &nbsp; &#NNN; &#xHH;` are decoded;
 //!   an invalid code point becomes U+FFFD.
-//! - Runs of blank lines collapse to one. Decoded text never spells `<script` (any
-//!   case, `pre` included): it is written `&lt;script`.
+//! - Runs of blank lines collapse to one. The output never spells `<script` (any case,
+//!   code included): it is written `&lt;script`.
 const std = @import("std");
 
 /// The converted text stops here, followed by a notice.
@@ -38,29 +42,48 @@ const blocks = [_][]const u8{
     "address", "details",  "summary", "body",       "html",   "head",
 };
 
+/// Where text goes: the output, an inline code span, or a `pre` block. Code text is
+/// buffered and written whole when the span or block ends, delimited by a backtick run
+/// longer than any inside it, so code content can never close its own span or fence.
+const CodeKind = enum { none, inline_code, pre };
+
 const Converter = struct {
     gpa: std.mem.Allocator,
     out: std.ArrayList(u8) = .empty,
     full: bool = false,
-    pre: u32 = 0,
     lists: u32 = 0,
-    /// Output offset where the open link's text starts, and its href.
+    /// Output offset where the open link's text starts, and its href. Bytes before it
+    /// are never rewritten; `trimTrailingSpaces` clamps it.
     link_start: ?usize = null,
     link_href: std.ArrayList(u8) = .empty,
     link_safe: bool = false,
+    code: CodeKind = .none,
+    /// `pre` nesting (saturating at `max_depth`).
+    pre_depth: u32 = 0,
+    code_buf: std.ArrayList(u8) = .empty,
 
     fn deinit(c: *Converter) void {
         c.out.deinit(c.gpa);
         c.link_href.deinit(c.gpa);
+        c.code_buf.deinit(c.gpa);
     }
 
     fn put(c: *Converter, bytes: []const u8) !void {
         if (c.full) return;
-        if (c.out.items.len + bytes.len > max_output_bytes) {
+        if (c.out.items.len + c.code_buf.items.len + bytes.len > max_output_bytes) {
             c.full = true;
             return;
         }
         try c.out.appendSlice(c.gpa, bytes);
+    }
+
+    fn putCode(c: *Converter, b: u8) !void {
+        if (c.full) return;
+        if (c.out.items.len + c.code_buf.items.len + 1 > max_output_bytes) {
+            c.full = true;
+            return;
+        }
+        try c.code_buf.append(c.gpa, b);
     }
 
     fn lastByte(c: *const Converter) ?u8 {
@@ -72,6 +95,9 @@ const Converter = struct {
             if (b != ' ') break;
             c.out.items.len -= 1;
         }
+        if (c.link_start) |s| if (s > c.out.items.len) {
+            c.link_start = c.out.items.len;
+        };
     }
 
     /// Ends the current line unless the output is empty or already at a line start.
@@ -90,31 +116,33 @@ const Converter = struct {
         try c.put("\n");
     }
 
-    /// Text outside `pre`: whitespace runs become one space, none at a line start.
+    /// Page text. Outside code, whitespace runs become one space (none at a line start)
+    /// and markdown syntax is escaped byte by byte as it is written (`escapeText`).
     fn text(c: *Converter, bytes: []const u8) !void {
-        for (bytes) |b| {
-            if (c.pre == 0 and std.ascii.isWhitespace(b)) {
+        for (bytes) |b| switch (c.code) {
+            .pre => try c.putCode(b),
+            .inline_code => try c.putCode(if (std.ascii.isWhitespace(b)) ' ' else b),
+            .none => if (std.ascii.isWhitespace(b)) {
                 const last = c.lastByte() orelse continue;
                 if (last == ' ' or last == '\n') continue;
                 try c.put(" ");
-            } else try c.textByte(b);
-        }
+            } else try c.escapeText(b),
+        };
     }
 
-    /// The converter itself never emits `]` or `<` (a link ends in `)`), so a last byte
-    /// of `]` or `<` came from page text and is escaped when `b` would complete a link,
-    /// reference definition, autolink or tag.
-    fn textByte(c: *Converter, b: u8) !void {
-        if (c.lastByte()) |last| {
-            if (last == ']' and (b == '(' or b == ':')) {
-                c.out.items.len -= 1;
-                try c.put("\\]");
-            } else if (last == '<' and c.pre == 0 and std.ascii.isAlphabetic(b)) {
-                c.out.items.len -= 1;
-                try c.put("&lt;");
-            }
+    /// Writes one byte of page text so that it cannot start markdown or HTML syntax
+    /// that could carry a link or markup: `<` (tags, comments, autolinks) is always
+    /// `&lt;`; `]` (inline links, reference definitions), backticks (code spans and
+    /// fences) and `\` are backslash-escaped; `~` after `~` is escaped so no tilde
+    /// fence forms. Decided now, from this byte and the bytes already written; nothing
+    /// written is changed later.
+    fn escapeText(c: *Converter, b: u8) !void {
+        switch (b) {
+            '<' => try c.put("&lt;"),
+            ']', '`', '\\' => try c.put(&.{ '\\', b }),
+            '~' => try c.put(if (c.lastByte() == '~') "\\~" else "~"),
+            else => try c.put(&.{b}),
         }
-        try c.put(&.{b});
     }
 
     fn openLink(c: *Converter, href: []const u8) !void {
@@ -142,8 +170,95 @@ const Converter = struct {
         try c.out.append(c.gpa, ')');
     }
 
+    /// One more than the longest backtick run in `bytes`, at least `min`.
+    fn fenceLen(bytes: []const u8, min: usize) usize {
+        var longest: usize = 0;
+        var run: usize = 0;
+        for (bytes) |b| {
+            run = if (b == '`') run + 1 else 0;
+            longest = @max(longest, run);
+        }
+        return @max(min, longest + 1);
+    }
+
+    fn putBackticks(c: *Converter, n: usize) !void {
+        for (0..n) |_| try c.put("`");
+    }
+
+    /// Writes the buffered code span or block and returns to plain text.
+    fn endCode(c: *Converter) !void {
+        const kind = c.code;
+        c.code = .none;
+        c.pre_depth = 0;
+        defer c.code_buf.clearRetainingCapacity();
+        const body = c.code_buf.items;
+        switch (kind) {
+            .none => {},
+            .inline_code => {
+                if (std.mem.trim(u8, body, " ").len == 0) return;
+                const n = fenceLen(body, 1);
+                // A body starting or ending with a backtick needs a space pad.
+                const pad = body[0] == '`' or body[body.len - 1] == '`';
+                // Keep the opening run apart from a span that just closed.
+                if (c.lastByte() == '`') try c.put(" ");
+                try c.putBackticks(n);
+                if (pad) try c.put(" ");
+                try c.put(body);
+                if (pad) try c.put(" ");
+                try c.putBackticks(n);
+            },
+            .pre => {
+                const trimmed = std.mem.trim(u8, body, "\n");
+                if (trimmed.len == 0) return;
+                const n = fenceLen(trimmed, 3);
+                try c.blankLine();
+                try c.putBackticks(n);
+                try c.put("\n");
+                try c.put(trimmed);
+                try c.put("\n");
+                try c.putBackticks(n);
+                try c.blankLine();
+            },
+        }
+    }
+
+    fn isHeading(name: []const u8) bool {
+        return name.len == 2 and (name[0] == 'h' or name[0] == 'H') and name[1] >= '1' and name[1] <= '6';
+    }
+
+    fn isCodeTag(name: []const u8) bool {
+        return eq(name, "code") or eq(name, "kbd") or eq(name, "samp");
+    }
+
+    /// Tags that end an open inline code span before taking effect.
+    fn isStructural(name: []const u8) bool {
+        if (isHeading(name) or eq(name, "br") or eq(name, "hr") or eq(name, "pre") or eq(name, "li") or
+            eq(name, "tr") or eq(name, "td") or eq(name, "th")) return true;
+        for (blocks) |b| if (eq(name, b)) return true;
+        return false;
+    }
+
     fn tag(c: *Converter, t: Tag, html: []const u8) !void {
         const name = t.name;
+        switch (c.code) {
+            .pre => {
+                if (eq(name, "pre")) {
+                    if (!t.closing) {
+                        if (c.pre_depth < max_depth) c.pre_depth += 1;
+                        return;
+                    }
+                    c.pre_depth -|= 1;
+                    if (c.pre_depth == 0) try c.endCode();
+                } else if (eq(name, "br")) try c.putCode('\n');
+                return; // other markup inside pre is dropped; its text is kept
+            },
+            .inline_code => {
+                if (isCodeTag(name) and t.closing) return c.endCode();
+                if (!isStructural(name)) return;
+                try c.endCode();
+            },
+            .none => {},
+        }
         if (eq(name, "br")) return c.newline();
         if (eq(name, "hr")) {
             if (t.closing) return;
@@ -151,7 +266,7 @@ const Converter = struct {
             try c.put("---");
             return c.blankLine();
         }
-        if (name.len == 2 and (name[0] == 'h' or name[0] == 'H') and name[1] >= '1' and name[1] <= '6') {
+        if (isHeading(name)) {
             try c.blankLine();
             if (!t.closing) {
                 const hashes = "######";
@@ -169,22 +284,13 @@ const Converter = struct {
             return c.openLink(buf.items);
         }
         if (eq(name, "pre")) {
-            if (t.closing) {
-                if (c.pre == 0) return;
-                c.pre -= 1;
-                if (c.pre > 0) return;
-                try c.newline();
-                try c.put("```");
-                return c.blankLine();
-            }
-            c.pre +|= 1;
-            if (c.pre > max_depth) c.pre = max_depth;
-            if (c.pre > 1) return;
-            try c.blankLine();
-            return c.put("```\n");
+            if (t.closing) return;
+            c.code = .pre;
+            c.pre_depth = 1;
+            return;
         }
-        if (eq(name, "code") or eq(name, "kbd") or eq(name, "samp")) {
-            if (c.pre == 0) try c.put("`");
+        if (isCodeTag(name)) {
+            if (!t.closing) c.code = .inline_code;
             return;
         }
         if (eq(name, "ul") or eq(name, "ol")) {
@@ -431,6 +537,7 @@ pub fn convert(gpa: std.mem.Allocator, html: []const u8) ![]u8 {
         try c.text(html[i..next]);
         i = next;
     }
+    try c.endCode();
     try c.closeLink();
     return finish(gpa, c.out.items, c.full);
 }
@@ -492,7 +599,7 @@ test "dropped elements, comments, and unterminated markup" {
     try expectConverts("keep<!-- never closed", "keep\n");
     try expectConverts("keep<div class=\"never closed", "keep\n");
     try expectConverts("keep<script>never closed", "keep\n");
-    try expectConverts("a < b and 1<2", "a < b and 1<2\n");
+    try expectConverts("a < b and 1<2", "a &lt; b and 1&lt;2\n");
 }
 
 test "links: relative, unsafe schemes, quoting, empty text" {
@@ -529,8 +636,31 @@ test "hrefs fail closed: only relative, http, https and mailto stay links" {
 test "page text cannot forge links, definitions, autolinks or tags" {
     try expectConverts("[x](javascript:alert(1))", "[x\\](javascript:alert(1))\n");
     try expectConverts("[x]: javascript:alert(1)", "[x\\]: javascript:alert(1)\n");
-    try expectConverts("&lt;javascript:alert(1)&gt; &lt;img src=x&gt; a &lt; b", "&lt;javascript:alert(1)> &lt;img src=x> a < b\n");
-    try expectConverts("<pre>&lt;div&gt; [a](b)</pre>", "```\n<div> [a\\](b)\n```\n");
+    try expectConverts("&lt;javascript:alert(1)&gt; &lt;img src=x&gt; a &lt; b", "&lt;javascript:alert(1)> &lt;img src=x> a &lt; b\n");
+    try expectConverts("<pre>&lt;div&gt; [a](b)</pre>", "```\n<div> [a](b)\n```\n");
+    try expectConverts("a`b ~~~ c\\d", "a\\`b ~\\~\\~ c\\\\d\n");
+}
+
+test "review probes: escapes never shift a link, code cannot leave its fence or span" {
+    try expectConverts("[x]<a href=/safe>(javascript:alert(1))</a>", "[x\\][(javascript:alert(1))](/safe)\n");
+    try expectConverts("&lt;<a href=/x>a</a>", "&lt;[a](/x)\n");
+    try expectConverts("<pre>a\n```\n&lt;javascript:alert(1)&gt; &lt;img src=x onerror=alert(1)&gt;</pre>", "````\na\n```\n<javascript:alert(1)> <img src=x onerror=alert(1)>\n````\n");
+    try expectConverts("&lt;!-- x &lt;?php &lt;/p", "&lt;!-- x &lt;?php &lt;/p\n");
+    try expectConverts("<code>a`b</code> <code>`x</code> <code>&lt;b&gt;</code>", "``a`b`` `` `x `` `<b>`\n");
+    try expectConverts("<code>``</code><code>a</code>", "``` `` ``` `a`\n");
+    try expectConverts("<code>never closed<p>next", "`never closed`\n\nnext\n");
+    // A block inside a link ends the fence on its own line; the link text is not a link.
+    try expectConverts("<a href=/u>a <pre>x</pre></a>", "[a\n\n```\nx\n```\n\n](/u)\n");
+    for ([_][]const u8{
+        "[x]<a href=/safe>(javascript:alert(1))</a>",
+        "<pre>a\n```\n&lt;javascript:alert(1)&gt; &lt;img src=x onerror=alert(1)&gt;</pre>",
+        "&lt;!-- &lt;?x <code>``</code>`<pre>~~~\n&lt;b&gt;</pre>~~~ &lt;i&gt;",
+        "re><code<pre>a\n```\n&lt;javascript:alert(1)&gt; &lt;img src=x onerror=alert(1)&gt;</pre><code>a`b</",
+    }) |html| {
+        const out = try convert(std.testing.allocator, html);
+        defer std.testing.allocator.free(out);
+        try expectLinkSchemesAllowed(out);
+    }
 }
 
 test "headings, lists, pre, code, br, tables" {
@@ -543,7 +673,7 @@ test "headings, lists, pre, code, br, tables" {
 }
 
 test "decoded text never spells <script" {
-    try expectConverts("&lt;script&gt;x&lt;/script&gt; &lt;SCRIPT", "&lt;script>x</script> &lt;SCRIPT\n");
+    try expectConverts("&lt;script&gt;x&lt;/script&gt; &lt;SCRIPT", "&lt;script>x&lt;/script> &lt;SCRIPT\n");
     try expectConverts("<pre>&lt;script&gt;</pre>", "```\n&lt;script>\n```\n");
     try expectConverts("<<b></b>script", "&lt;script\n");
 }
@@ -564,63 +694,127 @@ test "deep nesting and huge input stay bounded" {
     try std.testing.expect(std.mem.endsWith(u8, b, "[converted text truncated at 2 MiB]\n"));
 }
 
-/// Fails when a markdown link destination in `out` (each unescaped `](` up to `)`) has a
-/// scheme outside `allowed_schemes` once HTML entities (named, numeric) and percent
-/// escapes are decoded and whitespace and control bytes dropped, the way a lenient
-/// renderer or browser would read it.
+/// Walks `out` the way a CommonMark renderer would: skips backslash escapes, fenced code
+/// blocks (backtick or tilde, closed by an equal or longer run) and inline code spans.
+/// Everywhere else it fails on raw HTML (`<` before a letter, `/`, `!` or `?`) and on an
+/// inline link (`](`) whose destination has a scheme outside `allowed_schemes`.
 fn expectLinkSchemesAllowed(out: []const u8) !void {
     var i: usize = 0;
-    while (std.mem.indexOfPos(u8, out, i, "](")) |at| {
-        i = at + 2;
-        if (at > 0 and out[at - 1] == '\\') continue;
-        const end = std.mem.indexOfScalarPos(u8, out, i, ')') orelse out.len;
-        var buf: [64]u8 = undefined;
-        var n: usize = 0;
-        var k = i;
-        while (k < end and n < buf.len) {
-            var b = out[k];
-            k += 1;
-            if (b == '&') {
-                const semi = std.mem.indexOfScalarPos(u8, out[0..end], k, ';') orelse end;
-                const name = out[k..semi];
-                const named = [_]struct { []const u8, u8 }{ .{ "colon", ':' }, .{ "Tab", '\t' }, .{ "NewLine", '\n' }, .{ "amp", '&' }, .{ "sol", '/' } };
-                for (named) |e| if (std.mem.eql(u8, name, e[0])) {
-                    b = e[1];
-                    k = semi + 1;
-                };
-                if (name.len > 1 and name[0] == '#') {
-                    const hex = name[1] == 'x' or name[1] == 'X';
-                    if (std.fmt.parseInt(u8, name[if (hex) 2 else 1..], if (hex) 16 else 10)) |v| {
-                        b = v;
-                        k = semi + 1;
-                    } else |_| {}
-                }
-            } else if (b == '%' and k + 2 <= end) {
-                if (std.fmt.parseInt(u8, out[k .. k + 2], 16)) |v| {
-                    b = v;
-                    k += 2;
-                } else |_| {}
-            }
-            if (b <= ' ' or b == 0x7f) continue;
-            if (b == '/' or b == '?' or b == '#') break;
-            if (b == ':') {
-                const scheme = std.ascii.lowerString(&buf, buf[0..n]);
-                for (allowed_schemes) |a| {
-                    if (std.mem.eql(u8, scheme, a)) break;
-                } else return error.UnsafeLinkScheme;
-                break;
-            }
-            buf[n] = b;
-            n += 1;
+    while (i < out.len) {
+        if (i == 0 or out[i - 1] == '\n') if (fenceAt(out, i)) |f| {
+            i = skipFence(out, i, f);
+            continue;
+        };
+        const b = out[i];
+        switch (b) {
+            '\\' => i += 2,
+            '`' => {
+                const n = runLen(out, i, '`');
+                var j = i + n;
+                i = while (std.mem.indexOfScalarPos(u8, out, j, '`')) |k| {
+                    const m = runLen(out, k, '`');
+                    if (m == n) break k + m;
+                    j = k + m;
+                } else i + n; // unmatched: literal backticks
+            },
+            '<' => {
+                if (i + 1 < out.len and (std.ascii.isAlphabetic(out[i + 1]) or std.mem.indexOfScalar(u8, "/!?", out[i + 1]) != null))
+                    return error.RawHtml;
+                i += 1;
+            },
+            ']' => {
+                if (i + 1 < out.len and out[i + 1] == '(') try checkLinkDest(out, i + 2);
+                i += 1;
+            },
+            else => i += 1,
         }
     }
 }
 
-test "expectLinkSchemesAllowed catches encoded schemes" {
-    try expectLinkSchemesAllowed("[a](/x) [b](https://x) \\](javascript:x)");
+fn runLen(out: []const u8, at: usize, ch: u8) usize {
+    var n: usize = 0;
+    while (at + n < out.len and out[at + n] == ch) n += 1;
+    return n;
+}
+
+const Fence = struct { ch: u8, len: usize };
+
+/// A fence opening at line start `at` (up to three spaces of indent).
+fn fenceAt(out: []const u8, at: usize) ?Fence {
+    var i = at;
+    while (i < out.len and i - at < 3 and out[i] == ' ') i += 1;
+    if (i >= out.len or (out[i] != '`' and out[i] != '~')) return null;
+    const n = runLen(out, i, out[i]);
+    return if (n >= 3) .{ .ch = out[i], .len = n } else null;
+}
+
+/// Index just past the line that closes fence `f` opened at `at`, or `out.len`.
+fn skipFence(out: []const u8, at: usize, f: Fence) usize {
+    var line = (std.mem.indexOfScalarPos(u8, out, at, '\n') orelse return out.len) + 1;
+    while (line < out.len) {
+        const end = std.mem.indexOfScalarPos(u8, out, line, '\n') orelse out.len;
+        var i = line;
+        while (i < end and i - line < 3 and out[i] == ' ') i += 1;
+        const n = runLen(out[0..end], i, f.ch);
+        if (n >= f.len and std.mem.trim(u8, out[i + n .. end], " ").len == 0) return @min(end + 1, out.len);
+        line = end + 1;
+    }
+    return out.len;
+}
+
+/// Fails when the link destination starting at `start` has a scheme outside
+/// `allowed_schemes` once HTML entities (named, numeric) and percent escapes are decoded
+/// and whitespace and control bytes dropped, the way a lenient renderer would read it.
+fn checkLinkDest(out: []const u8, start: usize) !void {
+    const end = std.mem.indexOfScalarPos(u8, out, start, ')') orelse out.len;
+    var buf: [64]u8 = undefined;
+    var n: usize = 0;
+    var k = start;
+    while (k < end and n < buf.len) {
+        var b = out[k];
+        k += 1;
+        if (b == '&') {
+            const semi = std.mem.indexOfScalarPos(u8, out[0..end], k, ';') orelse end;
+            const name = out[k..semi];
+            const named = [_]struct { []const u8, u8 }{ .{ "colon", ':' }, .{ "Tab", '\t' }, .{ "NewLine", '\n' }, .{ "amp", '&' }, .{ "sol", '/' } };
+            for (named) |e| if (std.mem.eql(u8, name, e[0])) {
+                b = e[1];
+                k = semi + 1;
+            };
+            if (name.len > 1 and name[0] == '#') {
+                const hex = name[1] == 'x' or name[1] == 'X';
+                if (std.fmt.parseInt(u8, name[if (hex) 2 else 1..], if (hex) 16 else 10)) |v| {
+                    b = v;
+                    k = semi + 1;
+                } else |_| {}
+            }
+        } else if (b == '%' and k + 2 <= end) {
+            if (std.fmt.parseInt(u8, out[k .. k + 2], 16)) |v| {
+                b = v;
+                k += 2;
+            } else |_| {}
+        }
+        if (b <= ' ' or b == 0x7f) continue;
+        if (b == '/' or b == '?' or b == '#') return;
+        if (b == ':') {
+            const scheme = std.ascii.lowerString(&buf, buf[0..n]);
+            for (allowed_schemes) |a| if (std.mem.eql(u8, scheme, a)) return;
+            return error.UnsafeLinkScheme;
+        }
+        buf[n] = b;
+        n += 1;
+    }
+}
+
+test "expectLinkSchemesAllowed catches encoded schemes and raw HTML outside code" {
+    try expectLinkSchemesAllowed("[a](/x) [b](https://x) \\](javascript:x) `[c](javascript:x) <b>`\n```\n<img>\n```\n&lt;b>");
     try std.testing.expectError(error.UnsafeLinkScheme, expectLinkSchemesAllowed("[x](javascript&colon;alert)"));
     try std.testing.expectError(error.UnsafeLinkScheme, expectLinkSchemesAllowed("[x](java&Tab;script:alert)"));
     try std.testing.expectError(error.UnsafeLinkScheme, expectLinkSchemesAllowed("[x](%6Aavascript:alert)"));
+    try std.testing.expectError(error.UnsafeLinkScheme, expectLinkSchemesAllowed("\\\\](javascript:x)"));
+    try std.testing.expectError(error.RawHtml, expectLinkSchemesAllowed("```\na\n```\n<img src=x>"));
+    try std.testing.expectError(error.RawHtml, expectLinkSchemesAllowed("x <!-- y"));
+    try std.testing.expectError(error.RawHtml, expectLinkSchemesAllowed("``a` <?php"));
 }
 
 test "fuzz: html_to_markdown" {
