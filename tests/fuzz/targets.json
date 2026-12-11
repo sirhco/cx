@@ -1,5 +1,6 @@
 { "targets": [
   {"name": "anthropic_decode", "module": "cx", "test": "fuzz: anthropic_decode", "iterations": 300000},
+  {"name": "gcloud_adc_parse", "module": "cx", "test": "fuzz: gcloud_adc_parse", "iterations": 200000},
   {"name": "auth_store_parse", "module": "cx", "test": "fuzz: auth_store_parse", "iterations": 200000},
   {"name": "oauth_callback_query", "module": "cx", "test": "fuzz: oauth_callback_query", "iterations": 200000},
   {"name": "oauth_token_response", "module": "cx", "test": "fuzz: oauth_token_response", "iterations": 200000},

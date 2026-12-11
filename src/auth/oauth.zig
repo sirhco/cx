@@ -193,7 +193,7 @@ pub fn parseTokenResponse(arena: std.mem.Allocator, status: u16, body: []const u
 
 /// `parseTokenResponse` that also redacts `secrets` (the code, verifier and
 /// client secret just sent) from `lastError()`.
-fn parseTokenResponseRedacting(arena: std.mem.Allocator, status: u16, body: []const u8, secrets: []const []const u8) TokenError!TokenResponse {
+pub fn parseTokenResponseRedacting(arena: std.mem.Allocator, status: u16, body: []const u8, secrets: []const []const u8) TokenError!TokenResponse {
     const Raw = struct {
         access_token: ?[]const u8 = null,
         expires_in: ?i64 = null,

@@ -1,5 +1,9 @@
 const std = @import("std");
 pub const help = @import("help.zig");
+pub const auth_cmd = @import("auth_cmd.zig");
+
+/// Most arguments any subcommand takes; more is a usage error.
+const max_args = 64;
 
 /// Parses argv and dispatches. Returns the process exit code.
 pub fn run(init: std.process.Init) !u8 {
@@ -14,7 +18,29 @@ pub fn run(init: std.process.Init) !u8 {
         return printOut(io, help.text, 0);
     }
     var buf: [256]u8 = undefined;
-    var w = std.Io.File.stderr().writer(io, &buf);
+    var w = std.Io.File.stderr().writerStreaming(io, &buf);
+    if (std.mem.eql(u8, first, "auth")) {
+        var rest: [max_args][]const u8 = undefined;
+        var n: usize = 0;
+        while (it.next()) |a| {
+            if (n == rest.len) {
+                try w.interface.writeAll("cx: too many arguments\n");
+                try w.interface.flush();
+                return 1;
+            }
+            rest[n] = a;
+            n += 1;
+        }
+        var out_buf: [1024]u8 = undefined;
+        var out = std.Io.File.stdout().writerStreaming(io, &out_buf);
+        const code = auth_cmd.run(init, rest[0..n], &out.interface, &w.interface) catch |e| blk: {
+            w.interface.print("cx: {t}\n", .{e}) catch {};
+            break :blk 1;
+        };
+        out.interface.flush() catch {};
+        try w.interface.flush();
+        return code;
+    }
     try w.interface.print("cx: unknown command '{s}'. Run cx --help.\n", .{first});
     try w.interface.flush();
     return 1;
@@ -28,4 +54,5 @@ fn printOut(io: std.Io, bytes: []const u8, code: u8) !u8 {
 test {
     std.testing.refAllDecls(@This());
     _ = @import("help.zig");
+    _ = @import("auth_cmd.zig");
 }

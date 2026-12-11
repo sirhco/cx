@@ -5,14 +5,19 @@ const std = @import("std");
 pub const store = @import("store.zig");
 pub const keychain = @import("keychain.zig");
 pub const oauth = @import("oauth.zig");
+pub const google_cloud = @import("google_cloud.zig");
+pub const credentials = @import("credentials.zig");
 pub const Store = store.Store;
 pub const Credential = store.Credential;
 pub const OAuth = store.OAuth;
 pub const Entry = store.Entry;
+pub const Credentials = credentials.Credentials;
 
 test {
     std.testing.refAllDecls(@This());
     _ = @import("store.zig");
     _ = @import("keychain.zig");
     _ = @import("oauth.zig");
+    _ = @import("google_cloud.zig");
+    _ = @import("credentials.zig");
 }
