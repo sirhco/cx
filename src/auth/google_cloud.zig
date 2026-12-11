@@ -110,6 +110,7 @@ pub const Tokens = struct {
         if (self.stale.swap(false, .acq_rel)) self.wipe();
         if (self.token_len == 0 or now_ms >= self.expires_ms - refresh_margin_ms) {
             self.refresh(arena, now_ms) catch |e| {
+                if (e == error.Canceled or e == error.OutOfMemory) return e;
                 // A token that has not expired yet still beats an error.
                 if (self.token_len == 0 or now_ms >= self.expires_ms) return e;
             };
@@ -140,25 +141,48 @@ pub const Tokens = struct {
         const sa = scratch.allocator();
 
         if (self.client_id) |id| if (self.client_secret) |sec| {
-            if (self.deps.storedFn(self.deps.ctx, sa) catch null) |st| {
+            const stored = self.deps.storedFn(self.deps.ctx, sa) catch |e| blk: {
+                try stop(e);
+                break :blk null;
+            };
+            if (stored) |st| {
                 if (self.deps.refreshFn(self.deps.ctx, id, sec, st.refresh_token)) |tr| {
                     if (self.setReply(tr, now_ms, .cx_oauth)) return else |_| {}
-                } else |_| {}
+                } else |e| try stop(e);
             }
         };
-        if (self.deps.readAdcFn(self.deps.ctx, sa) catch null) |text| {
-            if (parseAdc(sa, text) catch null) |adc| {
-                if (self.deps.refreshFn(self.deps.ctx, adc.client_id, adc.client_secret, adc.refresh_token)) |tr| {
+        const adc_text = self.deps.readAdcFn(self.deps.ctx, sa) catch |e| blk: {
+            try stop(e);
+            break :blk null;
+        };
+        if (adc_text) |text| {
+            const adc = parseAdc(sa, text) catch |e| blk: {
+                try stop(e);
+                break :blk null;
+            };
+            if (adc) |u| {
+                if (self.deps.refreshFn(self.deps.ctx, u.client_id, u.client_secret, u.refresh_token)) |tr| {
                     if (self.setReply(tr, now_ms, .adc_file)) return else |_| {}
-                } else |_| {}
+                } else |e| try stop(e);
             }
         }
         if (self.deps.gcloudFn(self.deps.ctx, sa)) |out| {
             if (self.set(firstLine(out), now_ms + gcloud_assumed_ttl_ms, .gcloud_cli)) return else |_| {}
-        } else |_| {}
+        } else |e| try stop(e);
         return error.NoGoogleCredentials;
     }
 };
+
+/// A source failed: cancellation and OOM stop the chain (cancellation is
+/// signalled once, so dropping it would let a cancelled turn run on);
+/// anything else falls through to the next source as "nothing here".
+fn stop(e: anyerror) error{ Canceled, OutOfMemory }!void {
+    return switch (e) {
+        error.Canceled => error.Canceled,
+        error.OutOfMemory => error.OutOfMemory,
+        else => {},
+    };
+}
 
 /// The first line of `out`, trimmed: the token, ahead of any stderr text.
 fn firstLine(out: []const u8) []const u8 {
@@ -396,6 +420,95 @@ test "a failed refresh is retried on the next call, and invalidate forces a refr
     s.fail = true;
     t.invalidate();
     try std.testing.expectError(error.NoGoogleCredentials, t.bearer(io, arena.allocator(), 0));
+}
+
+/// Records which sources ran; any one of them can fail with a chosen error.
+const Failing = struct {
+    stored_err: ?anyerror = null,
+    refresh_err: ?anyerror = null,
+    adc_err: ?anyerror = null,
+    stored_calls: u32 = 0,
+    refresh_calls: u32 = 0,
+    adc_calls: u32 = 0,
+    gcloud_calls: u32 = 0,
+    fn self_(ctx: *anyopaque) *Failing {
+        return @ptrCast(@alignCast(ctx));
+    }
+    fn refresh(ctx: *anyopaque, _: []const u8, _: []const u8, _: []const u8) anyerror!oauth.TokenResponse {
+        const f = self_(ctx);
+        f.refresh_calls += 1;
+        if (f.refresh_err) |e| return e;
+        return .{ .access_token = "tok", .expires_in = 3600 };
+    }
+    fn readAdc(ctx: *anyopaque, _: std.mem.Allocator) anyerror!?[]const u8 {
+        const f = self_(ctx);
+        f.adc_calls += 1;
+        if (f.adc_err) |e| return e;
+        return "{\"type\":\"authorized_user\",\"client_id\":\"c\",\"client_secret\":\"s\",\"refresh_token\":\"r\"}";
+    }
+    fn gcloud(ctx: *anyopaque, _: std.mem.Allocator) anyerror![]const u8 {
+        self_(ctx).gcloud_calls += 1;
+        return "tok-gcloud";
+    }
+    fn stored(ctx: *anyopaque, _: std.mem.Allocator) anyerror!?store.OAuth {
+        const f = self_(ctx);
+        f.stored_calls += 1;
+        if (f.stored_err) |e| return e;
+        return .{ .refresh_token = "rt" };
+    }
+    fn deps(f: *Failing) Deps {
+        return .{ .ctx = f, .refreshFn = refresh, .readAdcFn = readAdc, .gcloudFn = gcloud, .storedFn = Failing.stored };
+    }
+};
+
+test "a cancelled cx-oauth refresh stops the chain: no ADC, no gcloud" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var f: Failing = .{ .refresh_err = error.Canceled };
+    var t = Tokens.init(f.deps(), "cid", "csec");
+    try std.testing.expectError(error.Canceled, t.bearer(std.testing.io, arena.allocator(), 0));
+    try std.testing.expectEqual(@as(u32, 1), f.refresh_calls);
+    try std.testing.expectEqual(@as(u32, 0), f.adc_calls);
+    try std.testing.expectEqual(@as(u32, 0), f.gcloud_calls);
+    // Nothing was cached: once the cancel is over, the next call refreshes.
+    f.refresh_err = null;
+    try std.testing.expectEqualStrings("tok", try t.bearer(std.testing.io, arena.allocator(), 0));
+    // Cancelled while a still-valid token is cached: Canceled, not the old token.
+    f.refresh_err = error.Canceled;
+    try std.testing.expectError(error.Canceled, t.bearer(std.testing.io, arena.allocator(), 3_400_000));
+}
+
+test "a cancelled store read stops the chain" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var f: Failing = .{ .stored_err = error.Canceled };
+    var t = Tokens.init(f.deps(), "cid", "csec");
+    try std.testing.expectError(error.Canceled, t.bearer(std.testing.io, arena.allocator(), 0));
+    try std.testing.expectEqual(@as(u32, 1), f.stored_calls);
+    try std.testing.expectEqual(@as(u32, 0), f.refresh_calls);
+    try std.testing.expectEqual(@as(u32, 0), f.adc_calls);
+    try std.testing.expectEqual(@as(u32, 0), f.gcloud_calls);
+}
+
+test "cancel and OOM from the ADC source and the ADC refresh stop the chain; other errors fall through" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    for ([_]anyerror{ error.Canceled, error.OutOfMemory }) |want| {
+        var f: Failing = .{ .adc_err = want };
+        var t = Tokens.init(f.deps(), null, null);
+        try std.testing.expectError(want, t.bearer(std.testing.io, arena.allocator(), 0));
+        try std.testing.expectEqual(@as(u32, 0), f.gcloud_calls);
+        var g: Failing = .{ .refresh_err = want };
+        var t2 = Tokens.init(g.deps(), null, null);
+        try std.testing.expectError(want, t2.bearer(std.testing.io, arena.allocator(), 0));
+        try std.testing.expectEqual(@as(u32, 1), g.refresh_calls);
+        try std.testing.expectEqual(@as(u32, 0), g.gcloud_calls);
+    }
+    // An ordinary failure in every earlier source still reaches gcloud.
+    var f: Failing = .{ .stored_err = error.AuthFileCorrupt, .adc_err = error.AccessDenied };
+    var t = Tokens.init(f.deps(), "cid", "csec");
+    try std.testing.expectEqualStrings("tok-gcloud", try t.bearer(std.testing.io, arena.allocator(), 0));
+    try std.testing.expectEqual(@as(u32, 1), f.gcloud_calls);
 }
 
 const GcloudOut = struct {
