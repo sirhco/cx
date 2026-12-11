@@ -7,6 +7,7 @@ pub const providers = @import("providers.zig");
 pub const protocols = struct {
     pub const anthropic = @import("protocols/anthropic.zig");
     pub const openai_chat = @import("protocols/openai_chat.zig");
+    pub const gemini = @import("protocols/gemini.zig");
     pub const rawjson = @import("protocols/rawjson.zig");
 };
 pub const Event = event.Event;
@@ -22,5 +23,6 @@ test {
     _ = @import("providers.zig");
     _ = @import("protocols/anthropic.zig");
     _ = @import("protocols/openai_chat.zig");
+    _ = @import("protocols/gemini.zig");
     _ = @import("protocols/rawjson.zig");
 }

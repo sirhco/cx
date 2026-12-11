@@ -6,5 +6,6 @@ test {
     _ = @import("gateway/sse.zig");
     _ = @import("gateway/protocols/anthropic.zig");
     _ = @import("gateway/protocols/openai_chat.zig");
+    _ = @import("gateway/protocols/gemini.zig");
     _ = @import("session/replay.zig");
 }
