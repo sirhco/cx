@@ -3,4 +3,5 @@
 test {
     _ = @import("fuzz_seed");
     _ = @import("config/jsonc.zig");
+    _ = @import("session/replay.zig");
 }

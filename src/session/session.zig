@@ -2,6 +2,7 @@
 const std = @import("std");
 pub const store = @import("store.zig");
 pub const record = @import("record.zig");
+pub const replay = @import("replay.zig");
 pub const Store = store.Store;
 pub const Session = store.Session;
 pub const Meta = store.Meta;
@@ -12,4 +13,5 @@ test {
     std.testing.refAllDecls(@This());
     _ = @import("store.zig");
     _ = @import("record.zig");
+    _ = @import("replay.zig");
 }

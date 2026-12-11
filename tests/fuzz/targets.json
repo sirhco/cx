@@ -1,3 +1,4 @@
 { "targets": [
-  {"name": "jsonc_config", "module": "cx", "test": "fuzz: jsonc_config", "iterations": 200000}
+  {"name": "jsonc_config", "module": "cx", "test": "fuzz: jsonc_config", "iterations": 200000},
+  {"name": "session_replay", "module": "cx", "test": "fuzz: session_replay", "iterations": 200000}
 ] }
