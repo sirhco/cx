@@ -39,6 +39,22 @@ fn validId(id: []const u8) bool {
     return true;
 }
 
+/// Length of `log` up to and including its last '\n' (0 if none). Scans backwards in
+/// fixed-size chunks so a large log is never loaded whole.
+fn completeLength(io: std.Io, log: std.Io.File) !u64 {
+    var buf: [4096]u8 = undefined;
+    var end = try log.length(io);
+    while (end > 0) {
+        const start = end - @min(end, buf.len);
+        const chunk = buf[0..@intCast(end - start)];
+        const n = try log.readPositionalAll(io, chunk, start);
+        if (n != chunk.len) return error.UnexpectedEndOfFile;
+        if (std.mem.lastIndexOfScalar(u8, chunk, '\n')) |i| return start + i + 1;
+        end = start;
+    }
+    return 0;
+}
+
 pub const Store = struct {
     gpa: std.mem.Allocator,
     io: std.Io,
@@ -170,7 +186,10 @@ pub const Session = struct {
         defer gpa.free(log_path);
         s.log = try std.Io.Dir.cwd().createFile(io, log_path, .{ .truncate = false, .read = true, .permissions = file_perm });
         errdefer s.log.close(io);
-        s.log_len = try s.log.length(io);
+        s.log_len = try completeLength(io, s.log);
+        // A torn trailing line (crash mid-write, failed append) would otherwise glue onto the
+        // next record. Safe to truncate: the single-writer lock is held.
+        if (s.log_len != try s.log.length(io)) try s.log.setLength(io, s.log_len);
 
         const blobs = try std.fs.path.join(gpa, &.{ dir_path, "blobs" });
         defer gpa.free(blobs);
@@ -402,4 +421,57 @@ test "meta, index, and newest per project; files are private" {
         const dst = try std.Io.Dir.cwd().statFile(io, a.dir_path, .{});
         try std.testing.expectEqual(@as(std.posix.mode_t, 0), dst.permissions.toMode() & 0o077);
     }
+}
+
+fn reopenWithTail(tail: []const u8) !void {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(home);
+    var store = Store.init(gpa, io, home);
+    const s = try store.create("/proj", "m");
+    const id = try gpa.dupe(u8, s.id);
+    defer gpa.free(id);
+    const log_path = try std.fs.path.join(gpa, &.{ s.dir_path, "log.jsonl" });
+    defer gpa.free(log_path);
+    s.close();
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = log_path, .data = tail });
+
+    const s2 = try store.open("/proj", id);
+    defer s2.close();
+    try s2.append(.{ .turn_start = .{ .model = "m" } });
+    const log = try s2.logBytes(gpa);
+    defer gpa.free(log);
+    const kept = tail[0..if (std.mem.lastIndexOfScalar(u8, tail, '\n')) |i| i + 1 else 0];
+    try std.testing.expect(std.mem.startsWith(u8, log, kept));
+    const new = log[kept.len..];
+    try std.testing.expectEqualStrings("{\"turn_start\":{\"model\":\"m\"}}\n", new);
+    var lines = std.mem.splitScalar(u8, log[0 .. log.len - 1], '\n');
+    while (lines.next()) |line| {
+        const p = try std.json.parseFromSlice(Record, gpa, line, .{});
+        p.deinit();
+    }
+    const on_disk = try std.Io.Dir.cwd().readFileAlloc(io, log_path, gpa, .limited(1 << 20));
+    defer gpa.free(on_disk);
+    try std.testing.expectEqualStrings(log, on_disk);
+}
+
+test "reopen drops a torn trailing line" {
+    try reopenWithTail("{\"message\":");
+}
+
+test "reopen keeps complete lines before a torn fragment" {
+    try reopenWithTail("{\"turn_end\":{\"status\":\"ok\"}}\n{\"message\":{\"ro");
+}
+
+test "reopen drops a torn line longer than one scan chunk" {
+    const gpa = std.testing.allocator;
+    const tail = try gpa.alloc(u8, 10_000 + 40);
+    defer gpa.free(tail);
+    const head = "{\"turn_end\":{\"status\":\"ok\"}}\n";
+    @memcpy(tail[0..head.len], head);
+    @memset(tail[head.len..], 'x');
+    try reopenWithTail(tail);
 }
