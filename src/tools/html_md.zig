@@ -14,8 +14,11 @@
 //!   becomes `- `, `pre` becomes a fenced block and inline `code` a code span.
 //! - Page text cannot form markdown or HTML syntax: as each byte is written, `<` becomes
 //!   `&lt;`, `]`, backticks and `\` are backslash-escaped, and a `~` after `~` is
-//!   escaped. Nothing already written is changed later (only a link's `[` is inserted,
-//!   at an offset that is always a boundary).
+//!   escaped.
+//! - Output is built from whole pieces (an escaped text byte, a marker, a code span, a
+//!   fence, a link) and every piece is appended through `join`, which keeps the bytes
+//!   on the two sides of each seam from fusing into another token (backtick runs, an
+//!   escape, `![`, `](`, `<`, an entity).
 //! - `pre` and inline `code` text is buffered and written inside a backtick fence or run
 //!   longer than any backtick run in it, so code can never close its own fence or span.
 //! - Entities `&amp; &lt; &gt; &quot; &#39; &apos; &nbsp; &#NNN; &#xHH;` are decoded;
@@ -50,7 +53,11 @@ const CodeKind = enum { none, inline_code, pre };
 /// Output is append-only. Text inside an `<a>` goes to `link_buf` instead of `out` and
 /// is flattened to inline content (blocks become spaces, `pre` an inline code span);
 /// when the link closes, `[text](href)` (or the bare text, for an unsafe or empty link)
-/// is appended to `out` in one piece. Nothing already appended is ever changed.
+/// is appended to `out` in one piece.
+///
+/// Every byte enters `out` or `link_buf` through `join`, one whole piece at a time (an
+/// escaped text byte, a marker, a code span, a fence, a link, a link label), and `join`
+/// keeps the bytes on the two sides of each seam from fusing into another token.
 const Converter = struct {
     gpa: std.mem.Allocator,
     out: std.ArrayList(u8) = .empty,
@@ -66,12 +73,15 @@ const Converter = struct {
     /// inline span inside a link.
     pre_depth: u32 = 0,
     code_buf: std.ArrayList(u8) = .empty,
+    /// Scratch space where a code span, fence or link is assembled before it is joined.
+    piece: std.ArrayList(u8) = .empty,
 
     fn deinit(c: *Converter) void {
         c.out.deinit(c.gpa);
         c.link_buf.deinit(c.gpa);
         c.link_href.deinit(c.gpa);
         c.code_buf.deinit(c.gpa);
+        c.piece.deinit(c.gpa);
     }
 
     /// Where plain text and markup go now.
@@ -89,9 +99,12 @@ const Converter = struct {
         return true;
     }
 
+    /// Joins one whole piece to the current sink, or drops it (and everything after)
+    /// once the output cap is reached, so a piece is never cut short.
     fn put(c: *Converter, bytes: []const u8) !void {
-        if (!c.room(bytes.len)) return;
-        try c.sink().appendSlice(c.gpa, bytes);
+        if (bytes.len == 0) return;
+        if (!c.room(bytes.len + 1)) return;
+        try join(c.gpa, c.sink(), bytes);
     }
 
     fn putCode(c: *Converter, b: u8) !void {
@@ -150,7 +163,8 @@ const Converter = struct {
     /// Writes one byte of page text so that it cannot start markdown or HTML syntax:
     /// `<` (tags, comments, autolinks) is always `&lt;`; `]` (links, reference
     /// definitions), backticks (code) and `\` are backslash-escaped; `~` after `~` is
-    /// escaped so no tilde fence forms. Decided from this byte and the last one written.
+    /// escaped so no tilde fence forms. Each byte is its own piece, so `join` also
+    /// guards the seam between it and what came before (`&` + a name, `!` + `[`).
     fn escapeText(c: *Converter, b: u8) !void {
         switch (b) {
             '<' => try c.put("&lt;"),
@@ -169,8 +183,8 @@ const Converter = struct {
         c.in_link = true;
     }
 
-    /// Appends the buffered link to `out`: `[text](href)` when the href is safe and the
-    /// text not empty, else the text alone (already escaped).
+    /// Joins the buffered link to `out` as one piece: `[text](href)` when the href is
+    /// safe and the text not empty, else the text alone (already escaped).
     fn closeLink(c: *Converter) !void {
         if (!c.in_link) return;
         if (c.code != .none) try c.endCode(); // a span opened in the link ends with it
@@ -178,19 +192,17 @@ const Converter = struct {
         defer c.link_buf.clearRetainingCapacity();
         const label = std.mem.trim(u8, c.link_buf.items, " ");
         if (label.len == 0) return;
-        const as_link = c.link_safe;
-        if (c.out.items.len > 0 and c.out.items[c.out.items.len - 1] != ' ' and c.out.items[c.out.items.len - 1] != '\n' and
-            c.link_buf.items[0] == ' ') try c.put(" ");
-        // `![` would make an image.
-        if (as_link and c.lastByte() == '!') try c.put(" ");
-        if (!c.room(label.len + 4 + c.link_href.items.len)) return;
-        if (as_link) try c.out.append(c.gpa, '[');
-        try c.out.appendSlice(c.gpa, label);
-        if (as_link) {
-            try c.out.appendSlice(c.gpa, "](");
-            try c.out.appendSlice(c.gpa, c.link_href.items);
-            try c.out.append(c.gpa, ')');
-        }
+        const last = if (c.out.items.len == 0) null else c.out.items[c.out.items.len - 1];
+        if (last != null and last != ' ' and last != '\n' and c.link_buf.items[0] == ' ') try c.put(" ");
+        if (c.link_safe) {
+            c.piece.clearRetainingCapacity();
+            try c.piece.append(c.gpa, '[');
+            try join(c.gpa, &c.piece, label);
+            try join(c.gpa, &c.piece, "](");
+            try c.piece.appendSlice(c.gpa, c.link_href.items); // only `hrefSafe` bytes
+            try c.piece.append(c.gpa, ')');
+            try c.put(c.piece.items);
+        } else try c.put(label);
         if (c.link_buf.items[c.link_buf.items.len - 1] == ' ') try c.put(" ");
     }
 
@@ -205,17 +217,19 @@ const Converter = struct {
         return @max(min, longest + 1);
     }
 
-    fn putBackticks(c: *Converter, n: usize) !void {
-        for (0..n) |_| try c.put("`");
+    fn pieceBackticks(c: *Converter, n: usize) !void {
+        try c.piece.appendNTimes(c.gpa, '`', n);
     }
 
-    /// Writes the buffered code span or block to the current sink and returns to text.
+    /// Joins the buffered code span or block to the current sink as one piece and
+    /// returns to text.
     fn endCode(c: *Converter) !void {
         const kind = c.code;
         c.code = .none;
         c.pre_depth = 0;
         defer c.code_buf.clearRetainingCapacity();
         const body = c.code_buf.items;
+        c.piece.clearRetainingCapacity();
         switch (kind) {
             .none => {},
             .inline_code => {
@@ -227,25 +241,27 @@ const Converter = struct {
                 if (std.mem.trim(u8, body, " ").len == 0) return;
                 const n = fenceLen(body, 1);
                 const pad = body[0] == '`' or body[body.len - 1] == '`';
-                // Keep the opening run apart from a span that just closed.
-                if (c.lastByte() == '`') try c.put(" ");
-                try c.putBackticks(n);
-                if (pad) try c.put(" ");
-                try c.put(body);
-                if (pad) try c.put(" ");
-                try c.putBackticks(n);
+                try c.pieceBackticks(n);
+                if (pad) try c.piece.append(c.gpa, ' ');
+                try c.piece.appendSlice(c.gpa, body);
+                if (pad) try c.piece.append(c.gpa, ' ');
+                try c.pieceBackticks(n);
+                c.code_buf.clearRetainingCapacity(); // copied: do not count it twice
+                try c.put(c.piece.items);
             },
             .pre => {
                 std.debug.assert(!c.in_link);
                 const trimmed = std.mem.trim(u8, body, "\n");
                 if (trimmed.len == 0) return;
                 const n = fenceLen(trimmed, 3);
+                try c.pieceBackticks(n);
+                try c.piece.append(c.gpa, '\n');
+                try c.piece.appendSlice(c.gpa, trimmed);
+                try c.piece.append(c.gpa, '\n');
+                try c.pieceBackticks(n);
+                c.code_buf.clearRetainingCapacity(); // copied: do not count it twice
                 try c.blankLine();
-                try c.putBackticks(n);
-                try c.put("\n");
-                try c.put(trimmed);
-                try c.put("\n");
-                try c.putBackticks(n);
+                try c.put(c.piece.items);
                 try c.blankLine();
             },
         }
@@ -361,6 +377,43 @@ const Converter = struct {
         for (blocks) |b| if (eq(name, b)) return c.blankLine();
     }
 };
+
+/// The one way bytes are appended to `out` or `link_buf` (and the parts of a link to
+/// each other): appends `piece` to `dst` so that the bytes on the two sides of the seam
+/// cannot fuse into a token neither side meant. "Live" means not consumed by a
+/// backslash escape. Adds at most one byte.
+/// - a live `\` at the end would escape the piece's first byte: it is escaped (`\\`);
+/// - a live `&` before `[A-Za-z#]` would start an entity: a `\` goes before the `&`
+///   (the one byte ever inserted behind the end, and only into plain text);
+/// - a backtick run meeting a backtick run would merge into one longer run and re-pair
+///   code spans; a live `!` before `[` would make an image; a live `]` before `(`, `[`
+///   or `:` would close a link or definition; a live `<` would open a tag or autolink;
+///   a live `~` meeting `~` could grow a tilde fence: each gets a separating space.
+fn join(gpa: std.mem.Allocator, dst: *std.ArrayList(u8), piece: []const u8) !void {
+    if (piece.len == 0) return;
+    const len = dst.items.len;
+    if (len > 0) {
+        const last = dst.items[len - 1];
+        const head = piece[0];
+        var backslashes: usize = 0;
+        while (backslashes < len - 1 and dst.items[len - 2 - backslashes] == '\\') backslashes += 1;
+        // `last` itself is live when an even number of backslashes precede it.
+        const live = backslashes % 2 == 0;
+        if (last == '\\' and live) {
+            try dst.append(gpa, '\\');
+        } else if (last == '&' and live and (std.ascii.isAlphabetic(head) or head == '#')) {
+            try dst.insert(gpa, len - 1, '\\');
+        } else if ((last == '`' and head == '`') or
+            (live and ((last == '!' and head == '[') or
+                (last == ']' and (head == '(' or head == '[' or head == ':')) or
+                last == '<' or
+                (last == '~' and head == '~'))))
+        {
+            try dst.append(gpa, ' ');
+        }
+    }
+    try dst.appendSlice(gpa, piece);
+}
 
 fn skippedName(name: []const u8) ?[]const u8 {
     for (skipped) |s| if (eq(name, s)) return s;
@@ -647,7 +700,8 @@ fn expectConverts(html: []const u8, want: []const u8) !void {
 test "entities, numeric references and invalid code points" {
     try expectConverts("&quot;q&quot; &#39;s&#39; &#65;&#x42;&#X43; a&nbsp;b", "\"q\" 's' ABC a b\n");
     try expectConverts("&#999999999;&#0;&#xD800;", "\u{fffd}\u{fffd}\u{fffd}\n");
-    try expectConverts("&bogus; & &#; &#x; AT&T", "&bogus; & &#; &#x; AT&T\n");
+    // An `&` that could start an entity is escaped, so the text reads back as written.
+    try expectConverts("&bogus; & &#; &#x; AT&T &amp;lt;", "\\&bogus; & \\&#; \\&#x; AT\\&T \\&lt;\n");
 }
 
 test "dropped elements, comments, and unterminated markup" {
@@ -723,6 +777,67 @@ test "links hold inline content only; hrefs hold only safe bytes" {
     try expectConverts("<a href=\"javascript:x\"><pre>`</pre> y</a>", "`` ` `` y\n");
     try expectConverts("x!<a href=/u>img</a>", "x! [img](/u)\n");
     try expectConverts("a <a href=/u>b</a> c", "a [b](/u) c\n");
+}
+
+const round4_probes = [_][]const u8{
+    "<code>a``b</code><a href=\"javascript:x\"><code>&lt;img src=x onerror=alert(1)&gt;</code></a>",
+    "<code>a``b</code><a href=\"javascript:x\"><code>[c](javascript:alert(1))</code></a>",
+    "<a href=\"javascript:x\"><code>a``b</code></a><a href=\"javascript:y\"><code>&lt;img src=x onerror=alert(1)&gt;</code></a>",
+    "<code>a``b</code><a href=\"javascript:x\"><pre>&lt;img src=x onerror=alert(1)&gt;</pre></a>",
+    "<a href=\"vbscript:x\"><code>`</code></a><code>&lt;img src=x&gt;</code>",
+};
+
+test "pieces from different buffers cannot fuse at the join" {
+    try expectConverts(round4_probes[0], "```a``b``` `<img src=x onerror=alert(1)>`\n");
+    try expectConverts(round4_probes[1], "```a``b``` `[c](javascript:alert(1))`\n");
+    try expectConverts(round4_probes[2], "```a``b``` `<img src=x onerror=alert(1)>`\n");
+    try expectConverts(round4_probes[3], "```a``b``` `<img src=x onerror=alert(1)>`\n");
+    try expectConverts(round4_probes[4], "`` ` `` `<img src=x>`\n");
+    for (round4_probes) |html| {
+        const out = try convert(std.testing.allocator, html);
+        defer std.testing.allocator.free(out);
+        try expectLinkSchemesAllowed(out);
+    }
+    // Other joins: `!` + `[`, `~` + `~`, `&` + a name across an unsafe link.
+    try expectConverts("!<a href=\"javascript:x\">[</a>", "! [\n");
+    try expectConverts("<p>~<a href=\"javascript:x\">~</a><a href=\"javascript:y\">~</a>", "~ ~ ~\n");
+    try expectConverts("AT&amp;<a href=\"javascript:x\">lt;</a>", "AT\\&lt;\n");
+    try expectConverts("<a href=/u>`</a><code>x</code>", "[\\`](/u)`x`\n");
+    // A fence after an unsafe link whose label ends in a span, and EOF flushes.
+    try expectConverts("<a href=\"javascript:x\"><code>a</code></a><pre>b</pre>", "`a`\n\n```\nb\n```\n");
+    try expectConverts("<code>a``b</code><a href=\"javascript:x\"><code>`c", "```a``b``` `` `c ``\n");
+    try expectConverts("<code>a``b</code><a href=\"javascript:x\"><pre>`c", "```a``b``` `` `c ``\n");
+    try expectConverts("<code>a``b</code><pre>`c", "```a``b```\n\n```\n`c\n```\n");
+}
+
+test "join keeps each seam from fusing" {
+    const gpa = std.testing.allocator;
+    const cases = [_]struct { []const u8, []const u8, []const u8 }{
+        .{ "`a`", "`b`", "`a` `b`" }, // backtick runs stay apart
+        .{ "\\`", "`b`", "\\` `b`" },
+        .{ "a\\", "]", "a\\\\]" }, // a live backslash is escaped
+        .{ "a\\\\", "]", "a\\\\]" }, // an escaped one is left alone
+        .{ "&", "lt;", "\\&lt;" }, // no entity across the seam
+        .{ "&", "#60;", "\\&#60;" },
+        .{ "\\&", "lt;", "\\&lt;" },
+        .{ "&", " x", "& x" },
+        .{ "!", "[a](/u)", "! [a](/u)" }, // no image
+        .{ "\\!", "[a](/u)", "\\![a](/u)" },
+        .{ "x]", "(y)", "x] (y)" }, // no link or definition
+        .{ "x]", ":y", "x] :y" },
+        .{ "x]", "[y]", "x] [y]" },
+        .{ "x\\]", "(y)", "x\\](y)" },
+        .{ "<", "b>", "< b>" }, // no tag or autolink
+        .{ "~", "~", "~ ~" }, // no tilde fence
+        .{ "", "`a`", "`a`" },
+    };
+    for (cases) |case| {
+        var dst: std.ArrayList(u8) = .empty;
+        defer dst.deinit(gpa);
+        try dst.appendSlice(gpa, case[0]);
+        try join(gpa, &dst, case[1]);
+        try std.testing.expectEqualStrings(case[2], dst.items);
+    }
 }
 
 test "the property sees broken fences, unescaped destinations and multi-line link text" {
