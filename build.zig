@@ -1,5 +1,12 @@
 const std = @import("std");
 
+const fuzz_registry_path = "tests/fuzz/targets.json";
+const fuzz_corpus_dir = "tests/fuzz/corpus";
+const max_fuzz_input_bytes = 1 << 20;
+
+const FuzzTarget = struct { name: []const u8, module: []const u8, @"test": []const u8, iterations: u64 };
+const FuzzRegistry = struct { targets: []const FuzzTarget };
+
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
@@ -30,6 +37,90 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
     });
     test_mod.addOptions("build_options", options);
+
+    const fuzz_target = b.option([]const u8, "fuzz-target", "Run only this fuzz target");
+    const fuzz_input = b.option([]const u8, "fuzz-input", "Extra saved input for -Dfuzz-target (fuzz:repro)");
+    const registry = readFuzzRegistry(b);
+    const corpus_opts = b.addOptions();
+    for (registry.targets) |t| {
+        var inputs = readFuzzInputs(b, t.name);
+        if (fuzz_input) |path| if (fuzz_target != null and std.mem.eql(u8, fuzz_target.?, t.name)) {
+            b.dependOnFileContents(.{ .cwd_relative = path });
+            const extra = b.root.root_dir.handle.readFileAlloc(b.graph.io, b.pathJoin(&.{ b.root.sub_path, path }), b.allocator, .limited(max_fuzz_input_bytes)) catch |e|
+                std.process.fatal("cannot read -Dfuzz-input {s}: {t}", .{ path, e });
+            inputs = std.mem.concat(b.allocator, []const u8, &.{ inputs, &.{extra} }) catch @panic("OOM");
+        };
+        corpus_opts.addOption([]const []const u8, t.name, inputs);
+    }
+    const fuzz_corpus = corpus_opts.createModule();
+    const fuzz_seed = b.createModule(.{ .root_source_file = b.path("src/fuzz_seed.zig"), .target = target, .optimize = optimize });
+    for ([_]*std.Build.Module{ exe_mod, test_mod }) |m| {
+        m.addImport("fuzz_corpus", fuzz_corpus);
+        m.addImport("fuzz_seed", fuzz_seed);
+    }
+
     const unit_tests = b.addTest(.{ .root_module = test_mod });
-    b.step("test", "Run unit tests").dependOn(&b.addRunArtifact(unit_tests).step);
+    const test_step = b.step("test", "Run unit tests");
+    test_step.dependOn(&b.addRunArtifact(unit_tests).step);
+    test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .name = "fuzz_seed", .root_module = fuzz_seed })).step);
+
+    const fuzz_mod = b.createModule(.{ .root_source_file = b.path("src/fuzz_targets.zig"), .target = target, .optimize = optimize });
+    fuzz_mod.addOptions("build_options", options);
+    fuzz_mod.addImport("fuzz_corpus", fuzz_corpus);
+    fuzz_mod.addImport("fuzz_seed", fuzz_seed);
+    var filters: std.ArrayList([]const u8) = .empty;
+    for (registry.targets) |t| {
+        if (fuzz_target) |only| if (!std.mem.eql(u8, only, t.name)) continue;
+        filters.append(b.allocator, t.@"test") catch @panic("OOM");
+    }
+    const fuzz_step = b.step("fuzz", "Replay saved fuzz inputs; add --fuzz=N to search N new inputs");
+    if (fuzz_target != null and filters.items.len == 0) {
+        fuzz_step.dependOn(&b.addFail(b.fmt("unknown fuzz target '{s}'", .{fuzz_target.?})).step);
+    } else if (filters.items.len > 0) {
+        const fuzz_tests = b.addTest(.{ .name = "fuzz", .root_module = fuzz_mod, .filters = filters.items, .use_llvm = true });
+        fuzz_step.dependOn(&b.addRunArtifact(fuzz_tests).step);
+    }
+}
+
+fn readFuzzRegistry(b: *std.Build) FuzzRegistry {
+    b.dependOnFileContents(b.path(fuzz_registry_path));
+    // The configure cache tracks file contents, not new files: without these
+    // a seed or reproducer added to a corpus folder would not be replayed.
+    b.dependOnDirectoryContents(b.path(fuzz_corpus_dir));
+    const bytes = b.root.root_dir.handle.readFileAlloc(b.graph.io, b.pathJoin(&.{ b.root.sub_path, fuzz_registry_path }), b.allocator, .limited(max_fuzz_input_bytes)) catch |e|
+        std.process.fatal("could not read {s}: {t}", .{ fuzz_registry_path, e });
+    const reg = std.json.parseFromSliceLeaky(FuzzRegistry, b.allocator, bytes, .{}) catch |e|
+        std.process.fatal("{s} is not a valid fuzz registry: {t}", .{ fuzz_registry_path, e });
+    for (reg.targets, 0..) |t, i| for (reg.targets[0..i]) |prev| if (std.mem.eql(u8, prev.name, t.name))
+        std.process.fatal("fuzz target '{s}' listed twice", .{t.name});
+    return reg;
+}
+
+fn readFuzzInputs(b: *std.Build, name: []const u8) []const []const u8 {
+    const io = b.graph.io;
+    const folder = b.pathJoin(&.{ fuzz_corpus_dir, name });
+    var dir = b.root.root_dir.handle.openDir(io, b.pathJoin(&.{ b.root.sub_path, folder }), .{ .iterate = true }) catch |e| switch (e) {
+        error.FileNotFound => return &.{},
+        else => std.process.fatal("could not open {s}: {t}", .{ folder, e }),
+    };
+    defer dir.close(io);
+    b.dependOnDirectoryContents(b.path(folder));
+    var names: std.ArrayList([]const u8) = .empty;
+    var it = dir.iterate();
+    while (it.next(io) catch |e| std.process.fatal("list {s}: {t}", .{ folder, e })) |entry| {
+        if (entry.name[0] == '.' or entry.kind != .file) continue;
+        names.append(b.allocator, b.dupe(entry.name)) catch @panic("OOM");
+    }
+    std.mem.sort([]const u8, names.items, {}, struct {
+        fn lt(_: void, l: []const u8, r: []const u8) bool {
+            return std.mem.lessThan(u8, l, r);
+        }
+    }.lt);
+    const out = b.allocator.alloc([]const u8, names.items.len) catch @panic("OOM");
+    for (names.items, out) |n, *o| {
+        b.dependOnFileContents(b.path(b.pathJoin(&.{ folder, n })));
+        o.* = dir.readFileAlloc(io, n, b.allocator, .limited(max_fuzz_input_bytes)) catch |e|
+            std.process.fatal("read {s}/{s}: {t}", .{ folder, n, e });
+    }
+    return out;
 }

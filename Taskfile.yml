@@ -15,6 +15,21 @@ tasks:
   test:
     desc: Unit tests
     cmds: [zig build test --summary all]
+  fuzz:
+    desc: Replay corpora, then a short coverage-guided search per target
+    cmds:
+      - zig build fuzz
+      - scripts/fuzz_nightly.sh short
+  fuzz:long:
+    desc: 30-minute search per target
+    cmds: [scripts/fuzz_nightly.sh long]
+  fuzz:repro:
+    desc: "Replay one input: task fuzz:repro -- <target> <file>"
+    cmds:
+      - '{{if not .CLI_ARGS}}echo "usage: task fuzz:repro -- <target> <file>" >&2; exit 2{{end}}'
+      - |
+        set -- {{.CLI_ARGS}}
+        zig build fuzz -Dfuzz-target="$1" -Dfuzz-input="$2"
   fmt:
     desc: Format sources
     cmds: [zig fmt src tests build.zig]
@@ -29,3 +44,4 @@ tasks:
       - scripts/check-file-size.sh src
       - scripts/check-network-egress.sh src
       - bash scripts/tests/lint_selftest.sh
+      - python3 scripts/check-fuzz-registry.py .

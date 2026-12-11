@@ -1,0 +1,5 @@
+//! Root of the `zig build fuzz` binary. Import every file that holds a
+//! `test "fuzz: <name>"` listed in tests/fuzz/targets.json.
+test {
+    _ = @import("fuzz_seed");
+}
