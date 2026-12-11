@@ -67,7 +67,7 @@ test "R15: SIGINT during a long shell exits within 1 s and records a cancelled r
     defer p.deinit();
     var child = try p.spawn(&.{ "ask", "--yes", "go" });
     defer p.killGroupFromPidFile("started");
-    defer child.kill(io);
+    defer H.stopBounded(&child, 10_000);
     // The marker file means the shell tool is running.
     try p.waitForFile("started", 10_000);
     try io.sleep(.fromMilliseconds(200), .awake);
@@ -77,7 +77,34 @@ test "R15: SIGINT during a long shell exits within 1 s and records a cancelled r
     const took = nowMs() - t0;
     try std.testing.expect(took < 1000); // spec target 500 ms; 1 s bound for CI scheduling noise
     try std.testing.expectEqual(std.process.Child.Term{ .exited = 1 }, term);
+    // The running tool was stopped by cx itself (checked before the deferred group kill).
+    try std.testing.expect(H.groupGoneWithin(try p.readPidFile("started"), 2000));
     try std.testing.expect(try p.sessionLogHasLine(&.{ "\"role\":\"tool\"", "\"status\":\"cancelled\"" }));
+}
+
+fn expectSignalStopsTool(sig: std.posix.SIG) !void {
+    const p = try H.Project.init("{\"tool_calls\":[{\"name\":\"shell\",\"args\":{\"command\":\"echo $$ > started && sleep 30\"}}]}\n");
+    defer p.deinit();
+    var child = try p.spawn(&.{ "ask", "--yes", "go" });
+    defer p.killGroupFromPidFile("started");
+    defer H.stopBounded(&child, 10_000);
+    try p.waitForFile("started", 10_000);
+    const pgid = try p.readPidFile("started");
+    try io.sleep(.fromMilliseconds(200), .awake);
+    try std.posix.kill(child.id.?, sig);
+    const term = try H.waitBounded(&child, 10_000);
+    try std.testing.expectEqual(std.process.Child.Term{ .exited = 1 }, term);
+    // cx must not leave the tool's process group running (checked before any cleanup).
+    try std.testing.expect(H.groupGoneWithin(pgid, 2000));
+    try std.testing.expect(try p.sessionLogHasLine(&.{ "\"role\":\"tool\"", "\"status\":\"cancelled\"" }));
+}
+
+test "R15: SIGTERM during a long shell cancels the turn and stops the tool's process group" {
+    try expectSignalStopsTool(.TERM);
+}
+
+test "R15: SIGHUP during a long shell cancels the turn and stops the tool's process group" {
+    try expectSignalStopsTool(.HUP);
 }
 
 test "R16: kill -9 mid-tool, then -c resumes with an interrupted result" {
@@ -87,7 +114,7 @@ test "R16: kill -9 mid-tool, then -c resumes with an interrupted result" {
     defer p.deinit();
     var child = try p.spawn(&.{ "ask", "--yes", "go" });
     defer p.killGroupFromPidFile("started");
-    defer child.kill(io);
+    defer H.stopBounded(&child, 10_000);
     try p.waitForFile("started", 10_000);
     try std.posix.kill(child.id.?, .KILL);
     _ = try H.waitBounded(&child, 10_000);
@@ -104,12 +131,17 @@ test "R17: a second writer on the same session fails clearly" {
     defer p.deinit();
     var child = try p.spawn(&.{ "ask", "--yes", "go" });
     defer p.killGroupFromPidFile("started");
-    defer child.kill(io);
+    defer H.stopBounded(&child, 10_000);
     try p.waitForFile("started", 10_000);
     const id = std.fs.path.basename(try p.sessionDir());
     const r = try p.run(&.{ "ask", "-r", id, "again" }, null);
     try std.testing.expectEqual(@as(u8, 1), r.code);
     try std.testing.expect(contains(r.stderr, "in use"));
+    // Stop the first writer with a bounded wait; its tool must not outlive it.
+    const pgid = try p.readPidFile("started");
+    try std.posix.kill(child.id.?, .TERM);
+    _ = try H.waitBounded(&child, 10_000);
+    try std.testing.expect(H.groupGoneWithin(pgid, 2000));
 }
 
 test "R19: edit without read is refused" {
@@ -176,9 +208,23 @@ test "R42: a full session completes with networking disabled (Linux, unshare)" {
     const p = try H.Project.init("{\"tool_calls\":[{\"name\":\"read\",\"args\":{\"path\":\"a.txt\"}}]}\n{\"text\":\"ok\"}\n");
     defer p.deinit();
     try p.writeFile("a.txt", "hi\n");
-    // No unshare binary, or user namespaces unavailable on this runner: skip.
-    const probe = p.runRaw(&.{ "unshare", "-rn", "true" }) catch return error.SkipZigTest;
-    if (probe.code != 0) return error.SkipZigTest;
+    // No unshare binary, or user namespaces unavailable: skip locally, fail in CI
+    // (ci.yml lifts the AppArmor userns restriction on Linux runners).
+    const in_ci = std.testing.environ.getPosix("CI") != null;
+    const probe = p.runRaw(&.{ "unshare", "-rn", "true" }) catch |e| {
+        if (in_ci) {
+            std.debug.print("R42: cannot run unshare in CI: {t}\n", .{e});
+            return e;
+        }
+        return error.SkipZigTest;
+    };
+    if (probe.code != 0) {
+        if (in_ci) {
+            std.debug.print("R42: user namespaces unavailable in CI: {s}\n", .{probe.stderr});
+            return error.UnshareUnavailable;
+        }
+        return error.SkipZigTest;
+    }
     const r = try p.runRaw(&.{ "unshare", "-rn", p.bin, "ask", "r" });
     try std.testing.expectEqual(@as(u8, 0), r.code);
     try std.testing.expect(try p.sessionLogHasLine(&.{ "\"role\":\"tool\"", "\"status\":\"ok\"" }));

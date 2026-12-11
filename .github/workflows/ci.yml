@@ -16,4 +16,11 @@ jobs:
         run: sudo apt-get update -qq && sudo apt-get install -y -qq hyperfine
       - if: runner.os == 'macOS'
         run: brew install hyperfine
+      # R42 (tests/e2e) runs cx under `unshare -rn`; Ubuntu 24.04's AppArmor blocks
+      # unprivileged user namespaces by default. The e2e test fails in CI if it cannot run.
+      - if: runner.os == 'Linux'
+        run: |
+          if sysctl -n kernel.apparmor_restrict_unprivileged_userns >/dev/null 2>&1; then
+            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          fi
       - run: task ci

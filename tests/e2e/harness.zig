@@ -61,6 +61,29 @@ pub fn waitBounded(child: *std.process.Child, timeout_ms: i64) !std.process.Chil
     return term;
 }
 
+/// Sends SIGTERM to `child` (if it is still running) and waits at most `timeout_ms`;
+/// the watchdog SIGKILLs it past that. For defers: never blocks unboundedly.
+pub fn stopBounded(child: *std.process.Child, timeout_ms: i64) void {
+    const pid = child.id orelse return;
+    std.posix.kill(pid, .TERM) catch {};
+    _ = waitBounded(child, timeout_ms) catch {};
+}
+
+/// Waits up to `timeout_ms` for process group `pgid` to have no members left
+/// (`kill(-pgid, 0)` fails with ProcessNotFound). Returns whether it is gone.
+pub fn groupGoneWithin(pgid: std.posix.pid_t, timeout_ms: i64) bool {
+    const io = std.testing.io;
+    const t0 = std.Io.Timestamp.now(io, .awake).toMilliseconds();
+    while (true) {
+        std.posix.kill(-pgid, @fromBackingInt(@intCast(0))) catch |e| switch (e) {
+            error.ProcessNotFound => return true,
+            else => {},
+        };
+        if (std.Io.Timestamp.now(io, .awake).toMilliseconds() - t0 >= timeout_ms) return false;
+        io.sleep(.fromMilliseconds(20), .awake) catch return false;
+    }
+}
+
 pub const Project = struct {
     gpa: std.mem.Allocator,
     io: std.Io,
@@ -266,10 +289,16 @@ pub const Project = struct {
     /// `echo $$ > rel && …`; cx starts shell tools in their own process group), so a
     /// test that kills cx does not leave the tool's processes running.
     pub fn killGroupFromPidFile(p: *Project, rel: []const u8) void {
-        const text = p.readFile(rel) catch return;
-        const pid = std.fmt.parseInt(std.posix.pid_t, std.mem.trim(u8, text, " \r\n"), 10) catch return;
-        if (pid <= 1) return;
+        const pid = p.readPidFile(rel) catch return;
         std.posix.kill(-pid, .KILL) catch {};
+    }
+
+    /// The pid a shell tool wrote with `echo $$ > rel`; it leads its own process group.
+    pub fn readPidFile(p: *Project, rel: []const u8) !std.posix.pid_t {
+        const text = try p.readFile(rel);
+        const pid = try std.fmt.parseInt(std.posix.pid_t, std.mem.trim(u8, text, " \r\n"), 10);
+        if (pid <= 1) return error.BadPid;
+        return pid;
     }
 
     pub fn fakeLog(p: *Project) ![]u8 {
