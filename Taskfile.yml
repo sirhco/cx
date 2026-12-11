@@ -21,3 +21,11 @@ tasks:
   clean:
     desc: Remove build outputs
     cmds: [rm -rf zig-out .zig-cache]
+  lint:
+    desc: Format check, boundaries, file size, network egress, fuzz registry
+    cmds:
+      - zig fmt --check src tests build.zig
+      - scripts/check-boundaries.sh src
+      - scripts/check-file-size.sh src
+      - scripts/check-network-egress.sh src
+      - bash scripts/tests/lint_selftest.sh
