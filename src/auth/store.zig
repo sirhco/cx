@@ -86,10 +86,13 @@ pub const Store = struct {
             var key = try self.writeKey(a);
             defer std.crypto.secureZero(u8, &key);
             var nonce: [nonce_len]u8 = undefined;
-            self.io.random(&nonce);
+            // Never the `io.random` fallback seed: fail with EntropyUnavailable.
+            try self.io.randomSecure(&nonce);
             break :blk try seal(a, key, nonce, json);
         } else json;
-        if (data.len > max_file_bytes) return error.AuthFileTooLarge;
+        // `readFileAlloc` rejects a file whose size reaches its limit, so a
+        // file of exactly `max_file_bytes` could never be read back.
+        if (data.len >= max_file_bytes) return error.AuthFileTooLarge;
 
         const cwd = std.Io.Dir.cwd();
         _ = try cwd.createDirPathStatus(self.io, self.home, dir_perm);
@@ -376,6 +379,40 @@ test "corrupt plain file is an error and never overwritten" {
         try tmp.dir.writeFile(io, .{ .sub_path = "auth.json", .data = text });
         try expectUntouched(&st, tmp.dir, error.AuthFileCorrupt, text);
     }
+}
+
+test "size cap: largest writable file reads back, one byte more is refused" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(home);
+    var env = try testEnv(gpa);
+    defer env.deinit();
+    var st = Store.init(gpa, io, &env, home);
+    // Plain file `{"p":{"api_key":"<k>"}}` is 21 bytes plus the key.
+    const overhead = "{\"p\":{\"api_key\":\"\"}}".len;
+    const key = try gpa.alloc(u8, max_file_bytes - overhead);
+    defer gpa.free(key);
+    @memset(key, 'k');
+    // Exactly max_file_bytes: refused, nothing written.
+    try std.testing.expectError(error.AuthFileTooLarge, st.put("p", .{ .api_key = key }));
+    try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "auth.json", .{}));
+    // One byte under: written and readable.
+    try st.put("p", .{ .api_key = key[1..] });
+    const fst = try tmp.dir.statFile(io, "auth.json", .{});
+    try std.testing.expectEqual(@as(u64, max_file_bytes - 1), fst.size);
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const got = (try st.get(arena.allocator(), "p")).?;
+    try std.testing.expectEqual(key.len - 1, got.api_key.len);
+    // A file of exactly max_file_bytes on disk is refused on read.
+    const full = try gpa.alloc(u8, max_file_bytes);
+    defer gpa.free(full);
+    @memset(full, ' ');
+    try tmp.dir.writeFile(io, .{ .sub_path = "auth.json", .data = full });
+    try std.testing.expectError(error.AuthFileTooLarge, st.get(arena.allocator(), "p"));
 }
 
 test "open rejects malformed envelopes" {

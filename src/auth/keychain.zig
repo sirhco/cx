@@ -36,8 +36,10 @@ pub fn loadKey(gpa: std.mem.Allocator, io: std.Io, env: *const std.process.Envir
 pub fn loadOrCreateKey(gpa: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.Map) ![32]u8 {
     if (try loadKey(gpa, io, env)) |k| return k;
     var key: [32]u8 = undefined;
-    io.random(&key);
     defer std.crypto.secureZero(u8, &key);
+    // `randomSecure`, not `random`: the latter falls back to a weak seed when
+    // the OS has no entropy. This fails with `error.EntropyUnavailable` instead.
+    try io.randomSecure(&key);
     var hex = std.fmt.bytesToHex(key, .lower);
     defer std.crypto.secureZero(u8, &hex);
     // No `-U`: if another cx stored a key since the read above, the add fails
