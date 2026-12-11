@@ -42,66 +42,82 @@ const blocks = [_][]const u8{
     "address", "details",  "summary", "body",       "html",   "head",
 };
 
-/// Where text goes: the output, an inline code span, or a `pre` block. Code text is
+/// Where text goes: plain text, an inline code span, or a `pre` block. Code text is
 /// buffered and written whole when the span or block ends, delimited by a backtick run
 /// longer than any inside it, so code content can never close its own span or fence.
 const CodeKind = enum { none, inline_code, pre };
 
+/// Output is append-only. Text inside an `<a>` goes to `link_buf` instead of `out` and
+/// is flattened to inline content (blocks become spaces, `pre` an inline code span);
+/// when the link closes, `[text](href)` (or the bare text, for an unsafe or empty link)
+/// is appended to `out` in one piece. Nothing already appended is ever changed.
 const Converter = struct {
     gpa: std.mem.Allocator,
     out: std.ArrayList(u8) = .empty,
     full: bool = false,
     lists: u32 = 0,
-    /// Output offset where the open link's text starts, and its href. Bytes before it
-    /// are never rewritten; `trimTrailingSpaces` clamps it.
-    link_start: ?usize = null,
+    /// Set while an `<a href>` is open: its text is in `link_buf`.
+    in_link: bool = false,
+    link_buf: std.ArrayList(u8) = .empty,
     link_href: std.ArrayList(u8) = .empty,
     link_safe: bool = false,
     code: CodeKind = .none,
-    /// `pre` nesting (saturating at `max_depth`).
+    /// `pre` nesting (saturating at `max_depth`); also counts a `pre` flattened to an
+    /// inline span inside a link.
     pre_depth: u32 = 0,
     code_buf: std.ArrayList(u8) = .empty,
 
     fn deinit(c: *Converter) void {
         c.out.deinit(c.gpa);
+        c.link_buf.deinit(c.gpa);
         c.link_href.deinit(c.gpa);
         c.code_buf.deinit(c.gpa);
     }
 
-    fn put(c: *Converter, bytes: []const u8) !void {
-        if (c.full) return;
-        if (c.out.items.len + c.code_buf.items.len + bytes.len > max_output_bytes) {
+    /// Where plain text and markup go now.
+    fn sink(c: *Converter) *std.ArrayList(u8) {
+        return if (c.in_link) &c.link_buf else &c.out;
+    }
+
+    fn room(c: *Converter, n: usize) bool {
+        if (c.full) return false;
+        const used = c.out.items.len + c.link_buf.items.len + c.link_href.items.len + c.code_buf.items.len;
+        if (used + n > max_output_bytes) {
             c.full = true;
-            return;
+            return false;
         }
-        try c.out.appendSlice(c.gpa, bytes);
+        return true;
+    }
+
+    fn put(c: *Converter, bytes: []const u8) !void {
+        if (!c.room(bytes.len)) return;
+        try c.sink().appendSlice(c.gpa, bytes);
     }
 
     fn putCode(c: *Converter, b: u8) !void {
-        if (c.full) return;
-        if (c.out.items.len + c.code_buf.items.len + 1 > max_output_bytes) {
-            c.full = true;
-            return;
-        }
+        if (!c.room(1)) return;
         try c.code_buf.append(c.gpa, b);
     }
 
-    fn lastByte(c: *const Converter) ?u8 {
-        return if (c.out.items.len == 0) null else c.out.items[c.out.items.len - 1];
+    fn lastByte(c: *Converter) ?u8 {
+        const items = c.sink().items;
+        return if (items.len == 0) null else items[items.len - 1];
     }
 
     fn trimTrailingSpaces(c: *Converter) void {
-        while (c.lastByte()) |b| {
-            if (b != ' ') break;
-            c.out.items.len -= 1;
-        }
-        if (c.link_start) |s| if (s > c.out.items.len) {
-            c.link_start = c.out.items.len;
-        };
+        const buf = c.sink();
+        while (buf.items.len > 0 and buf.items[buf.items.len - 1] == ' ') buf.items.len -= 1;
+    }
+
+    /// A word break inside a link, where blocks are flattened.
+    fn space(c: *Converter) !void {
+        const last = c.lastByte() orelse return;
+        if (last != ' ') try c.put(" ");
     }
 
     /// Ends the current line unless the output is empty or already at a line start.
     fn newline(c: *Converter) !void {
+        if (c.in_link) return c.space();
         c.trimTrailingSpaces();
         const last = c.lastByte() orelse return;
         if (last != '\n') try c.put("\n");
@@ -109,6 +125,7 @@ const Converter = struct {
 
     /// Leaves one blank line before what follows (none at the very start).
     fn blankLine(c: *Converter) !void {
+        if (c.in_link) return c.space();
         try c.newline();
         const n = c.out.items.len;
         if (n == 0) return;
@@ -130,12 +147,10 @@ const Converter = struct {
         };
     }
 
-    /// Writes one byte of page text so that it cannot start markdown or HTML syntax
-    /// that could carry a link or markup: `<` (tags, comments, autolinks) is always
-    /// `&lt;`; `]` (inline links, reference definitions), backticks (code spans and
-    /// fences) and `\` are backslash-escaped; `~` after `~` is escaped so no tilde
-    /// fence forms. Decided now, from this byte and the bytes already written; nothing
-    /// written is changed later.
+    /// Writes one byte of page text so that it cannot start markdown or HTML syntax:
+    /// `<` (tags, comments, autolinks) is always `&lt;`; `]` (links, reference
+    /// definitions), backticks (code) and `\` are backslash-escaped; `~` after `~` is
+    /// escaped so no tilde fence forms. Decided from this byte and the last one written.
     fn escapeText(c: *Converter, b: u8) !void {
         switch (b) {
             '<' => try c.put("&lt;"),
@@ -150,24 +165,33 @@ const Converter = struct {
         c.link_href.clearRetainingCapacity();
         c.link_safe = safeHref(href);
         if (c.link_safe) try appendHref(c.gpa, &c.link_href, href);
-        c.link_start = c.out.items.len;
+        c.link_buf.clearRetainingCapacity();
+        c.in_link = true;
     }
 
+    /// Appends the buffered link to `out`: `[text](href)` when the href is safe and the
+    /// text not empty, else the text alone (already escaped).
     fn closeLink(c: *Converter) !void {
-        const start = c.link_start orelse return;
-        c.link_start = null;
-        if (!c.link_safe or c.full or start > c.out.items.len) return;
-        const label = std.mem.trim(u8, c.out.items[start..], " \n");
+        if (!c.in_link) return;
+        if (c.code != .none) try c.endCode(); // a span opened in the link ends with it
+        c.in_link = false;
+        defer c.link_buf.clearRetainingCapacity();
+        const label = std.mem.trim(u8, c.link_buf.items, " ");
         if (label.len == 0) return;
-        if (c.out.items.len + 3 + c.link_href.items.len > max_output_bytes) {
-            c.full = true;
-            return;
+        const as_link = c.link_safe;
+        if (c.out.items.len > 0 and c.out.items[c.out.items.len - 1] != ' ' and c.out.items[c.out.items.len - 1] != '\n' and
+            c.link_buf.items[0] == ' ') try c.put(" ");
+        // `![` would make an image.
+        if (as_link and c.lastByte() == '!') try c.put(" ");
+        if (!c.room(label.len + 4 + c.link_href.items.len)) return;
+        if (as_link) try c.out.append(c.gpa, '[');
+        try c.out.appendSlice(c.gpa, label);
+        if (as_link) {
+            try c.out.appendSlice(c.gpa, "](");
+            try c.out.appendSlice(c.gpa, c.link_href.items);
+            try c.out.append(c.gpa, ')');
         }
-        c.trimTrailingSpaces();
-        try c.out.insert(c.gpa, start, '[');
-        try c.out.appendSlice(c.gpa, "](");
-        try c.out.appendSlice(c.gpa, c.link_href.items);
-        try c.out.append(c.gpa, ')');
+        if (c.link_buf.items[c.link_buf.items.len - 1] == ' ') try c.put(" ");
     }
 
     /// One more than the longest backtick run in `bytes`, at least `min`.
@@ -185,7 +209,7 @@ const Converter = struct {
         for (0..n) |_| try c.put("`");
     }
 
-    /// Writes the buffered code span or block and returns to plain text.
+    /// Writes the buffered code span or block to the current sink and returns to text.
     fn endCode(c: *Converter) !void {
         const kind = c.code;
         c.code = .none;
@@ -195,9 +219,13 @@ const Converter = struct {
         switch (kind) {
             .none => {},
             .inline_code => {
+                // Spans never hold a line break: inside a link, a flattened `pre`
+                // arrives here with its newlines.
+                for (body) |*b| if (b.* == '\n' or b.* == '\r') {
+                    b.* = ' ';
+                };
                 if (std.mem.trim(u8, body, " ").len == 0) return;
                 const n = fenceLen(body, 1);
-                // A body starting or ending with a backtick needs a space pad.
                 const pad = body[0] == '`' or body[body.len - 1] == '`';
                 // Keep the opening run apart from a span that just closed.
                 if (c.lastByte() == '`') try c.put(" ");
@@ -208,6 +236,7 @@ const Converter = struct {
                 try c.putBackticks(n);
             },
             .pre => {
+                std.debug.assert(!c.in_link);
                 const trimmed = std.mem.trim(u8, body, "\n");
                 if (trimmed.len == 0) return;
                 const n = fenceLen(trimmed, 3);
@@ -253,11 +282,47 @@ const Converter = struct {
                 return; // other markup inside pre is dropped; its text is kept
             },
             .inline_code => {
+                if (c.pre_depth > 0) {
+                    // A `pre` flattened inside a link: only its own tags matter.
+                    if (eq(name, "pre")) {
+                        if (!t.closing) {
+                            if (c.pre_depth < max_depth) c.pre_depth += 1;
+                            return;
+                        }
+                        c.pre_depth -|= 1;
+                        if (c.pre_depth == 0) try c.endCode();
+                    } else if (eq(name, "br")) try c.putCode(' ');
+                    return;
+                }
                 if (isCodeTag(name) and t.closing) return c.endCode();
                 if (!isStructural(name)) return;
                 try c.endCode();
             },
             .none => {},
+        }
+        if (eq(name, "a")) {
+            if (t.closing) return c.closeLink();
+            const href = t.attr(html, "href") orelse return c.closeLink();
+            var buf: std.ArrayList(u8) = .empty;
+            defer buf.deinit(c.gpa);
+            try decodeInto(c.gpa, &buf, href);
+            return c.openLink(buf.items);
+        }
+        if (eq(name, "pre")) {
+            if (t.closing) return;
+            // Inside a link a block cannot appear: the `pre` becomes an inline span.
+            c.code = if (c.in_link) .inline_code else .pre;
+            c.pre_depth = 1;
+            return;
+        }
+        if (isCodeTag(name)) {
+            if (!t.closing) c.code = .inline_code;
+            return;
+        }
+        if (c.in_link) {
+            // Everything else structural is a word break inside link text.
+            if (isStructural(name) or eq(name, "ul") or eq(name, "ol")) try c.space();
+            return;
         }
         if (eq(name, "br")) return c.newline();
         if (eq(name, "hr")) {
@@ -273,24 +338,6 @@ const Converter = struct {
                 try c.put(hashes[0 .. name[1] - '0']);
                 try c.put(" ");
             }
-            return;
-        }
-        if (eq(name, "a")) {
-            if (t.closing) return c.closeLink();
-            const href = t.attr(html, "href") orelse return c.closeLink();
-            var buf: std.ArrayList(u8) = .empty;
-            defer buf.deinit(c.gpa);
-            try decodeInto(c.gpa, &buf, href);
-            return c.openLink(buf.items);
-        }
-        if (eq(name, "pre")) {
-            if (t.closing) return;
-            c.code = .pre;
-            c.pre_depth = 1;
-            return;
-        }
-        if (isCodeTag(name)) {
-            if (!t.closing) c.code = .inline_code;
             return;
         }
         if (eq(name, "ul") or eq(name, "ol")) {
@@ -352,17 +399,27 @@ fn safeHref(href: []const u8) bool {
     return false;
 }
 
-/// Appends `href` with whitespace, control bytes, `<`, `>`, `(`, `)` percent-encoded so it
-/// cannot end the markdown link early or spell a tag.
+/// Bytes a link destination may hold as is: RFC 3986 unreserved and reserved characters
+/// minus `(`, `)`, `'`, `[`, `]`. Everything else (`\`, backticks, `<`, `>`, parens,
+/// quotes, whitespace, control bytes, non-ASCII) is percent-encoded, so a destination
+/// never contains an escape, a code delimiter, a `)` or whitespace.
+fn hrefSafe(b: u8) bool {
+    return switch (b) {
+        'A'...'Z', 'a'...'z', '0'...'9', '-', '.', '_', '~', ':', '/', '?', '#', '@', '!', '$', '&', '*', '+', ',', ';', '=', '%' => true,
+        else => false,
+    };
+}
+
 fn appendHref(gpa: std.mem.Allocator, out: *std.ArrayList(u8), href: []const u8) !void {
     const trimmed = std.mem.trim(u8, href, " \t\r\n\x0c");
-    for (trimmed) |b| switch (b) {
-        0...' ', '<', '>', '(', ')', 0x7f => {
+    for (trimmed) |b| {
+        if (hrefSafe(b)) {
+            try out.append(gpa, b);
+        } else {
             var buf: [3]u8 = undefined;
             try out.appendSlice(gpa, std.fmt.bufPrint(&buf, "%{X:0>2}", .{b}) catch unreachable);
-        },
-        else => try out.append(gpa, b),
-    };
+        }
+    }
 }
 
 /// One tag's name and the raw bytes of its attributes.
@@ -641,6 +698,42 @@ test "page text cannot forge links, definitions, autolinks or tags" {
     try expectConverts("a`b ~~~ c\\d", "a\\`b ~\\~\\~ c\\\\d\n");
 }
 
+const round3_probes = [_][]const u8{
+    "<a href=\"/x\"><pre>[c](javascript:alert(1))</pre></a>",
+    "<p>a</p><a href=\"/x\"><pre>x\n\n&lt;img src=x onerror=alert(1)&gt;</pre></a>",
+    "<p>a</p><a href=\"/x\"><pre>&lt;details open ontoggle=alert(1)&gt;</pre></a>",
+    "<a href=\"/a\\\">x</a><code>q)</code> t <code>[c](javascript:alert(1))</code>",
+    "<a href=\"/a\\\">x</a><code>q)</code> t <code>&lt;img src=x onerror=alert(1)&gt;</code>",
+};
+
+test "links hold inline content only; hrefs hold only safe bytes" {
+    try expectConverts(round3_probes[0], "[`[c](javascript:alert(1))`](/x)\n");
+    try expectConverts(round3_probes[1], "a\n\n[`x  <img src=x onerror=alert(1)>`](/x)\n");
+    try expectConverts(round3_probes[2], "a\n\n[`<details open ontoggle=alert(1)>`](/x)\n");
+    try expectConverts(round3_probes[3], "[x](/a%5C)`q)` t `[c](javascript:alert(1))`\n");
+    try expectConverts(round3_probes[4], "[x](/a%5C)`q)` t `<img src=x onerror=alert(1)>`\n");
+    for (round3_probes) |html| {
+        const out = try convert(std.testing.allocator, html);
+        defer std.testing.allocator.free(out);
+        try expectLinkSchemesAllowed(out);
+    }
+    try expectConverts("<a href=\"/a b'c`d<e>(f)[g]\u{e9}\">t</a>", "[t](/a%20b%27c%60d%3Ce%3E%28f%29%5Bg%5D%C3%A9)\n");
+    // Blocks inside a link are flattened; an unsafe or empty link leaves its text.
+    try expectConverts("<a href=/u><h2>T</h2><p>a</p><ul><li>b</li></ul></a>", "[T a b](/u)\n");
+    try expectConverts("<a href=\"javascript:x\"><pre>`</pre> y</a>", "`` ` `` y\n");
+    try expectConverts("x!<a href=/u>img</a>", "x! [img](/u)\n");
+    try expectConverts("a <a href=/u>b</a> c", "a [b](/u) c\n");
+}
+
+test "the property sees broken fences, unescaped destinations and multi-line link text" {
+    try std.testing.expectError(error.RawHtml, expectLinkSchemesAllowed("[````\n<img src=x>\n````](/x)"));
+    try std.testing.expectError(error.LinkTextSpansLines, expectLinkSchemesAllowed("[a\n\nb](/x)"));
+    try std.testing.expectError(error.UnsafeDestination, expectLinkSchemesAllowed("[x](/a\\)`q)`"));
+    try std.testing.expectError(error.UnclosedFence, expectLinkSchemesAllowed("```\nx\n``"));
+    // A line-start span with a long run is not a fence (its info string has backticks).
+    try expectLinkSchemesAllowed("``` a`` ```\n");
+}
+
 test "review probes: escapes never shift a link, code cannot leave its fence or span" {
     try expectConverts("[x]<a href=/safe>(javascript:alert(1))</a>", "[x\\][(javascript:alert(1))](/safe)\n");
     try expectConverts("&lt;<a href=/x>a</a>", "&lt;[a](/x)\n");
@@ -649,8 +742,8 @@ test "review probes: escapes never shift a link, code cannot leave its fence or 
     try expectConverts("<code>a`b</code> <code>`x</code> <code>&lt;b&gt;</code>", "``a`b`` `` `x `` `<b>`\n");
     try expectConverts("<code>``</code><code>a</code>", "``` `` ``` `a`\n");
     try expectConverts("<code>never closed<p>next", "`never closed`\n\nnext\n");
-    // A block inside a link ends the fence on its own line; the link text is not a link.
-    try expectConverts("<a href=/u>a <pre>x</pre></a>", "[a\n\n```\nx\n```\n\n](/u)\n");
+    // Link text is inline only: a `pre` inside a link becomes a code span.
+    try expectConverts("<a href=/u>a <pre>x</pre></a>", "[a `x`](/u)\n");
     for ([_][]const u8{
         "[x]<a href=/safe>(javascript:alert(1))</a>",
         "<pre>a\n```\n&lt;javascript:alert(1)&gt; &lt;img src=x onerror=alert(1)&gt;</pre>",
@@ -694,28 +787,42 @@ test "deep nesting and huge input stay bounded" {
     try std.testing.expect(std.mem.endsWith(u8, b, "[converted text truncated at 2 MiB]\n"));
 }
 
-/// Walks `out` the way a CommonMark renderer would: skips backslash escapes, fenced code
-/// blocks (backtick or tilde, closed by an equal or longer run) and inline code spans.
-/// Everywhere else it fails on raw HTML (`<` before a letter, `/`, `!` or `?`) and on an
-/// inline link (`](`) whose destination has a scheme outside `allowed_schemes`.
+/// Walks `out` the way a CommonMark renderer would, but stricter wherever that only
+/// means checking more:
+/// - A fence is recognized only at a line start (0-3 spaces) and must be closed by a
+///   run of the same character at least as long (`error.UnclosedFence`).
+/// - An inline code span must close on the same line; otherwise its backticks are
+///   literal and what follows is checked (a renderer would show more as code, never
+///   less, so this cannot hide anything).
+/// - Backslash escapes are skipped.
+/// - Outside code: `<` before a letter, `/`, `!` or `?` is raw HTML (`error.RawHtml`).
+/// - Every inline link `](` must have its `[` on the same line (no block construct
+///   can begin inside link text: `error.LinkTextSpansLines`), and its destination up
+///   to `)` may hold only `hrefSafe` bytes (`error.UnsafeDestination`) and a scheme in
+///   `allowed_schemes` after entity and percent decoding (`error.UnsafeLinkScheme`).
 fn expectLinkSchemesAllowed(out: []const u8) !void {
     var i: usize = 0;
+    var line_start: usize = 0;
     while (i < out.len) {
-        if (i == 0 or out[i - 1] == '\n') if (fenceAt(out, i)) |f| {
-            i = skipFence(out, i, f);
-            continue;
-        };
+        if (i == 0 or out[i - 1] == '\n') {
+            line_start = i;
+            if (fenceAt(out, i)) |f| {
+                i = try skipFence(out, i, f);
+                continue;
+            }
+        }
         const b = out[i];
         switch (b) {
             '\\' => i += 2,
             '`' => {
                 const n = runLen(out, i, '`');
+                const eol = std.mem.indexOfScalarPos(u8, out, i, '\n') orelse out.len;
                 var j = i + n;
-                i = while (std.mem.indexOfScalarPos(u8, out, j, '`')) |k| {
-                    const m = runLen(out, k, '`');
+                i = while (std.mem.indexOfScalarPos(u8, out[0..eol], j, '`')) |k| {
+                    const m = runLen(out[0..eol], k, '`');
                     if (m == n) break k + m;
                     j = k + m;
-                } else i + n; // unmatched: literal backticks
+                } else i + n; // unmatched on this line: literal backticks
             },
             '<' => {
                 if (i + 1 < out.len and (std.ascii.isAlphabetic(out[i + 1]) or std.mem.indexOfScalar(u8, "/!?", out[i + 1]) != null))
@@ -723,7 +830,10 @@ fn expectLinkSchemesAllowed(out: []const u8) !void {
                 i += 1;
             },
             ']' => {
-                if (i + 1 < out.len and out[i + 1] == '(') try checkLinkDest(out, i + 2);
+                if (i + 1 < out.len and out[i + 1] == '(') {
+                    if (std.mem.lastIndexOfScalar(u8, out[line_start..i], '[') == null) return error.LinkTextSpansLines;
+                    try checkLinkDest(out, i + 2);
+                }
                 i += 1;
             },
             else => i += 1,
@@ -745,12 +855,16 @@ fn fenceAt(out: []const u8, at: usize) ?Fence {
     while (i < out.len and i - at < 3 and out[i] == ' ') i += 1;
     if (i >= out.len or (out[i] != '`' and out[i] != '~')) return null;
     const n = runLen(out, i, out[i]);
-    return if (n >= 3) .{ .ch = out[i], .len = n } else null;
+    if (n < 3) return null;
+    // CommonMark: a backtick fence's info string has no backticks (else it is a span).
+    const eol = std.mem.indexOfScalarPos(u8, out, i, '\n') orelse out.len;
+    if (out[i] == '`' and std.mem.indexOfScalar(u8, out[i + n .. eol], '`') != null) return null;
+    return .{ .ch = out[i], .len = n };
 }
 
-/// Index just past the line that closes fence `f` opened at `at`, or `out.len`.
-fn skipFence(out: []const u8, at: usize, f: Fence) usize {
-    var line = (std.mem.indexOfScalarPos(u8, out, at, '\n') orelse return out.len) + 1;
+/// Index just past the line that closes fence `f` opened at `at`.
+fn skipFence(out: []const u8, at: usize, f: Fence) !usize {
+    var line = (std.mem.indexOfScalarPos(u8, out, at, '\n') orelse return error.UnclosedFence) + 1;
     while (line < out.len) {
         const end = std.mem.indexOfScalarPos(u8, out, line, '\n') orelse out.len;
         var i = line;
@@ -759,7 +873,7 @@ fn skipFence(out: []const u8, at: usize, f: Fence) usize {
         if (n >= f.len and std.mem.trim(u8, out[i + n .. end], " ").len == 0) return @min(end + 1, out.len);
         line = end + 1;
     }
-    return out.len;
+    return error.UnclosedFence;
 }
 
 /// Fails when the link destination starting at `start` has a scheme outside
@@ -767,6 +881,7 @@ fn skipFence(out: []const u8, at: usize, f: Fence) usize {
 /// and whitespace and control bytes dropped, the way a lenient renderer would read it.
 fn checkLinkDest(out: []const u8, start: usize) !void {
     const end = std.mem.indexOfScalarPos(u8, out, start, ')') orelse out.len;
+    for (out[start..end]) |b| if (!hrefSafe(b)) return error.UnsafeDestination;
     var buf: [64]u8 = undefined;
     var n: usize = 0;
     var k = start;
@@ -811,7 +926,7 @@ test "expectLinkSchemesAllowed catches encoded schemes and raw HTML outside code
     try std.testing.expectError(error.UnsafeLinkScheme, expectLinkSchemesAllowed("[x](javascript&colon;alert)"));
     try std.testing.expectError(error.UnsafeLinkScheme, expectLinkSchemesAllowed("[x](java&Tab;script:alert)"));
     try std.testing.expectError(error.UnsafeLinkScheme, expectLinkSchemesAllowed("[x](%6Aavascript:alert)"));
-    try std.testing.expectError(error.UnsafeLinkScheme, expectLinkSchemesAllowed("\\\\](javascript:x)"));
+    try std.testing.expectError(error.UnsafeLinkScheme, expectLinkSchemesAllowed("[a\\\\](javascript:x)"));
     try std.testing.expectError(error.RawHtml, expectLinkSchemesAllowed("```\na\n```\n<img src=x>"));
     try std.testing.expectError(error.RawHtml, expectLinkSchemesAllowed("x <!-- y"));
     try std.testing.expectError(error.RawHtml, expectLinkSchemesAllowed("``a` <?php"));
