@@ -2,3 +2,6 @@
 zig-out/
 zig-pkg/
 *.o
+.worktrees/
+.orchestration/
+.agent-memory/
