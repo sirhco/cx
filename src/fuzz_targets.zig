@@ -13,4 +13,5 @@ test {
     _ = @import("gateway/protocols/gemini.zig");
     _ = @import("session/replay.zig");
     _ = @import("tools/registry.zig");
+    _ = @import("tools/edit_apply.zig");
 }

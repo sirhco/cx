@@ -1,0 +1,409 @@
+//! File tools: `read` (numbered lines), `write` (whole file), and `edit` (replace text,
+//! with fuzzy fallbacks from `edit_apply`). `write` and `edit` refuse to touch an existing
+//! file the model has not read, or that changed on disk since it was read (`ReadTracker`).
+//! Paths and arguments are model-supplied and untrusted.
+const std = @import("std");
+const tool = @import("tool.zig");
+const edit_apply = @import("edit_apply.zig");
+const read_tracker = @import("read_tracker.zig");
+
+const Context = tool.Context;
+const Output = tool.Output;
+const Tool = tool.Tool;
+
+/// `read` limit: files of this size or larger are refused.
+pub const max_file_bytes = read_tracker.max_file_bytes;
+/// Bytes scanned for a NUL to decide a file is binary.
+pub const binary_probe_bytes = 8 << 10;
+/// Default and largest `read` line count.
+pub const default_read_lines = 2000;
+
+pub const list = [_]Tool{ read, write, edit };
+
+/// The absolute, normalized form of the model-supplied `path` (`.` and `..` resolved
+/// lexically; symlinks are not followed). A relative path is joined to `ctx.root`. Paths
+/// outside the root are allowed in M1a. Empty paths, paths with a NUL byte, and paths
+/// longer than the OS limit are invalid arguments. The result lives in `ctx.arena`.
+pub fn resolve(ctx: *Context, path: []const u8) ![]const u8 {
+    if (path.len == 0) return tool.invalid(ctx, "invalid arguments: path is empty", .{});
+    if (std.mem.indexOfScalar(u8, path, 0) != null) return tool.invalid(ctx, "invalid arguments: path contains a NUL byte", .{});
+    if (path.len > std.Io.Dir.max_path_bytes)
+        return tool.invalid(ctx, "invalid arguments: path is longer than {d} bytes", .{std.Io.Dir.max_path_bytes});
+    const out = if (std.fs.path.isAbsolutePosix(path))
+        try std.fs.path.resolvePosix(ctx.arena, &.{path})
+    else
+        try std.fs.path.resolvePosix(ctx.arena, &.{ ctx.root, path });
+    if (out.len > std.Io.Dir.max_path_bytes)
+        return tool.invalid(ctx, "invalid arguments: path is longer than {d} bytes", .{std.Io.Dir.max_path_bytes});
+    return out;
+}
+
+fn failed(ctx: *Context, comptime fmt: []const u8, args: anytype) !Output {
+    return .{ .text = try std.fmt.allocPrint(ctx.arena, fmt, args), .status = .failed };
+}
+
+/// Replaces the file at `abs_path` with `data` atomically: a temp file created exclusively
+/// (random name) in the same directory, synced, then renamed over the target. Missing
+/// parent directories are created. An existing file keeps its permission mode. A symlink
+/// is written through to its resolved target and stays a symlink; a dangling one gives
+/// `error.DanglingSymlink`.
+pub fn writeFileAtomic(io: std.Io, arena: std.mem.Allocator, abs_path: []const u8, data: []const u8) !void {
+    const cwd = std.Io.Dir.cwd();
+    var target = abs_path;
+    if (cwd.statFile(io, abs_path, .{ .follow_symlinks = false })) |st| {
+        if (st.kind == .sym_link) target = std.Io.Dir.realPathFileAbsoluteAlloc(io, abs_path, arena) catch |e| switch (e) {
+            error.FileNotFound => return error.DanglingSymlink,
+            else => return e,
+        };
+    } else |e| switch (e) {
+        error.FileNotFound => {},
+        else => return e,
+    }
+    var keep_mode: ?std.Io.File.Permissions = null;
+    if (cwd.statFile(io, target, .{})) |st| {
+        if (st.kind == .directory) return error.IsDir;
+        keep_mode = st.permissions;
+    } else |e| switch (e) {
+        error.FileNotFound => {},
+        else => return e,
+    }
+    const dir = std.fs.path.dirnamePosix(target) orelse "/";
+    if (keep_mode == null) try cwd.createDirPath(io, dir);
+
+    const base = std.fs.path.basenamePosix(target);
+    var rnd: [8]u8 = undefined;
+    io.random(&rnd);
+    // Bounded so the temp name stays under the 255-byte name limit.
+    const tmp_name = try std.fmt.allocPrint(arena, ".{s}.{s}.cx-tmp", .{ base[0..@min(base.len, 200)], &std.fmt.bytesToHex(rnd, .lower) });
+    const tmp = try std.fs.path.join(arena, &.{ dir, tmp_name });
+    {
+        // Exclusive: a stale or planted file at the temp name is never reused.
+        var f = try cwd.createFile(io, tmp, .{ .exclusive = true, .permissions = keep_mode orelse .default_file });
+        defer f.close(io);
+        errdefer cwd.deleteFile(io, tmp) catch {};
+        // The create mode is filtered by the umask; set the original mode exactly.
+        if (keep_mode) |m| try f.setPermissions(io, m);
+        try f.writeStreamingAll(io, data);
+        try f.sync(io);
+    }
+    cwd.rename(tmp, cwd, target, io) catch |e| {
+        cwd.deleteFile(io, tmp) catch {};
+        return e;
+    };
+}
+
+// ---------------------------------------------------------------- read
+
+const read_schema =
+    \\{"type":"object","properties":{"path":{"type":"string","description":"File path, absolute or relative to the project root"},"offset":{"type":"integer","minimum":1,"description":"First line to show (1-based, default 1)"},"limit":{"type":"integer","minimum":1,"description":"Most lines to show (default 2000)"}},"required":["path"]}
+;
+
+pub const read: Tool = .{
+    .name = "read",
+    .description = "Read a text file. Lines come back numbered like `cat -n`; use offset/limit to page through long files. Read a file before you write or edit it.",
+    .schema_json = read_schema,
+    .effect = .read,
+    .run = runRead,
+};
+
+const ReadArgs = struct { path: []const u8, offset: ?i64 = null, limit: ?i64 = null };
+
+fn runRead(ctx: *Context, args: std.json.Value) anyerror!Output {
+    const a = try tool.decodeArgs(ReadArgs, ctx, args);
+    const offset = a.offset orelse 1;
+    const limit = a.limit orelse default_read_lines;
+    if (offset < 1) return tool.invalid(ctx, "invalid arguments: offset must be at least 1", .{});
+    if (limit < 1) return tool.invalid(ctx, "invalid arguments: limit must be at least 1", .{});
+    const abs = try resolve(ctx, a.path);
+    const bytes = std.Io.Dir.cwd().readFileAlloc(ctx.io, abs, ctx.arena, .limited(max_file_bytes)) catch |e| switch (e) {
+        error.StreamTooLong => return failed(ctx, "file too large (>10 MiB); use grep or read with offset/limit on a smaller file", .{}),
+        error.FileNotFound => return failed(ctx, "file not found: {s}", .{a.path}),
+        error.IsDir => return failed(ctx, "{s} is a directory, not a file", .{a.path}),
+        else => return e,
+    };
+    try ctx.reads.record(ctx.io, abs, bytes);
+
+    if (std.mem.indexOfScalar(u8, bytes[0..@min(bytes.len, binary_probe_bytes)], 0) != null)
+        return .{ .text = try std.fmt.allocPrint(ctx.arena, "binary file ({d} bytes)", .{bytes.len}) };
+    if (bytes.len == 0) return .{ .text = "(empty file)" };
+
+    const total = std.mem.countScalar(u8, bytes, '\n') + @intFromBool(bytes[bytes.len - 1] != '\n');
+    const first: usize = @intCast(offset);
+    if (first > total) return failed(ctx, "offset {d} is past the end of {s} ({d} lines)", .{ first, a.path, total });
+    const last = @min(total, first - 1 + @as(usize, @intCast(@min(limit, std.math.maxInt(u32)))));
+
+    var out: std.Io.Writer.Allocating = .init(ctx.arena);
+    var it = std.mem.splitScalar(u8, bytes, '\n');
+    var n: usize = 0;
+    while (it.next()) |line| {
+        n += 1;
+        if (n < first) continue;
+        if (n > last) break;
+        try out.writer.print("{d:>6}\t{s}\n", .{ n, line });
+    }
+    if (first > 1 or last < total) try out.writer.print("[lines {d}-{d} of {d}]", .{ first, last, total });
+    return .{ .text = out.written() };
+}
+
+// ---------------------------------------------------------------- write
+
+const write_schema =
+    \\{"type":"object","properties":{"path":{"type":"string","description":"File path, absolute or relative to the project root"},"content":{"type":"string","description":"The complete new file content"}},"required":["path","content"]}
+;
+
+pub const write: Tool = .{
+    .name = "write",
+    .description = "Create a file or replace its whole content. Parent directories are created. An existing file must be read first; prefer edit for small changes.",
+    .schema_json = write_schema,
+    .effect = .write,
+    .run = runWrite,
+};
+
+const WriteArgs = struct { path: []const u8, content: []const u8 };
+
+/// Fails with the standard refusal if `abs` exists and is unread or stale.
+fn refusal(ctx: *Context, verb: []const u8, path: []const u8, err: anyerror) !Output {
+    return switch (err) {
+        error.NotRead => failed(ctx, "refusing to {s} {s}: read it first", .{ verb, path }),
+        error.ChangedSinceRead => failed(ctx, "refusing to {s} {s}: it changed on disk since you read it; read it again", .{ verb, path }),
+        else => err,
+    };
+}
+
+fn runWrite(ctx: *Context, args: std.json.Value) anyerror!Output {
+    const a = try tool.decodeArgs(WriteArgs, ctx, args);
+    if (a.content.len >= max_file_bytes)
+        return tool.invalid(ctx, "invalid arguments: content must be under {d} bytes", .{max_file_bytes});
+    const abs = try resolve(ctx, a.path);
+    const cwd = std.Io.Dir.cwd();
+    if (cwd.statFile(ctx.io, abs, .{})) |st| {
+        if (st.kind == .directory) return failed(ctx, "{s} is a directory, not a file", .{a.path});
+        ctx.reads.check(ctx.io, abs) catch |e| return refusal(ctx, "write", a.path, e);
+    } else |e| switch (e) {
+        error.FileNotFound => {},
+        else => return e,
+    }
+    writeFileAtomic(ctx.io, ctx.arena, abs, a.content) catch |e| switch (e) {
+        error.DanglingSymlink => return failed(ctx, "refusing to write {s}: it is a symlink to a missing file", .{a.path}),
+        else => return e,
+    };
+    try ctx.reads.record(ctx.io, abs, a.content);
+    return .{ .text = try std.fmt.allocPrint(ctx.arena, "wrote {d} bytes to {s}", .{ a.content.len, a.path }) };
+}
+
+// ---------------------------------------------------------------- edit
+
+const edit_schema =
+    \\{"type":"object","properties":{"path":{"type":"string","description":"File path, absolute or relative to the project root"},"old_string":{"type":"string","description":"Text to replace; must match one place in the file"},"new_string":{"type":"string","description":"Replacement text"},"replace_all":{"type":"boolean","description":"Replace every exact occurrence of old_string (default false)"}},"required":["path","old_string","new_string"]}
+;
+
+pub const edit: Tool = .{
+    .name = "edit",
+    .description = "Replace old_string with new_string in a file you have read. old_string must match exactly one place; include surrounding lines to make it unique. Small whitespace or indentation differences are tolerated when the match is still unique.",
+    .schema_json = edit_schema,
+    .effect = .write,
+    .run = runEdit,
+};
+
+const EditArgs = struct { path: []const u8, old_string: []const u8, new_string: []const u8, replace_all: bool = false };
+
+fn runEdit(ctx: *Context, args: std.json.Value) anyerror!Output {
+    const a = try tool.decodeArgs(EditArgs, ctx, args);
+    if (a.old_string.len == 0)
+        return tool.invalid(ctx, "invalid arguments: old_string is empty; use write to create or replace a whole file", .{});
+    if (a.old_string.len > edit_apply.max_old_bytes)
+        return tool.invalid(ctx, "invalid arguments: old_string is longer than {d} bytes", .{edit_apply.max_old_bytes});
+    if (a.new_string.len > edit_apply.max_new_bytes)
+        return tool.invalid(ctx, "invalid arguments: new_string is longer than {d} bytes", .{edit_apply.max_new_bytes});
+    if (std.mem.eql(u8, a.old_string, a.new_string))
+        return tool.invalid(ctx, "invalid arguments: old_string and new_string are identical", .{});
+    const abs = try resolve(ctx, a.path);
+    const content = std.Io.Dir.cwd().readFileAlloc(ctx.io, abs, ctx.arena, .limited(max_file_bytes)) catch |e| switch (e) {
+        error.StreamTooLong => return failed(ctx, "file too large to edit (>10 MiB): {s}", .{a.path}),
+        error.FileNotFound => return failed(ctx, "file not found: {s}; use write to create a new file", .{a.path}),
+        error.IsDir => return failed(ctx, "{s} is a directory, not a file", .{a.path}),
+        else => return e,
+    };
+    // Compares the bytes being edited, so nothing can change between check and edit.
+    ctx.reads.checkContent(ctx.io, abs, content) catch |e| return refusal(ctx, "edit", a.path, e);
+
+    var diag: edit_apply.Diagnostics = .{};
+    const applied = edit_apply.applyDiag(ctx.gpa, content, a.old_string, a.new_string, a.replace_all, &diag) catch |e| switch (e) {
+        error.NotFound => return failed(ctx, "old_string not found in {s}; read the file again and copy the text exactly", .{a.path}),
+        error.Ambiguous => return ambiguous(ctx, a.path, &diag),
+        error.ResultTooLarge => return failed(ctx, "the edited {s} would be 10 MiB or larger", .{a.path}),
+        else => return e,
+    };
+    defer ctx.gpa.free(applied.text);
+    writeFileAtomic(ctx.io, ctx.arena, abs, applied.text) catch |e| switch (e) {
+        error.DanglingSymlink => return failed(ctx, "refusing to edit {s}: it is a symlink to a missing file", .{a.path}),
+        else => return e,
+    };
+    try ctx.reads.record(ctx.io, abs, applied.text);
+    return .{ .text = try std.fmt.allocPrint(ctx.arena, "edited {s} ({t}, {d} replacement(s))", .{ a.path, applied.strategy, applied.count }) };
+}
+
+fn ambiguous(ctx: *Context, path: []const u8, diag: *const edit_apply.Diagnostics) !Output {
+    var out: std.Io.Writer.Allocating = .init(ctx.arena);
+    try out.writer.print("old_string matches more than one place in {s} (line", .{path});
+    for (diag.lines(), 0..) |l, i| try out.writer.print("{s}{d}", .{ if (i == 0) " " else ", ", l });
+    if (diag.truncated) try out.writer.writeAll(", ...");
+    try out.writer.writeAll("); include more surrounding lines to make it unique");
+    if (diag.strategy == .exact) try out.writer.writeAll(", or set replace_all to replace every occurrence");
+    return .{ .text = out.written(), .status = .failed };
+}
+
+// ---------------------------------------------------------------- tests
+
+const registry = @import("registry.zig");
+const TestEnv = registry.TestEnv;
+const Registry = registry.Registry;
+const chat = @import("../shared/shared.zig").chat;
+
+test "edit refuses unread files and files changed since read" {
+    const t = try TestEnv.init(32768);
+    defer t.deinit();
+    try t.writeProjectFile("f.txt", "hello\n");
+    const reg = Registry.init(&list);
+    const r1 = reg.execute(&t.ctx, .{ .id = "1", .name = "edit", .args_json = "{\"path\":\"f.txt\",\"old_string\":\"hello\",\"new_string\":\"bye\"}" });
+    try std.testing.expectEqual(chat.ToolStatus.failed, r1.status);
+    try std.testing.expect(std.mem.indexOf(u8, r1.content, "read it first") != null);
+    _ = reg.execute(&t.ctx, .{ .id = "2", .name = "read", .args_json = "{\"path\":\"f.txt\"}" });
+    try t.writeProjectFile("f.txt", "hello world\n"); // external change
+    const r3 = reg.execute(&t.ctx, .{ .id = "3", .name = "edit", .args_json = "{\"path\":\"f.txt\",\"old_string\":\"hello\",\"new_string\":\"bye\"}" });
+    try std.testing.expect(std.mem.indexOf(u8, r3.content, "changed on disk") != null);
+    _ = reg.execute(&t.ctx, .{ .id = "4", .name = "read", .args_json = "{\"path\":\"f.txt\"}" });
+    const r5 = reg.execute(&t.ctx, .{ .id = "5", .name = "edit", .args_json = "{\"path\":\"f.txt\",\"old_string\":\"hello\",\"new_string\":\"bye\"}" });
+    try std.testing.expectEqual(chat.ToolStatus.ok, r5.status);
+    try std.testing.expectEqualStrings("bye world\n", try t.readProjectFile("f.txt"));
+}
+
+test "write creates new files without a read and numbers lines on read" {
+    const t = try TestEnv.init(32768);
+    defer t.deinit();
+    const reg = Registry.init(&list);
+    try std.testing.expectEqual(chat.ToolStatus.ok, reg.execute(&t.ctx, .{ .id = "1", .name = "write", .args_json = "{\"path\":\"d/new.txt\",\"content\":\"a\\nb\\n\"}" }).status);
+    const r = reg.execute(&t.ctx, .{ .id = "2", .name = "read", .args_json = "{\"path\":\"d/new.txt\",\"offset\":2,\"limit\":1}" });
+    try std.testing.expectEqualStrings("     2\tb\n[lines 2-2 of 2]", r.content);
+}
+
+test "write refuses an unread or stale existing file; its own write counts as a read" {
+    const t = try TestEnv.init(32768);
+    defer t.deinit();
+    try t.writeProjectFile("f.txt", "x");
+    const reg = Registry.init(&list);
+    const r1 = reg.execute(&t.ctx, .{ .id = "1", .name = "write", .args_json = "{\"path\":\"f.txt\",\"content\":\"y\"}" });
+    try std.testing.expectEqualStrings("refusing to write f.txt: read it first", r1.content);
+    _ = reg.execute(&t.ctx, .{ .id = "2", .name = "read", .args_json = "{\"path\":\"f.txt\"}" });
+    try t.writeProjectFile("f.txt", "z");
+    const r3 = reg.execute(&t.ctx, .{ .id = "3", .name = "write", .args_json = "{\"path\":\"f.txt\",\"content\":\"y\"}" });
+    try std.testing.expectEqualStrings("refusing to write f.txt: it changed on disk since you read it; read it again", r3.content);
+    _ = reg.execute(&t.ctx, .{ .id = "4", .name = "read", .args_json = "{\"path\":\"f.txt\"}" });
+    const r5 = reg.execute(&t.ctx, .{ .id = "5", .name = "write", .args_json = "{\"path\":\"f.txt\",\"content\":\"y\"}" });
+    try std.testing.expectEqualStrings("wrote 1 bytes to f.txt", r5.content);
+    // A second write needs no re-read: the tracker holds what was written.
+    const r6 = reg.execute(&t.ctx, .{ .id = "6", .name = "write", .args_json = "{\"path\":\"f.txt\",\"content\":\"w\"}" });
+    try std.testing.expectEqual(chat.ToolStatus.ok, r6.status);
+    try std.testing.expectEqualStrings("w", try t.readProjectFile("f.txt"));
+}
+
+test "resolve normalizes and rejects empty or NUL paths" {
+    const t = try TestEnv.init(32768);
+    defer t.deinit();
+    const want = try std.fs.path.join(t.ctx.arena, &.{ t.root, "b/c.txt" });
+    try std.testing.expectEqualStrings(want, try resolve(&t.ctx, "a/../b/./c.txt"));
+    try std.testing.expectEqualStrings("/etc/hosts", try resolve(&t.ctx, "/etc/../etc//hosts"));
+    try std.testing.expectEqualStrings("/", try resolve(&t.ctx, "/../.."));
+    try std.testing.expectEqualStrings(t.base, try resolve(&t.ctx, ".."));
+    try std.testing.expectError(error.InvalidArguments, resolve(&t.ctx, ""));
+    try std.testing.expect(std.mem.indexOf(u8, t.ctx.arg_error, "empty") != null);
+    try std.testing.expectError(error.InvalidArguments, resolve(&t.ctx, "a\x00b"));
+    try std.testing.expect(std.mem.indexOf(u8, t.ctx.arg_error, "NUL") != null);
+    const reg = Registry.init(&list);
+    const r = reg.execute(&t.ctx, .{ .id = "1", .name = "read", .args_json = "{\"path\":\"a\\u0000b\"}" });
+    try std.testing.expectEqual(chat.ToolStatus.failed, r.status);
+}
+
+test "read: footer, binary files, empty files, and too-large files" {
+    const t = try TestEnv.init(32768);
+    defer t.deinit();
+    const reg = Registry.init(&list);
+    try t.writeProjectFile("three.txt", "a\nb\nc");
+    try std.testing.expectEqualStrings("     1\ta\n     2\tb\n     3\tc\n", reg.execute(&t.ctx, .{ .id = "1", .name = "read", .args_json = "{\"path\":\"three.txt\"}" }).content);
+    try std.testing.expectEqualStrings("     1\ta\n     2\tb\n[lines 1-2 of 3]", reg.execute(&t.ctx, .{ .id = "2", .name = "read", .args_json = "{\"path\":\"three.txt\",\"limit\":2}" }).content);
+    try std.testing.expectEqual(chat.ToolStatus.failed, reg.execute(&t.ctx, .{ .id = "3", .name = "read", .args_json = "{\"path\":\"three.txt\",\"offset\":9}" }).status);
+    try std.testing.expectEqual(chat.ToolStatus.failed, reg.execute(&t.ctx, .{ .id = "4", .name = "read", .args_json = "{\"path\":\"three.txt\",\"offset\":0}" }).status);
+    try t.writeProjectFile("bin", "ab\x00cd");
+    try std.testing.expectEqualStrings("binary file (5 bytes)", reg.execute(&t.ctx, .{ .id = "5", .name = "read", .args_json = "{\"path\":\"bin\"}" }).content);
+    try t.writeProjectFile("empty", "");
+    try std.testing.expectEqualStrings("(empty file)", reg.execute(&t.ctx, .{ .id = "6", .name = "read", .args_json = "{\"path\":\"empty\"}" }).content);
+    const big = try t.ctx.arena.alloc(u8, max_file_bytes);
+    @memset(big, 'x');
+    try t.writeProjectFile("big", big);
+    const r = reg.execute(&t.ctx, .{ .id = "7", .name = "read", .args_json = "{\"path\":\"big\"}" });
+    try std.testing.expectEqual(chat.ToolStatus.failed, r.status);
+    try std.testing.expect(std.mem.startsWith(u8, r.content, "file too large (>10 MiB)"));
+    try std.testing.expectEqual(chat.ToolStatus.failed, reg.execute(&t.ctx, .{ .id = "8", .name = "read", .args_json = "{\"path\":\"missing\"}" }).status);
+}
+
+test "edit reports ambiguity with line numbers and the strategy used" {
+    const t = try TestEnv.init(32768);
+    defer t.deinit();
+    const reg = Registry.init(&list);
+    try t.writeProjectFile("f.txt", "x = 1\ny = 2\nx = 1\n");
+    _ = reg.execute(&t.ctx, .{ .id = "1", .name = "read", .args_json = "{\"path\":\"f.txt\"}" });
+    const r = reg.execute(&t.ctx, .{ .id = "2", .name = "edit", .args_json = "{\"path\":\"f.txt\",\"old_string\":\"x = 1\",\"new_string\":\"x = 3\"}" });
+    try std.testing.expectEqualStrings("old_string matches more than one place in f.txt (line 1, 3); include more surrounding lines to make it unique, or set replace_all to replace every occurrence", r.content);
+    const r2 = reg.execute(&t.ctx, .{ .id = "3", .name = "edit", .args_json = "{\"path\":\"f.txt\",\"old_string\":\"y  =  2\",\"new_string\":\"y = 4\"}" });
+    try std.testing.expectEqualStrings("edited f.txt (whitespace_normalized, 1 replacement(s))", r2.content);
+    const r3 = reg.execute(&t.ctx, .{ .id = "4", .name = "edit", .args_json = "{\"path\":\"f.txt\",\"old_string\":\"x = 1\",\"new_string\":\"x = 3\",\"replace_all\":true}" });
+    try std.testing.expectEqualStrings("edited f.txt (exact, 2 replacement(s))", r3.content);
+    try std.testing.expectEqualStrings("x = 3\ny = 4\nx = 3\n", try t.readProjectFile("f.txt"));
+}
+
+test "write and edit keep the file's permission mode" {
+    const t = try TestEnv.init(32768);
+    defer t.deinit();
+    const io = std.testing.io;
+    const reg = Registry.init(&list);
+    try t.writeProjectFile("run.sh", "echo hi\n");
+    var f = try t.tmp.dir.openFile(io, "repo/run.sh", .{});
+    try f.setPermissions(io, .fromMode(0o751));
+    f.close(io);
+    _ = reg.execute(&t.ctx, .{ .id = "1", .name = "read", .args_json = "{\"path\":\"run.sh\"}" });
+    try std.testing.expectEqual(chat.ToolStatus.ok, reg.execute(&t.ctx, .{ .id = "2", .name = "edit", .args_json = "{\"path\":\"run.sh\",\"old_string\":\"hi\",\"new_string\":\"yo\"}" }).status);
+    try std.testing.expectEqual(@as(std.posix.mode_t, 0o751), (try t.tmp.dir.statFile(io, "repo/run.sh", .{})).permissions.toMode() & 0o777);
+    // 0o666 survives a write even though the umask would strip group/other write bits.
+    var g = try t.tmp.dir.openFile(io, "repo/run.sh", .{});
+    try g.setPermissions(io, .fromMode(0o666));
+    g.close(io);
+    try std.testing.expectEqual(chat.ToolStatus.ok, reg.execute(&t.ctx, .{ .id = "3", .name = "write", .args_json = "{\"path\":\"run.sh\",\"content\":\"true\\n\"}" }).status);
+    try std.testing.expectEqual(@as(std.posix.mode_t, 0o666), (try t.tmp.dir.statFile(io, "repo/run.sh", .{})).permissions.toMode() & 0o777);
+    try std.testing.expectEqualStrings("true\n", try t.readProjectFile("run.sh"));
+    // No temp files are left behind.
+    var dir = try t.tmp.dir.openDir(io, "repo", .{ .iterate = true });
+    defer dir.close(io);
+    var it = dir.iterate();
+    while (try it.next(io)) |e| try std.testing.expect(!std.mem.endsWith(u8, e.name, ".cx-tmp"));
+}
+
+test "write and edit go through a symlink and keep it a symlink" {
+    const t = try TestEnv.init(32768);
+    defer t.deinit();
+    const io = std.testing.io;
+    const reg = Registry.init(&list);
+    try t.writeProjectFile("real/target.txt", "one\n");
+    try t.tmp.dir.symLink(io, "real/target.txt", "repo/link.txt", .{});
+    _ = reg.execute(&t.ctx, .{ .id = "1", .name = "read", .args_json = "{\"path\":\"link.txt\"}" });
+    try std.testing.expectEqual(chat.ToolStatus.ok, reg.execute(&t.ctx, .{ .id = "2", .name = "edit", .args_json = "{\"path\":\"link.txt\",\"old_string\":\"one\",\"new_string\":\"two\"}" }).status);
+    try std.testing.expectEqual(chat.ToolStatus.ok, reg.execute(&t.ctx, .{ .id = "3", .name = "write", .args_json = "{\"path\":\"link.txt\",\"content\":\"three\\n\"}" }).status);
+    const st = try t.tmp.dir.statFile(io, "repo/link.txt", .{ .follow_symlinks = false });
+    try std.testing.expectEqual(std.Io.File.Kind.sym_link, st.kind);
+    try std.testing.expectEqualStrings("three\n", try t.readProjectFile("real/target.txt"));
+    // A dangling link is refused rather than replaced by a regular file.
+    try t.tmp.dir.symLink(io, "nowhere.txt", "repo/dangling.txt", .{});
+    const r = reg.execute(&t.ctx, .{ .id = "4", .name = "write", .args_json = "{\"path\":\"dangling.txt\",\"content\":\"x\"}" });
+    try std.testing.expectEqual(chat.ToolStatus.failed, r.status);
+    try std.testing.expect(std.mem.indexOf(u8, r.content, "symlink to a missing file") != null);
+    try std.testing.expectEqual(std.Io.File.Kind.sym_link, (try t.tmp.dir.statFile(io, "repo/dangling.txt", .{ .follow_symlinks = false })).kind);
+}
