@@ -554,7 +554,8 @@ const Fwd = struct {
     fn emit(ctx: *anyopaque, ev: event.Event) anyerror!void {
         const self: *Fwd = @ptrCast(@alignCast(ctx));
         Attempt.markProgress(self.att);
-        self.events +|= 1;
+        // Usage alone is not a response: a usage-only stream is retried as empty.
+        if (ev != .usage) self.events +|= 1;
         switch (ev) {
             .failure => |f| return self.att.decoderFailure(f),
             .usage => |u| if (self.keep_last_usage) {
@@ -1002,6 +1003,50 @@ test "openai chat: [DONE] without finish_reason completes; no [DONE] is truncati
     try std.testing.expectEqual(Outcome.completed, try h.gw.run(empty_req, "local/m", rec2.tee(acc2.sink()), &cancel));
     try std.testing.expectEqual(@as(u32, 1), rec2.retries);
     try std.testing.expectEqualStrings("hi", (try acc2.message()).text);
+}
+
+test "openai chat: a [DONE]-only or usage-only stream is retried as empty_stream" {
+    const io = std.testing.io;
+    var dog = try io.concurrent(watchdog, .{io});
+    defer dog.cancel(io);
+    const ok = sseResponse("data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\ndata: [DONE]\n\n");
+    var srv = try Server.start(&.{
+        .{ .bytes = sseResponse("data: [DONE]\n\n") },
+        .{ .bytes = ok },
+        .{ .bytes = sseResponse("data: {\"choices\":[],\"usage\":{\"prompt_tokens\":5}}\n\ndata: [DONE]\n\n") },
+        .{ .bytes = ok },
+    });
+    defer srv.deinit();
+    var fut = try io.concurrent(Server.serve, .{ &srv, io });
+    defer fut.cancel(io);
+    var url_buf: [64]u8 = undefined;
+    const h = try Harness.init("");
+    defer h.deinit();
+    try h.provider("local", srv.url(&url_buf));
+    try h.env.put("LOCAL_API_KEY", test_key);
+    h.gw.retry_scale = 0.01;
+    const Reasons = struct {
+        empty: u32 = 0,
+        other: u32 = 0,
+        inner: Sink = undefined,
+        fn emit(ctx: *anyopaque, ev: Event) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (ev == .retry) {
+                if (std.mem.eql(u8, ev.retry.reason, "empty_stream")) self.empty += 1 else self.other += 1;
+            }
+            try self.inner.emit(ev);
+        }
+    };
+    var cancel = std.atomic.Value(bool).init(false);
+    for (0..2) |_| {
+        var acc = Accumulator.init(std.testing.allocator);
+        defer acc.deinit();
+        var reasons: Reasons = .{ .inner = acc.sink() };
+        try std.testing.expectEqual(Outcome.completed, try h.gw.run(empty_req, "local/m", .{ .ctx = &reasons, .emitFn = Reasons.emit }, &cancel));
+        try std.testing.expectEqual(@as(u32, 1), reasons.empty);
+        try std.testing.expectEqual(@as(u32, 0), reasons.other);
+        try std.testing.expectEqualStrings("hi", (try acc.message()).text);
+    }
 }
 
 test "an empty 200 stream is retried as empty_stream" {

@@ -141,6 +141,8 @@ pub const Decoder = struct {
     done: bool = false,
     /// Set once a `finish_reason` has been emitted.
     finished: bool = false,
+    /// Set once text, reasoning, or a tool call has been emitted.
+    saw_output: bool = false,
 
     pub fn init(gpa: std.mem.Allocator) Decoder {
         return .{ .gpa = gpa, .arena = .init(gpa) };
@@ -162,8 +164,14 @@ pub const Decoder = struct {
         if (w.@"error") |e| return sink.emit(.{ .failure = .{ .kind = .http_status, .status = 500, .message = e.message } });
         for (w.choices orelse &.{}) |ch| {
             if (ch.delta) |d| {
-                if (d.content) |t| if (t.len > 0) try sink.emit(.{ .text_delta = t });
-                if (d.reasoning_content) |t| if (t.len > 0) try sink.emit(.{ .reasoning_delta = t });
+                if (d.content) |t| if (t.len > 0) {
+                    self.saw_output = true;
+                    try sink.emit(.{ .text_delta = t });
+                };
+                if (d.reasoning_content) |t| if (t.len > 0) {
+                    self.saw_output = true;
+                    try sink.emit(.{ .reasoning_delta = t });
+                };
                 for (d.tool_calls orelse &.{}) |c| if (!try self.toolCall(c, sink)) return;
             }
             if (ch.finish_reason) |r| {
@@ -200,6 +208,7 @@ pub const Decoder = struct {
                 return false;
             }
             try self.calls.put(self.gpa, c.index, true);
+            self.saw_output = true;
             const name = if (f) |x| x.name orelse "" else "";
             try sink.emit(.{ .tool_call_start = .{ .index = c.index, .id = id, .name = name } });
         }
@@ -218,11 +227,13 @@ pub const Decoder = struct {
     /// Closes any tool call the stream left open (no `finish_reason` seen). Some
     /// servers end with `[DONE]` and never send a `finish_reason`; `[DONE]` proves
     /// the stream ended cleanly, so a finish is synthesized: `tool_calls` when any
-    /// tool call was opened, else `stop`. Without `[DONE]` none is emitted, so the
-    /// gateway treats the stream as truncated.
+    /// tool call was opened, else `stop`. Only after real output: a stream of just
+    /// `[DONE]` (or usage and `[DONE]`) gets no finish, so the gateway retries it
+    /// as empty. Without `[DONE]` none is emitted, so the gateway treats the
+    /// stream as truncated.
     pub fn finish(self: *Decoder, sink: event.Sink) !void {
         try self.closeOpen(sink);
-        if (self.done and !self.finished) {
+        if (self.done and !self.finished and self.saw_output) {
             self.finished = true;
             try sink.emit(.{ .finish = if (self.calls.count() > 0) .tool_calls else .stop });
         }
@@ -409,6 +420,15 @@ test "[DONE] without finish_reason synthesizes a finish; no [DONE] emits none" {
         var acc = event.Accumulator.init(gpa);
         defer acc.deinit();
         try feedAll(gpa, &.{"{\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}"}, &acc);
+        try std.testing.expectEqual(null, acc.finish);
+    }
+    for ([_][]const []const u8{
+        &.{"[DONE]"},
+        &.{ "{\"choices\":[],\"usage\":{\"prompt_tokens\":5,\"completion_tokens\":0}}", "[DONE]" },
+    }) |payloads| {
+        var acc = event.Accumulator.init(gpa);
+        defer acc.deinit();
+        try feedAll(gpa, payloads, &acc);
         try std.testing.expectEqual(null, acc.finish);
     }
 }
