@@ -473,10 +473,15 @@ const Attempt = struct {
     fn statusFailure(att: *Attempt, stream: *net.Stream) !void {
         // Before the body: reading it reuses the buffer the response head lives in.
         const retry_after_ms = stream.retryAfterMs();
-        const buf = try att.arena.allocator().alloc(u8, max_error_body_bytes);
+        // Read past the limit by the longest secret, so a secret that starts before the
+        // limit is redacted whole rather than cut to a prefix that no longer matches.
+        var longest: usize = 0;
+        for (att.secrets.items) |sec| longest = @max(longest, sec.len);
+        const buf = try att.arena.allocator().alloc(u8, max_error_body_bytes + @min(longest, max_error_body_bytes));
         const n = stream.reader().readSliceShort(buf) catch 0;
         if (att.abort.load(.acquire)) return error.Canceled;
-        const body = try att.redacted(buf[0..n]);
+        const clean = try secret.redactUntil(att.arena.allocator(), buf[0..n], att.secrets.items, max_error_body_bytes);
+        const body = capUtf8(std.mem.trim(u8, clean, " \t\r\n"), max_message_bytes);
         const message = if (body.len == 0)
             try std.fmt.allocPrint(att.arena.allocator(), "HTTP {d}", .{stream.status})
         else
@@ -912,6 +917,26 @@ test "a non-200 body is redacted before it is reported" {
     const f = h.acc.failure.?;
     try std.testing.expectEqual(@as(u16, 400), f.status);
     try std.testing.expect(std.mem.indexOf(u8, f.message, test_key) == null);
+    try std.testing.expect(std.mem.indexOf(u8, f.message, "[REDACTED]") != null);
+}
+
+test "a secret straddling the error-body read limit does not leak its prefix" {
+    const io = std.testing.io;
+    var dog = try io.concurrent(watchdog, .{io});
+    defer dog.cancel(io);
+    // Leading whitespace is trimmed, so only the key's first bytes would be left.
+    const body = shared.text.repeat(" ", max_error_body_bytes - 8) ++ test_key;
+    var srv = try Server.start(&.{.{ .bytes = plainResponse("400 Bad Request", "", body) }});
+    defer srv.deinit();
+    var fut = try io.concurrent(Server.serve, .{ &srv, io });
+    defer fut.cancel(io);
+    var url_buf: [64]u8 = undefined;
+    const h = try anthropicHarness(&srv, &url_buf);
+    defer h.deinit();
+    var cancel = std.atomic.Value(bool).init(false);
+    try std.testing.expectEqual(Outcome.failed, try h.gw.run(empty_req, "anthropic/m", h.acc.sink(), &cancel));
+    const f = h.acc.failure.?;
+    try std.testing.expect(std.mem.indexOf(u8, f.message, test_key[0..8]) == null);
     try std.testing.expect(std.mem.indexOf(u8, f.message, "[REDACTED]") != null);
 }
 

@@ -83,21 +83,31 @@ test "zeroAndFree overwrites bytes before release" {
 
 /// Replaces each non-empty secret in `text` with "[REDACTED]". Caller owns the result.
 pub fn redact(gpa: std.mem.Allocator, text: []const u8, secrets: []const []const u8) std.mem.Allocator.Error![]u8 {
+    return redactUntil(gpa, text, secrets, text.len);
+}
+
+/// `redact` for the part of `text` before `end`. Every byte any secret occurrence
+/// covers is hidden, so overlapping secrets (or one a prefix of another) leak nothing;
+/// a run of covered bytes becomes one "[REDACTED]". An occurrence that starts before
+/// `end` is hidden whole and the output stops after it, so a caller that reads past its
+/// limit by the longest secret's length can cut at the limit without leaving a prefix.
+/// Caller owns the result.
+pub fn redactUntil(gpa: std.mem.Allocator, text: []const u8, secrets: []const []const u8, end: usize) std.mem.Allocator.Error![]u8 {
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(gpa);
+    var covered_to: usize = 0;
+    var in_run = false;
     var i: usize = 0;
-    while (i < text.len) {
-        // Longest match wins, so a secret that is a prefix of another cannot leak its tail.
-        var best: usize = 0;
-        for (secrets) |s| {
-            if (s.len > best and std.mem.startsWith(u8, text[i..], s)) best = s.len;
-        }
-        if (best > 0) {
-            try out.appendSlice(gpa, "[REDACTED]");
-            i += best;
+    while (i < text.len and (i < end or i < covered_to)) : (i += 1) {
+        if (i < end) for (secrets) |s| {
+            if (s.len > 0 and i + s.len > covered_to and std.mem.startsWith(u8, text[i..], s)) covered_to = i + s.len;
+        };
+        if (i < covered_to) {
+            if (!in_run) try out.appendSlice(gpa, "[REDACTED]");
+            in_run = true;
         } else {
+            in_run = false;
             try out.append(gpa, text[i]);
-            i += 1;
         }
     }
     return out.toOwnedSlice(gpa);
@@ -116,4 +126,21 @@ test "redact replaces the longest secret when one is a prefix of another" {
         defer gpa.free(got);
         try std.testing.expectEqualStrings("tok=[REDACTED]", got);
     }
+}
+
+test "redact hides every byte of overlapping secrets" {
+    const gpa = std.testing.allocator;
+    const got = try redact(gpa, "x abcdefxyz y", &.{ "abcdef", "defxyz" });
+    defer gpa.free(got);
+    try std.testing.expectEqualStrings("x [REDACTED] y", got);
+}
+
+test "redactUntil keeps text before the end, finishing a secret that crosses it" {
+    const gpa = std.testing.allocator;
+    const got = try redactUntil(gpa, "aaSECRETbbSECRET", &.{"SECRET"}, 4);
+    defer gpa.free(got);
+    try std.testing.expectEqualStrings("aa[REDACTED]", got);
+    const plain = try redactUntil(gpa, "abcdef", &.{"zz"}, 3);
+    defer gpa.free(plain);
+    try std.testing.expectEqualStrings("abc", plain);
 }
