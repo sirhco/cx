@@ -103,8 +103,8 @@ pub fn build(b: *std.Build) void {
     } else e2e_step.dependOn(&b.addSystemCommand(&.{ "echo", "no e2e tests" }).step);
 
     const smoke_step = b.step("smoke", "Live provider round-trips (opt-in via CX_SMOKE_*)");
-    if (fileExists(b, "tests/smoke/smoke.zig")) {
-        const smoke_mod = b.createModule(.{ .root_source_file = b.path("tests/smoke/smoke.zig"), .target = target, .optimize = optimize });
+    if (fileExists(b, "tests/smoke_root.zig")) {
+        const smoke_mod = b.createModule(.{ .root_source_file = b.path("tests/smoke_root.zig"), .target = target, .optimize = optimize });
         const run_smoke = b.addRunArtifact(b.addTest(.{ .root_module = smoke_mod }));
         run_smoke.step.dependOn(b.getInstallStep());
         run_smoke.has_side_effects = true;

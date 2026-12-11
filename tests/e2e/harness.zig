@@ -3,7 +3,8 @@
 //!
 //! Hermetic: the child env is built from scratch (only `PATH` is copied), `HOME` and
 //! `CX_HOME` point into the temp dir, `CX_NO_KEYCHAIN=1`, and the model is `fake/m`, so
-//! no run touches the real Keychain, `~/.cx`, gcloud, or the network. Every child runs
+//! no run touches the real Keychain, `~/.cx`, gcloud, or the network. `initLive` (the
+//! opt-in smoke tests only) also copies `HOME` and provider credentials; see its doc. Every child runs
 //! under a watchdog that SIGKILLs it after `default_timeout_ms`.
 const std = @import("std");
 
@@ -13,7 +14,7 @@ pub const Result = struct { code: u8, stdout: []u8, stderr: []u8, ms: i64 };
 pub const default_timeout_ms: i64 = 60_000;
 
 const copied_env = [_][]const u8{"PATH"};
-const copied_env_live = [_][]const u8{ "PATH", "ANTHROPIC_API_KEY", "GOOGLE_CLOUD_PROJECT", "GOOGLE_CLOUD_LOCATION", "CLOUDSDK_CONFIG" };
+const copied_env_live = [_][]const u8{ "PATH", "HOME", "ANTHROPIC_API_KEY", "SMOKE_API_KEY", "GOOGLE_CLOUD_PROJECT", "GOOGLE_CLOUD_LOCATION", "CLOUDSDK_CONFIG" };
 
 /// Kills `pid` with SIGKILL unless `done` is set first. Runs on its own thread.
 const Watchdog = struct {
@@ -101,7 +102,10 @@ pub const Project = struct {
     }
 
     /// Live providers: no CX_FAKE_*, real credentials copied from the environment.
-    /// CX_HOME is still a temp dir, so credentials stored with `cx auth login` are not visible.
+    /// `HOME` is the real one, so gcloud and its ADC file (`~/.config/gcloud`) are found.
+    /// CX_HOME is still a temp dir and CX_NO_KEYCHAIN=1, so credentials stored with
+    /// `cx auth login` are not visible and the real `~/.cx` is never written.
+    /// Never print `env` or child output unredacted: it can hold API keys.
     pub fn initLive(extra_config: ?[]const u8) !*Project {
         return initWith("", false, extra_config);
     }
@@ -134,8 +138,9 @@ pub const Project = struct {
         errdefer p.env.deinit();
         const names: []const []const u8 = if (fake) &copied_env else &copied_env_live;
         for (names) |k| if (std.testing.environ.getPosix(k)) |v| try p.env.put(k, v);
-        // HOME is the temp dir too, so nothing can reach the real ~/.cx or ~/.config/gcloud.
-        try p.env.put("HOME", p.base);
+        // Fake mode: HOME is the temp dir too, so nothing can reach the real ~/.cx or
+        // ~/.config/gcloud. Live mode keeps the copied HOME (temp dir if unset).
+        if (fake or p.env.get("HOME") == null) try p.env.put("HOME", p.base);
         try p.env.put("CX_HOME", p.home);
         try p.env.put("CX_NO_KEYCHAIN", "1");
         if (fake) {
