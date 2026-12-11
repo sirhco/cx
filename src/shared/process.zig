@@ -33,6 +33,26 @@ pub const RunResult = struct {
 pub const max_stdin_bytes = 64 * 1024;
 const poll_ms = 50;
 
+/// Starts `argv` directly (no shell) with `AI_AGENT=cx`, stdin/stdout/stderr on
+/// /dev/null and its own process group, then waits for that direct child to exit.
+/// Nothing is killed and no output is read, so nothing is capped. For launchers
+/// such as `xdg-open`, which may run a browser in the foreground for as long as it
+/// is open: call it on its own task. Cancelling the wait returns `error.Canceled`
+/// and leaves the process running.
+pub fn runDetached(gpa: std.mem.Allocator, io: Io, argv: []const []const u8, env: *const std.process.Environ.Map) !void {
+    var child_env = try childEnv(gpa, env);
+    defer child_env.deinit();
+    var child = try std.process.spawn(io, .{
+        .argv = argv,
+        .environ_map = &child_env,
+        .stdin = .ignore,
+        .stdout = .ignore,
+        .stderr = .ignore,
+        .pgid = 0,
+    });
+    _ = try child.wait(io);
+}
+
 pub fn childEnv(gpa: std.mem.Allocator, env: *const std.process.Environ.Map) !std.process.Environ.Map {
     var out = try env.clone(gpa);
     errdefer out.deinit();
@@ -428,4 +448,67 @@ test "a read error on one stream fails the run instead of losing output" {
         return error.TestExpectedError;
     } else |err| try std.testing.expectEqual(error.OutOfMemory, err);
     try std.testing.expect(std.Io.Timestamp.now(io, .awake).toMilliseconds() - start < 1500);
+}
+
+/// Waits up to 2 s for `dir/name` to hold "<pid>\n<AI_AGENT>\n", written by a
+/// child of `runDetached`.
+fn waitForPidFile(io: std.Io, dir: std.Io.Dir, name: []const u8, buf: []u8) !struct { pid: std.posix.pid_t, agent: []const u8 } {
+    var i: usize = 0;
+    while (i < 100) : (i += 1) {
+        const bytes = dir.readFile(io, name, buf) catch |err| switch (err) {
+            error.FileNotFound => {
+                try io.sleep(.fromMilliseconds(20), .awake);
+                continue;
+            },
+            else => |e| return e,
+        };
+        var lines = std.mem.splitScalar(u8, bytes, '\n');
+        const pid_line = lines.next() orelse "";
+        const agent = lines.next() orelse "";
+        if (lines.next() == null or agent.len == 0) {
+            try io.sleep(.fromMilliseconds(20), .awake);
+            continue;
+        }
+        return .{ .pid = try std.fmt.parseInt(std.posix.pid_t, pid_line, 10), .agent = agent };
+    }
+    return error.PidFileMissing;
+}
+
+test "runDetached neither caps output nor kills a child that outlives a cancelled wait" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var env = try testEnv(gpa);
+    defer env.deinit();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [128]u8 = undefined;
+    const path = try std.fmt.bufPrint(&path_buf, ".zig-cache/tmp/{s}/pid", .{tmp.sub_path});
+    // 64 KiB of output (far past run's cap), then it stays up like a browser.
+    const Launch = struct {
+        const script = "printf '%s\\n%s\\n' $$ \"$AI_AGENT\" > \"$1.part\"; mv \"$1.part\" \"$1\"; head -c 65536 /dev/zero; head -c 65536 /dev/zero >&2; exec sleep 30";
+        fn go(i: std.Io, e: *const std.process.Environ.Map, p: []const u8) anyerror!void {
+            return runDetached(std.testing.allocator, i, &.{ "/bin/sh", "-c", script, "sh", p }, e);
+        }
+    };
+    var fut = try io.concurrent(Launch.go, .{ io, &env, path });
+    var buf: [64]u8 = undefined;
+    const got = waitForPidFile(io, tmp.dir, "pid", &buf) catch |err| {
+        _ = fut.cancel(io) catch {};
+        return err;
+    };
+    defer std.posix.kill(got.pid, .KILL) catch {};
+    try std.testing.expectEqualStrings("cx", got.agent);
+    try io.sleep(.fromMilliseconds(300), .awake);
+    try std.posix.kill(got.pid, @fromBackingInt(@intCast(0))); // still alive after its output
+    // Cancelling the wait returns at once and leaves the process running.
+    try std.testing.expectError(error.Canceled, fut.cancel(io));
+    try std.posix.kill(got.pid, @fromBackingInt(@intCast(0)));
+}
+
+test "runDetached returns when the direct child exits" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var env = try testEnv(gpa);
+    defer env.deinit();
+    try runDetached(gpa, io, &.{ "/bin/sh", "-c", "head -c 65536 /dev/zero; exit 0" }, &env);
 }

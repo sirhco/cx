@@ -236,6 +236,12 @@ fn parseTokenResponseRedacting(arena: std.mem.Allocator, status: u16, body: []co
 /// Opens `url` with `open` (macOS) or `xdg-open` (Linux), the URL as its own
 /// argv element and no shell. Only `http(s)://` URLs are opened, so a URL can
 /// never be read as an option. Failures are ignored: the URL is also printed.
+///
+/// The launcher runs through `process.runDetached`: its output goes to
+/// /dev/null and it is never killed, because a generic `xdg-open` runs the
+/// browser in the foreground as its child. This returns when the launcher
+/// exits, which may be when the browser does, so `login` runs it on its own
+/// task and cancels the wait (leaving the browser up) when it is done.
 pub fn openBrowser(gpa: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.Map, url: []const u8) void {
     if (!std.mem.startsWith(u8, url, "https://") and !std.mem.startsWith(u8, url, "http://")) return;
     const argv: []const []const u8 = switch (builtin.os.tag) {
@@ -243,8 +249,7 @@ pub fn openBrowser(gpa: std.mem.Allocator, io: std.Io, env: *const std.process.E
         .linux => &.{ "xdg-open", url },
         else => return,
     };
-    const r = shared.process.run(gpa, io, .{ .argv = argv, .env = env, .timeout_ms = 10_000, .max_output_bytes = 4096 }) catch return;
-    gpa.free(r.output);
+    shared.process.runDetached(gpa, io, argv, env) catch {};
 }
 
 pub const Flow = struct {
@@ -275,7 +280,8 @@ pub const OwnedTokens = struct {
     }
 };
 
-/// How browser mode shows the authorize URL. Tests replace `openBrowser`.
+/// How browser mode shows the authorize URL. Tests replace `openBrowser`. It runs
+/// on its own task beside the callback wait and is cancelled when login is done.
 pub const Opener = struct {
     ctx: ?*anyopaque,
     openFn: *const fn (ctx: ?*anyopaque, gpa: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.Map, url: []const u8) void,
@@ -387,7 +393,11 @@ fn awaitCallback(gpa: std.mem.Allocator, io: std.Io, env: *const std.process.Env
     };
     try race.concurrent(.callback, acceptCallback, .{ lb, gpa, io });
     try race.concurrent(.timer, sleepFor, .{ io, opts.callback_limit });
-    opts.opener.openFn(opts.opener.ctx, gpa, io, env, url);
+    // The opener runs beside the race, so a callback is answered the moment it
+    // arrives even while the launcher is still up. Without a task to spare the
+    // browser is not opened; the URL is already printed.
+    var opener = io.concurrent(runOpener, .{ opts.opener, gpa, io, env, url }) catch null;
+    defer if (opener) |*f| f.cancel(io);
     const target = switch (try race.await()) {
         .timer => |r| {
             try r;
@@ -402,6 +412,10 @@ fn awaitCallback(gpa: std.mem.Allocator, io: std.Io, env: *const std.process.Env
     };
     lb.respondHtml(io, "<p>cx: signed in. You can close this tab.</p>") catch {};
     return code;
+}
+
+fn runOpener(o: Opener, gpa: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.Map, url: []const u8) void {
+    o.openFn(o.ctx, gpa, io, env, url);
 }
 
 fn sleepFor(io: std.Io, d: std.Io.Duration) std.Io.Cancelable!void {
@@ -814,3 +828,67 @@ const FixedLine = struct {
         return .{ .ctx = self, .readLineFn = readLine };
     }
 };
+
+/// Test opener: plays the provider redirect like `FakeBrowser`, then, like an
+/// `xdg-open` that runs the browser in the foreground, launches a process that
+/// writes 128 KiB and stays up, and waits for it through `process.runDetached`.
+const LingeringBrowser = struct {
+    fake: FakeBrowser,
+    pid_path: []const u8,
+
+    fn open(ctx: ?*anyopaque, gpa: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.Map, url: []const u8) void {
+        const self: *LingeringBrowser = @ptrCast(@alignCast(ctx.?));
+        FakeBrowser.open(&self.fake, gpa, io, env, url);
+        const script = "echo $$ > \"$1.part\"; mv \"$1.part\" \"$1\"; head -c 65536 /dev/zero; head -c 65536 /dev/zero >&2; exec sleep 30";
+        shared.process.runDetached(gpa, io, &.{ "/bin/sh", "-c", script, "sh", self.pid_path }, env) catch {};
+    }
+
+    fn opener(self: *LingeringBrowser) Opener {
+        return .{ .ctx = self, .openFn = open };
+    }
+};
+
+test "login completes while the browser launcher is still running" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var dog = try io.concurrent(watchdog, .{io});
+    defer dog.cancel(io);
+    var mock: MockToken = .{ .lb = try net.Loopback.listen(io), .reply = ok_reply };
+    defer mock.deinit(io);
+    var fut = try io.concurrent(MockToken.serve, .{ &mock, io });
+    defer fut.cancel(io);
+    var env: std.process.Environ.Map = .init(gpa);
+    defer env.deinit();
+    try env.put("PATH", "/usr/bin:/bin");
+    var client = try net.Client.init(gpa, io, &env);
+    defer client.deinit();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [128]u8 = undefined;
+    var browser: LingeringBrowser = .{ .fake = .{ .io = io }, .pid_path = try std.fmt.bufPrint(&path_buf, ".zig-cache/tmp/{s}/pid", .{tmp.sub_path}) };
+    var url_buf: [64]u8 = undefined;
+    var out_buf: [4096]u8 = undefined;
+    var out: std.Io.Writer = .fixed(&out_buf);
+    var paste: FixedLine = .{ .line = "unused" };
+    const start = std.Io.Timestamp.now(io, .awake);
+    const tr = try loginWith(gpa, io, &env, &client, .{ .auth_endpoint = "https://example.invalid/auth", .token_endpoint = try mock.url(&url_buf), .client_id = "cid", .scope = "s" }, false, &out, paste.source(), .{ .opener = browser.opener() });
+    defer tr.deinit();
+    const took_ms = start.durationTo(std.Io.Timestamp.now(io, .awake)).toMilliseconds();
+    if (browser.fake.hit) |*h| h.await(io);
+    try std.testing.expectEqualStrings("ya29.mock", tr.value.access_token);
+    try std.testing.expect(std.mem.indexOf(u8, browser.fake.page[0..browser.fake.page_len], "You can close this tab") != null);
+    try std.testing.expect(took_ms < 5_000);
+    // The launcher outlived login and was not killed.
+    var pid_buf: [32]u8 = undefined;
+    var tries: usize = 0;
+    const pid = while (tries < 100) : (tries += 1) {
+        const bytes = tmp.dir.readFile(io, "pid", &pid_buf) catch {
+            try io.sleep(.fromMilliseconds(20), .awake);
+            continue;
+        };
+        break try std.fmt.parseInt(std.posix.pid_t, std.mem.trimEnd(u8, bytes, "\n"), 10);
+    } else return error.PidFileMissing;
+    defer std.posix.kill(pid, .KILL) catch {};
+    try io.sleep(.fromMilliseconds(300), .awake);
+    try std.posix.kill(pid, @fromBackingInt(@intCast(0)));
+}
