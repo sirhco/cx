@@ -5,14 +5,19 @@
 //!
 //! - `<script>`, `<style>`, `<noscript>`, `<svg>`, `<template>` and comments are dropped,
 //!   content included. An unterminated tag or comment drops the rest of the input.
-//! - `h1`-`h6` become `#` headings, `a[href]` becomes `[text](href)`. A `javascript:`,
-//!   `vbscript:` or `data:` href keeps only the link text.
+//! - `h1`-`h6` become `#` headings, `a[href]` becomes `[text](href)`. Fail closed: an
+//!   href keeps its link only when it is relative or its scheme is `http`, `https` or
+//!   `mailto`, and everything before the first `:` (or `/`, `?`, `#`) is plain scheme
+//!   characters, so `javascript&colon;`, `java&Tab;script:`, `%6Aavascript:` and the like
+//!   keep only the link text.
+//! - Page text cannot forge markdown: a text `]` directly before `(` or `:` is written
+//!   `\]`, and outside `pre` a text `<` before a letter is written `&lt;`.
 //! - Block elements (`p`, `div`, `li`, `tr`, ...) and `br` become line breaks, `li`
 //!   becomes `- `, `pre` becomes a fenced block and inline `code` gets backticks.
 //! - Entities `&amp; &lt; &gt; &quot; &#39; &apos; &nbsp; &#NNN; &#xHH;` are decoded;
 //!   an invalid code point becomes U+FFFD.
-//! - Runs of blank lines collapse to one. Decoded text never spells `<script`: that
-//!   sequence (any case) is written `&lt;script`, so no markdown viewer runs it.
+//! - Runs of blank lines collapse to one. Decoded text never spells `<script` (any
+//!   case, `pre` included): it is written `&lt;script`.
 const std = @import("std");
 
 /// The converted text stops here, followed by a notice.
@@ -87,14 +92,29 @@ const Converter = struct {
 
     /// Text outside `pre`: whitespace runs become one space, none at a line start.
     fn text(c: *Converter, bytes: []const u8) !void {
-        if (c.pre > 0) return c.put(bytes);
         for (bytes) |b| {
-            if (std.ascii.isWhitespace(b)) {
+            if (c.pre == 0 and std.ascii.isWhitespace(b)) {
                 const last = c.lastByte() orelse continue;
                 if (last == ' ' or last == '\n') continue;
                 try c.put(" ");
-            } else try c.put(&.{b});
+            } else try c.textByte(b);
         }
+    }
+
+    /// The converter itself never emits `]` or `<` (a link ends in `)`), so a last byte
+    /// of `]` or `<` came from page text and is escaped when `b` would complete a link,
+    /// reference definition, autolink or tag.
+    fn textByte(c: *Converter, b: u8) !void {
+        if (c.lastByte()) |last| {
+            if (last == ']' and (b == '(' or b == ':')) {
+                c.out.items.len -= 1;
+                try c.put("\\]");
+            } else if (last == '<' and c.pre == 0 and std.ascii.isAlphabetic(b)) {
+                c.out.items.len -= 1;
+                try c.put("&lt;");
+            }
+        }
+        try c.put(&.{b});
     }
 
     fn openLink(c: *Converter, href: []const u8) !void {
@@ -199,19 +219,31 @@ fn eq(a: []const u8, b: []const u8) bool {
 }
 
 /// False for hrefs a viewer would run or that carry inline payloads.
+/// Schemes a link may keep; anything else (and any doubt) keeps only the text.
+pub const allowed_schemes = [_][]const u8{ "http", "https", "mailto" };
+
+/// True for a relative href or one with an allowed scheme. Fails closed: before the first
+/// `:`, `/`, `?` or `#` only scheme characters may appear (whitespace and control bytes,
+/// which browsers drop there, are skipped), so an entity or percent escape that a
+/// markdown renderer would decode into a scheme makes the link unsafe.
 fn safeHref(href: []const u8) bool {
     var scheme: [16]u8 = undefined;
     var n: usize = 0;
     for (href) |b| {
-        // Browsers ignore ASCII whitespace and control bytes inside a scheme.
-        if (b <= ' ') continue;
-        if (b == ':') break;
-        if (n == scheme.len) return true;
-        scheme[n] = std.ascii.toLower(b);
-        n += 1;
-    } else return true;
-    const s = scheme[0..n];
-    return !(eq(s, "javascript") or eq(s, "vbscript") or eq(s, "data"));
+        if (b <= ' ' or b == 0x7f) continue;
+        switch (b) {
+            ':' => break,
+            '/', '?', '#' => return true, // relative: no scheme
+            'a'...'z', 'A'...'Z', '0'...'9', '+', '-', '.' => {
+                if (n == scheme.len) return false;
+                scheme[n] = std.ascii.toLower(b);
+                n += 1;
+            },
+            else => return false,
+        }
+    } else return true; // no `:` at all: a relative path
+    for (allowed_schemes) |a| if (std.mem.eql(u8, scheme[0..n], a)) return true;
+    return false;
 }
 
 /// Appends `href` with whitespace, control bytes, `<`, `>`, `(`, `)` percent-encoded so it
@@ -449,7 +481,7 @@ fn expectConverts(html: []const u8, want: []const u8) !void {
 }
 
 test "entities, numeric references and invalid code points" {
-    try expectConverts("&lt;b&gt; &quot;q&quot; &#39;s&#39; &#65;&#x42;&#X43; a&nbsp;b", "<b> \"q\" 's' ABC a b\n");
+    try expectConverts("&quot;q&quot; &#39;s&#39; &#65;&#x42;&#X43; a&nbsp;b", "\"q\" 's' ABC a b\n");
     try expectConverts("&#999999999;&#0;&#xD800;", "\u{fffd}\u{fffd}\u{fffd}\n");
     try expectConverts("&bogus; & &#; &#x; AT&T", "&bogus; & &#; &#x; AT&T\n");
 }
@@ -473,6 +505,34 @@ test "links: relative, unsafe schemes, quoting, empty text" {
     try expectConverts("<a href=/one>1<a href=/two>2</a>", "[1](/one)[2](/two)\n");
 }
 
+test "hrefs fail closed: only relative, http, https and mailto stay links" {
+    for ([_][]const u8{
+        "javascript&colon;alert(1)", "java&Tab;script:alert(1)", "JaVaScRiPt:alert(1)",
+        "vbscript:msgbox(1)",        "data:text/html,x",         "\x01 javascript:x",
+        "%6Aavascript:alert(1)",     "java\\script:x",           "ftp://example.com/",
+        "x:y",                       "&#x6A;avascript:x",        "java&#9;script:x",
+    }) |href| {
+        const html = try std.fmt.allocPrint(std.testing.allocator, "<a href=\"{s}\">t</a>", .{href});
+        defer std.testing.allocator.free(html);
+        expectConverts(html, "t\n") catch |e| {
+            std.debug.print("href={s}\n", .{href});
+            return e;
+        };
+    }
+    try expectConverts("<a href=\"/a:b\">t</a>", "[t](/a:b)\n");
+    try expectConverts("<a href=\"?q=a:b#c:d\">t</a>", "[t](?q=a:b#c:d)\n");
+    try expectConverts("<a href=\"page.html\">t</a>", "[t](page.html)\n");
+    try expectConverts("<a href=\"HTTPS://x.dev/\">t</a>", "[t](HTTPS://x.dev/)\n");
+    try expectConverts("<a href=\"mailto:a@b.dev\">t</a>", "[t](mailto:a@b.dev)\n");
+}
+
+test "page text cannot forge links, definitions, autolinks or tags" {
+    try expectConverts("[x](javascript:alert(1))", "[x\\](javascript:alert(1))\n");
+    try expectConverts("[x]: javascript:alert(1)", "[x\\]: javascript:alert(1)\n");
+    try expectConverts("&lt;javascript:alert(1)&gt; &lt;img src=x&gt; a &lt; b", "&lt;javascript:alert(1)> &lt;img src=x> a < b\n");
+    try expectConverts("<pre>&lt;div&gt; [a](b)</pre>", "```\n<div> [a\\](b)\n```\n");
+}
+
 test "headings, lists, pre, code, br, tables" {
     try expectConverts("<h1>A</h1><h6>F</h6>", "# A\n\n###### F\n");
     try expectConverts("<ul><li>a<ul><li>b</li></ul></li></ul>", "- a\n\n  - b\n");
@@ -484,6 +544,7 @@ test "headings, lists, pre, code, br, tables" {
 
 test "decoded text never spells <script" {
     try expectConverts("&lt;script&gt;x&lt;/script&gt; &lt;SCRIPT", "&lt;script>x</script> &lt;SCRIPT\n");
+    try expectConverts("<pre>&lt;script&gt;</pre>", "```\n&lt;script>\n```\n");
     try expectConverts("<<b></b>script", "&lt;script\n");
 }
 
@@ -503,6 +564,65 @@ test "deep nesting and huge input stay bounded" {
     try std.testing.expect(std.mem.endsWith(u8, b, "[converted text truncated at 2 MiB]\n"));
 }
 
+/// Fails when a markdown link destination in `out` (each unescaped `](` up to `)`) has a
+/// scheme outside `allowed_schemes` once HTML entities (named, numeric) and percent
+/// escapes are decoded and whitespace and control bytes dropped, the way a lenient
+/// renderer or browser would read it.
+fn expectLinkSchemesAllowed(out: []const u8) !void {
+    var i: usize = 0;
+    while (std.mem.indexOfPos(u8, out, i, "](")) |at| {
+        i = at + 2;
+        if (at > 0 and out[at - 1] == '\\') continue;
+        const end = std.mem.indexOfScalarPos(u8, out, i, ')') orelse out.len;
+        var buf: [64]u8 = undefined;
+        var n: usize = 0;
+        var k = i;
+        while (k < end and n < buf.len) {
+            var b = out[k];
+            k += 1;
+            if (b == '&') {
+                const semi = std.mem.indexOfScalarPos(u8, out[0..end], k, ';') orelse end;
+                const name = out[k..semi];
+                const named = [_]struct { []const u8, u8 }{ .{ "colon", ':' }, .{ "Tab", '\t' }, .{ "NewLine", '\n' }, .{ "amp", '&' }, .{ "sol", '/' } };
+                for (named) |e| if (std.mem.eql(u8, name, e[0])) {
+                    b = e[1];
+                    k = semi + 1;
+                };
+                if (name.len > 1 and name[0] == '#') {
+                    const hex = name[1] == 'x' or name[1] == 'X';
+                    if (std.fmt.parseInt(u8, name[if (hex) 2 else 1..], if (hex) 16 else 10)) |v| {
+                        b = v;
+                        k = semi + 1;
+                    } else |_| {}
+                }
+            } else if (b == '%' and k + 2 <= end) {
+                if (std.fmt.parseInt(u8, out[k .. k + 2], 16)) |v| {
+                    b = v;
+                    k += 2;
+                } else |_| {}
+            }
+            if (b <= ' ' or b == 0x7f) continue;
+            if (b == '/' or b == '?' or b == '#') break;
+            if (b == ':') {
+                const scheme = std.ascii.lowerString(&buf, buf[0..n]);
+                for (allowed_schemes) |a| {
+                    if (std.mem.eql(u8, scheme, a)) break;
+                } else return error.UnsafeLinkScheme;
+                break;
+            }
+            buf[n] = b;
+            n += 1;
+        }
+    }
+}
+
+test "expectLinkSchemesAllowed catches encoded schemes" {
+    try expectLinkSchemesAllowed("[a](/x) [b](https://x) \\](javascript:x)");
+    try std.testing.expectError(error.UnsafeLinkScheme, expectLinkSchemesAllowed("[x](javascript&colon;alert)"));
+    try std.testing.expectError(error.UnsafeLinkScheme, expectLinkSchemesAllowed("[x](java&Tab;script:alert)"));
+    try std.testing.expectError(error.UnsafeLinkScheme, expectLinkSchemesAllowed("[x](%6Aavascript:alert)"));
+}
+
 test "fuzz: html_to_markdown" {
     const Probe = struct {
         fn run(_: void, smith: *std.testing.Smith) !void {
@@ -511,6 +631,7 @@ test "fuzz: html_to_markdown" {
             const out = convert(std.testing.allocator, buf[0..n]) catch return;
             defer std.testing.allocator.free(out);
             try std.testing.expect(std.mem.indexOf(u8, out, "<script") == null);
+            try expectLinkSchemesAllowed(out);
         }
     };
     try std.testing.fuzz({}, Probe.run, .{ .corpus = &(@import("fuzz_seed").slices(.{ "<p>x</p>", "<script>a</script>", "&#x41;&#999999999;" }) ++ @import("fuzz_corpus").html_to_markdown.*) });
