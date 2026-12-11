@@ -9,9 +9,10 @@ pub const History = struct { messages: []chat.Message, usage: chat.Usage, repair
 pub const interrupted_text = "interrupted: cx stopped before this tool finished";
 
 /// Parses complete lines of `log_bytes` (a trailing partial line is ignored, unparseable
-/// lines are skipped) and gives every assistant tool call missing a result an
-/// `.interrupted` tool message placed after that call's existing results.
-/// Everything returned is allocated in `arena`.
+/// lines are skipped) and gives every assistant tool call with no result in the run of
+/// tool messages directly after it an `.interrupted` tool message, appended after that run.
+/// Everything returned is allocated in `arena` (strings are copied, never sliced from
+/// `log_bytes`), so the caller may free `log_bytes` afterwards.
 pub fn load(arena: std.mem.Allocator, log_bytes: []const u8) !History {
     var msgs: std.ArrayList(chat.Message) = .empty;
     var usage: chat.Usage = .{};
@@ -19,7 +20,7 @@ pub fn load(arena: std.mem.Allocator, log_bytes: []const u8) !History {
     var lines = std.mem.splitScalar(u8, log_bytes[0..complete_end], '\n');
     while (lines.next()) |line| {
         if (line.len == 0) continue;
-        const rec = std.json.parseFromSliceLeaky(Record, arena, line, .{ .ignore_unknown_fields = true }) catch continue;
+        const rec = std.json.parseFromSliceLeaky(Record, arena, line, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch continue;
         switch (rec) {
             .message => |m| try msgs.append(arena, m),
             .usage => |u| {
@@ -111,6 +112,25 @@ test "interrupted result is placed before the next non-tool message" {
     try std.testing.expectEqualStrings("shell", r.name);
     try std.testing.expectEqualStrings(interrupted_text, r.content);
     try std.testing.expectEqual(chat.Role.user, h.messages[2].role);
+}
+
+test "returned strings do not alias the caller's log buffer" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const src =
+        \\{"message":{"role":"assistant","text":"hello","tool_calls":[{"id":"c1","name":"read","args_json":"{}"}]}}
+        \\
+    ;
+    const buf = try std.testing.allocator.dupe(u8, src);
+    const h = load(arena.allocator(), buf) catch |err| {
+        std.testing.allocator.free(buf);
+        return err;
+    };
+    @memset(buf, 'X');
+    std.testing.allocator.free(buf);
+    try std.testing.expectEqualStrings("hello", h.messages[0].text);
+    try std.testing.expectEqualStrings("c1", h.messages[0].tool_calls[0].id);
+    try std.testing.expectEqualStrings("read", h.messages[1].tool_result.?.name);
 }
 
 test "fuzz: session_replay" {
