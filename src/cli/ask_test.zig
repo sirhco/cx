@@ -241,3 +241,50 @@ test "ask -c repairs an interrupted tool call in the log before the new turn; -r
     const want = try std.fmt.allocPrint(h.arena.allocator(), "cx: session {s} is in use by another cx process\n", .{id});
     try std.testing.expectEqualStrings(want, busy.err);
 }
+
+test "ask: a whitespace-only prompt is a usage error and creates no session" {
+    const h = try Harness.init(text_script);
+    defer h.deinit();
+    const o = try h.ask_(&.{ "--model", "fake/m", " ", "\t" }, null);
+    try std.testing.expectEqual(@as(u8, 1), o.code);
+    try std.testing.expectEqualStrings(ask.usage_text ++ "\n", o.err);
+    try std.testing.expect(!h.exists("home/sessions"));
+}
+
+test "ask -c / -r: --model, then the session's model, then config, then CX_MODEL" {
+    const h = try Harness.init(text_script ++ text_script ++ text_script ++ text_script);
+    defer h.deinit();
+    const log_path = try std.fs.path.join(h.arena.allocator(), &.{ h.base, "fake.log" });
+    try h.env.put("CX_FAKE_LOG", log_path);
+    try h.env.put("CX_FAKE_STATE", try std.fs.path.join(h.arena.allocator(), &.{ h.base, "fake.state" }));
+    try h.env.put("CX_MODEL", "fake/env");
+    try h.tmp.dir.writeFile(h.io, .{ .sub_path = "repo/cx.jsonc", .data = "{ \"model\": \"fake/cfg\" }" });
+
+    const first = try h.ask_(&.{ "--model", "fake/picked", "one" }, null);
+    try std.testing.expectEqual(@as(u8, 0), first.code);
+    const id = try h.arena.allocator().dupe(u8, Harness.sessionId(first));
+
+    // -c without --model keeps the session's model over config and CX_MODEL.
+    const c = try h.ask_(&.{ "-c", "two" }, null);
+    try std.testing.expectEqual(@as(u8, 0), c.code);
+    try std.testing.expectEqualStrings("fake/picked", (try h.meta(id)).model);
+    // -r likewise.
+    const r = try h.ask_(&.{ "-r", id, "three" }, null);
+    try std.testing.expectEqual(@as(u8, 0), r.code);
+    try std.testing.expectEqualStrings("fake/picked", (try h.meta(id)).model);
+    // --model still wins, and is recorded for the next resume.
+    const m = try h.ask_(&.{ "-c", "--model", "fake/other", "four" }, null);
+    try std.testing.expectEqual(@as(u8, 0), m.code);
+    try std.testing.expectEqualStrings("fake/other", (try h.meta(id)).model);
+
+    const log = try h.tmp.dir.readFileAlloc(h.io, "fake.log", h.arena.allocator(), .limited(1 << 20));
+    var lines = std.mem.splitScalar(u8, std.mem.trimEnd(u8, log, "\n"), '\n');
+    const want = [_][]const u8{ "picked", "picked", "picked", "other" };
+    var i: usize = 0;
+    while (lines.next()) |l| : (i += 1) {
+        const v = try std.json.parseFromSlice(struct { model: []const u8 }, h.gpa, l, .{ .ignore_unknown_fields = true });
+        defer v.deinit();
+        try std.testing.expect(std.mem.endsWith(u8, v.value.model, want[i]));
+    }
+    try std.testing.expectEqual(@as(usize, 4), i);
+}

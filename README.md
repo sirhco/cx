@@ -30,8 +30,8 @@ Run a turn:
 cx ask --model anthropic/claude-sonnet-5-5 "explain src/main.zig"
 cx ask --json --model google-cloud/gemini-2.5-flash "list the modules"   # NDJSON events on stdout
 cx ask --yes --model anthropic/claude-sonnet-5-5 "fix the failing test"  # approve every permission prompt
-cx ask -c "now add a test for it"                                        # continue the newest session here
-cx ask -r <session-id> "keep going"                                      # continue a given session
+cx ask -c "now add a test for it"                                        # continue the newest session here, with its model
+cx ask -r <session-id> "keep going"                                      # continue a given session; --model switches model
 git diff | cx ask --model anthropic/claude-haiku-5-5 "review this diff"    # piped stdin is appended to the prompt
 ```
 

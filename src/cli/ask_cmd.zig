@@ -159,7 +159,8 @@ pub fn execute(ctx: Ctx, a: AskArgs, out: *std.Io.Writer, err: *std.Io.Writer) !
     const gpa = ctx.gpa;
     const prompt = try buildPrompt(gpa, a.prompt_words_joined, ctx.stdin_text);
     defer gpa.free(prompt);
-    if (prompt.len == 0) {
+    // A blank prompt is a usage error: providers reject blank user content.
+    if (chat.isBlank(prompt)) {
         try err.print("{s}\n", .{usage_text});
         return 1;
     }
@@ -172,23 +173,37 @@ pub fn execute(ctx: Ctx, a: AskArgs, out: *std.Io.Writer, err: *std.Io.Writer) !
     };
     defer rt.deinit();
 
-    const model = a.model orelse rt.cfg.model orelse nonEmpty(ctx.env.get("CX_MODEL")) orelse {
+    const resumed = a.cont or a.resume_id != null;
+    // Model precedence: --model, then (when resuming) the session's recorded model,
+    // then config, then CX_MODEL. A new session needs one before it is created.
+    const fallback_model = rt.cfg.model orelse nonEmpty(ctx.env.get("CX_MODEL"));
+    if (!resumed and a.model == null and fallback_model == null) {
         try fail(err, no_model_text);
         return 1;
-    };
+    }
 
-    const sess = openSession(rt, a, model, err) catch |e| switch (e) {
+    const sess = openSession(rt, a, a.model orelse fallback_model orelse "", err) catch |e| switch (e) {
         error.Reported => return 1,
         else => |x| return x,
     };
     var sess_open = true;
     defer if (sess_open) sess.close();
 
+    var model_arena = std.heap.ArenaAllocator.init(gpa);
+    defer model_arena.deinit();
+    const recorded: ?[]const u8 = if (resumed and a.model == null) blk: {
+        const m = readMeta(model_arena.allocator(), ctx.io, sess) orelse break :blk null;
+        break :blk nonEmpty(m.model);
+    } else null;
+    const model = a.model orelse recorded orelse fallback_model orelse {
+        try fail(err, no_model_text);
+        return 1;
+    };
+
     var history_arena = std.heap.ArenaAllocator.init(gpa);
     defer history_arena.deinit();
     const ha = history_arena.allocator();
     var history: std.ArrayList(chat.Message) = .empty;
-    const resumed = a.cont or a.resume_id != null;
     if (resumed) try replayInto(gpa, ha, sess, &history);
 
     var ui: Ui = if (a.json) .{ .json = .{ .w = out } } else .{ .plain = .{ .out = out, .err = err } };
@@ -329,16 +344,19 @@ fn updateMeta(gpa: std.mem.Allocator, io: std.Io, sess: *session.Session, root: 
     defer arena.deinit();
     const ar = arena.allocator();
     const now = std.Io.Timestamp.now(io, .real).toMilliseconds();
-    const path = try std.fs.path.join(ar, &.{ sess.dir_path, "meta.json" });
-    var meta: session.Meta = blk: {
-        const text = std.Io.Dir.cwd().readFileAlloc(io, path, ar, .limited(1 << 20)) catch break :blk null;
-        break :blk std.json.parseFromSliceLeaky(session.Meta, ar, text, .{ .ignore_unknown_fields = true }) catch null;
-    } orelse .{ .id = sess.id, .project_root = root, .created_ms = now, .updated_ms = now };
+    var meta: session.Meta = readMeta(ar, io, sess) orelse .{ .id = sess.id, .project_root = root, .created_ms = now, .updated_ms = now };
     meta.updated_ms = now;
     meta.model = model;
     var title_buf: [title_chars * 4]u8 = undefined;
     if (meta.title.len == 0) meta.title = makeTitle(&title_buf, prompt);
     try sess.writeMeta(meta);
+}
+
+/// The session's `meta.json`, or null if it is missing or unreadable. Lives in `ar`.
+fn readMeta(ar: std.mem.Allocator, io: std.Io, sess: *session.Session) ?session.Meta {
+    const path = std.fs.path.join(ar, &.{ sess.dir_path, "meta.json" }) catch return null;
+    const text = std.Io.Dir.cwd().readFileAlloc(io, path, ar, .limited(1 << 20)) catch return null;
+    return std.json.parseFromSliceLeaky(session.Meta, ar, text, .{ .ignore_unknown_fields = true }) catch null;
 }
 
 /// The first `title_chars` characters of `prompt` on one line, as valid UTF-8:
