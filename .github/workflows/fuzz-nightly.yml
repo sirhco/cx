@@ -1,0 +1,37 @@
+name: fuzz-nightly
+on:
+  schedule: [{ cron: "17 6 * * *" }]
+  workflow_dispatch: {}
+permissions: { contents: read, issues: write }
+jobs:
+  matrix:
+    runs-on: ubuntu-24.04
+    outputs:
+      targets: ${{ steps.m.outputs.targets }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: m
+        run: python3 scripts/fuzz_nightly.py matrix >> "$GITHUB_OUTPUT"
+  fuzz:
+    needs: matrix
+    if: needs.matrix.outputs.targets != '[]'
+    strategy:
+      fail-fast: false
+      matrix:
+        target: ${{ fromJson(needs.matrix.outputs.targets) }}
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: mlugg/setup-zig@v2
+        with: { version: 0.17.1 }
+      - run: python3 scripts/fuzz_nightly.py run --target ${{ matrix.target }} --budget-seconds 1800 --out fuzz-output
+      - if: failure()
+        uses: actions/upload-artifact@v4
+        with: { name: "fuzz-${{ matrix.target }}", path: fuzz-output/ }
+      - if: failure()
+        env: { GH_TOKEN: "${{ github.token }}" }
+        run: >-
+          python3 scripts/fuzz_nightly.py report --target ${{ matrix.target }} --out fuzz-output
+          --repo ${{ github.repository }}
+          --run-url ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          --commit ${{ github.sha }}

@@ -45,3 +45,23 @@ tasks:
       - scripts/check-network-egress.sh src
       - bash scripts/tests/lint_selftest.sh
       - python3 scripts/check-fuzz-registry.py .
+  test:e2e:
+    desc: End-to-end tests
+    cmds: ["CX_BIN=$PWD/zig-out/bin/cx zig build e2e --summary all"]
+  smoke:
+    desc: Live provider smoke tests (set CX_SMOKE_<PROVIDER>=1)
+    cmds: ["CX_BIN=$PWD/zig-out/bin/cx zig build smoke --summary all"]
+  bench:
+    desc: Binary size and startup budgets (release build)
+    deps: [build:release]
+    cmds:
+      - scripts/check-size-budget.sh zig-out/bin/cx
+      - scripts/bench-startup.sh zig-out/bin/cx
+  ci:
+    desc: Everything CI runs
+    cmds:
+      - task: lint
+      - task: test
+      - task: test:e2e
+      - task: fuzz
+      - task: bench

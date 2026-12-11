@@ -80,6 +80,41 @@ pub fn build(b: *std.Build) void {
         const fuzz_tests = b.addTest(.{ .name = "fuzz", .root_module = fuzz_mod, .filters = filters.items, .use_llvm = true });
         fuzz_step.dependOn(&b.addRunArtifact(fuzz_tests).step);
     }
+
+    const e2e_step = b.step("e2e", "End-to-end tests against the built binary");
+    if (fileExists(b, "tests/e2e/e2e.zig")) {
+        const e2e_mod = b.createModule(.{ .root_source_file = b.path("tests/e2e/e2e.zig"), .target = target, .optimize = optimize });
+        const e2e_tests = b.addTest(.{ .root_module = e2e_mod });
+        const run_e2e = b.addRunArtifact(e2e_tests);
+        run_e2e.step.dependOn(b.getInstallStep());
+        run_e2e.has_side_effects = true; // always rerun; reads CX_BIN set by the Taskfile
+
+        e2e_step.dependOn(&run_e2e.step);
+    } else e2e_step.dependOn(&b.addSystemCommand(&.{ "echo", "no e2e tests" }).step);
+
+    const smoke_step = b.step("smoke", "Live provider round-trips (opt-in via CX_SMOKE_*)");
+    if (fileExists(b, "tests/smoke/smoke.zig")) {
+        const smoke_mod = b.createModule(.{ .root_source_file = b.path("tests/smoke/smoke.zig"), .target = target, .optimize = optimize });
+        const run_smoke = b.addRunArtifact(b.addTest(.{ .root_module = smoke_mod }));
+        run_smoke.step.dependOn(b.getInstallStep());
+        run_smoke.has_side_effects = true;
+
+        smoke_step.dependOn(&run_smoke.step);
+    } else smoke_step.dependOn(&b.addSystemCommand(&.{ "echo", "skipped" }).step);
+}
+
+fn fileExists(b: *std.Build, path: []const u8) bool {
+    // The configure cache does not track access(): watch the entries of the
+    // deepest existing ancestor directory so creating the file (or its parent
+    // folder) reruns configure.
+    var dir = std.fs.path.dirname(path);
+    while (dir) |d| : (dir = std.fs.path.dirname(d)) {
+        b.root.root_dir.handle.access(b.graph.io, b.pathJoin(&.{ b.root.sub_path, d }), .{}) catch continue;
+        b.dependOnDirectoryContents(b.path(d));
+        break;
+    } else b.dependOnDirectoryContents(b.path("."));
+    b.root.root_dir.handle.access(b.graph.io, b.pathJoin(&.{ b.root.sub_path, path }), .{}) catch return false;
+    return true;
 }
 
 fn readFuzzRegistry(b: *std.Build) FuzzRegistry {
