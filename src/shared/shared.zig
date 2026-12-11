@@ -4,6 +4,8 @@ pub const text = @import("text.zig");
 pub const ids = @import("ids.zig");
 pub const paths = @import("paths.zig");
 pub const chat = @import("chat.zig");
+pub const net = @import("net.zig");
+pub const deadlines = @import("deadlines.zig");
 
 test {
     std.testing.refAllDecls(@This());
@@ -12,4 +14,6 @@ test {
     _ = @import("ids.zig");
     _ = @import("paths.zig");
     _ = @import("chat.zig");
+    _ = @import("net.zig");
+    _ = @import("deadlines.zig");
 }
