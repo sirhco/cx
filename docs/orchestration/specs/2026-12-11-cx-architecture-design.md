@@ -108,7 +108,7 @@ This is the umbrella architecture spec. Each milestone (M1–M4, see Design §11
 - R7. The `google-cloud` provider streams Gemini responses from `https://{location}-aiplatform.googleapis.com/v1/projects/{project}/locations/{location}/publishers/google/models/{model}:streamGenerateContent?alt=sse`, or from `https://aiplatform.googleapis.com/...` when `location` is `global`. It refreshes the access token when the token is within 300 s of expiry or on a 401, at most once per request.
 - R8. `cx auth login google-plan` performs the consumer Google OAuth flow ported from fx `google_oauth.zig`. The client ID and secret come from build options `-Dgoogle-client-id` / `-Dgoogle-client-secret` or env vars `CX_GOOGLE_CLIENT_ID` / `CX_GOOGLE_CLIENT_SECRET`. Google Desktop-app clients require the secret at token exchange.
 - R9. Providers `google` (API key), `anthropic` (API key), `openai` (API key; Responses API for models whose entry in the built-in model table `gateway/models.zig` has `reasoning = true`, Chat Completions otherwise), `chatgpt` (OAuth, ported from fx), `copilot` (GitHub device flow), and any custom id with `baseURL` (OpenAI Chat Completions) can each complete a streamed, tool-calling turn.
-- R10. Credentials are stored in the macOS Keychain on macOS and in `~/.cx/auth.json` (mode 0600) elsewhere. `cx auth list` and `cx auth logout <provider>` work.
+- R10. Credentials are stored in `~/.cx/auth.json` (mode 0600). On macOS the file is encrypted (XChaCha20-Poly1305) with a 32-byte key held in the login Keychain (service `cx`, account `auth-key`), so the Keychain guards the credentials without hitting its per-item size limits; `CX_NO_KEYCHAIN=1` forces the plain file. `cx auth list` and `cx auth logout <provider>` work.
 - R11. All OAuth login flows support `--no-browser`, which prints the URL and accepts a pasted code or redirect URL.
 
 **Agent loop and sessions**
@@ -202,7 +202,7 @@ tests/
 |---|---|---|---|
 | `shared/` | JSON helpers, string maps, `net.zig` (the only HTTP/TCP entry point; proxy support from fx `net_proxy.zig`), `process_group.zig`, `secret.zig`, `sanitize.zig` (strips control sequences) | free functions | std |
 | `config/` | Load and merge JSONC layers, validate, trust gate for project config | `Config.load(alloc, cwd) !Config` | shared |
-| `auth/` | Credential store (Keychain / 0600 file), PKCE plus loopback server, flows: `google_cloud`, `google_plan`, `chatgpt`, `copilot`; token refresh with single-flight mutex | `AuthStore.token(provider) !Bearer` | shared, config |
+| `auth/` | Credential store (0600 file, encrypted with a Keychain-held key on macOS), PKCE plus loopback server, flows: `google_cloud`, `google_plan`, `chatgpt`, `copilot`; token refresh with single-flight mutex | `AuthStore.token(provider) !Bearer` | shared, config |
 | `gateway/` | Provider table, protocol codecs (gemini, anthropic_messages, openai_chat, openai_responses), SSE (fx), deadlines (fx), retry planner (fx `recovery`), model table, `fake` provider | `Gateway.stream(req, sink) !void` emits `Event` | shared, auth |
 | `session/` | JSONL log, blobs, meta, index, lockfile, replay/repair | `SessionStore.open/append/replay` | shared |
 | `tools/` | `Tool` vtable plus built-ins, output capping and blob handles, read-tracking | `ToolRegistry.run(ctx, call) Result` | shared, session, permissions (via ctx) |
@@ -396,7 +396,7 @@ M1a and M1b are separate milestone specs and plans. M1a is fully usable headless
 - R7 → Fixture test asserts the URL for `us-central1` and `global`. A unit test with a fake clock refreshes at expiry minus 300 s and once on a 401. The dropped-blank-line SSE fixture parses.
 - R8 → `cx auth login google-plan --no-browser` completes with `CX_GOOGLE_CLIENT_ID` and `CX_GOOGLE_CLIENT_SECRET` set (smoke). Without them it fails with a message naming both env vars.
 - R9 → `task smoke` with each provider's env flag completes a turn that calls `read` and returns text. The custom provider passes against Ollama.
-- R10 → On macOS the credential appears in Keychain. On Linux `~/.cx/auth.json` has mode 0600. `cx auth list` and `logout` change what is stored.
+- R10 → On macOS the Keychain holds the `cx`/`auth-key` item and `~/.cx/auth.json` starts with `cx1:` (no plaintext secret in the file). On Linux `~/.cx/auth.json` is plain JSON with mode 0600. `cx auth list` and `logout` change what is stored.
 - R11 → Each login flow with `--no-browser` prints a URL and accepts a pasted code (e2e with a mocked token endpoint).
 - R12 → Fake-provider e2e: a script that always calls tools stops at the cap, and the last request has no tools.
 - R13 → Fake-provider e2e: three `read` calls overlap in time (timestamps); a `write` and a `shell` call do not.
