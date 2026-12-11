@@ -1,0 +1,405 @@
+//! On-disk session store. Layout under `<cx_home>/sessions/`:
+//!   index.jsonl                         one `{"id","project","created_ms"}` line per session
+//!   <projhash>/<id>/log.jsonl           one `record.Record` per line
+//!   <projhash>/<id>/meta.json           `Meta`, replaced atomically (tmp + rename)
+//!   <projhash>/<id>/lock                exclusive advisory lock held by the single writer
+//!   <projhash>/<id>/blobs/<handle>      large tool outputs, handle = "b" ++ 16 hex
+//! Files are created 0600 and directories 0700: they hold user content.
+const std = @import("std");
+const shared = @import("../shared/shared.zig");
+const record = @import("record.zig");
+pub const Record = record.Record;
+
+pub const max_log_bytes: u64 = 512 * 1024 * 1024;
+/// Cap on `index.jsonl` bytes read by `newest`.
+const max_index_bytes: usize = 64 << 20;
+/// Cap on bytes returned by one `readBlob`.
+const max_blob_read: usize = 1 << 30;
+
+pub const Meta = struct { id: []const u8, project_root: []const u8, created_ms: i64, updated_ms: i64, title: []const u8 = "", model: []const u8 = "" };
+
+const IndexLine = struct { id: []const u8, project: []const u8, created_ms: i64 };
+
+const Permissions = std.Io.File.Permissions;
+const file_perm: Permissions = if (@hasDecl(Permissions, "fromMode")) .fromMode(0o600) else .default_file;
+const dir_perm: Permissions = if (@hasDecl(Permissions, "fromMode")) .fromMode(0o700) else .default_dir;
+
+fn makeDirPath(io: std.Io, path: []const u8) !void {
+    _ = try std.Io.Dir.cwd().createDirPathStatus(io, path, dir_perm);
+}
+
+/// Session ids are `shared.ids` output: exactly 20 lowercase hex chars. Anything else
+/// (including path separators or "..") cannot name a session.
+fn validId(id: []const u8) bool {
+    if (id.len != 20) return false;
+    for (id) |c| switch (c) {
+        '0'...'9', 'a'...'f' => {},
+        else => return false,
+    };
+    return true;
+}
+
+pub const Store = struct {
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    home: []const u8,
+
+    pub fn init(gpa: std.mem.Allocator, io: std.Io, home: []const u8) Store {
+        return .{ .gpa = gpa, .io = io, .home = home };
+    }
+
+    fn sessionDir(self: *Store, gpa: std.mem.Allocator, project_root: []const u8, id: []const u8) ![]u8 {
+        const h = shared.paths.projectHash(project_root);
+        return std.fs.path.join(gpa, &.{ self.home, "sessions", &h, id });
+    }
+
+    pub fn create(self: *Store, project_root: []const u8, model: []const u8) !*Session {
+        var idbuf: [20]u8 = undefined;
+        const id = shared.ids.newId(self.io, &idbuf);
+        const dir_path = try self.sessionDir(self.gpa, project_root, id);
+        defer self.gpa.free(dir_path);
+        try makeDirPath(self.io, dir_path);
+        const s = try Session.openAt(self.gpa, self.io, dir_path, id);
+        errdefer s.close();
+        const now = std.Io.Timestamp.now(self.io, .real).toMilliseconds();
+        try s.writeMeta(.{ .id = id, .project_root = project_root, .created_ms = now, .updated_ms = now, .model = model });
+        try self.appendIndex(.{ .id = id, .project = project_root, .created_ms = now });
+        return s;
+    }
+
+    /// Opens an existing session for writing. `error.SessionInUse` if another writer
+    /// (in this or another process) holds it; `error.SessionNotFound` if it does not exist.
+    pub fn open(self: *Store, project_root: []const u8, id: []const u8) !*Session {
+        if (!validId(id)) return error.SessionNotFound;
+        const dir_path = try self.sessionDir(self.gpa, project_root, id);
+        defer self.gpa.free(dir_path);
+        std.Io.Dir.cwd().access(self.io, dir_path, .{}) catch return error.SessionNotFound;
+        return Session.openAt(self.gpa, self.io, dir_path, id);
+    }
+
+    /// Newest session id for `project_root` per `index.jsonl`, or null. Caller owns it.
+    pub fn newest(self: *Store, gpa: std.mem.Allocator, project_root: []const u8) !?[]u8 {
+        const path = try std.fs.path.join(gpa, &.{ self.home, "sessions", "index.jsonl" });
+        defer gpa.free(path);
+        const bytes = std.Io.Dir.cwd().readFileAlloc(self.io, path, gpa, .limited(max_index_bytes)) catch |e| switch (e) {
+            error.FileNotFound => return null,
+            else => return e,
+        };
+        defer gpa.free(bytes);
+        var best: ?[]u8 = null;
+        errdefer if (best) |b| gpa.free(b);
+        var lines = std.mem.splitScalar(u8, bytes, '\n');
+        while (lines.next()) |line| {
+            if (line.len == 0) continue;
+            const p = std.json.parseFromSlice(IndexLine, gpa, line, .{ .ignore_unknown_fields = true }) catch continue;
+            defer p.deinit();
+            if (!std.mem.eql(u8, p.value.project, project_root)) continue;
+            if (!validId(p.value.id)) continue;
+            if (best == null or std.mem.lessThan(u8, best.?, p.value.id)) {
+                const dup = try gpa.dupe(u8, p.value.id);
+                if (best) |b| gpa.free(b);
+                best = dup;
+            }
+        }
+        return best;
+    }
+
+    fn appendIndex(self: *Store, line: IndexLine) !void {
+        const dir = try std.fs.path.join(self.gpa, &.{ self.home, "sessions" });
+        defer self.gpa.free(dir);
+        try makeDirPath(self.io, dir);
+        const path = try std.fs.path.join(self.gpa, &.{ dir, "index.jsonl" });
+        defer self.gpa.free(path);
+        var out: std.Io.Writer.Allocating = .init(self.gpa);
+        defer out.deinit();
+        try std.json.Stringify.value(line, .{}, &out.writer);
+        try out.writer.writeByte('\n');
+        // Blocking exclusive lock: concurrent cx processes append whole lines in turn.
+        var f = try std.Io.Dir.cwd().createFile(self.io, path, .{ .truncate = false, .lock = .exclusive, .permissions = file_perm });
+        defer f.close(self.io);
+        const end = try f.length(self.io);
+        try f.writePositionalAll(self.io, out.written(), end);
+    }
+};
+
+pub const Session = struct {
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    id_buf: [20]u8,
+    id: []const u8,
+    dir_path: []u8,
+    log: std.Io.File,
+    log_len: u64,
+    /// Held open with an exclusive advisory lock for the session's lifetime.
+    lock: std.Io.File,
+    /// Blob handles returned by `putBlob`; freed in `close`.
+    handles: std.ArrayList([]u8) = .empty,
+
+    fn openAt(gpa: std.mem.Allocator, io: std.Io, dir_path: []const u8, id: []const u8) !*Session {
+        std.debug.assert(id.len <= 20);
+        const s = try gpa.create(Session);
+        errdefer gpa.destroy(s);
+        s.* = .{
+            .gpa = gpa,
+            .io = io,
+            .id_buf = undefined,
+            .id = undefined,
+            .dir_path = try gpa.dupe(u8, dir_path),
+            .log = undefined,
+            .log_len = 0,
+            .lock = undefined,
+        };
+        errdefer gpa.free(s.dir_path);
+        @memcpy(s.id_buf[0..id.len], id);
+        s.id = s.id_buf[0..id.len];
+
+        const lock_path = try std.fs.path.join(gpa, &.{ dir_path, "lock" });
+        defer gpa.free(lock_path);
+        s.lock = std.Io.Dir.cwd().createFile(io, lock_path, .{
+            .truncate = false,
+            .lock = .exclusive,
+            .lock_nonblocking = true,
+            .permissions = file_perm,
+        }) catch |e| switch (e) {
+            error.WouldBlock => return error.SessionInUse,
+            else => return e,
+        };
+        errdefer s.lock.close(io);
+
+        const log_path = try std.fs.path.join(gpa, &.{ dir_path, "log.jsonl" });
+        defer gpa.free(log_path);
+        s.log = try std.Io.Dir.cwd().createFile(io, log_path, .{ .truncate = false, .read = true, .permissions = file_perm });
+        errdefer s.log.close(io);
+        s.log_len = try s.log.length(io);
+
+        const blobs = try std.fs.path.join(gpa, &.{ dir_path, "blobs" });
+        defer gpa.free(blobs);
+        try makeDirPath(io, blobs);
+        return s;
+    }
+
+    /// Appends one record line (no fsync). `error.SessionFull` if the log would exceed
+    /// `max_log_bytes`.
+    pub fn append(self: *Session, rec: Record) !void {
+        const line = try record.encodeLine(self.gpa, rec);
+        defer self.gpa.free(line);
+        if (self.log_len + line.len > max_log_bytes) return error.SessionFull;
+        try self.log.writePositionalAll(self.io, line, self.log_len);
+        self.log_len += line.len;
+    }
+
+    pub fn sync(self: *Session) !void {
+        try self.log.sync(self.io);
+    }
+
+    /// The whole `log.jsonl`. Caller owns it.
+    pub fn logBytes(self: *Session, gpa: std.mem.Allocator) ![]u8 {
+        const len: usize = @intCast(@min(self.log_len, max_log_bytes));
+        const buf = try gpa.alloc(u8, len);
+        errdefer gpa.free(buf);
+        const n = try self.log.readPositionalAll(self.io, buf, 0);
+        if (n != len) return error.UnexpectedEndOfFile;
+        return buf;
+    }
+
+    /// Stores `bytes` and returns a handle ("b" ++ 16 hex) valid until `close`.
+    pub fn putBlob(self: *Session, bytes: []const u8) ![]const u8 {
+        var r: [8]u8 = undefined;
+        self.io.random(&r);
+        const hex = std.fmt.bytesToHex(r, .lower);
+        const handle = try std.fmt.allocPrint(self.gpa, "b{s}", .{&hex});
+        errdefer self.gpa.free(handle);
+        const p = try std.fs.path.join(self.gpa, &.{ self.dir_path, "blobs", handle });
+        defer self.gpa.free(p);
+        try std.Io.Dir.cwd().writeFile(self.io, .{
+            .sub_path = p,
+            .data = bytes,
+            .flags = .{ .exclusive = true, .permissions = file_perm },
+        });
+        try self.handles.append(self.gpa, handle);
+        return handle;
+    }
+
+    /// Up to `limit` bytes of blob `handle` starting at `offset`. Caller owns the result.
+    pub fn readBlob(self: *Session, gpa: std.mem.Allocator, handle: []const u8, offset: usize, limit: usize) ![]u8 {
+        if (handle.len != 17 or handle[0] != 'b') return error.BlobNotFound;
+        for (handle[1..]) |c| switch (c) {
+            '0'...'9', 'a'...'f' => {},
+            else => return error.BlobNotFound,
+        };
+        const p = try std.fs.path.join(gpa, &.{ self.dir_path, "blobs", handle });
+        defer gpa.free(p);
+        var f = std.Io.Dir.cwd().openFile(self.io, p, .{}) catch |e| switch (e) {
+            error.FileNotFound => return error.BlobNotFound,
+            else => return e,
+        };
+        defer f.close(self.io);
+        const size = try f.length(self.io);
+        const start: u64 = @min(offset, size);
+        const want: usize = @intCast(@min(size - start, limit, max_blob_read));
+        const buf = try gpa.alloc(u8, want);
+        errdefer gpa.free(buf);
+        const n = try f.readPositionalAll(self.io, buf, start);
+        if (n == want) return buf;
+        return gpa.realloc(buf, n);
+    }
+
+    /// Replaces `meta.json` atomically: write + fsync a temp file, then rename.
+    pub fn writeMeta(self: *Session, meta: Meta) !void {
+        const text = try std.json.Stringify.valueAlloc(self.gpa, meta, .{ .whitespace = .indent_2 });
+        defer self.gpa.free(text);
+        const tmp = try std.fs.path.join(self.gpa, &.{ self.dir_path, "meta.json.tmp" });
+        defer self.gpa.free(tmp);
+        const final = try std.fs.path.join(self.gpa, &.{ self.dir_path, "meta.json" });
+        defer self.gpa.free(final);
+        const cwd = std.Io.Dir.cwd();
+        {
+            var f = try cwd.createFile(self.io, tmp, .{ .permissions = file_perm });
+            defer f.close(self.io);
+            try f.writeStreamingAll(self.io, text);
+            try f.sync(self.io);
+        }
+        try cwd.rename(tmp, cwd, final, self.io);
+    }
+
+    /// Releases the lock and frees the session.
+    pub fn close(self: *Session) void {
+        for (self.handles.items) |h| self.gpa.free(h);
+        self.handles.deinit(self.gpa);
+        self.log.close(self.io);
+        self.lock.unlock(self.io);
+        self.lock.close(self.io);
+        self.gpa.free(self.dir_path);
+        self.gpa.destroy(self);
+    }
+};
+
+test "create, append, sync, reopen after close, read log" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(home);
+    var store = Store.init(gpa, io, home);
+    const s = try store.create("/proj", "anthropic/x");
+    const id = try gpa.dupe(u8, s.id);
+    defer gpa.free(id);
+    try s.append(.{ .message = .{ .role = .user, .text = "hello" } });
+    try s.sync();
+    s.close();
+    const s2 = try store.open("/proj", id);
+    defer s2.close();
+    const log = try s2.logBytes(gpa);
+    defer gpa.free(log);
+    try std.testing.expect(std.mem.indexOf(u8, log, "\"hello\"") != null);
+    const newest = (try store.newest(gpa, "/proj")).?;
+    defer gpa.free(newest);
+    try std.testing.expectEqualStrings(id, newest);
+}
+
+test "second writer gets SessionInUse" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(home);
+    var store = Store.init(gpa, io, home);
+    const s = try store.create("/proj", "m");
+    defer s.close();
+    try std.testing.expectError(error.SessionInUse, store.open("/proj", s.id));
+}
+
+test "blobs round-trip with offset and limit" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(home);
+    var store = Store.init(gpa, io, home);
+    const s = try store.create("/proj", "m");
+    defer s.close();
+    const h = try s.putBlob("0123456789");
+    const part = try s.readBlob(gpa, h, 3, 4);
+    defer gpa.free(part);
+    try std.testing.expectEqualStrings("3456", part);
+    try std.testing.expectError(error.BlobNotFound, s.readBlob(gpa, "bdeadbeefdeadbeef", 0, 1));
+}
+
+test "open of a missing or malformed id is SessionNotFound" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(home);
+    var store = Store.init(gpa, io, home);
+    try std.testing.expectError(error.SessionNotFound, store.open("/proj", "0000000003e8ffffffff"));
+    try std.testing.expectError(error.SessionNotFound, store.open("/proj", "../../../../etc"));
+    try std.testing.expectEqual(@as(?[]u8, null), try store.newest(gpa, "/proj"));
+}
+
+test "append past max_log_bytes is SessionFull and leaves the log intact" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(home);
+    var store = Store.init(gpa, io, home);
+    const s = try store.create("/proj", "m");
+    defer s.close();
+    try s.append(.{ .turn_start = .{ .model = "m" } });
+    const real_len = s.log_len;
+    s.log_len = max_log_bytes - 4;
+    try std.testing.expectError(error.SessionFull, s.append(.{ .turn_end = .{ .status = "ok" } }));
+    try std.testing.expectEqual(max_log_bytes - 4, s.log_len);
+    s.log_len = real_len;
+    const log = try s.logBytes(gpa);
+    defer gpa.free(log);
+    try std.testing.expectEqualStrings("{\"turn_start\":{\"model\":\"m\"}}\n", log);
+}
+
+test "meta, index, and newest per project; files are private" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(home);
+    var store = Store.init(gpa, io, home);
+    const a = try store.create("/a", "m1");
+    defer a.close();
+    try io.sleep(.fromMilliseconds(2), .awake);
+    const b = try store.create("/b", "m2");
+    defer b.close();
+    try a.writeMeta(.{ .id = a.id, .project_root = "/a", .created_ms = 1, .updated_ms = 2, .title = "t" });
+
+    const meta_path = try std.fs.path.join(gpa, &.{ a.dir_path, "meta.json" });
+    defer gpa.free(meta_path);
+    const meta_text = try std.Io.Dir.cwd().readFileAlloc(io, meta_path, gpa, .limited(1 << 16));
+    defer gpa.free(meta_text);
+    const meta = try std.json.parseFromSlice(Meta, gpa, meta_text, .{});
+    defer meta.deinit();
+    try std.testing.expectEqualStrings("t", meta.value.title);
+    try std.testing.expectEqual(@as(i64, 2), meta.value.updated_ms);
+
+    const na = (try store.newest(gpa, "/a")).?;
+    defer gpa.free(na);
+    try std.testing.expectEqualStrings(a.id, na);
+    const nb = (try store.newest(gpa, "/b")).?;
+    defer gpa.free(nb);
+    try std.testing.expectEqualStrings(b.id, nb);
+    try std.testing.expectEqual(@as(?[]u8, null), try store.newest(gpa, "/c"));
+
+    if (@hasDecl(Permissions, "fromMode")) {
+        const log_path = try std.fs.path.join(gpa, &.{ a.dir_path, "log.jsonl" });
+        defer gpa.free(log_path);
+        const st = try std.Io.Dir.cwd().statFile(io, log_path, .{});
+        try std.testing.expectEqual(@as(std.posix.mode_t, 0), st.permissions.toMode() & 0o077);
+        const dst = try std.Io.Dir.cwd().statFile(io, a.dir_path, .{});
+        try std.testing.expectEqual(@as(std.posix.mode_t, 0), dst.permissions.toMode() & 0o077);
+    }
+}
