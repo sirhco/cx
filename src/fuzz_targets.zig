@@ -5,5 +5,6 @@ test {
     _ = @import("config/jsonc.zig");
     _ = @import("gateway/sse.zig");
     _ = @import("gateway/protocols/anthropic.zig");
+    _ = @import("gateway/protocols/openai_chat.zig");
     _ = @import("session/replay.zig");
 }
