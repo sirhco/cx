@@ -4,8 +4,24 @@ pub const auth_cmd = @import("auth_cmd.zig");
 pub const ask_cmd = @import("ask_cmd.zig");
 pub const sinks = @import("sinks.zig");
 
-/// Most arguments any subcommand takes; more is a usage error.
+/// Most arguments any subcommand but `ask` takes; more is a usage error.
 const max_args = 64;
+/// Most arguments `ask` takes. Every prompt word adds at least one byte (its separating
+/// space) to the joined prompt, so past `max_prompt_words_bytes + 1` words the 64 KiB
+/// prompt cap has already failed; the rest is room for flags.
+pub const max_ask_args = 2 * ask_cmd.max_prompt_words_bytes;
+
+/// The rest of `it` as an allocated slice of at most `cap` items (the strings are
+/// borrowed from the iterator). Caller frees the slice.
+pub fn collectArgs(gpa: std.mem.Allocator, it: anytype, cap: usize) error{ OutOfMemory, TooManyArgs }![]const []const u8 {
+    var list: std.ArrayList([]const u8) = .empty;
+    errdefer list.deinit(gpa);
+    while (it.next()) |a| {
+        if (list.items.len == cap) return error.TooManyArgs;
+        try list.append(gpa, a);
+    }
+    return list.toOwnedSlice(gpa);
+}
 
 /// Parses argv and dispatches. Returns the process exit code.
 pub fn run(init: std.process.Init) !u8 {
@@ -23,21 +39,19 @@ pub fn run(init: std.process.Init) !u8 {
     var w = std.Io.File.stderr().writerStreaming(io, &buf);
     const is_auth = std.mem.eql(u8, first, "auth");
     if (is_auth or std.mem.eql(u8, first, "ask")) {
-        var rest: [max_args][]const u8 = undefined;
-        var n: usize = 0;
-        while (it.next()) |a| {
-            if (n == rest.len) {
-                try w.interface.writeAll("cx: too many arguments\n");
-                try w.interface.flush();
-                return 1;
-            }
-            rest[n] = a;
-            n += 1;
-        }
+        // `ask` prompt words are capped by bytes (`parseAskArgs`); this count cap is set
+        // so that the byte cap always binds first.
+        const cap: usize = if (is_auth) max_args else max_ask_args;
+        const rest = collectArgs(init.gpa, &it, cap) catch |e| {
+            try w.interface.writeAll(if (e == error.TooManyArgs) "cx: too many arguments\n" else "cx: out of memory\n");
+            try w.interface.flush();
+            return 1;
+        };
+        defer init.gpa.free(rest);
         var out_buf: [4096]u8 = undefined;
         var out = std.Io.File.stdout().writerStreaming(io, &out_buf);
         const cmd = if (is_auth) &auth_cmd.run else &ask_cmd.run;
-        const code = cmd(init, rest[0..n], &out.interface, &w.interface) catch |e| blk: {
+        const code = cmd(init, rest, &out.interface, &w.interface) catch |e| blk: {
             w.interface.print("cx: {t}\n", .{e}) catch {};
             break :blk 1;
         };
@@ -53,6 +67,40 @@ pub fn run(init: std.process.Init) !u8 {
 fn printOut(io: std.Io, bytes: []const u8, code: u8) !u8 {
     try std.Io.File.stdout().writeStreamingAll(io, bytes);
     return code;
+}
+
+test "collectArgs takes far more than 64 words for ask and still has a hard cap" {
+    const gpa = std.testing.allocator;
+    const Iter = struct {
+        left: usize,
+        fn next(self: *@This()) ?[]const u8 {
+            if (self.left == 0) return null;
+            self.left -= 1;
+            return "w";
+        }
+    };
+    var it: Iter = .{ .left = 70 };
+    const args = try collectArgs(gpa, &it, max_ask_args);
+    defer gpa.free(args);
+    try std.testing.expectEqual(@as(usize, 70), args.len);
+    const a = try ask_cmd.parseAskArgs(args);
+    try std.testing.expectEqual(@as(usize, 70 * 2 - 1), a.prompt_words_joined.len);
+
+    var over: Iter = .{ .left = max_ask_args + 1 };
+    try std.testing.expectError(error.TooManyArgs, collectArgs(gpa, &over, max_ask_args));
+    var few: Iter = .{ .left = max_args + 1 };
+    try std.testing.expectError(error.TooManyArgs, collectArgs(gpa, &few, max_args));
+}
+
+test "the ask argument cap lets the 64 KiB prompt cap bind first" {
+    const gpa = std.testing.allocator;
+    // One-byte words: max_prompt_words_bytes / 2 + 1 words already exceed 64 KiB.
+    const n = ask_cmd.max_prompt_words_bytes / 2 + 1;
+    try std.testing.expect(n < max_ask_args);
+    const words = try gpa.alloc([]const u8, n);
+    defer gpa.free(words);
+    @memset(words, "w");
+    try std.testing.expectError(error.PromptTooLong, ask_cmd.parseAskArgs(words));
 }
 
 test {

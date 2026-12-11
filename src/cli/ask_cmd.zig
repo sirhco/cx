@@ -508,11 +508,13 @@ test "SIGINT sets the cancel flag once installed, and restore puts the old handl
     var flag = std.atomic.Value(bool).init(false);
     var before: std.posix.Sigaction = undefined;
     std.posix.sigaction(.INT, null, &before);
-    installSigint(&flag);
-    try std.posix.raise(.INT);
-    try std.testing.expect(flag.load(.acquire));
-    try std.testing.expectEqual(@as(u8, 1), sigint_count.load(.monotonic));
-    restoreSigint();
+    {
+        installSigint(&flag);
+        defer restoreSigint();
+        try std.posix.raise(.INT);
+        try std.testing.expect(flag.load(.acquire));
+        try std.testing.expectEqual(@as(u8, 1), sigint_count.load(.monotonic));
+    }
     var after: std.posix.Sigaction = undefined;
     std.posix.sigaction(.INT, null, &after);
     try std.testing.expectEqual(before.handler.handler, after.handler.handler);

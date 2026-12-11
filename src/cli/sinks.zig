@@ -114,13 +114,13 @@ pub fn jsonString(w: *std.Io.Writer, s: []const u8) !void {
 pub const PlainSink = struct {
     out: *std.Io.Writer,
     err: *std.Io.Writer,
-    /// A text delta ended in 0xC2, the first byte of a possible C1 control.
-    pending_c2: bool = false,
+    /// The start of a UTF-8 sequence a text delta ended in, completed by the next one.
+    pending: Pending = .{},
 
     pub fn event(self: *PlainSink, ev: gateway.Event) !void {
         switch (ev) {
             .text_delta => |t| {
-                try terminalSafe(self.out, t, .text, &self.pending_c2);
+                try terminalSafe(self.out, t, .text, &self.pending);
                 try self.out.flush();
             },
             .retry => |r| {
@@ -173,10 +173,10 @@ pub const PlainSink = struct {
         try self.err.flush();
     }
 
-    /// Settles a held 0xC2 before anything else is printed.
+    /// Settles a held incomplete sequence (as '?') before anything else is printed.
     fn endText(self: *PlainSink) !void {
-        if (!self.pending_c2) return;
-        self.pending_c2 = false;
+        if (self.pending.len == 0) return;
+        self.pending.len = 0;
         try self.out.writeByte('?');
         try self.out.flush();
     }
@@ -200,54 +200,83 @@ const Mode = enum {
     line,
 };
 
+/// Lead and continuation bytes of an incomplete UTF-8 sequence.
+pub const Pending = struct { buf: [4]u8 = undefined, len: usize = 0 };
+
 fn lineSafe(w: *std.Io.Writer, s: []const u8) !void {
-    var pending = false;
+    var pending: Pending = .{};
     try terminalSafe(w, s, .line, &pending);
-    if (pending) try w.writeByte('?');
+    if (pending.len > 0) try w.writeByte('?');
 }
 
-/// Writes `s` with C0 controls, DEL and C1 controls (U+0080..U+009F) replaced by '?'.
-/// A trailing 0xC2 is held in `pending_c2` until the next call decides what it starts.
-fn terminalSafe(w: *std.Io.Writer, s: []const u8, mode: Mode, pending_c2: *bool) !void {
+/// Writes `s` with C0 controls, DEL, C1 controls (U+0080..U+009F) and every byte that
+/// is not part of valid UTF-8 replaced by '?'. An incomplete sequence at the end of `s`
+/// is held in `pending` until the next call completes or rejects it.
+fn terminalSafe(w: *std.Io.Writer, s: []const u8, mode: Mode, pending: *Pending) !void {
     var i: usize = 0;
-    if (pending_c2.*) {
-        pending_c2.* = false;
-        if (s.len == 0) {
-            pending_c2.* = true;
-            return;
+    if (pending.len > 0) {
+        const need = std.unicode.utf8ByteSequenceLength(pending.buf[0]) catch unreachable;
+        while (pending.len < need and i < s.len and s[i] & 0xC0 == 0x80) : (i += 1) {
+            pending.buf[pending.len] = s[i];
+            pending.len += 1;
         }
-        if (s[0] >= 0x80 and s[0] <= 0x9f) {
-            try w.writeByte('?');
-            i = 1;
-        } else try w.writeByte(0xC2);
+        if (pending.len < need and i == s.len) return; // still incomplete
+        try writeChar(w, pending.buf[0..pending.len]);
+        pending.len = 0;
     }
     var start = i;
     while (i < s.len) {
         const c = s[i];
+        if (c >= 0x80) {
+            const n = std.unicode.utf8ByteSequenceLength(c) catch 1;
+            if (n > 1 and i + n > s.len and allContinuation(s[i + 1 ..])) {
+                try w.writeAll(s[start..i]);
+                @memcpy(pending.buf[0 .. s.len - i], s[i..]);
+                pending.len = s.len - i;
+                return;
+            }
+            const seq = s[i..@min(i + n, s.len)];
+            if (seq.len == n and std.unicode.utf8ValidateSlice(seq) and !isC1(seq)) {
+                i += n;
+                continue;
+            }
+            try w.writeAll(s[start..i]);
+            try w.writeByte('?');
+            // A C1 control is one character; any other invalid byte is replaced alone.
+            i += if (seq.len == n and isC1(seq)) n else 1;
+            start = i;
+            continue;
+        }
         const replace: ?[]const u8 = switch (c) {
             '\n' => if (mode == .text) null else " ",
             '\t' => if (mode == .text) null else " ",
             '\r' => if (mode == .text) "" else " ",
             0x00...0x08, 0x0b, 0x0c, 0x0e...0x1f, 0x7f => "?",
-            0xC2 => blk: {
-                if (i + 1 == s.len) {
-                    try w.writeAll(s[start..i]);
-                    pending_c2.* = true;
-                    return;
-                }
-                break :blk if (s[i + 1] >= 0x80 and s[i + 1] <= 0x9f) "?" else null;
-            },
             else => null,
         };
         if (replace) |r| {
             try w.writeAll(s[start..i]);
             try w.writeAll(r);
-            // A C1 control is two bytes.
-            i += if (c == 0xC2) 2 else 1;
-            start = i;
-        } else i += 1;
+            start = i + 1;
+        }
+        i += 1;
     }
     try w.writeAll(s[start..]);
+}
+
+/// A complete sequence held across calls: itself if valid and not a C1 control, else '?'.
+fn writeChar(w: *std.Io.Writer, seq: []const u8) !void {
+    const n = std.unicode.utf8ByteSequenceLength(seq[0]) catch 0;
+    if (seq.len == n and std.unicode.utf8ValidateSlice(seq) and !isC1(seq)) try w.writeAll(seq) else try w.writeByte('?');
+}
+
+fn isC1(seq: []const u8) bool {
+    return seq.len == 2 and seq[0] == 0xC2 and seq[1] <= 0x9f;
+}
+
+fn allContinuation(s: []const u8) bool {
+    for (s) |c| if (c & 0xC0 != 0x80) return false;
+    return true;
 }
 
 test "NDJSON sink writes one valid object per line with type" {
@@ -341,6 +370,28 @@ test "plain sink: text to stdout, tool line to stderr cut at 120 bytes on a UTF-
     try std.testing.expect(std.mem.indexOf(u8, e, "ok text") == null);
     try std.testing.expect(std.mem.indexOf(u8, e, "cx: error: boom?]0;t?\n") != null);
     try std.testing.expect(std.mem.endsWith(u8, e, "session: 0000000003e8ffffffff\n"));
+}
+
+test "plain sink replaces invalid UTF-8 and C1 controls, and joins sequences split across deltas" {
+    var out_buf: [256]u8 = undefined;
+    var err_buf: [256]u8 = undefined;
+    var out: std.Io.Writer = .fixed(&out_buf);
+    var err: std.Io.Writer = .fixed(&err_buf);
+    var s = PlainSink{ .out = &out, .err = &err };
+    // Raw 8-bit CSI, a lone continuation byte, 0xFF, an overlong 0xC0 0xAF.
+    try s.event(.{ .text_delta = "a\x9b[2Jb\x80c\xffd\xc0\xafe" });
+    // "é" and "€" split across deltas; a lead byte followed by ASCII is invalid.
+    try s.event(.{ .text_delta = "\xc3" });
+    try s.event(.{ .text_delta = "\xa9\xe2\x82" });
+    try s.event(.{ .text_delta = "\xac|\xe2" });
+    try s.event(.{ .text_delta = "x" });
+    try s.turnEnd("done", "0000000003e8ffffffff");
+    try std.testing.expectEqualStrings("a?[2Jb?c?d??eé€|?x\n", out.buffered());
+
+    var line_buf: [64]u8 = undefined;
+    var line: std.Io.Writer = .fixed(&line_buf);
+    try lineSafe(&line, "n\x9bm\xe2\x82");
+    try std.testing.expectEqualStrings("n?m?", line.buffered());
 }
 
 test "utf8Prefix never splits a sequence" {
