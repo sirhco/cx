@@ -29,6 +29,24 @@ pub const Message = struct {
     tool_result: ?ToolResult = null,
 };
 
+/// True when `text` is empty or only ASCII whitespace. Providers reject such message
+/// content (Anthropic answers 400 for an empty or blank text block).
+pub fn isBlank(text: []const u8) bool {
+    return std.mem.trim(u8, text, &std.ascii.whitespace).len == 0;
+}
+
+/// The encoder contract shared by every protocol: a user message with blank text and
+/// an assistant message with blank text and no tool calls are never sent. Such
+/// messages can sit in older session logs (a stream that ended with only a stop
+/// reason), so encoders skip them instead of trusting the history.
+pub fn sendable(m: Message) bool {
+    return switch (m.role) {
+        .user => !isBlank(m.text),
+        .assistant => !isBlank(m.text) or m.tool_calls.len > 0,
+        .tool => m.tool_result != null,
+    };
+}
+
 pub const Usage = struct {
     input_tokens: u64 = 0,
     output_tokens: u64 = 0,
@@ -54,4 +72,15 @@ test "message round-trips through std.json" {
     defer p.deinit();
     try std.testing.expectEqualStrings("read", p.value.tool_calls[0].name);
     try std.testing.expectEqual(Role.assistant, p.value.role);
+}
+
+test "sendable: blank user and empty assistant messages are not sent" {
+    try std.testing.expect(isBlank(""));
+    try std.testing.expect(isBlank(" \t\r\n"));
+    try std.testing.expect(!isBlank(" x "));
+    try std.testing.expect(!sendable(.{ .role = .user, .text = "  " }));
+    try std.testing.expect(sendable(.{ .role = .user, .text = "hi" }));
+    try std.testing.expect(!sendable(.{ .role = .assistant, .text = "\n" }));
+    try std.testing.expect(sendable(.{ .role = .assistant, .tool_calls = &.{.{ .id = "a", .name = "read", .args_json = "{}" }} }));
+    try std.testing.expect(!sendable(.{ .role = .tool }));
 }

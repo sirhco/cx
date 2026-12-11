@@ -54,6 +54,8 @@ pub fn buildRequest(gpa: std.mem.Allocator, req: event.Request) ![]u8 {
     var i: usize = 0;
     while (i < req.messages.len) : (i += 1) {
         const m = req.messages[i];
+        // Never send empty or blank content: the API rejects it with a 400 (chat.sendable).
+        if (m.role != .tool and !chat.sendable(m)) continue;
         switch (m.role) {
             .user => {
                 try js.beginObject();
@@ -69,7 +71,7 @@ pub fn buildRequest(gpa: std.mem.Allocator, req: event.Request) ![]u8 {
                 try js.write("assistant");
                 try js.objectField("content");
                 try js.beginArray();
-                if (m.text.len > 0) {
+                if (!chat.isBlank(m.text)) {
                     try js.beginObject();
                     try js.objectField("type");
                     try js.write("text");
@@ -94,14 +96,20 @@ pub fn buildRequest(gpa: std.mem.Allocator, req: event.Request) ![]u8 {
             },
             .tool => {
                 // Consecutive tool results travel together in one user message.
+                var j = i;
+                var any = false;
+                while (j < req.messages.len and req.messages[j].role == .tool) : (j += 1) {
+                    if (req.messages[j].tool_result != null) any = true;
+                }
+                defer i = j - 1;
+                if (!any) continue; // an empty content array is rejected
                 try js.beginObject();
                 try js.objectField("role");
                 try js.write("user");
                 try js.objectField("content");
                 try js.beginArray();
-                var j = i;
-                while (j < req.messages.len and req.messages[j].role == .tool) : (j += 1) {
-                    const r = req.messages[j].tool_result orelse continue;
+                for (req.messages[i..j]) |tm| {
+                    const r = tm.tool_result orelse continue;
                     try js.beginObject();
                     try js.objectField("type");
                     try js.write("tool_result");
@@ -117,7 +125,6 @@ pub fn buildRequest(gpa: std.mem.Allocator, req: event.Request) ![]u8 {
                 }
                 try js.endArray();
                 try js.endObject();
-                i = j - 1;
             },
         }
     }
@@ -325,6 +332,41 @@ test "buildRequest maps messages, merges tool results, and caches the system pro
     const results = m[2].object.get("content").?.array.items;
     try std.testing.expectEqual(@as(usize, 2), results.len);
     try std.testing.expect(results[1].object.get("is_error").?.bool);
+}
+
+test "buildRequest never sends empty or blank content (encoder contract)" {
+    const gpa = std.testing.allocator;
+    const msgs = [_]chat.Message{
+        .{ .role = .user, .text = "hi" },
+        .{ .role = .assistant, .text = "" }, // a stream that ended with only a stop reason
+        .{ .role = .user, .text = " \n" },
+        .{ .role = .assistant, .text = "  ", .tool_calls = &.{.{ .id = "a", .name = "read", .args_json = "{}" }} },
+        .{ .role = .tool, .tool_result = .{ .call_id = "a", .name = "read", .content = "A" } },
+        .{ .role = .tool },
+        .{ .role = .user, .text = "next" },
+    };
+    const body = try buildRequest(gpa, .{ .model = "claude-sonnet-5-5", .system = "", .messages = &msgs, .tools = &.{} });
+    defer gpa.free(body);
+    const v = try std.json.parseFromSlice(std.json.Value, gpa, body, .{});
+    defer v.deinit();
+    const m = v.value.object.get("messages").?.array.items;
+    try std.testing.expectEqual(@as(usize, 4), m.len); // hi, tool_use, tool_result, next
+    try std.testing.expectEqualStrings("hi", m[0].object.get("content").?.string);
+    const blocks = m[1].object.get("content").?.array.items;
+    try std.testing.expectEqual(@as(usize, 1), blocks.len);
+    try std.testing.expectEqualStrings("tool_use", blocks[0].object.get("type").?.string);
+    try std.testing.expectEqual(@as(usize, 1), m[2].object.get("content").?.array.items.len);
+    try std.testing.expectEqualStrings("next", m[3].object.get("content").?.string);
+}
+
+test "buildRequest skips a run of tool rows with no results" {
+    const gpa = std.testing.allocator;
+    const msgs = [_]chat.Message{ .{ .role = .user, .text = "hi" }, .{ .role = .tool }, .{ .role = .tool } };
+    const body = try buildRequest(gpa, .{ .model = "m", .system = "", .messages = &msgs, .tools = &.{} });
+    defer gpa.free(body);
+    const v = try std.json.parseFromSlice(std.json.Value, gpa, body, .{});
+    defer v.deinit();
+    try std.testing.expectEqual(@as(usize, 1), v.value.object.get("messages").?.array.items.len);
 }
 
 test "fuzz: anthropic_decode" {

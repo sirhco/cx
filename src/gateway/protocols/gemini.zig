@@ -29,6 +29,7 @@ pub fn buildRequest(gpa: std.mem.Allocator, req: event.Request) ![]u8 {
         const m = req.messages[i];
         switch (m.role) {
             .user => {
+                if (!chat.sendable(m)) continue; // blank text is rejected
                 try js.beginObject();
                 try js.objectField("role");
                 try js.write("user");
@@ -39,14 +40,14 @@ pub fn buildRequest(gpa: std.mem.Allocator, req: event.Request) ![]u8 {
                 try js.endObject();
             },
             .assistant => {
-                // The API rejects a content with no parts.
-                if (m.text.len == 0 and m.tool_calls.len == 0) continue;
+                // The API rejects a content with no parts (chat.sendable).
+                if (!chat.sendable(m)) continue;
                 try js.beginObject();
                 try js.objectField("role");
                 try js.write("model");
                 try js.objectField("parts");
                 try js.beginArray();
-                if (m.text.len > 0) try writeTextPart(&js, m.text);
+                if (!chat.isBlank(m.text)) try writeTextPart(&js, m.text);
                 for (m.tool_calls) |c| {
                     try js.beginObject();
                     try js.objectField("functionCall");
@@ -424,6 +425,28 @@ test "buildRequest: systemInstruction, generationConfig, and omitted empties" {
         const decl = o.get("tools").?.array.items[0].object.get("functionDeclarations").?.array.items[0].object;
         try std.testing.expectEqual(@as(usize, 0), decl.get("parameters").?.object.count());
     }
+}
+
+test "buildRequest never sends empty or blank content (encoder contract)" {
+    const gpa = std.testing.allocator;
+    const msgs = [_]chat.Message{
+        .{ .role = .user, .text = "hi" },
+        .{ .role = .assistant, .text = "" },
+        .{ .role = .user, .text = " \n" },
+        .{ .role = .assistant, .text = "  ", .tool_calls = &.{.{ .id = "a", .name = "read", .args_json = "{}" }} },
+        .{ .role = .tool, .tool_result = .{ .call_id = "a", .name = "read", .content = "A" } },
+        .{ .role = .user, .text = "next" },
+    };
+    const body = try buildRequest(gpa, .{ .model = "m", .system = "", .messages = &msgs, .tools = &.{} });
+    defer gpa.free(body);
+    const v = try std.json.parseFromSlice(std.json.Value, gpa, body, .{});
+    defer v.deinit();
+    const c = v.value.object.get("contents").?.array.items;
+    try std.testing.expectEqual(@as(usize, 4), c.len); // hi, functionCall, functionResponse, next
+    const parts = c[1].object.get("parts").?.array.items;
+    try std.testing.expectEqual(@as(usize, 1), parts.len);
+    try std.testing.expect(parts[0].object.get("functionCall") != null);
+    try std.testing.expectEqualStrings("next", c[3].object.get("parts").?.array.items[0].object.get("text").?.string);
 }
 
 test "fuzz: gemini_decode" {

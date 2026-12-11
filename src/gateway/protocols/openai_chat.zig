@@ -27,14 +27,16 @@ pub fn buildRequest(gpa: std.mem.Allocator, req: event.Request) ![]u8 {
     try js.beginArray();
     if (req.system.len > 0) try writeTextMessage(&js, "system", req.system);
     for (req.messages) |m| switch (m.role) {
-        .user => try writeTextMessage(&js, "user", m.text),
+        // Never send empty or blank content (chat.sendable).
+        .user => if (chat.sendable(m)) try writeTextMessage(&js, "user", m.text),
         .assistant => {
+            if (!chat.sendable(m)) continue;
             try js.beginObject();
             try js.objectField("role");
             try js.write("assistant");
             try js.objectField("content");
             // Servers reject null content unless tool_calls carries the turn.
-            if (m.text.len == 0 and m.tool_calls.len > 0) try js.write(null) else try js.write(m.text);
+            if (chat.isBlank(m.text)) try js.write(null) else try js.write(m.text);
             if (m.tool_calls.len > 0) {
                 try js.objectField("tool_calls");
                 try js.beginArray();
@@ -387,10 +389,8 @@ test "buildRequest: plain assistant text, skipped tool rows, no empty tools arra
     const v = try std.json.parseFromSlice(std.json.Value, gpa, body, .{});
     defer v.deinit();
     const m = v.value.object.get("messages").?.array.items;
-    try std.testing.expectEqual(@as(usize, 2), m.len);
-    try std.testing.expectEqualStrings("", m[0].object.get("content").?.string);
-    try std.testing.expect(m[0].object.get("tool_calls") == null);
-    try std.testing.expectEqualStrings("ok", m[1].object.get("content").?.string);
+    try std.testing.expectEqual(@as(usize, 1), m.len); // the empty assistant message is skipped
+    try std.testing.expectEqualStrings("ok", m[0].object.get("content").?.string);
     try std.testing.expect(v.value.object.get("tools") == null);
     try std.testing.expectEqual(@as(i64, 16384), v.value.object.get("max_tokens").?.integer);
 }
@@ -431,6 +431,28 @@ test "[DONE] without finish_reason synthesizes a finish; no [DONE] emits none" {
         try feedAll(gpa, payloads, &acc);
         try std.testing.expectEqual(null, acc.finish);
     }
+}
+
+test "buildRequest never sends empty or blank content (encoder contract)" {
+    const gpa = std.testing.allocator;
+    const msgs = [_]chat.Message{
+        .{ .role = .user, .text = "hi" },
+        .{ .role = .assistant, .text = "" },
+        .{ .role = .user, .text = " \n" },
+        .{ .role = .assistant, .text = "  ", .tool_calls = &.{.{ .id = "a", .name = "read", .args_json = "{}" }} },
+        .{ .role = .tool, .tool_result = .{ .call_id = "a", .name = "read", .content = "A" } },
+        .{ .role = .user, .text = "next" },
+    };
+    const body = try buildRequest(gpa, .{ .model = "m", .system = "", .messages = &msgs, .tools = &.{} });
+    defer gpa.free(body);
+    const v = try std.json.parseFromSlice(std.json.Value, gpa, body, .{});
+    defer v.deinit();
+    const m = v.value.object.get("messages").?.array.items;
+    try std.testing.expectEqual(@as(usize, 4), m.len); // hi, tool_calls, tool, next
+    try std.testing.expectEqualStrings("hi", m[0].object.get("content").?.string);
+    try std.testing.expect(m[1].object.get("content").? == .null);
+    try std.testing.expectEqualStrings("tool", m[2].object.get("role").?.string);
+    try std.testing.expectEqualStrings("next", m[3].object.get("content").?.string);
 }
 
 test "fuzz: openai_chat_decode" {

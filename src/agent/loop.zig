@@ -117,7 +117,7 @@ fn runStep(t: *Turn, result: *TurnResult, base_prompt: []const u8, final: bool) 
         .cancelled => {
             // Partial text only: a partial tool call must never reach the log.
             const partial = try acc.message();
-            if (partial.text.len > 0) try persist(t, .{ .role = .assistant, .text = try ha.dupe(u8, partial.text) });
+            if (!chat.isBlank(partial.text)) try persist(t, .{ .role = .assistant, .text = try ha.dupe(u8, partial.text) });
             try t.session.sync();
             result.status = .cancelled;
             return .stop;
@@ -130,7 +130,10 @@ fn runStep(t: *Turn, result: *TurnResult, base_prompt: []const u8, final: bool) 
     }
 
     const msg = try dupeMessage(ha, try acc.message());
-    try persist(t, msg);
+    // A response with no text and no tool calls (only a stop reason) carries nothing a
+    // provider accepts back; persisting it would make every later request fail. Replay
+    // does not need it: the next user message simply follows the previous one.
+    if (chat.sendable(msg) or msg.reasoning.len > 0) try persist(t, msg);
     try t.session.append(.{ .usage = acc.usage });
     addUsage(&result.usage, acc.usage);
     try t.session.sync();
@@ -726,4 +729,47 @@ test "a provider failure fails the turn and reaches the surface" {
     try std.testing.expectEqualStrings("HTTP 400", h.surface_state.failure());
     try std.testing.expectEqual(@as(usize, 1), h.history.items.len);
     try h.expectReplayable();
+}
+
+test "an empty completed response is not persisted and the next turn encodes cleanly" {
+    // A stream with only a stop reason completes with no text and no tool calls.
+    const h = try LoopHarness.init("{\"finish\":\"stop\"}\n{\"text\":\"two\"}\n", 10, &test_tools);
+    defer h.deinit();
+    const r1 = try runTurn(h.turn(), "one");
+    try std.testing.expectEqual(TurnResult.Status.done, r1.status);
+    const r2 = try runTurn(h.turn(), "again");
+    try std.testing.expectEqual(TurnResult.Status.done, r2.status);
+    for (h.history.items) |m| try std.testing.expect(chat.sendable(m));
+    try std.testing.expectEqual(@as(usize, 3), h.history.items.len); // one, again, two
+    try h.expectReplayable();
+    const body = try gateway.protocols.anthropic.buildRequest(h.gpa, .{ .model = "claude-sonnet-5-5", .system = "", .messages = h.history.items, .tools = &.{} });
+    defer h.gpa.free(body);
+    try std.testing.expect(std.mem.indexOf(u8, body, "\"content\":[]") == null);
+}
+
+test "a log holding an empty assistant message replays and encodes for every protocol" {
+    const gpa = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    // Written by builds before the fix: the assistant message has no content.
+    const log =
+        "{\"turn_start\":{\"model\":\"anthropic/claude-sonnet-5-5\"}}\n" ++
+        "{\"message\":{\"role\":\"user\",\"text\":\"hi\"}}\n" ++
+        "{\"message\":{\"role\":\"assistant\",\"text\":\"\",\"reasoning\":\"\",\"tool_calls\":[],\"tool_result\":null}}\n" ++
+        "{\"turn_end\":{\"status\":\"done\"}}\n";
+    const hist = try session.replay.load(arena.allocator(), log);
+    var msgs: std.ArrayList(chat.Message) = .empty;
+    try msgs.appendSlice(arena.allocator(), hist.messages);
+    try msgs.append(arena.allocator(), .{ .role = .user, .text = "continue" });
+    const req: gateway.Request = .{ .model = "m", .system = "", .messages = msgs.items, .tools = &.{} };
+    const P = gateway.protocols;
+    const bodies = [_][]u8{ try P.anthropic.buildRequest(gpa, req), try P.openai_chat.buildRequest(gpa, req), try P.gemini.buildRequest(gpa, req) };
+    defer for (bodies) |b| gpa.free(b);
+    for (bodies, [_][]const u8{ "messages", "messages", "contents" }) |b, key| {
+        const v = try std.json.parseFromSlice(std.json.Value, gpa, b, .{});
+        defer v.deinit();
+        const items = v.value.object.get(key).?.array.items;
+        try std.testing.expectEqual(@as(usize, 2), items.len); // hi, continue
+        for (items) |it| try std.testing.expect(!std.mem.eql(u8, it.object.get("role").?.string, "assistant") and !std.mem.eql(u8, it.object.get("role").?.string, "model"));
+    }
 }
