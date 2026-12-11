@@ -54,9 +54,11 @@ pub fn build(b: *std.Build) void {
     }
     const fuzz_corpus = corpus_opts.createModule();
     const fuzz_seed = b.createModule(.{ .root_source_file = b.path("src/fuzz_seed.zig"), .target = target, .optimize = optimize });
+    const fixtures = b.createModule(.{ .root_source_file = b.path("tests/fixtures/fixtures.zig"), .target = target, .optimize = optimize });
     for ([_]*std.Build.Module{ exe_mod, test_mod }) |m| {
         m.addImport("fuzz_corpus", fuzz_corpus);
         m.addImport("fuzz_seed", fuzz_seed);
+        m.addImport("fixtures", fixtures);
     }
 
     const schema_mod = b.createModule(.{ .root_source_file = b.path("src/config/schema_main.zig"), .target = b.graph.host, .optimize = .debug });
@@ -75,6 +77,7 @@ pub fn build(b: *std.Build) void {
     fuzz_mod.addOptions("build_options", options);
     fuzz_mod.addImport("fuzz_corpus", fuzz_corpus);
     fuzz_mod.addImport("fuzz_seed", fuzz_seed);
+    fuzz_mod.addImport("fixtures", fixtures);
     var filters: std.ArrayList([]const u8) = .empty;
     for (registry.targets) |t| {
         if (fuzz_target) |only| if (!std.mem.eql(u8, only, t.name)) continue;

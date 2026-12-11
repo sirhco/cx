@@ -1,0 +1,348 @@
+//! Anthropic Messages API: request body builder and SSE payload decoder.
+const std = @import("std");
+const shared = @import("../../shared/shared.zig");
+const chat = shared.chat;
+const event = @import("../event.zig");
+const sse = @import("../sse.zig");
+const rawjson = @import("rawjson.zig");
+
+/// Builds the JSON body for POST /v1/messages (streaming). Caller owns the result.
+pub fn buildRequest(gpa: std.mem.Allocator, req: event.Request) ![]u8 {
+    var out: std.Io.Writer.Allocating = .init(gpa);
+    errdefer out.deinit();
+    var js: std.json.Stringify = .{ .writer = &out.writer };
+    try js.beginObject();
+    try js.objectField("model");
+    try js.write(req.model);
+    try js.objectField("max_tokens");
+    try js.write(req.max_output_tokens);
+    try js.objectField("stream");
+    try js.write(true);
+    if (req.system.len > 0) {
+        try js.objectField("system");
+        try js.beginArray();
+        try js.beginObject();
+        try js.objectField("type");
+        try js.write("text");
+        try js.objectField("text");
+        try js.write(req.system);
+        try js.objectField("cache_control");
+        try js.beginObject();
+        try js.objectField("type");
+        try js.write("ephemeral");
+        try js.endObject();
+        try js.endObject();
+        try js.endArray();
+    }
+    if (req.tools.len > 0) {
+        try js.objectField("tools");
+        try js.beginArray();
+        for (req.tools) |t| {
+            try js.beginObject();
+            try js.objectField("name");
+            try js.write(t.name);
+            try js.objectField("description");
+            try js.write(t.description);
+            try js.objectField("input_schema");
+            try rawjson.writeObjectOrEmpty(&js, t.schema_json);
+            try js.endObject();
+        }
+        try js.endArray();
+    }
+    try js.objectField("messages");
+    try js.beginArray();
+    var i: usize = 0;
+    while (i < req.messages.len) : (i += 1) {
+        const m = req.messages[i];
+        switch (m.role) {
+            .user => {
+                try js.beginObject();
+                try js.objectField("role");
+                try js.write("user");
+                try js.objectField("content");
+                try js.write(m.text);
+                try js.endObject();
+            },
+            .assistant => {
+                try js.beginObject();
+                try js.objectField("role");
+                try js.write("assistant");
+                try js.objectField("content");
+                try js.beginArray();
+                if (m.text.len > 0) {
+                    try js.beginObject();
+                    try js.objectField("type");
+                    try js.write("text");
+                    try js.objectField("text");
+                    try js.write(m.text);
+                    try js.endObject();
+                }
+                for (m.tool_calls) |c| {
+                    try js.beginObject();
+                    try js.objectField("type");
+                    try js.write("tool_use");
+                    try js.objectField("id");
+                    try js.write(c.id);
+                    try js.objectField("name");
+                    try js.write(c.name);
+                    try js.objectField("input");
+                    try rawjson.writeObjectOrEmpty(&js, c.args_json);
+                    try js.endObject();
+                }
+                try js.endArray();
+                try js.endObject();
+            },
+            .tool => {
+                // Consecutive tool results travel together in one user message.
+                try js.beginObject();
+                try js.objectField("role");
+                try js.write("user");
+                try js.objectField("content");
+                try js.beginArray();
+                var j = i;
+                while (j < req.messages.len and req.messages[j].role == .tool) : (j += 1) {
+                    const r = req.messages[j].tool_result orelse continue;
+                    try js.beginObject();
+                    try js.objectField("type");
+                    try js.write("tool_result");
+                    try js.objectField("tool_use_id");
+                    try js.write(r.call_id);
+                    try js.objectField("content");
+                    try js.write(r.content);
+                    if (r.status != .ok) {
+                        try js.objectField("is_error");
+                        try js.write(true);
+                    }
+                    try js.endObject();
+                }
+                try js.endArray();
+                try js.endObject();
+                i = j - 1;
+            },
+        }
+    }
+    try js.endArray();
+    try js.endObject();
+    return out.toOwnedSlice();
+}
+
+const WireUsage = struct { input_tokens: u64 = 0, output_tokens: u64 = 0, cache_read_input_tokens: ?u64 = null, cache_creation_input_tokens: ?u64 = null };
+const Wire = struct {
+    type: []const u8,
+    index: ?u32 = null,
+    message: ?struct { usage: ?WireUsage = null } = null,
+    content_block: ?struct { type: []const u8, id: ?[]const u8 = null, name: ?[]const u8 = null } = null,
+    delta: ?struct { type: ?[]const u8 = null, text: ?[]const u8 = null, partial_json: ?[]const u8 = null, thinking: ?[]const u8 = null, stop_reason: ?[]const u8 = null } = null,
+    usage: ?WireUsage = null,
+    @"error": ?struct { type: []const u8 = "", message: []const u8 = "" } = null,
+};
+
+/// Most `tool_use` blocks one response may open; more is treated as a malformed stream.
+pub const max_tool_blocks = 256;
+
+/// Turns Anthropic SSE `data:` payloads into `event.Event`s. Payload bytes are
+/// untrusted: decoded indexes are only used as map keys, never to index memory.
+pub const Decoder = struct {
+    gpa: std.mem.Allocator,
+    /// Per-payload parse scratch, reset on every `feed`.
+    arena: std.heap.ArenaAllocator,
+    /// Indexes of open `tool_use` blocks, capped at `max_tool_blocks`.
+    tool_blocks: std.AutoHashMapUnmanaged(u32, void) = .empty,
+
+    pub fn init(gpa: std.mem.Allocator) Decoder {
+        return .{ .gpa = gpa, .arena = .init(gpa) };
+    }
+    pub fn deinit(self: *Decoder) void {
+        self.tool_blocks.deinit(self.gpa);
+        self.arena.deinit();
+    }
+
+    pub fn feed(self: *Decoder, payload: []const u8, sink: event.Sink) !void {
+        _ = self.arena.reset(.retain_capacity);
+        const w = std.json.parseFromSliceLeaky(Wire, self.arena.allocator(), payload, .{ .ignore_unknown_fields = true }) catch
+            return malformed(sink, "malformed anthropic stream event");
+        if (std.mem.eql(u8, w.type, "message_start")) {
+            if (w.message) |m| if (m.usage) |u| try sink.emit(.{ .usage = .{
+                .input_tokens = u.input_tokens,
+                .cache_read_tokens = u.cache_read_input_tokens orelse 0,
+                .cache_write_tokens = u.cache_creation_input_tokens orelse 0,
+            } });
+        } else if (std.mem.eql(u8, w.type, "content_block_start")) {
+            const cb = w.content_block orelse return;
+            const idx = w.index orelse return;
+            if (!std.mem.eql(u8, cb.type, "tool_use")) return;
+            if (self.tool_blocks.contains(idx)) return malformed(sink, "anthropic stream reopened a tool_use block");
+            if (self.tool_blocks.count() >= max_tool_blocks) return malformed(sink, "anthropic stream opened too many tool_use blocks");
+            try self.tool_blocks.put(self.gpa, idx, {});
+            try sink.emit(.{ .tool_call_start = .{ .index = idx, .id = cb.id orelse "", .name = cb.name orelse "" } });
+        } else if (std.mem.eql(u8, w.type, "content_block_delta")) {
+            const d = w.delta orelse return;
+            if (d.text) |t| try sink.emit(.{ .text_delta = t });
+            if (d.thinking) |t| try sink.emit(.{ .reasoning_delta = t });
+            if (d.partial_json) |p| if (w.index) |idx| if (self.tool_blocks.contains(idx))
+                try sink.emit(.{ .tool_call_delta = .{ .index = idx, .args_fragment = p } });
+        } else if (std.mem.eql(u8, w.type, "content_block_stop")) {
+            const idx = w.index orelse return;
+            if (self.tool_blocks.contains(idx)) try sink.emit(.{ .tool_call_end = .{ .index = idx } });
+        } else if (std.mem.eql(u8, w.type, "message_delta")) {
+            if (w.usage) |u| try sink.emit(.{ .usage = .{ .output_tokens = u.output_tokens } });
+            if (w.delta) |d| if (d.stop_reason) |r| try sink.emit(.{ .finish = mapStop(r) });
+        } else if (std.mem.eql(u8, w.type, "error")) {
+            const e = w.@"error" orelse return;
+            const overloaded = std.mem.eql(u8, e.type, "overloaded_error") or std.mem.eql(u8, e.type, "api_error");
+            try sink.emit(.{ .failure = .{ .kind = .http_status, .status = if (overloaded) 529 else 400, .message = e.message } });
+        }
+    }
+
+    pub fn finish(_: *Decoder, _: event.Sink) !void {}
+};
+
+fn malformed(sink: event.Sink, message: []const u8) !void {
+    return sink.emit(.{ .failure = .{ .kind = .stream_malformed, .message = message } });
+}
+
+fn mapStop(r: []const u8) chat.FinishReason {
+    if (std.mem.eql(u8, r, "tool_use")) return .tool_calls;
+    if (std.mem.eql(u8, r, "end_turn") or std.mem.eql(u8, r, "stop_sequence")) return .stop;
+    if (std.mem.eql(u8, r, "max_tokens")) return .length;
+    if (std.mem.eql(u8, r, "refusal")) return .content_filter;
+    return .other;
+}
+
+fn feedAll(gpa: std.mem.Allocator, payloads: []const []const u8, acc: *event.Accumulator) !void {
+    var d = Decoder.init(gpa);
+    defer d.deinit();
+    for (payloads) |p| try d.feed(p, acc.sink());
+    try d.finish(acc.sink());
+}
+
+test "malformed JSON becomes stream_malformed; other errors map to 400" {
+    const gpa = std.testing.allocator;
+    var acc = event.Accumulator.init(gpa);
+    defer acc.deinit();
+    try feedAll(gpa, &.{"{not json"}, &acc);
+    try std.testing.expectEqual(event.ErrorKind.stream_malformed, acc.failure.?.kind);
+    var acc2 = event.Accumulator.init(gpa);
+    defer acc2.deinit();
+    try feedAll(gpa, &.{"{\"type\":\"error\",\"error\":{\"type\":\"invalid_request_error\",\"message\":\"bad\"}}"}, &acc2);
+    try std.testing.expectEqual(@as(u16, 400), acc2.failure.?.status);
+    try std.testing.expectEqualStrings("bad", acc2.failure.?.message);
+}
+
+test "thinking deltas become reasoning; deltas for unopened blocks are dropped" {
+    const gpa = std.testing.allocator;
+    var acc = event.Accumulator.init(gpa);
+    defer acc.deinit();
+    try feedAll(gpa, &.{
+        "{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"hmm\"}}",
+        "{\"type\":\"content_block_delta\",\"index\":4294967295,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{}\"}}",
+        "{\"type\":\"content_block_stop\",\"index\":7}",
+        "{\"type\":\"content_block_delta\",\"index\":-1,\"delta\":{\"type\":\"text_delta\",\"text\":\"x\"}}",
+    }, &acc);
+    const m = try acc.message();
+    try std.testing.expectEqualStrings("hmm", m.reasoning);
+    try std.testing.expectEqualStrings("", m.text);
+    try std.testing.expectEqual(@as(usize, 0), m.tool_calls.len);
+    try std.testing.expectEqual(event.ErrorKind.stream_malformed, acc.failure.?.kind); // index -1 does not fit u32
+}
+
+test "tool_use blocks are capped and may not be reopened" {
+    const gpa = std.testing.allocator;
+    var d = Decoder.init(gpa);
+    defer d.deinit();
+    var acc = event.Accumulator.init(gpa);
+    defer acc.deinit();
+    var buf: [128]u8 = undefined;
+    for (0..max_tool_blocks) |i| {
+        const p = try std.fmt.bufPrint(&buf, "{{\"type\":\"content_block_start\",\"index\":{d},\"content_block\":{{\"type\":\"tool_use\",\"id\":\"t\",\"name\":\"n\"}}}}", .{i});
+        try d.feed(p, acc.sink());
+    }
+    try std.testing.expectEqual(null, acc.failure);
+    try d.feed("{\"type\":\"content_block_start\",\"index\":999,\"content_block\":{\"type\":\"tool_use\",\"id\":\"t\",\"name\":\"n\"}}", acc.sink());
+    try std.testing.expectEqual(event.ErrorKind.stream_malformed, acc.failure.?.kind);
+    acc.failure = null;
+    try d.feed("{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"t\",\"name\":\"n\"}}", acc.sink());
+    try std.testing.expectEqual(event.ErrorKind.stream_malformed, acc.failure.?.kind);
+    try std.testing.expectEqual(@as(usize, max_tool_blocks), (try acc.message()).tool_calls.len);
+}
+
+const fixture = @import("fixtures").anthropic_tool_call;
+
+fn decodeAll(gpa: std.mem.Allocator, wire: []const u8, acc: *event.Accumulator) !void {
+    var src = std.Io.Reader.fixed(wire);
+    var r = sse.Reader{ .max_event_bytes = 1 << 20 };
+    defer r.deinit(gpa);
+    var d = Decoder.init(gpa);
+    defer d.deinit();
+    const cancelled = std.atomic.Value(bool).init(false);
+    while (try r.next(gpa, &src, &cancelled)) |payload| try d.feed(payload, acc.sink());
+    try d.finish(acc.sink());
+}
+
+test "decodes the tool_call fixture" {
+    const gpa = std.testing.allocator;
+    var acc = event.Accumulator.init(gpa);
+    defer acc.deinit();
+    try decodeAll(gpa, fixture, &acc);
+    const m = try acc.message();
+    try std.testing.expectEqualStrings("Reading it.", m.text);
+    try std.testing.expectEqual(@as(usize, 1), m.tool_calls.len);
+    try std.testing.expectEqualStrings("toolu_1", m.tool_calls[0].id);
+    try std.testing.expectEqualStrings("{\"path\":\"README.md\"}", m.tool_calls[0].args_json);
+    try std.testing.expectEqual(chat.FinishReason.tool_calls, acc.finish.?);
+    try std.testing.expectEqual(@as(u64, 120), acc.usage.input_tokens);
+    try std.testing.expectEqual(@as(u64, 42), acc.usage.output_tokens);
+    try std.testing.expectEqual(@as(u64, 100), acc.usage.cache_read_tokens);
+}
+
+test "error event becomes a failure" {
+    const gpa = std.testing.allocator;
+    var acc = event.Accumulator.init(gpa);
+    defer acc.deinit();
+    try decodeAll(gpa, "data: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"Overloaded\"}}\n\n", &acc);
+    try std.testing.expectEqual(@as(u16, 529), acc.failure.?.status);
+}
+
+test "buildRequest maps messages, merges tool results, and caches the system prompt" {
+    const gpa = std.testing.allocator;
+    const msgs = [_]chat.Message{
+        .{ .role = .user, .text = "hi" },
+        .{ .role = .assistant, .text = "ok", .tool_calls = &.{ .{ .id = "a", .name = "read", .args_json = "{\"path\":\"x\"}" }, .{ .id = "b", .name = "read", .args_json = "not json" } } },
+        .{ .role = .tool, .tool_result = .{ .call_id = "a", .name = "read", .content = "A" } },
+        .{ .role = .tool, .tool_result = .{ .call_id = "b", .name = "read", .content = "B", .status = .failed } },
+    };
+    const body = try buildRequest(gpa, .{ .model = "claude-sonnet-5-5", .system = "sys", .messages = &msgs, .tools = &.{.{ .name = "read", .description = "Read", .schema_json = "{\"type\":\"object\"}" }} });
+    defer gpa.free(body);
+    const v = try std.json.parseFromSlice(std.json.Value, gpa, body, .{});
+    defer v.deinit();
+    const o = v.value.object;
+    try std.testing.expect(o.get("stream").?.bool);
+    try std.testing.expectEqualStrings("ephemeral", o.get("system").?.array.items[0].object.get("cache_control").?.object.get("type").?.string);
+    const m = o.get("messages").?.array.items;
+    try std.testing.expectEqual(@as(usize, 3), m.len); // user, assistant, merged tool results
+    try std.testing.expectEqualStrings("tool_use", m[1].object.get("content").?.array.items[1].object.get("type").?.string);
+    try std.testing.expectEqual(@as(usize, 0), m[1].object.get("content").?.array.items[2].object.get("input").?.object.count()); // "not json" → {}
+    const results = m[2].object.get("content").?.array.items;
+    try std.testing.expectEqual(@as(usize, 2), results.len);
+    try std.testing.expect(results[1].object.get("is_error").?.bool);
+}
+
+test "fuzz: anthropic_decode" {
+    const Probe = struct {
+        fn run(_: void, smith: *std.testing.Smith) !void {
+            var buf: [768]u8 = undefined;
+            const n = smith.slice(&buf);
+            var acc = event.Accumulator.init(std.testing.allocator);
+            defer acc.deinit();
+            var d = Decoder.init(std.testing.allocator);
+            defer d.deinit();
+            d.feed(buf[0..n], acc.sink()) catch return;
+            d.finish(acc.sink()) catch return;
+            _ = try acc.message();
+        }
+    };
+    try std.testing.fuzz({}, Probe.run, .{ .corpus = &(@import("fuzz_seed").slices(.{
+        "{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"t\",\"name\":\"n\"}}",
+        "{\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":1}}",
+    }) ++ @import("fuzz_corpus").anthropic_decode.*) });
+}
