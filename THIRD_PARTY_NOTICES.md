@@ -6,3 +6,5 @@ Each ported file starts with `// Ported from vercel-labs/fx <path> (Apache-2.0).
 | cx file | fx source |
 |---|---|
 | `scripts/fuzz_nightly.py` | `scripts/fuzz_nightly.py`; `display`, `show_error`, `INVISIBLE_LAYOUT` from `scripts/zig_imports.py` |
+| `src/shared/secret.zig` | `src/core/auth/secret.zig` (tests using fx `testing_allocator.zig` dropped; `redact` is cx-only) |
+| `src/shared/text.zig` | `repeat` from `src/core/shared/text_utils.zig` |
