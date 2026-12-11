@@ -288,3 +288,12 @@ test "ask -c / -r: --model, then the session's model, then config, then CX_MODEL
     }
     try std.testing.expectEqual(@as(usize, 4), i);
 }
+
+test "ask plain into a pipe: a stream retried partway prints the answer once" {
+    const h = try Harness.init("{\"text\":\"The ans\",\"fail\":{\"status\":503,\"retry_after_ms\":1}}\n{\"text\":\"The answer\"}\n");
+    defer h.deinit();
+    const o = try h.ask_(&.{ "--model", "fake/m", "q" }, null);
+    try std.testing.expectEqual(@as(u8, 0), o.code);
+    try std.testing.expectEqualStrings("The answer\n", o.out);
+    try std.testing.expect(std.mem.indexOf(u8, o.err, "retrying (attempt 1)") != null);
+}

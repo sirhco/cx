@@ -51,9 +51,10 @@ pub const Script = struct {
             try io.sleep(.fromMilliseconds(@min(50, step.sleep_ms - slept)), .awake);
         }
         if (cancel.load(.acquire)) return .cancelled;
-        if (step.fail) |f| return .{ .http = .{ .status = f.status, .retry_after_ms = f.retry_after_ms } };
         if (step.reasoning.len > 0) try sink.emit(.{ .reasoning_delta = step.reasoning });
         if (step.text.len > 0) try sink.emit(.{ .text_delta = step.text });
+        // A failing step streams its text first: a stream that breaks partway.
+        if (step.fail) |f| return .{ .http = .{ .status = f.status, .retry_after_ms = f.retry_after_ms } };
         for (step.tool_calls, 0..) |c, ci| {
             const id = try std.fmt.allocPrint(a, "fake_{d}_{d}", .{ idx, ci });
             try sink.emit(.{ .tool_call_start = .{ .index = @intCast(ci), .id = id, .name = c.name } });

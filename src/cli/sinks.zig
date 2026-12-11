@@ -1,5 +1,6 @@
 //! Output sinks for `cx ask`: NDJSON (`--json`) and plain text. Both write one whole
-//! line (or text delta) per call and flush, so a reader sees events as they happen.
+//! line (or text delta) per call and flush, so a reader sees events as they happen;
+//! plain mode holds a step's text back while stdout is not a terminal (see `PlainSink.hold`).
 //!
 //! Everything printed here may come from the model or a tool (data, never authority):
 //! - NDJSON strings are JSON-escaped; invalid UTF-8 becomes U+FFFD, so every line parses.
@@ -111,27 +112,56 @@ pub fn jsonString(w: *std.Io.Writer, s: []const u8) !void {
     try w.writeByte('"');
 }
 
+/// Most bytes of one step's text held back when stdout is not a terminal.
+pub const max_held_text_bytes = 1 << 20;
+
 pub const PlainSink = struct {
     out: *std.Io.Writer,
     err: *std.Io.Writer,
+    /// Set when stdout is not a terminal (a file or pipe). Each attempt's text is then
+    /// held and written once the step completed (at the next tool line or the turn end),
+    /// so a stream the gateway retries does not leave its partial text before the full
+    /// answer. Null streams text as it arrives; a retry after some text then says so on
+    /// stderr and starts a new line.
+    hold: ?std.mem.Allocator = null,
+    /// Past this many held bytes the text is written and streams from then on (a retry
+    /// may then repeat it; stderr says so once).
+    hold_cap: usize = max_held_text_bytes,
+    held: std.ArrayList(u8) = .empty,
+    /// The current attempt's text reached stdout (streamed, or held past `hold_cap`).
+    attempt_written: bool = false,
+    /// The current attempt overflowed `hold_cap` and now streams.
+    overflowed: bool = false,
     /// The start of a UTF-8 sequence a text delta ended in, completed by the next one.
     pending: Pending = .{},
 
+    pub fn deinit(self: *PlainSink) void {
+        if (self.hold) |gpa| self.held.deinit(gpa);
+        self.held = .empty;
+    }
+
     pub fn event(self: *PlainSink, ev: gateway.Event) !void {
         switch (ev) {
-            .text_delta => |t| {
-                try terminalSafe(self.out, t, .text, &self.pending);
-                try self.out.flush();
-            },
+            .text_delta => |t| try self.text(t),
             .retry => |r| {
-                try self.endText();
+                // This attempt's text is void: the next one sends the whole answer again.
+                self.held.clearRetainingCapacity();
+                const restart = self.attempt_written;
+                self.attempt_written = false;
+                self.overflowed = false;
+                if (restart) {
+                    try self.endText();
+                    try self.out.writeByte('\n');
+                    try self.out.flush();
+                }
                 try self.err.print("retrying (attempt {d}) in {d} ms: ", .{ r.attempt, r.delay_ms });
                 try lineSafe(self.err, r.reason);
+                if (restart) try self.err.writeAll(" (the reply starts over on a new line)");
                 try self.err.writeByte('\n');
                 try self.err.flush();
             },
             .failure => |f| {
-                try self.endText();
+                try self.settle();
                 try self.err.writeAll("cx: error: ");
                 try lineSafe(self.err, f.message);
                 try self.err.writeByte('\n');
@@ -141,9 +171,42 @@ pub const PlainSink = struct {
         }
     }
 
+    fn text(self: *PlainSink, t: []const u8) !void {
+        if (t.len == 0) return;
+        if (self.hold) |gpa| if (!self.overflowed) {
+            if (self.held.items.len + t.len <= self.hold_cap) {
+                try self.held.appendSlice(gpa, t);
+                return;
+            }
+            self.overflowed = true;
+            try self.err.print("cx: note: the reply is longer than {d} bytes, so it is written as it arrives; a retry may repeat part of it\n", .{self.hold_cap});
+            try self.err.flush();
+            try self.writeHeld();
+        };
+        try terminalSafe(self.out, t, .text, &self.pending);
+        try self.out.flush();
+        self.attempt_written = true;
+    }
+
+    fn writeHeld(self: *PlainSink) !void {
+        if (self.held.items.len == 0) return;
+        try terminalSafe(self.out, self.held.items, .text, &self.pending);
+        try self.out.flush();
+        self.held.clearRetainingCapacity();
+        self.attempt_written = true;
+    }
+
+    /// The step's text is final: write what is held, then settle a pending sequence.
+    fn settle(self: *PlainSink) !void {
+        try self.writeHeld();
+        try self.endText();
+        self.attempt_written = false;
+        self.overflowed = false;
+    }
+
     /// `"• {name} {args (first 120 bytes)}"` on stderr.
     pub fn toolStart(self: *PlainSink, call: chat.ToolCall) !void {
-        try self.endText();
+        try self.settle();
         try self.err.writeAll("• ");
         try lineSafe(self.err, utf8Prefix(call.name, plain_name_bytes));
         try self.err.writeByte(' ');
@@ -154,8 +217,8 @@ pub const PlainSink = struct {
 
     /// Only results that did not succeed are shown (why a call did not run or failed).
     pub fn toolResult(self: *PlainSink, r: chat.ToolResult) !void {
+        try self.settle();
         if (r.status == .ok) return;
-        try self.endText();
         try self.err.writeAll("• ");
         try lineSafe(self.err, utf8Prefix(r.name, plain_name_bytes));
         try self.err.print(" {s}: ", .{@tagName(r.status)});
@@ -165,7 +228,7 @@ pub const PlainSink = struct {
     }
 
     pub fn turnEnd(self: *PlainSink, status: []const u8, session_id: []const u8) !void {
-        try self.endText();
+        try self.settle();
         try self.out.writeByte('\n');
         try self.out.flush();
         if (std.mem.eql(u8, status, "cancelled")) try self.err.writeAll("cancelled\n");
@@ -400,4 +463,64 @@ test "utf8Prefix never splits a sequence" {
     try std.testing.expectEqualStrings("a", utf8Prefix("a€", 3));
     try std.testing.expectEqualStrings("a€", utf8Prefix("a€x", 4));
     try std.testing.expectEqualStrings("", utf8Prefix("€", 2));
+}
+
+test "plain sink, stdout not a terminal: a retried attempt's text is dropped, not repeated" {
+    const gpa = std.testing.allocator;
+    var out_buf: [256]u8 = undefined;
+    var err_buf: [512]u8 = undefined;
+    var out: std.Io.Writer = .fixed(&out_buf);
+    var err: std.Io.Writer = .fixed(&err_buf);
+    var s = PlainSink{ .out = &out, .err = &err, .hold = gpa };
+    defer s.deinit();
+    try s.event(.{ .text_delta = "The ans" });
+    try std.testing.expectEqualStrings("", out.buffered()); // held until the step completes
+    try s.event(.{ .retry = .{ .attempt = 1, .delay_ms = 5, .reason = "transport" } });
+    try s.event(.{ .text_delta = "The answer" });
+    try s.event(.{ .text_delta = " is 42." });
+    try s.toolStart(.{ .id = "c", .name = "read", .args_json = "{}" });
+    try std.testing.expectEqualStrings("The answer is 42.", out.buffered());
+    try s.event(.{ .text_delta = " Done \xc3" });
+    try s.event(.{ .text_delta = "\xa9" });
+    try s.turnEnd("done", "0000000003e8ffffffff");
+    try std.testing.expectEqualStrings("The answer is 42. Done é\n", out.buffered());
+    try std.testing.expect(std.mem.indexOf(u8, err.buffered(), "retrying (attempt 1)") != null);
+}
+
+test "plain sink, stdout not a terminal: past the hold cap text streams, with a note, and a retry starts a new line" {
+    const gpa = std.testing.allocator;
+    var out_buf: [256]u8 = undefined;
+    var err_buf: [512]u8 = undefined;
+    var out: std.Io.Writer = .fixed(&out_buf);
+    var err: std.Io.Writer = .fixed(&err_buf);
+    var s = PlainSink{ .out = &out, .err = &err, .hold = gpa, .hold_cap = 4 };
+    defer s.deinit();
+    try s.event(.{ .text_delta = "abc" });
+    try s.event(.{ .text_delta = "def" });
+    try std.testing.expectEqualStrings("abcdef", out.buffered());
+    try std.testing.expect(std.mem.indexOf(u8, err.buffered(), "a retry may repeat") != null);
+    try s.event(.{ .retry = .{ .attempt = 1, .delay_ms = 5, .reason = "transport" } });
+    try s.event(.{ .text_delta = "xy" });
+    try s.turnEnd("done", "0000000003e8ffffffff");
+    try std.testing.expectEqualStrings("abcdef\nxy\n", out.buffered());
+    try std.testing.expect(std.mem.indexOf(u8, err.buffered(), "starts over") != null);
+}
+
+test "plain sink, terminal: text streams, and a retry after text says so and starts a new line" {
+    var out_buf: [256]u8 = undefined;
+    var err_buf: [512]u8 = undefined;
+    var out: std.Io.Writer = .fixed(&out_buf);
+    var err: std.Io.Writer = .fixed(&err_buf);
+    var s = PlainSink{ .out = &out, .err = &err };
+    try s.event(.{ .text_delta = "The ans" });
+    try std.testing.expectEqualStrings("The ans", out.buffered());
+    try s.event(.{ .retry = .{ .attempt = 1, .delay_ms = 5, .reason = "transport" } });
+    try s.event(.{ .text_delta = "The answer" });
+    try s.toolStart(.{ .id = "c", .name = "read", .args_json = "{}" });
+    // A retry before any text of the next step adds no blank line.
+    try s.event(.{ .retry = .{ .attempt = 1, .delay_ms = 5, .reason = "transport" } });
+    try s.event(.{ .text_delta = "!" });
+    try s.turnEnd("done", "0000000003e8ffffffff");
+    try std.testing.expectEqualStrings("The ans\nThe answer!\n", out.buffered());
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, err.buffered(), "starts over"));
 }

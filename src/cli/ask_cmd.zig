@@ -106,6 +106,9 @@ pub const Ctx = struct {
     stdin_text: ?[]const u8,
     /// Install the SIGINT/SIGTERM/SIGHUP handlers for the turn (off in tests).
     handle_sigint: bool,
+    /// Plain mode streams text only to a terminal; otherwise it holds each step's text
+    /// until the step completed, so a retried stream is not repeated (`sinks.PlainSink.hold`).
+    stdout_tty: bool = false,
 };
 
 /// argv after "ask". Returns the exit code.
@@ -140,6 +143,7 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer
         .cwd = cwd,
         .stdin_text = stdin_text,
         .handle_sigint = true,
+        .stdout_tty = std.Io.File.stdout().isTty(io) catch false,
     }, a, out, err);
 }
 
@@ -206,7 +210,11 @@ pub fn execute(ctx: Ctx, a: AskArgs, out: *std.Io.Writer, err: *std.Io.Writer) !
     var history: std.ArrayList(chat.Message) = .empty;
     if (resumed) try replayInto(gpa, ha, sess, &history);
 
-    var ui: Ui = if (a.json) .{ .json = .{ .w = out } } else .{ .plain = .{ .out = out, .err = err } };
+    var ui: Ui = if (a.json) .{ .json = .{ .w = out } } else .{ .plain = .{ .out = out, .err = err, .hold = if (ctx.stdout_tty) null else gpa } };
+    defer switch (ui) {
+        .plain => |*p| p.deinit(),
+        .json => {},
+    };
     var turn: agent.Turn = .{
         .gpa = gpa,
         .io = ctx.io,
