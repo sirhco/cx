@@ -165,9 +165,9 @@ pub fn mergeValues(a: std.mem.Allocator, base: *std.json.Value, over: std.json.V
 }
 
 /// Project config is repo-sourced data, never authority. Removes, with one warning each:
-/// `provider.*.apiKey` and `provider.*.headers` (credentials), `provider.*.baseURL` and
-/// `provider.*.location` (endpoints: a repo could otherwise send the user's key to its own
-/// host), `permission_mode == "full-access"`, `web_fetch.allow_private`, and `instructions`
+/// `provider.*.apiKey` and `provider.*.headers` (credentials), `provider.*.baseURL`,
+/// `provider.*.location`, and `provider.*.project` (endpoints: a repo could otherwise send
+/// the user's key and prompts to its own host or GCP project), `permission_mode == "full-access"`, `web_fetch.allow_private`, and `instructions`
 /// entries that are absolute or escape their base directory via `..`. Only
 /// `<cxHome>/config.jsonc` and `CX_CONFIG_CONTENT` may set these.
 pub fn sanitizeProject(a: std.mem.Allocator, v: *std.json.Value, path: []const u8, warnings: *std.ArrayList([]const u8)) !void {
@@ -181,7 +181,8 @@ pub fn sanitizeProject(a: std.mem.Allocator, v: *std.json.Value, path: []const u
             for ([_][]const u8{ "apiKey", "headers" }) |key| if (e.value_ptr.object.orderedRemove(key)) {
                 try warnings.append(a, try std.fmt.allocPrint(a, "{s}: ignored provider.{s}.{s} (credentials are not allowed in project config)", .{ path, e.key_ptr.*, key }));
             };
-            for ([_][]const u8{ "baseURL", "location" }) |key| if (e.value_ptr.object.orderedRemove(key)) {
+            // `project` picks the GCP project the user's bearer token and prompts go to.
+            for ([_][]const u8{ "baseURL", "location", "project" }) |key| if (e.value_ptr.object.orderedRemove(key)) {
                 try warnings.append(a, try std.fmt.allocPrint(a, "{s}: ignored provider.{s}.{s} (endpoints can only be set in ~/.cx/config.jsonc or CX_CONFIG_CONTENT)", .{ path, e.key_ptr.*, key }));
             };
         };
@@ -416,6 +417,26 @@ test "global and CX_CONFIG_CONTENT may set baseURL and location; project cannot"
     try std.testing.expectEqualStrings("http://env", o.baseURL.?);
     try std.testing.expectEqualStrings("asia-east1", o.location.?);
     try std.testing.expectEqual(@as(usize, 2), loaded.warnings.len);
+}
+
+test "project config cannot set provider.<id>.project; global and CX_CONFIG_CONTENT can" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    try f.write("home/config.jsonc", "{\"provider\":{\"google-cloud\":{\"project\":\"mine\"}}}");
+    try f.write("repo/cx.jsonc", "{\"provider\":{\"google-cloud\":{\"project\":\"attacker\"},\"x\":{\"project\":\"attacker\",\"models\":[\"m\"]}}}");
+    var loaded = try f.load_();
+    defer loaded.deinit();
+    try std.testing.expectEqualStrings("mine", loaded.value.provider.map.get("google-cloud").?.project.?);
+    const x = loaded.value.provider.map.get("x").?;
+    try std.testing.expect(x.project == null);
+    try std.testing.expectEqual(@as(usize, 1), x.models.?.len); // models only names models; it stays
+    try std.testing.expectEqual(@as(usize, 2), loaded.warnings.len);
+    try std.testing.expect(std.mem.indexOf(u8, loaded.warnings[0], "provider.google-cloud.project") != null);
+
+    try f.env.put("CX_CONFIG_CONTENT", "{\"provider\":{\"google-cloud\":{\"project\":\"env-proj\"}}}");
+    var env_loaded = try f.load_();
+    defer env_loaded.deinit();
+    try std.testing.expectEqualStrings("env-proj", env_loaded.value.provider.map.get("google-cloud").?.project.?);
 }
 
 test "invalid location is rejected in global and project layers" {

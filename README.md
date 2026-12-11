@@ -37,7 +37,7 @@ git diff | cx ask --model anthropic/claude-haiku-5-5 "review this diff"    # pip
 
 Without `--yes`, a tool call that needs permission is denied, because nobody can answer the prompt. Exit codes: `0` done, `2` a tool was denied for want of `--yes`, `1` anything else.
 
-Set a default model in `~/.cx/config.jsonc` (`{"model": "anthropic/claude-sonnet-5-5"}`) to drop `--model`. Project config goes in `cx.jsonc` or `.cx/config.jsonc`. It cannot set credentials, provider endpoints, or `full-access` mode.
+Set a default model in `~/.cx/config.jsonc` (`{"model": "anthropic/claude-sonnet-5-5"}`) to drop `--model`. Project config goes in `cx.jsonc` or `.cx/config.jsonc`. It cannot set credentials, provider endpoints or Google Cloud projects, or `full-access` mode.
 
 ## Privacy
 
