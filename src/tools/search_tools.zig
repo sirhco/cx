@@ -30,9 +30,10 @@ pub const max_line_bytes = 300;
 pub const default_max_results = 200;
 pub const max_max_results = 5000;
 /// Regex work units one `grep` call may spend (see `regex.Regex.matchesBounded`). Ordinary
-/// patterns spend a few units per byte searched; a hostile pattern up to ~4096. Measured at
-/// ~9 ns per unit (ReleaseSmall, Apple M-series), so this caps one call near 10 s of CPU.
-pub const max_regex_work: u64 = 1 << 30;
+/// patterns spend ~3 units per byte searched (so ~90 MB of text fits); a hostile pattern up
+/// to ~2 * 4096. Measured at 4-12 ns per unit (ReleaseSmall, Apple M-series), so this caps
+/// one call near 3 s of CPU.
+pub const max_regex_work: u64 = 1 << 28;
 
 /// Where a search starts: the walker's root and the relative start below it.
 const Base = struct {
@@ -98,7 +99,7 @@ fn runGlob(ctx: *Context, args: std.json.Value) anyerror!Output {
     if (st.kind != .directory) return file_tools.failed(ctx, "{s} is not a directory", .{shown_path});
     const base = baseOf(ctx, abs);
 
-    var w = walk.Walker.init(ctx.arena, ctx.io, base.walk_root, base.sub);
+    var w = walk.Walker.init(ctx.arena, ctx.gpa, ctx.io, base.walk_root, base.sub);
     w.cancel = ctx.cancel;
     var hits: std.ArrayList(Hit) = .empty;
     const cwd = std.Io.Dir.cwd();
@@ -127,8 +128,17 @@ fn runGlob(ctx: *Context, args: std.json.Value) anyerror!Output {
 }
 
 fn walkNotes(wr: *std.Io.Writer, w: *const walk.Walker) !void {
-    if (w.truncated) try wr.print("[search stopped after {d} entries; narrow the path]\n", .{w.max_entries});
+    try limitNotes(wr, w);
     if (w.cancelled) try wr.writeAll("[cancelled]\n");
+}
+
+/// Why a walk ended early, if it did.
+fn limitNotes(wr: *std.Io.Writer, w: *const walk.Walker) !void {
+    if (w.ignore_limit) {
+        try wr.writeAll("[stopped: .gitignore matching limit reached; narrow the path]\n");
+    } else if (w.truncated) {
+        try wr.print("[search stopped after {d} entries; narrow the path]\n", .{w.max_entries});
+    }
 }
 
 // ---------------------------------------------------------------- grep
@@ -279,7 +289,7 @@ fn runGrep(ctx: *Context, args: std.json.Value) anyerror!Output {
     var w: ?walk.Walker = null;
     if (st.kind == .directory) {
         const base = baseOf(ctx, abs);
-        w = walk.Walker.init(ctx.arena, ctx.io, base.walk_root, base.sub);
+        w = walk.Walker.init(ctx.arena, ctx.gpa, ctx.io, base.walk_root, base.sub);
         w.?.cancel = ctx.cancel;
         while (try w.?.next()) |e| {
             if (e.kind != .file) continue;
@@ -296,7 +306,7 @@ fn runGrep(ctx: *Context, args: std.json.Value) anyerror!Output {
     if (s.results == 0 and !s.was_cancelled and !s.out_of_budget) try out.writer.print("no matches for {s}\n", .{a.pattern});
     if (s.results >= s.max_results) try out.writer.print("[stopped at {d} results; narrow the pattern or path, or raise max_results]\n", .{s.max_results});
     if (s.out_of_budget) try out.writer.writeAll("[search stopped: regex work limit reached; use a simpler pattern or a narrower path]\n");
-    if (w) |*wk| if (wk.truncated) try out.writer.print("[search stopped after {d} entries; narrow the path]\n", .{wk.max_entries});
+    if (w) |*wk| try limitNotes(&out.writer, wk);
     if (s.was_cancelled) {
         try out.writer.writeAll("[cancelled]\n");
         return .{ .text = out.written(), .status = .cancelled };
@@ -429,4 +439,20 @@ test "grep stops when the regex work budget runs out or the call is cancelled" {
     try std.testing.expectEqual(chat.ToolStatus.cancelled, r.status);
     const g = reg.execute(&t.ctx, .{ .id = "2", .name = "glob", .args_json = "{\"pattern\":\"*\"}" });
     try std.testing.expectEqual(chat.ToolStatus.cancelled, g.status);
+}
+
+test "a hostile .gitignore stops the walk with a visible note" {
+    const t = try TestEnv.init(1 << 16);
+    defer t.deinit();
+    var hostile: std.ArrayList(u8) = .empty;
+    for (0..2000) |_| try hostile.appendSlice(t.ctx.arena, "a/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/[c]\n");
+    try t.writeProjectFile(".gitignore", hostile.items);
+    try t.writeProjectFile("a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/x", "");
+    // The tool's budget is ~2 s of release-mode CPU; a lower one keeps the debug test fast.
+    var w = walk.Walker.init(t.ctx.arena, t.ctx.gpa, t.ctx.io, t.root, "");
+    w.max_ignore_work = 5_000_000;
+    while (try w.next()) |_| {}
+    var out: std.Io.Writer.Allocating = .init(t.ctx.arena);
+    try walkNotes(&out.writer, &w);
+    try std.testing.expectEqualStrings("[stopped: .gitignore matching limit reached; narrow the path]\n", out.written());
 }

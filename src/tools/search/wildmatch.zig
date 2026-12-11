@@ -26,9 +26,25 @@ const max_steps: u32 = 20_000;
 /// Reports whether `text` matches `pattern`. Like git, a NUL byte ends either
 /// string.
 pub fn match(pattern: []const u8, text: []const u8, flags: Flags) bool {
-    var budget: u32 = max_steps;
-    return doWild(pattern, 0, text, 0, flags, &budget) == .match;
+    var work: u64 = 0;
+    return matchCounted(pattern, text, flags, &work);
 }
+
+/// Like `match`, and adds the work done to `work.*` (cx addition). One unit is O(1) work:
+/// a call, a loop iteration, or a byte scanned. Callers sum it across many matches to cap
+/// the total, since `max_steps` bounds only one match.
+pub fn matchCounted(pattern: []const u8, text: []const u8, flags: Flags, work: *u64) bool {
+    var meter: Meter = .{ .steps = max_steps, .work = 0 };
+    const result = doWild(pattern, 0, text, 0, flags, &meter);
+    work.* +|= meter.work;
+    return result == .match;
+}
+
+const Meter = struct {
+    /// Calls left before the match gives up (fx's per-match budget).
+    steps: u32,
+    work: u64,
+};
 
 fn at(s: []const u8, i: usize) u8 {
     return if (i < s.len) s[i] else 0;
@@ -42,23 +58,26 @@ fn isGlobSpecial(c: u8) bool {
     return c == '*' or c == '?' or c == '[' or c == '\\';
 }
 
-fn hasSlashFrom(s: []const u8, start: usize) ?usize {
+fn hasSlashFrom(s: []const u8, start: usize, meter: *Meter) ?usize {
     var i = start;
     while (i < s.len and s[i] != 0) : (i += 1) {
+        meter.work += 1;
         if (s[i] == '/') return i;
     }
     return null;
 }
 
-fn doWild(pattern: []const u8, p_start: usize, text: []const u8, t_start: usize, flags: Flags, budget: *u32) Result {
-    if (budget.* == 0) return .abort_all;
-    budget.* -= 1;
+fn doWild(pattern: []const u8, p_start: usize, text: []const u8, t_start: usize, flags: Flags, meter: *Meter) Result {
+    if (meter.steps == 0) return .abort_all;
+    meter.steps -= 1;
+    meter.work += 1;
     var p = p_start;
     var t = t_start;
     outer: while (at(pattern, p) != 0) : ({
         t += 1;
         p += 1;
     }) {
+        meter.work += 1;
         var p_ch = at(pattern, p);
         var t_ch = at(text, t);
         if (t_ch == 0 and p_ch != '*') return .abort_all;
@@ -81,13 +100,13 @@ fn doWild(pattern: []const u8, p_start: usize, text: []const u8, t_start: usize,
                 var match_slash: bool = undefined;
                 if (at(pattern, p) == '*') {
                     const prev_is_boundary = p < p_start + 2 or pattern[p - 2] == '/';
-                    while (at(pattern, p) == '*') p += 1;
+                    while (at(pattern, p) == '*') : (meter.work += 1) p += 1;
                     const next = at(pattern, p);
                     if (prev_is_boundary and (next == 0 or next == '/' or
                         (next == '\\' and at(pattern, p + 1) == '/')))
                     {
                         // `**/` may match no directories at all.
-                        if (next == '/' and doWild(pattern, p + 1, text, t, flags, budget) == .match) return .match;
+                        if (next == '/' and doWild(pattern, p + 1, text, t, flags, meter) == .match) return .match;
                         match_slash = true;
                     } else {
                         match_slash = !flags.pathname;
@@ -100,16 +119,17 @@ fn doWild(pattern: []const u8, p_start: usize, text: []const u8, t_start: usize,
                 if (next == 0) {
                     // A trailing `**` matches everything; a trailing `*` only
                     // when no slash remains.
-                    if (!match_slash and hasSlashFrom(text, t) != null) return .no_match;
+                    if (!match_slash and hasSlashFrom(text, t, meter) != null) return .no_match;
                     return .match;
                 } else if (!match_slash and next == '/') {
                     // One `*` followed by a slash matches the next directory;
                     // the loop's increment consumes both slashes.
-                    t = hasSlashFrom(text, t) orelse return .no_match;
+                    t = hasSlashFrom(text, t, meter) orelse return .no_match;
                     continue :outer;
                 }
 
                 while (true) {
+                    meter.work += 1;
                     if (t_ch == 0) break;
                     // Skip ahead to the next occurrence of a literal that
                     // follows the asterisk.
@@ -117,6 +137,7 @@ fn doWild(pattern: []const u8, p_start: usize, text: []const u8, t_start: usize,
                         var literal = at(pattern, p);
                         if (flags.casefold) literal = lower(literal);
                         while (true) {
+                            meter.work += 1;
                             t_ch = at(text, t);
                             if (t_ch == 0) break;
                             if (!match_slash and t_ch == '/') break;
@@ -126,7 +147,7 @@ fn doWild(pattern: []const u8, p_start: usize, text: []const u8, t_start: usize,
                         }
                         if (t_ch != literal) return if (match_slash) .abort_all else .abort_to_starstar;
                     }
-                    const matched = doWild(pattern, p, text, t, flags, budget);
+                    const matched = doWild(pattern, p, text, t, flags, meter);
                     if (matched != .no_match) {
                         if (!match_slash or matched != .abort_to_starstar) return matched;
                     } else if (!match_slash and t_ch == '/') {
@@ -150,6 +171,7 @@ fn doWild(pattern: []const u8, p_start: usize, text: []const u8, t_start: usize,
                 var matched = false;
                 // Mirrors git's do-while: the first member may be `]`.
                 while (true) {
+                    meter.work += 1;
                     if (p_ch == 0) return .abort_all;
                     if (p_ch == '\\') {
                         p += 1;
@@ -174,7 +196,7 @@ fn doWild(pattern: []const u8, p_start: usize, text: []const u8, t_start: usize,
                     } else if (p_ch == '[' and at(pattern, p + 1) == ':') {
                         p += 2;
                         const class_start = p;
-                        while (at(pattern, p) != 0 and at(pattern, p) != ']') p += 1;
+                        while (at(pattern, p) != 0 and at(pattern, p) != ']') : (meter.work += 1) p += 1;
                         p_ch = at(pattern, p);
                         if (p_ch == 0) return .abort_all;
                         if (p < class_start + 1 or pattern[p - 1] != ':') {

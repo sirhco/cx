@@ -98,11 +98,12 @@ pub const Regex = struct {
         return self.matchesBounded(text, &budget, null).?;
     }
 
-    /// Like `matches`, with bounded work (cx addition). Each byte of `text` costs one unit
-    /// plus one per live thread, taken from `budget.*`. Returns null when the budget runs out
-    /// or when `cancel` is set (checked every `cancel_check_bytes` bytes); `budget.*` keeps
-    /// what is left, so one budget can cover many calls. Linear time bounds a call by
-    /// `text.len * program.len`, which a hostile pattern pushes to ~4096 units per byte.
+    /// Like `matches`, with bounded work (cx addition). Each byte of `text` costs one unit,
+    /// plus one per instruction visited while building its thread list (splits, jumps and
+    /// asserts included), plus one per live thread, taken from `budget.*`. Every unit is
+    /// O(1) work. Returns null when the budget runs out or when `cancel` is set (checked
+    /// every `cancel_check_bytes` bytes); `budget.*` keeps what is left, so one budget can
+    /// cover many calls. A hostile pattern costs up to ~2 * `max_program_insts` units per byte.
     pub fn matchesBounded(self: *const Regex, text: []const u8, budget: *u64, cancel: ?*const std.atomic.Value(bool)) ?bool {
         // The two lists swap by pointer each byte; copying them would move ~8 KiB per byte.
         var lists: [2]StateList = undefined;
@@ -111,16 +112,19 @@ pub const Regex = struct {
         current.count = 0;
         current.seen = StateSet.empty;
         var stack: [max_program_insts]u16 = undefined;
+        // Instructions visited building `current`, charged with its byte.
+        var visits: u64 = 0;
 
         var pos: usize = 0;
         while (true) {
-            addState(self.program, current, &stack, 0, pos, text.len);
+            addState(self.program, current, &stack, 0, pos, text.len, &visits);
             for (current.states[0..current.count]) |pc| {
                 if (self.program[pc] == .match) return true;
             }
             if (pos == text.len) return false;
 
-            const cost: u64 = current.count + 1;
+            const cost: u64 = visits + current.count + 1;
+            visits = 0;
             if (budget.* < cost) {
                 budget.* = 0;
                 return null;
@@ -138,7 +142,7 @@ pub const Regex = struct {
                     .class => |class_index| self.classes[class_index].isSet(byte),
                     else => false,
                 };
-                if (takes) addState(self.program, next, &stack, pc + 1, pos + 1, text.len);
+                if (takes) addState(self.program, next, &stack, pc + 1, pos + 1, text.len, &visits);
             }
 
             const held = current;
@@ -165,6 +169,7 @@ fn addState(
     start: u16,
     pos: usize,
     len: usize,
+    visits: *u64,
 ) void {
     if (list.seen.isSet(start)) return;
     list.seen.set(start);
@@ -174,6 +179,7 @@ fn addState(
         top -= 1;
         var pc = stack[top];
         while (true) {
+            visits.* += 1;
             switch (program[pc]) {
                 .jmp => |target| {
                     if (list.seen.isSet(target)) break;
@@ -1054,4 +1060,22 @@ test "matchesBounded charges work, stops when the budget runs out, and honors ca
     try std.testing.expectEqual(@as(?bool, null), re.matchesBounded(text, &budget, &cancel));
     cancel.store(false, .monotonic);
     try std.testing.expectEqual(@as(?bool, true), re.matchesBounded("xaz", &budget, &cancel));
+}
+
+test "matchesBounded charges epsilon-closure work, so empty alternations trip the budget" {
+    const alloc = std.testing.allocator;
+    var pattern: [1024]u8 = undefined;
+    pattern[0] = '(';
+    @memset(pattern[1..1022], '|');
+    @memcpy(pattern[1022..1024], ")z");
+    var re = try compile(alloc, &pattern);
+    defer re.deinit(alloc);
+    // Few live threads, ~1000 split/jmp instructions per byte: each byte must cost about
+    // that much, so 1 M units run out within ~1000 bytes.
+    const text: [64 * 1024]u8 = @splat('a');
+    var budget: u64 = 1_000_000;
+    try std.testing.expectEqual(@as(?bool, null), re.matchesBounded(text[0..2000], &budget, null));
+    budget = std.math.maxInt(u64);
+    try std.testing.expectEqual(@as(?bool, false), re.matchesBounded(text[0..1000], &budget, null));
+    try std.testing.expect(std.math.maxInt(u64) - budget >= 1000 * 1000);
 }

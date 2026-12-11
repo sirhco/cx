@@ -15,6 +15,12 @@ pub const max_entries: usize = 200_000;
 /// Most ignore patterns loaded in one walk (each entry is checked against every live one);
 /// further `.gitignore` files are not loaded and `ignore_truncated` is set.
 pub const max_ignore_patterns: usize = 10_000;
+/// Ignore-matching work one walk may spend (`ignore.decideCounted` units, each O(1)).
+/// Measured worst case ~3.8 ns per unit (ReleaseSmall, Apple M-series, class-heavy
+/// patterns), so ~2 s; an ordinary `.gitignore` costs under 100 units per entry, so
+/// `max_entries` of them fit many times over. When it runs out the walk ends with
+/// `truncated` and `ignore_limit` set.
+pub const max_ignore_work: u64 = 1 << 29;
 /// Largest `.gitignore` read, as in fx.
 pub const max_ignore_file_bytes = ignore.max_pattern_file_bytes;
 
@@ -36,6 +42,8 @@ const Frame = struct {
 
 pub const Walker = struct {
     arena: std.mem.Allocator,
+    /// Temporary buffers (`.gitignore` contents), freed before `next` returns.
+    gpa: std.mem.Allocator,
     io: std.Io,
     root_abs: []const u8,
     sub: []const u8,
@@ -43,6 +51,10 @@ pub const Walker = struct {
     cancel: ?*const std.atomic.Value(bool) = null,
     /// Lowered by tests.
     max_entries: usize = max_entries,
+    max_ignore_work: u64 = max_ignore_work,
+    ignore_work: u64 = 0,
+    /// The walk stopped because `max_ignore_work` ran out.
+    ignore_limit: bool = false,
 
     stack: std.ArrayList(Frame) = .empty,
     lists: std.ArrayList(*const ignore.PatternList) = .empty,
@@ -56,10 +68,10 @@ pub const Walker = struct {
     ignore_truncated: bool = false,
 
     /// Walks `root_abs/sub` (`sub` relative, "" for the root itself, no `..`). Ignore files
-    /// in `root_abs` and in each directory between it and `sub` apply. All memory comes
-    /// from `arena`.
-    pub fn init(arena: std.mem.Allocator, io: std.Io, root_abs: []const u8, sub: []const u8) Walker {
-        return .{ .arena = arena, .io = io, .root_abs = root_abs, .sub = std.mem.trim(u8, sub, "/") };
+    /// in `root_abs` and in each directory between it and `sub` apply. Lasting memory
+    /// comes from `arena`; `gpa` holds only short-lived buffers.
+    pub fn init(arena: std.mem.Allocator, gpa: std.mem.Allocator, io: std.Io, root_abs: []const u8, sub: []const u8) Walker {
+        return .{ .arena = arena, .gpa = gpa, .io = io, .root_abs = root_abs, .sub = std.mem.trim(u8, sub, "/") };
     }
 
     /// The next file or directory below `sub`, or null at the end, after `max_entries`
@@ -89,7 +101,14 @@ pub const Walker = struct {
             }
             try self.rel_buf.appendSlice(self.arena, child.name);
             const rel = self.rel_buf.items;
-            if (ignore.decide(self.lists.items, rel, child.kind == .dir, false) == .excluded) continue;
+            const decision = ignore.decideCounted(self.lists.items, rel, child.kind == .dir, false, &self.ignore_work);
+            if (self.ignore_work > self.max_ignore_work) {
+                self.ignore_limit = true;
+                self.truncated = true;
+                self.stack.clearRetainingCapacity();
+                return null;
+            }
+            if (decision == .excluded) continue;
             if (self.root_abs.len + 1 + rel.len > std.Io.Dir.max_path_bytes) continue;
             if (child.kind == .dir) {
                 const owned = try self.arena.dupe(u8, rel);
@@ -143,8 +162,11 @@ pub const Walker = struct {
             return;
         }
         const abs = try self.arena.dupe(u8, try self.absOf(rel_path));
-        const contents = (readFileNoFollow(self.io, abs, std.heap.page_allocator, max_ignore_file_bytes) catch return) orelse return;
-        defer std.heap.page_allocator.free(contents);
+        const contents = (readFileNoFollow(self.io, abs, self.gpa, max_ignore_file_bytes) catch |e| switch (e) {
+            error.OutOfMemory => return e,
+            else => return,
+        }) orelse return;
+        defer self.gpa.free(contents);
         const list = try self.arena.create(ignore.PatternList);
         list.* = try ignore.PatternList.parse(self.arena, base, contents);
         const room = max_ignore_patterns - self.patterns_loaded;
@@ -255,7 +277,7 @@ const Tree = struct {
     }
 
     fn walk(t: *Tree, sub: []const u8) !Walker {
-        return Walker.init(t.arena.allocator(), testing.io, t.root, sub);
+        return Walker.init(t.arena.allocator(), testing.allocator, testing.io, t.root, sub);
     }
 };
 
@@ -348,4 +370,21 @@ test "readFileNoFollow returns null for files over the limit" {
     const got = (try readFileNoFollow(testing.io, abs, testing.allocator, 10)).?;
     defer testing.allocator.free(got);
     try testing.expectEqualStrings("0123456789", got);
+}
+
+test "walker stops with ignore_limit when hostile .gitignore patterns exhaust the matching budget" {
+    // Each pattern backtracks until wildmatch's per-match step limit; together they would
+    // cost seconds per entry without the shared budget.
+    const line = "a/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/[c]\n";
+    var contents: std.ArrayList(u8) = .empty;
+    defer contents.deinit(testing.allocator);
+    for (0..2000) |_| try contents.appendSlice(testing.allocator, line);
+    var t = try Tree.init(&.{.{ "a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/x", "" }});
+    defer t.deinit();
+    try t.tmp.dir.writeFile(testing.io, .{ .sub_path = ".gitignore", .data = contents.items });
+    var w = try t.walk("");
+    w.max_ignore_work = 5_000_000;
+    _ = try collect(t.arena.allocator(), &w);
+    try testing.expect(w.ignore_limit and w.truncated);
+    try testing.expect(w.ignore_work > w.max_ignore_work);
 }

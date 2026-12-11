@@ -106,6 +106,11 @@ fn fuzzIgnore(_: void, smith: *testing.Smith) !void {
         const excluded = ignore.isPathExcluded(&lists, path, is_dir, fold);
         try testing.expectEqual(excluded, ignore.isPathExcluded(&lists, path, is_dir, fold));
         // An excluded path is excluded by itself or through an excluded ancestor.
-        if (ignore.decide(&lists, path, is_dir, fold) == .excluded) try testing.expect(excluded);
+        const decision = ignore.decide(&lists, path, is_dir, fold);
+        if (decision == .excluded) try testing.expect(excluded);
+        // The metered form decides the same and always charges for the lists it tried.
+        var work: u64 = 0;
+        try testing.expectEqual(decision, ignore.decideCounted(&lists, path, is_dir, fold, &work));
+        try testing.expect(work >= lists.len);
     }
 }
