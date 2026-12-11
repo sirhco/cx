@@ -5,6 +5,7 @@ test {
     _ = @import("config/config.zig");
     _ = @import("gateway/gateway.zig");
     _ = @import("permissions/permissions.zig");
+    _ = @import("runtime/runtime.zig");
     _ = @import("session/session.zig");
     _ = @import("shared/shared.zig");
     _ = @import("tools/tools.zig");

@@ -4,7 +4,9 @@ const shared = @import("../shared/shared.zig");
 const chat = shared.chat;
 const Record = @import("record.zig").Record;
 
-pub const History = struct { messages: []chat.Message, usage: chat.Usage, repaired: usize };
+/// `repaired_tail`: how many of the last messages are repairs. Those are the ones to
+/// persist; a repair placed before a later message is redone on every load instead.
+pub const History = struct { messages: []chat.Message, usage: chat.Usage, repaired: usize, repaired_tail: usize = 0 };
 
 pub const interrupted_text = "interrupted: cx stopped before this tool finished";
 
@@ -35,10 +37,12 @@ pub fn load(arena: std.mem.Allocator, log_bytes: []const u8) !History {
     }
     var out: std.ArrayList(chat.Message) = .empty;
     var repaired: usize = 0;
+    var tail: usize = 0;
     var i: usize = 0;
     while (i < msgs.items.len) : (i += 1) {
         const m = msgs.items[i];
         try out.append(arena, m);
+        tail = 0;
         if (m.role != .assistant or m.tool_calls.len == 0) continue;
         // Copy the tool messages that follow, then add the missing results.
         var j = i + 1;
@@ -51,11 +55,12 @@ pub fn load(arena: std.mem.Allocator, log_bytes: []const u8) !History {
             if (!have) {
                 try out.append(arena, .{ .role = .tool, .tool_result = .{ .call_id = c.id, .name = c.name, .content = interrupted_text, .status = .interrupted } });
                 repaired += 1;
+                tail += 1;
             }
         }
         i = j - 1;
     }
-    return .{ .messages = out.items, .usage = usage, .repaired = repaired };
+    return .{ .messages = out.items, .usage = usage, .repaired = repaired, .repaired_tail = tail };
 }
 
 test "partial trailing line is ignored and open tool calls get interrupted results" {
@@ -70,6 +75,7 @@ test "partial trailing line is ignored and open tool calls get interrupted resul
     const h = try load(arena.allocator(), log);
     try std.testing.expectEqual(@as(usize, 4), h.messages.len);
     try std.testing.expectEqual(@as(usize, 1), h.repaired);
+    try std.testing.expectEqual(@as(usize, 1), h.repaired_tail);
     const last = h.messages[3].tool_result.?;
     try std.testing.expectEqualStrings("c2", last.call_id);
     try std.testing.expectEqual(chat.ToolStatus.interrupted, last.status);
@@ -107,6 +113,7 @@ test "interrupted result is placed before the next non-tool message" {
     const h = try load(arena.allocator(), log);
     try std.testing.expectEqual(@as(usize, 3), h.messages.len);
     try std.testing.expectEqual(@as(usize, 1), h.repaired);
+    try std.testing.expectEqual(@as(usize, 0), h.repaired_tail);
     const r = h.messages[1].tool_result.?;
     try std.testing.expectEqualStrings("c1", r.call_id);
     try std.testing.expectEqualStrings("shell", r.name);

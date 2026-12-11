@@ -1,0 +1,243 @@
+//! `cx ask` end to end inside the test process: a temp project and CX_HOME, the fake
+//! provider (`CX_FAKE_SCRIPT`), no Keychain, no network.
+const std = @import("std");
+const ask = @import("ask_cmd.zig");
+const session = @import("../session/session.zig");
+const shared = @import("../shared/shared.zig");
+
+const Harness = struct {
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    tmp: std.testing.TmpDir,
+    arena: std.heap.ArenaAllocator,
+    base: []const u8,
+    repo: []const u8,
+    home: []const u8,
+    env: std.process.Environ.Map,
+
+    fn init(script: []const u8) !*Harness {
+        const gpa = std.testing.allocator;
+        const io = std.testing.io;
+        const h = try gpa.create(Harness);
+        errdefer gpa.destroy(h);
+        h.* = .{ .gpa = gpa, .io = io, .tmp = std.testing.tmpDir(.{}), .arena = .init(gpa), .base = "", .repo = "", .home = "", .env = .init(gpa) };
+        errdefer h.deinitFields();
+        const a = h.arena.allocator();
+        try h.tmp.dir.createDirPath(io, "repo/.git");
+        try h.tmp.dir.createDirPath(io, "home");
+        h.base = try h.tmp.dir.realPathFileAlloc(io, ".", a);
+        h.repo = try std.fs.path.join(a, &.{ h.base, "repo" });
+        h.home = try std.fs.path.join(a, &.{ h.base, "home" });
+        try h.env.put("CX_HOME", h.home);
+        try h.env.put("CX_NO_KEYCHAIN", "1");
+        try h.env.put("CX_FAKE_SCRIPT", try std.fs.path.join(a, &.{ h.base, "script.jsonl" }));
+        try h.setScript(script);
+        return h;
+    }
+
+    fn deinitFields(h: *Harness) void {
+        h.env.deinit();
+        h.arena.deinit();
+        h.tmp.cleanup();
+    }
+
+    fn deinit(h: *Harness) void {
+        h.deinitFields();
+        h.gpa.destroy(h);
+    }
+
+    fn setScript(h: *Harness, script: []const u8) !void {
+        try h.tmp.dir.writeFile(h.io, .{ .sub_path = "script.jsonl", .data = script });
+    }
+
+    const Out = struct { code: u8, out: []const u8, err: []const u8 };
+
+    fn ask_(h: *Harness, args: []const []const u8, stdin_text: ?[]const u8) !Out {
+        var out: std.Io.Writer.Allocating = .init(h.gpa);
+        defer out.deinit();
+        var err: std.Io.Writer.Allocating = .init(h.gpa);
+        defer err.deinit();
+        const parsed = try ask.parseAskArgs(args);
+        const code = try ask.execute(.{
+            .gpa = h.gpa,
+            .io = h.io,
+            .env = &h.env,
+            .cwd = h.repo,
+            .stdin_text = stdin_text,
+            .handle_sigint = false,
+        }, parsed, &out.writer, &err.writer);
+        const a = h.arena.allocator();
+        return .{ .code = code, .out = try a.dupe(u8, out.written()), .err = try a.dupe(u8, err.written()) };
+    }
+
+    /// The id from plain mode's final `session: <id>` line.
+    fn sessionId(o: Out) []const u8 {
+        const tag = "session: ";
+        const at = std.mem.lastIndexOf(u8, o.err, tag).?;
+        return std.mem.trimEnd(u8, o.err[at + tag.len ..], "\n");
+    }
+
+    fn sessionLog(h: *Harness, id: []const u8) ![]const u8 {
+        var store = session.Store.init(h.gpa, h.io, h.home);
+        const s = try store.open(h.repo, id);
+        defer s.close();
+        const bytes = try s.logBytes(h.gpa);
+        defer h.gpa.free(bytes);
+        return h.arena.allocator().dupe(u8, bytes);
+    }
+
+    fn meta(h: *Harness, id: []const u8) !session.Meta {
+        const a = h.arena.allocator();
+        const hash = shared.paths.projectHash(h.repo);
+        const p = try std.fs.path.join(a, &.{ h.home, "sessions", &hash, id, "meta.json" });
+        const text = try std.Io.Dir.cwd().readFileAlloc(h.io, p, a, .limited(1 << 16));
+        return std.json.parseFromSliceLeaky(session.Meta, a, text, .{ .ignore_unknown_fields = true });
+    }
+
+    fn exists(h: *Harness, sub_path: []const u8) bool {
+        h.tmp.dir.access(h.io, sub_path, .{}) catch return false;
+        return true;
+    }
+};
+
+const text_script = "{\"text\":\"hello from fake\",\"finish\":\"stop\"}\n";
+const write_script = "{\"tool_calls\":[{\"name\":\"write\",\"args\":{\"path\":\"x.txt\",\"content\":\"x\"}}]}\n{\"text\":\"ok\"}\n";
+
+test "ask plain: text to stdout, session id to stderr, exit 0, meta title and model" {
+    const h = try Harness.init(text_script);
+    defer h.deinit();
+    const o = try h.ask_(&.{ "--model", "fake/m", "say", "hi" }, null);
+    try std.testing.expectEqual(@as(u8, 0), o.code);
+    try std.testing.expectEqualStrings("hello from fake\n", o.out);
+    const id = Harness.sessionId(o);
+    try std.testing.expectEqual(@as(usize, 20), id.len);
+    const m = try h.meta(id);
+    try std.testing.expectEqualStrings("say hi", m.title);
+    try std.testing.expectEqualStrings("fake/m", m.model);
+    try std.testing.expect(m.updated_ms >= m.created_ms);
+}
+
+test "ask --json: every line is an object with type; the last is turn_end with the session" {
+    const h = try Harness.init(text_script);
+    defer h.deinit();
+    const o = try h.ask_(&.{ "--json", "--model", "fake/m", "hi" }, null);
+    try std.testing.expectEqual(@as(u8, 0), o.code);
+    var lines = std.mem.splitScalar(u8, std.mem.trimEnd(u8, o.out, "\n"), '\n');
+    var last: []const u8 = "";
+    var saw_text = false;
+    while (lines.next()) |l| {
+        const v = try std.json.parseFromSlice(std.json.Value, h.gpa, l, .{});
+        defer v.deinit();
+        const t = v.value.object.get("type").?.string;
+        if (std.mem.eql(u8, t, "text_delta")) saw_text = true;
+        last = l;
+    }
+    try std.testing.expect(saw_text);
+    const v = try std.json.parseFromSlice(std.json.Value, h.gpa, last, .{});
+    defer v.deinit();
+    try std.testing.expectEqualStrings("turn_end", v.value.object.get("type").?.string);
+    try std.testing.expectEqualStrings("done", v.value.object.get("status").?.string);
+    try std.testing.expectEqual(@as(i64, 1), v.value.object.get("steps").?.integer);
+    try std.testing.expectEqual(@as(usize, 20), v.value.object.get("session").?.string.len);
+}
+
+test "ask: a write without --yes is denied with exit 2 and nothing written; --yes runs it" {
+    const h = try Harness.init(write_script);
+    defer h.deinit();
+    const o = try h.ask_(&.{ "--json", "--model", "fake/m", "write" }, null);
+    try std.testing.expectEqual(@as(u8, 2), o.code);
+    try std.testing.expect(std.mem.indexOf(u8, o.out, "\"type\":\"tool_result\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, o.out, "rerun with --yes") != null);
+    try std.testing.expect(std.mem.indexOf(u8, o.out, "\"status\":\"denied_noninteractive\"") != null);
+    try std.testing.expect(!h.exists("repo/x.txt"));
+
+    const p = try h.ask_(&.{ "--model", "fake/m", "--yes", "write" }, null);
+    try std.testing.expectEqual(@as(u8, 0), p.code);
+    try std.testing.expect(std.mem.indexOf(u8, p.err, "• write {") != null);
+    try std.testing.expect(h.exists("repo/x.txt"));
+}
+
+test "ask: usage, missing model, -c without a session, bad config, unknown provider" {
+    const h = try Harness.init(text_script);
+    defer h.deinit();
+    const u = try h.ask_(&.{"--json"}, " \n");
+    try std.testing.expectEqual(@as(u8, 1), u.code);
+    try std.testing.expectEqualStrings(ask.usage_text ++ "\n", u.err);
+
+    const m = try h.ask_(&.{"hi"}, null);
+    try std.testing.expectEqual(@as(u8, 1), m.code);
+    try std.testing.expectEqualStrings("cx: " ++ ask.no_model_text ++ "\n", m.err);
+
+    const c = try h.ask_(&.{ "-c", "--model", "fake/m", "hi" }, null);
+    try std.testing.expectEqual(@as(u8, 1), c.code);
+    try std.testing.expectEqualStrings("cx: " ++ ask.no_session_text ++ "\n", c.err);
+
+    const r = try h.ask_(&.{ "-r", "../../etc", "--model", "fake/m", "hi" }, null);
+    try std.testing.expectEqual(@as(u8, 1), r.code);
+    try std.testing.expect(std.mem.indexOf(u8, r.err, "session <invalid id> not found") != null);
+
+    // CX_MODEL is the last fallback; a provider nobody configured fails as a config error.
+    try h.env.put("CX_MODEL", "nope/x");
+    const f = try h.ask_(&.{ "--json", "hi" }, null);
+    try std.testing.expectEqual(@as(u8, 1), f.code);
+    try std.testing.expect(std.mem.indexOf(u8, f.out, "\"kind\":\"config\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, f.out, "\"status\":\"failed\"") != null);
+
+    try h.tmp.dir.writeFile(h.io, .{ .sub_path = "repo/cx.jsonc", .data = "{ \"max_steps\": \"x\" }" });
+    const b = try h.ask_(&.{ "--model", "fake/m", "hi" }, null);
+    try std.testing.expectEqual(@as(u8, 1), b.code);
+    try std.testing.expect(std.mem.startsWith(u8, b.err, "cx: "));
+    try std.testing.expect(std.mem.indexOf(u8, b.err, "max_steps") != null);
+}
+
+test "ask: stdin is appended to the prompt" {
+    const h = try Harness.init(text_script);
+    defer h.deinit();
+    const log_path = try std.fs.path.join(h.arena.allocator(), &.{ h.base, "fake.log" });
+    try h.env.put("CX_FAKE_LOG", log_path);
+    const o = try h.ask_(&.{ "--model", "fake/m", "explain" }, "piped body\n");
+    try std.testing.expectEqual(@as(u8, 0), o.code);
+    const log = try h.sessionLog(Harness.sessionId(o));
+    try std.testing.expect(std.mem.indexOf(u8, log, "\"text\":\"explain\\npiped body\"") != null);
+}
+
+test "ask -c repairs an interrupted tool call in the log before the new turn; -r refuses a session in use" {
+    const h = try Harness.init(text_script);
+    defer h.deinit();
+    const first = try h.ask_(&.{ "--model", "fake/m", "first", "prompt" }, null);
+    try std.testing.expectEqual(@as(u8, 0), first.code);
+    const id = try h.arena.allocator().dupe(u8, Harness.sessionId(first));
+    const created = (try h.meta(id)).created_ms;
+
+    // Simulate a kill: an assistant tool call with no result at the end of the log.
+    {
+        var store = session.Store.init(h.gpa, h.io, h.home);
+        const s = try store.open(h.repo, id);
+        defer s.close();
+        try s.append(.{ .message = .{ .role = .assistant, .tool_calls = &.{.{ .id = "c9", .name = "shell", .args_json = "{}" }} } });
+    }
+
+    const second = try h.ask_(&.{ "-c", "--model", "fake/m", "again" }, null);
+    try std.testing.expectEqual(@as(u8, 0), second.code);
+    try std.testing.expectEqualStrings(id, Harness.sessionId(second));
+    const log = try h.sessionLog(id);
+    const repair = std.mem.indexOf(u8, log, "\"call_id\":\"c9\"").?;
+    const turn2 = std.mem.lastIndexOf(u8, log, "{\"turn_start\"").?;
+    try std.testing.expect(repair < turn2);
+    try std.testing.expect(std.mem.indexOf(u8, log, "\"status\":\"interrupted\"") != null);
+    var arena = std.heap.ArenaAllocator.init(h.gpa);
+    defer arena.deinit();
+    const replayed = try session.replay.load(arena.allocator(), log);
+    try std.testing.expectEqual(@as(usize, 0), replayed.repaired);
+    const m = try h.meta(id);
+    try std.testing.expectEqualStrings("first prompt", m.title);
+    try std.testing.expectEqual(created, m.created_ms);
+
+    var store = session.Store.init(h.gpa, h.io, h.home);
+    const held = try store.open(h.repo, id);
+    defer held.close();
+    const busy = try h.ask_(&.{ "-r", id, "--model", "fake/m", "x" }, null);
+    try std.testing.expectEqual(@as(u8, 1), busy.code);
+    const want = try std.fmt.allocPrint(h.arena.allocator(), "cx: session {s} is in use by another cx process\n", .{id});
+    try std.testing.expectEqualStrings(want, busy.err);
+}

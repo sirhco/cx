@@ -1,6 +1,8 @@
 const std = @import("std");
 pub const help = @import("help.zig");
 pub const auth_cmd = @import("auth_cmd.zig");
+pub const ask_cmd = @import("ask_cmd.zig");
+pub const sinks = @import("sinks.zig");
 
 /// Most arguments any subcommand takes; more is a usage error.
 const max_args = 64;
@@ -19,7 +21,8 @@ pub fn run(init: std.process.Init) !u8 {
     }
     var buf: [256]u8 = undefined;
     var w = std.Io.File.stderr().writerStreaming(io, &buf);
-    if (std.mem.eql(u8, first, "auth")) {
+    const is_auth = std.mem.eql(u8, first, "auth");
+    if (is_auth or std.mem.eql(u8, first, "ask")) {
         var rest: [max_args][]const u8 = undefined;
         var n: usize = 0;
         while (it.next()) |a| {
@@ -31,9 +34,10 @@ pub fn run(init: std.process.Init) !u8 {
             rest[n] = a;
             n += 1;
         }
-        var out_buf: [1024]u8 = undefined;
+        var out_buf: [4096]u8 = undefined;
         var out = std.Io.File.stdout().writerStreaming(io, &out_buf);
-        const code = auth_cmd.run(init, rest[0..n], &out.interface, &w.interface) catch |e| blk: {
+        const cmd = if (is_auth) &auth_cmd.run else &ask_cmd.run;
+        const code = cmd(init, rest[0..n], &out.interface, &w.interface) catch |e| blk: {
             w.interface.print("cx: {t}\n", .{e}) catch {};
             break :blk 1;
         };
@@ -55,4 +59,6 @@ test {
     std.testing.refAllDecls(@This());
     _ = @import("help.zig");
     _ = @import("auth_cmd.zig");
+    _ = @import("ask_cmd.zig");
+    _ = @import("sinks.zig");
 }

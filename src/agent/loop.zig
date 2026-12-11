@@ -37,6 +37,8 @@ pub const max_calls_per_step = 128;
 pub const too_many_calls_text = "not run: more than 128 tool calls in one step; make fewer calls at once";
 
 pub const Turn = struct {
+    /// Must be thread-safe: concurrent read/meta tools and their per-call arenas
+    /// allocate from it on several tasks at once (`std.process.Init.gpa` is).
     gpa: std.mem.Allocator,
     io: std.Io,
     env: *const std.process.Environ.Map,
