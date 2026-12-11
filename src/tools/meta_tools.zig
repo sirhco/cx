@@ -157,13 +157,29 @@ fn runReadToolResult(ctx: *Context, args: std.json.Value) anyerror!Output {
     const offset: u64 = @intCast(a.offset);
     if (offset > total)
         return tool.invalid(ctx, "invalid arguments: offset {d} is past the end ({d} bytes total)", .{ offset, total });
-    const bytes = ctx.session.readBlob(ctx.arena, a.handle, @intCast(offset), limit) catch |e| switch (e) {
+    // Blobs hold raw tool output. Each page is converted to valid UTF-8 (invalid bytes
+    // become U+FFFD) and never ends mid-character; the footer reports the raw byte range
+    // it covers, so the next offset stays on a character boundary. Read a few spare bytes
+    // so a character straddling the limit can complete, and allow at least one whole
+    // character even for a tiny limit.
+    const budget = @max(limit, 4);
+    var start = offset;
+    var bytes = ctx.session.readBlob(ctx.arena, a.handle, @intCast(start), budget + 3) catch |e| switch (e) {
         error.BlobNotFound => return tool.invalid(ctx, "no tool result with handle \"{s}\" in this session", .{a.handle}),
         else => return e,
     };
-    const end = offset + bytes.len;
+    // An offset inside a character moves forward to the next character start.
+    if (start > 0) {
+        var skip: usize = 0;
+        while (skip < 3 and skip < bytes.len and (bytes[skip] & 0xC0) == 0x80) skip += 1;
+        start += skip;
+        bytes = bytes[skip..];
+    }
+    const more_follows = start + bytes.len < total;
+    const page_out = try tool.sanitizedPrefix(ctx.arena, bytes, budget, more_follows);
+    const end = start + page_out.consumed;
     const more = if (end < total) " Read more with the next offset." else "";
-    return .{ .text = try std.fmt.allocPrint(ctx.arena, "{s}\n[bytes {d}-{d} of {d}]{s}", .{ bytes, offset, end, total, more }) };
+    return .{ .text = try std.fmt.allocPrint(ctx.arena, "{s}\n[bytes {d}-{d} of {d}]{s}", .{ page_out.text, start, end, total, more }) };
 }
 
 test "todo enforces caps and keeps one item per line" {
@@ -280,4 +296,67 @@ test "read_tool_result pages with default limit, clamps large limits, rejects ba
         const args = try std.fmt.allocPrint(t.ctx.arena, "{{\"handle\":\"{s}\",{s}}}", .{ h, extra });
         try std.testing.expectEqual(shared.chat.ToolStatus.failed, reg.execute(&t.ctx, .{ .id = "4", .name = "read_tool_result", .args_json = args }).status);
     }
+}
+
+/// Pages through blob `h` with `limit` (null: default) from offset 0, checking that every
+/// page is valid UTF-8 and within the cap; returns the pages concatenated.
+fn pageAll(reg: anytype, ctx: *Context, h: []const u8, limit: ?usize) ![]u8 {
+    var all: std.ArrayList(u8) = .empty;
+    var offset: usize = 0;
+    var pages: usize = 0;
+    while (true) : (pages += 1) {
+        try std.testing.expect(pages < 10_000);
+        const args = if (limit) |l|
+            try std.fmt.allocPrint(ctx.arena, "{{\"handle\":\"{s}\",\"offset\":{d},\"limit\":{d}}}", .{ h, offset, l })
+        else
+            try std.fmt.allocPrint(ctx.arena, "{{\"handle\":\"{s}\",\"offset\":{d}}}", .{ h, offset });
+        const r = reg.execute(ctx, .{ .id = "p", .name = "read_tool_result", .args_json = args });
+        try std.testing.expectEqual(@import("../shared/shared.zig").chat.ToolStatus.ok, r.status);
+        try std.testing.expect(r.content.len <= tool.outputCap(ctx));
+        try std.testing.expect(std.unicode.utf8ValidateSlice(r.content));
+        const foot = std.mem.lastIndexOf(u8, r.content, "\n[bytes ").?;
+        try all.appendSlice(ctx.arena, r.content[0..foot]);
+        var it = std.mem.tokenizeAny(u8, r.content[foot + 8 ..], "- ]");
+        const from = try std.fmt.parseInt(usize, it.next().?, 10);
+        try std.testing.expectEqual(offset, from);
+        const to = try std.fmt.parseInt(usize, it.next().?, 10);
+        _ = it.next(); // "of"
+        const total = try std.fmt.parseInt(usize, it.next().?, 10);
+        if (to == total) return all.items;
+        try std.testing.expect(to > offset);
+        offset = to;
+    }
+}
+
+test "read_tool_result pages multibyte text on character boundaries" {
+    const shared = @import("../shared/shared.zig");
+    const TestEnv = @import("registry.zig").TestEnv;
+    const Registry = @import("registry.zig").Registry;
+    const t = try TestEnv.init(1024);
+    defer t.deinit();
+    const reg = Registry.init(&list);
+    // 3-byte CJK and 4-byte emoji with a 1-byte lead, so no page limit lands evenly.
+    const text = "x" ++ shared.text.repeat("\u{65e5}\u{672c}\u{8a9e}\u{1f600}", 200);
+    const h = try t.sess.putBlob(text);
+    try std.testing.expectEqualStrings(text, try pageAll(reg, &t.ctx, h, null));
+    try std.testing.expectEqualStrings(text, try pageAll(reg, &t.ctx, h, 1));
+    try std.testing.expectEqualStrings(text, try pageAll(reg, &t.ctx, h, 5));
+
+    // An offset inside a character advances to the next one.
+    const r = reg.execute(&t.ctx, .{ .id = "1", .name = "read_tool_result", .args_json = try std.fmt.allocPrint(t.ctx.arena, "{{\"handle\":\"{s}\",\"offset\":2,\"limit\":3}}", .{h}) });
+    try std.testing.expectEqualStrings("\u{672c}\n[bytes 4-7 of 2601] Read more with the next offset.", r.content);
+}
+
+test "read_tool_result replaces invalid bytes in stored raw output" {
+    const TestEnv = @import("registry.zig").TestEnv;
+    const Registry = @import("registry.zig").Registry;
+    const t = try TestEnv.init(1024);
+    defer t.deinit();
+    const reg = Registry.init(&list);
+    var raw: [3000]u8 = undefined;
+    for (&raw, 0..) |*b, i| b.* = if (i % 3 == 0) 0xff else 'a';
+    const h = try t.sess.putBlob(&raw);
+    const all = try pageAll(reg, &t.ctx, h, null);
+    try std.testing.expectEqual(@as(usize, 1000), std.mem.count(u8, all, tool.replacement));
+    try std.testing.expectEqual(@as(usize, 2000), std.mem.count(u8, all, "a"));
 }

@@ -37,13 +37,12 @@ pub const Registry = struct {
     }
 
     /// Runs `call`. Never fails: an unknown tool, invalid JSON, invalid arguments, or a tool
-    /// error each become a `.failed` result with a message. Content is always at most the
-    /// output cap; longer output is stored as a session blob behind a preview and handle.
+    /// error each become a `.failed` result with a message. Content is always valid UTF-8
+    /// (invalid bytes become U+FFFD) and at most the output cap; longer output is stored as a session blob behind a preview and handle.
     /// Content may point into `ctx.arena`.
     pub fn execute(self: *const Registry, ctx: *Context, call: chat.ToolCall) chat.ToolResult {
-        const max = tool_mod.outputCap(ctx);
         const tool = self.find(call.name) orelse {
-            const name = tool_mod.utf8Prefix(call.name, max_name_in_message);
+            const name = tool_mod.sanitized(ctx.arena, call.name, max_name_in_message);
             return fail(ctx, call, std.fmt.allocPrint(ctx.arena, "unknown tool '{s}'", .{name}) catch "unknown tool");
         };
         if (call.args_json.len > max_args_bytes)
@@ -56,7 +55,7 @@ pub const Registry = struct {
             if (e == error.InvalidArguments) return fail(ctx, call, if (ctx.arg_error.len > 0) ctx.arg_error else "invalid arguments");
             return fail(ctx, call, std.fmt.allocPrint(ctx.arena, "{s} failed: {t}", .{ call.name, e }) catch "tool failed");
         };
-        const content = capOutput(ctx, out.text) catch tool_mod.utf8Prefix(out.text, max);
+        const content = capOutput(ctx, out.text) catch |e| unstoredPreview(ctx, out.text, e);
         return .{ .call_id = call.id, .name = call.name, .content = content, .status = out.status };
     }
 };
@@ -68,18 +67,28 @@ pub const max_args_bytes = 8 << 20;
 const max_name_in_message = 128;
 
 fn fail(ctx: *Context, call: chat.ToolCall, msg: []const u8) chat.ToolResult {
-    const content = tool_mod.utf8Prefix(msg, tool_mod.outputCap(ctx));
+    const content = tool_mod.sanitized(ctx.arena, msg, tool_mod.outputCap(ctx));
     return .{ .call_id = call.id, .name = call.name, .content = content, .status = .failed };
 }
 
-/// `text` if it fits the cap; otherwise stores it as a blob and returns a preview of the
-/// first `cap - notice_reserve` bytes plus a notice naming the handle and next offset.
+/// `text` as valid UTF-8 (invalid bytes become U+FFFD) if that fits the cap. Otherwise
+/// stores the raw `text` as a blob and returns a sanitized preview of at most
+/// `cap - notice_reserve` bytes plus a notice naming the handle and the raw offset where
+/// the preview stops.
 fn capOutput(ctx: *Context, text: []const u8) ![]const u8 {
     const max = tool_mod.outputCap(ctx);
-    if (text.len <= max) return text;
+    const whole = try tool_mod.sanitizedPrefix(ctx.arena, text, max, false);
+    if (whole.consumed == text.len) return whole.text;
     const handle = try ctx.session.putBlob(text);
-    const preview = tool_mod.utf8Prefix(text, max - tool_mod.notice_reserve);
-    return std.fmt.allocPrint(ctx.arena, "{s}\n[output truncated: {d} bytes total. Read more with read_tool_result(handle=\"{s}\", offset={d})]", .{ preview, text.len, handle, preview.len });
+    const preview = try tool_mod.sanitizedPrefix(ctx.arena, text, max - tool_mod.notice_reserve, true);
+    return std.fmt.allocPrint(ctx.arena, "{s}\n[output truncated: {d} bytes total. Read more with read_tool_result(handle=\"{s}\", offset={d})]", .{ preview.text, text.len, handle, preview.consumed });
+}
+
+/// The preview without a handle, for when the blob could not be stored.
+fn unstoredPreview(ctx: *Context, text: []const u8, err: anyerror) []const u8 {
+    const max = tool_mod.outputCap(ctx);
+    const preview = tool_mod.sanitized(ctx.arena, text, max - tool_mod.notice_reserve);
+    return std.fmt.allocPrint(ctx.arena, "{s}\n[output truncated: {d} bytes total; the rest could not be stored ({t})]", .{ preview, text.len, err }) catch preview;
 }
 
 /// Shared by the tool tests in Tasks 22–26 via `@import("registry.zig").TestEnv`.
@@ -185,6 +194,14 @@ pub const TestEnv = struct {
 fn bigTool(_: *Context, _: std.json.Value) anyerror!Output {
     return .{ .text = shared.text.repeat("x", 5000) };
 }
+fn binaryTool(_: *Context, _: std.json.Value) anyerror!Output {
+    return .{ .text = "ok \xff\xfe\xc0\xaf end" };
+}
+const invalid_big: [1000]u8 = @splat(0x80);
+fn invalidBigTool(_: *Context, _: std.json.Value) anyerror!Output {
+    // 1000 raw bytes fit a 1024 cap, but U+FFFD triples them; must still be capped.
+    return .{ .text = &invalid_big };
+}
 fn failingTool(_: *Context, _: std.json.Value) anyerror!Output {
     return error.Boom;
 }
@@ -203,6 +220,29 @@ test "oversized output becomes preview + handle; read_tool_result returns the re
     try std.testing.expectEqual(chat.ToolStatus.ok, r2.status);
     try std.testing.expect(std.mem.startsWith(u8, r2.content, shared.text.repeat("x", 100)));
     try std.testing.expect(std.mem.indexOf(u8, r2.content, "of 5000") != null);
+}
+
+test "tool output that is not UTF-8 comes out valid with U+FFFD, within the cap" {
+    const t = try TestEnv.init(1024);
+    defer t.deinit();
+    const list = [_]Tool{
+        .{ .name = "bin", .description = "", .schema_json = "{}", .effect = .read, .run = binaryTool },
+        .{ .name = "binbig", .description = "", .schema_json = "{}", .effect = .read, .run = invalidBigTool },
+    } ++ meta_tools.list;
+    const reg = Registry.init(&list);
+    const r = reg.execute(&t.ctx, .{ .id = "1", .name = "bin", .args_json = "{}" });
+    try std.testing.expectEqual(chat.ToolStatus.ok, r.status);
+    try std.testing.expectEqualStrings("ok \u{fffd}\u{fffd}\u{fffd}\u{fffd} end", r.content);
+
+    const big = reg.execute(&t.ctx, .{ .id = "2", .name = "binbig", .args_json = "{}" });
+    try std.testing.expect(big.content.len <= 1024);
+    try std.testing.expect(std.unicode.utf8ValidateSlice(big.content));
+    // The preview covers 256 raw bytes (768 output bytes); the blob keeps the raw bytes.
+    try std.testing.expect(std.mem.indexOf(u8, big.content, "1000 bytes total") != null);
+    try std.testing.expect(std.mem.indexOf(u8, big.content, "offset=256)") != null);
+    const h_start = std.mem.indexOf(u8, big.content, "handle=\"").? + 8;
+    const raw = try t.sess.readBlob(t.ctx.arena, big.content[h_start .. h_start + 17], 0, 2000);
+    try std.testing.expectEqualSlices(u8, &invalid_big, raw);
 }
 
 test "unknown tool, bad JSON, and tool errors are failed results, never errors" {
@@ -271,6 +311,7 @@ test "fuzz: tool_args" {
             for (meta_tools.list) |tool| {
                 const r = reg.execute(&t.ctx, .{ .id = "f", .name = tool.name, .args_json = buf[0..n] });
                 try std.testing.expect(r.content.len <= 1024); // property: cap always holds
+                try std.testing.expect(std.unicode.utf8ValidateSlice(r.content));
             }
         }
     };

@@ -86,15 +86,51 @@ pub fn invalid(ctx: *Context, comptime fmt: []const u8, args: anytype) error{Inv
     return error.InvalidArguments;
 }
 
-/// The longest prefix of `text` of at most `n` bytes that does not end inside a UTF-8
-/// sequence (assuming `text` is valid UTF-8; arbitrary bytes still yield a prefix ≤ n).
-pub fn utf8Prefix(text: []const u8, n: usize) []const u8 {
-    if (text.len <= n) return text;
-    var end = n;
-    var back: usize = 0;
-    while (end > 0 and back < 3 and (text[end] & 0xC0) == 0x80) : (back += 1) end -= 1;
-    if ((text[end] & 0xC0) == 0x80) return text[0..n]; // not UTF-8 here; cut at n
-    return text[0..end];
+/// U+FFFD, written in place of each byte that does not start a valid UTF-8 sequence.
+pub const replacement = "\u{fffd}";
+
+pub const Prefix = struct {
+    /// Valid UTF-8, at most the requested budget in bytes.
+    text: []const u8,
+    /// Bytes of the raw input that `text` covers; the next read starts here.
+    consumed: usize,
+};
+
+/// Converts the longest prefix of `raw` whose valid-UTF-8 form fits in `budget` bytes.
+/// Each byte that does not start a valid sequence (stray continuation, overlong form,
+/// surrogate, bad lead) becomes U+FFFD, so the result is always valid UTF-8 and never ends
+/// mid-character. With `more_follows`, a sequence cut off by the end of `raw` is left
+/// unconsumed (the next slice completes it) rather than replaced. `text` aliases `raw`
+/// when `raw` needs no change.
+pub fn sanitizedPrefix(arena: std.mem.Allocator, raw: []const u8, budget: usize, more_follows: bool) std.mem.Allocator.Error!Prefix {
+    if (raw.len <= budget and std.unicode.utf8ValidateSlice(raw)) return .{ .text = raw, .consumed = raw.len };
+    var out: std.ArrayList(u8) = .empty;
+    try out.ensureTotalCapacity(arena, @min(budget, raw.len + 16));
+    var i: usize = 0;
+    while (i < raw.len) {
+        const n = std.unicode.utf8ByteSequenceLength(raw[i]) catch 0;
+        var unit: []const u8 = replacement;
+        var adv: usize = 1;
+        if (n != 0 and i + n > raw.len) {
+            if (more_follows) break;
+        } else if (n != 0) {
+            if (std.unicode.utf8Decode(raw[i .. i + n])) |_| {
+                unit = raw[i .. i + n];
+                adv = n;
+            } else |_| {}
+        }
+        if (out.items.len + unit.len > budget) break;
+        try out.appendSlice(arena, unit);
+        i += adv;
+    }
+    return .{ .text = out.items, .consumed = i };
+}
+
+/// `text` as valid UTF-8 of at most `budget` bytes (see `sanitizedPrefix`). Falls back to a
+/// fixed notice if allocation fails.
+pub fn sanitized(arena: std.mem.Allocator, text: []const u8, budget: usize) []const u8 {
+    const p = sanitizedPrefix(arena, text, budget, false) catch return "[text omitted: out of memory]";
+    return p.text;
 }
 
 test "decodeArgs reports a readable error" {
@@ -114,10 +150,29 @@ test "decodeArgs reports a readable error" {
     try std.testing.expectEqual(@as(i64, 4), (try decodeArgs(T, &ctx, .{ .object = obj })).n);
 }
 
-test "utf8Prefix never splits a code point" {
-    try std.testing.expectEqualStrings("ab", utf8Prefix("ab", 5));
-    try std.testing.expectEqualStrings("a", utf8Prefix("a\u{e9}", 2)); // é is 2 bytes
-    try std.testing.expectEqualStrings("a\u{e9}", utf8Prefix("a\u{e9}b", 3));
-    try std.testing.expectEqualStrings("", utf8Prefix("\u{1f600}", 3));
-    try std.testing.expectEqual(@as(usize, 4), utf8Prefix("\x80\x80\x80\x80\x80\x80", 4).len);
+test "sanitizedPrefix replaces invalid bytes and respects the budget" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const ok = try sanitizedPrefix(a, "h\u{e9}llo", 100, false);
+    try std.testing.expectEqualStrings("h\u{e9}llo", ok.text);
+    try std.testing.expectEqual(@as(usize, 6), ok.consumed);
+    // Stray continuation, bad lead, overlong '/', encoded surrogate: one U+FFFD per byte.
+    const bad = try sanitizedPrefix(a, "a\x80b\xffc\xc0\xafd\xed\xa0\x80", 100, false);
+    try std.testing.expect(std.unicode.utf8ValidateSlice(bad.text));
+    try std.testing.expectEqualStrings("a\u{fffd}b\u{fffd}c\u{fffd}\u{fffd}d\u{fffd}\u{fffd}\u{fffd}", bad.text);
+    // Budget counts output bytes: growth from replacement stops the prefix early.
+    const grown = try sanitizedPrefix(a, "\xff\xff\xff\xff", 7, false);
+    try std.testing.expectEqualStrings("\u{fffd}\u{fffd}", grown.text);
+    try std.testing.expectEqual(@as(usize, 2), grown.consumed);
+    // Never splits a character to fit the budget.
+    const cut = try sanitizedPrefix(a, "a\u{1f600}", 4, false);
+    try std.testing.expectEqualStrings("a", cut.text);
+    try std.testing.expectEqual(@as(usize, 1), cut.consumed);
+    // A truncated tail is left for the next slice when more follows, replaced otherwise.
+    const tail = "ab\xe6\x97";
+    try std.testing.expectEqual(@as(usize, 2), (try sanitizedPrefix(a, tail, 100, true)).consumed);
+    const final = try sanitizedPrefix(a, tail, 100, false);
+    try std.testing.expectEqual(@as(usize, 4), final.consumed);
+    try std.testing.expect(std.unicode.utf8ValidateSlice(final.text));
 }
