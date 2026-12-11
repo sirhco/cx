@@ -86,16 +86,19 @@ pub fn redact(gpa: std.mem.Allocator, text: []const u8, secrets: []const []const
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(gpa);
     var i: usize = 0;
-    outer: while (i < text.len) {
+    while (i < text.len) {
+        // Longest match wins, so a secret that is a prefix of another cannot leak its tail.
+        var best: usize = 0;
         for (secrets) |s| {
-            if (s.len > 0 and std.mem.startsWith(u8, text[i..], s)) {
-                try out.appendSlice(gpa, "[REDACTED]");
-                i += s.len;
-                continue :outer;
-            }
+            if (s.len > best and std.mem.startsWith(u8, text[i..], s)) best = s.len;
         }
-        try out.append(gpa, text[i]);
-        i += 1;
+        if (best > 0) {
+            try out.appendSlice(gpa, "[REDACTED]");
+            i += best;
+        } else {
+            try out.append(gpa, text[i]);
+            i += 1;
+        }
     }
     return out.toOwnedSlice(gpa);
 }
@@ -104,4 +107,13 @@ test "redact replaces every secret occurrence" {
     const got = try redact(std.testing.allocator, "key=abc123 again abc123", &.{ "abc123", "" });
     defer std.testing.allocator.free(got);
     try std.testing.expectEqualStrings("key=[REDACTED] again [REDACTED]", got);
+}
+
+test "redact replaces the longest secret when one is a prefix of another" {
+    const gpa = std.testing.allocator;
+    for ([_][]const []const u8{ &.{ "abc", "abcdef" }, &.{ "abcdef", "abc" } }) |secrets| {
+        const got = try redact(gpa, "tok=abcdef", secrets);
+        defer gpa.free(got);
+        try std.testing.expectEqualStrings("tok=[REDACTED]", got);
+    }
 }
