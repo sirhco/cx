@@ -139,6 +139,8 @@ pub const Decoder = struct {
     calls: std.AutoArrayHashMapUnmanaged(u32, bool) = .empty,
     /// Set by the `[DONE]` payload; later payloads are ignored.
     done: bool = false,
+    /// Set once a `finish_reason` has been emitted.
+    finished: bool = false,
 
     pub fn init(gpa: std.mem.Allocator) Decoder {
         return .{ .gpa = gpa, .arena = .init(gpa) };
@@ -166,6 +168,7 @@ pub const Decoder = struct {
             }
             if (ch.finish_reason) |r| {
                 try self.closeOpen(sink);
+                self.finished = true;
                 try sink.emit(.{ .finish = mapFinish(r) });
             }
         }
@@ -212,9 +215,17 @@ pub const Decoder = struct {
         };
     }
 
-    /// Closes any tool call the stream left open (no `finish_reason` seen).
+    /// Closes any tool call the stream left open (no `finish_reason` seen). Some
+    /// servers end with `[DONE]` and never send a `finish_reason`; `[DONE]` proves
+    /// the stream ended cleanly, so a finish is synthesized: `tool_calls` when any
+    /// tool call was opened, else `stop`. Without `[DONE]` none is emitted, so the
+    /// gateway treats the stream as truncated.
     pub fn finish(self: *Decoder, sink: event.Sink) !void {
         try self.closeOpen(sink);
+        if (self.done and !self.finished) {
+            self.finished = true;
+            try sink.emit(.{ .finish = if (self.calls.count() > 0) .tool_calls else .stop });
+        }
     }
 };
 
@@ -371,6 +382,35 @@ test "buildRequest: plain assistant text, skipped tool rows, no empty tools arra
     try std.testing.expectEqualStrings("ok", m[1].object.get("content").?.string);
     try std.testing.expect(v.value.object.get("tools") == null);
     try std.testing.expectEqual(@as(i64, 16384), v.value.object.get("max_tokens").?.integer);
+}
+
+test "[DONE] without finish_reason synthesizes a finish; no [DONE] emits none" {
+    const gpa = std.testing.allocator;
+    {
+        var acc = event.Accumulator.init(gpa);
+        defer acc.deinit();
+        try feedAll(gpa, &.{ "{\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}", "[DONE]" }, &acc);
+        try std.testing.expectEqual(chat.FinishReason.stop, acc.finish.?);
+    }
+    {
+        var acc = event.Accumulator.init(gpa);
+        defer acc.deinit();
+        try feedAll(gpa, &.{ "{\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c1\",\"function\":{\"name\":\"read\",\"arguments\":\"{}\"}}]}}]}", "[DONE]" }, &acc);
+        try std.testing.expectEqual(chat.FinishReason.tool_calls, acc.finish.?);
+        try std.testing.expectEqual(@as(usize, 1), (try acc.message()).tool_calls.len);
+    }
+    {
+        var acc = event.Accumulator.init(gpa);
+        defer acc.deinit();
+        try feedAll(gpa, &.{ "{\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}", "{\"choices\":[{\"delta\":{},\"finish_reason\":\"length\"}]}", "[DONE]" }, &acc);
+        try std.testing.expectEqual(chat.FinishReason.length, acc.finish.?);
+    }
+    {
+        var acc = event.Accumulator.init(gpa);
+        defer acc.deinit();
+        try feedAll(gpa, &.{"{\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}"}, &acc);
+        try std.testing.expectEqual(null, acc.finish);
+    }
 }
 
 test "fuzz: openai_chat_decode" {

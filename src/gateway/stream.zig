@@ -94,7 +94,8 @@ pub const Gateway = struct {
         return .{ .gpa = gpa, .io = io, .env = env, .cfg = cfg, .net = net_client, .creds = creds };
     }
 
-    /// Blocks until every orphaned attempt has ended.
+    /// Blocks until every orphaned attempt has ended. Orphans use `net`, `creds`,
+    /// `cfg` and `env`, so call this before any of those is freed.
     pub fn deinit(self: *Gateway) void {
         for (self.orphans.items) |att| att.reapBlocking();
         self.orphans.deinit(self.gpa);
@@ -191,6 +192,10 @@ pub const Gateway = struct {
         {
             errdefer att.destroy();
             const a = att.arena.allocator();
+            // `prov.id` (and a custom provider's base_url) borrow from the caller's
+            // model ref; an orphan outlives it.
+            att.prov.id = try a.dupe(u8, prov.id);
+            att.prov.base_url = try a.dupe(u8, prov.base_url);
             att.url = try providers.endpointUrl(a, prov, pcfg, self.env, req.model);
             att.body = try buildBody(a, prov.protocol, req);
             att.fut = try self.io.concurrent(Attempt.main, .{att});
@@ -287,8 +292,10 @@ fn buildBody(a: std.mem.Allocator, protocol: providers.Protocol, req: event.Requ
 }
 
 /// One HTTP attempt, shared by the attempt task and the watcher. Heap-allocated so
-/// an orphan can outlive the `run` that started it; it holds no pointer into
-/// `run`'s frame or the caller's request.
+/// an orphan can outlive the `run` that started it. Everything it reads from `run`'s
+/// arguments (url, body, provider id and base_url) is copied into its arena;
+/// `pcfg` points into `cfg`, which like `net`, `creds` and `io` must outlive the
+/// Gateway (see `Gateway.deinit`).
 const Attempt = struct {
     gpa: std.mem.Allocator,
     io: std.Io,
@@ -432,6 +439,8 @@ const Attempt = struct {
             }
         };
 
+        // An attempt stopped while fetching credentials must never send a request.
+        if (att.abort.load(.acquire)) return error.Canceled;
         var stream = att.net.open(.POST, att.url, headers.items, att.body) catch |err| {
             const any: anyerror = err;
             if (any == error.Canceled or any == error.OutOfMemory or att.abort.load(.acquire)) return if (any == error.OutOfMemory) error.OutOfMemory else error.Canceled;
@@ -959,6 +968,40 @@ test "a stream that ends without a finish event is retried with a fresh decoder"
     const m = try h.acc.message();
     try std.testing.expectEqual(@as(usize, 1), m.tool_calls.len);
     try std.testing.expectEqual(shared.chat.FinishReason.tool_calls, h.acc.finish.?);
+}
+
+test "openai chat: [DONE] without finish_reason completes; no [DONE] is truncation" {
+    const io = std.testing.io;
+    var dog = try io.concurrent(watchdog, .{io});
+    defer dog.cancel(io);
+    const text = "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n";
+    var srv = try Server.start(&.{
+        .{ .bytes = sseResponse(text ++ "data: [DONE]\n\n") },
+        .{ .bytes = sseResponse(text) },
+        .{ .bytes = sseResponse(text ++ "data: [DONE]\n\n") },
+    });
+    defer srv.deinit();
+    var fut = try io.concurrent(Server.serve, .{ &srv, io });
+    defer fut.cancel(io);
+    var url_buf: [64]u8 = undefined;
+    const h = try Harness.init("");
+    defer h.deinit();
+    try h.provider("local", srv.url(&url_buf));
+    try h.env.put("LOCAL_API_KEY", test_key);
+    h.gw.retry_scale = 0.01;
+    var cancel = std.atomic.Value(bool).init(false);
+    var rec = Recorder{};
+    try std.testing.expectEqual(Outcome.completed, try h.gw.run(empty_req, "local/m", rec.tee(h.acc.sink()), &cancel));
+    try std.testing.expectEqual(@as(u32, 0), rec.retries);
+    try std.testing.expectEqualStrings("hi", (try h.acc.message()).text);
+    try std.testing.expectEqual(shared.chat.FinishReason.stop, h.acc.finish.?);
+
+    var rec2 = Recorder{};
+    var acc2 = Accumulator.init(std.testing.allocator);
+    defer acc2.deinit();
+    try std.testing.expectEqual(Outcome.completed, try h.gw.run(empty_req, "local/m", rec2.tee(acc2.sink()), &cancel));
+    try std.testing.expectEqual(@as(u32, 1), rec2.retries);
+    try std.testing.expectEqualStrings("hi", (try acc2.message()).text);
 }
 
 test "an empty 200 stream is retried as empty_stream" {
