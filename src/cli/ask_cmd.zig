@@ -104,7 +104,7 @@ pub const Ctx = struct {
     cwd: []const u8,
     /// What stdin held when it is not a terminal; null when it is.
     stdin_text: ?[]const u8,
-    /// Install the SIGINT handler for the turn (off in tests).
+    /// Install the SIGINT/SIGTERM/SIGHUP handlers for the turn (off in tests).
     handle_sigint: bool,
 };
 
@@ -212,9 +212,9 @@ pub fn execute(ctx: Ctx, a: AskArgs, out: *std.Io.Writer, err: *std.Io.Writer) !
         .net = &rt.net,
     };
 
-    if (ctx.handle_sigint) installSigint(&rt.cancel);
+    if (ctx.handle_sigint) installCancelSignals(&rt.cancel);
     const outcome = agent.runTurn(&turn, prompt);
-    if (ctx.handle_sigint) restoreSigint();
+    if (ctx.handle_sigint) restoreCancelSignals();
 
     var status: []const u8 = "failed";
     var steps: u32 = 0;
@@ -413,17 +413,21 @@ const Ui = union(enum) {
     }
 };
 
-// ---------------------------------------------------------------- SIGINT
+// ---------------------------------------------------------------- SIGINT, SIGTERM, SIGHUP
 //
-// The first SIGINT sets the runtime's cancel flag, which the turn polls; a second one
-// exits at once with code 1. The handler only touches atomics and `_exit`.
+// The first of these signals sets the runtime's cancel flag, which the turn polls, so a
+// running tool's process group is stopped before cx exits (dying on the default action
+// would leave it running); a second one exits at once with code 1. The handler only
+// touches atomics and `_exit`.
 
-var sigint_count = std.atomic.Value(u8).init(0);
+const cancel_signals = [_]std.posix.SIG{ .INT, .TERM, .HUP };
+
+var signal_count = std.atomic.Value(u8).init(0);
 var cancel_flag = std.atomic.Value(?*std.atomic.Value(bool)).init(null);
-var saved_sigint: std.posix.Sigaction = undefined;
+var saved_actions: [cancel_signals.len]std.posix.Sigaction = undefined;
 
-fn onSigint(_: std.posix.SIG) callconv(.c) void {
-    if (sigint_count.fetchAdd(1, .monotonic) >= 1) exitNow(1);
+fn onCancelSignal(_: std.posix.SIG) callconv(.c) void {
+    if (signal_count.fetchAdd(1, .monotonic) >= 1) exitNow(1);
     if (cancel_flag.load(.acquire)) |c| c.store(true, .release);
 }
 
@@ -433,18 +437,18 @@ fn exitNow(code: u8) noreturn {
     std.process.exit(code);
 }
 
-fn installSigint(flag: *std.atomic.Value(bool)) void {
-    sigint_count.store(0, .monotonic);
+fn installCancelSignals(flag: *std.atomic.Value(bool)) void {
+    signal_count.store(0, .monotonic);
     cancel_flag.store(flag, .release);
-    const act: std.posix.Sigaction = .{ .handler = .{ .handler = onSigint }, .mask = std.posix.sigemptyset(), .flags = 0 };
-    std.posix.sigaction(.INT, &act, &saved_sigint);
+    const act: std.posix.Sigaction = .{ .handler = .{ .handler = onCancelSignal }, .mask = std.posix.sigemptyset(), .flags = 0 };
+    for (cancel_signals, &saved_actions) |sig, *saved| std.posix.sigaction(sig, &act, saved);
 }
 
-/// Puts back the handler `installSigint` replaced, then forgets the flag.
-fn restoreSigint() void {
-    std.posix.sigaction(.INT, &saved_sigint, null);
+/// Puts back the handlers `installCancelSignals` replaced, then forgets the flag.
+fn restoreCancelSignals() void {
+    for (cancel_signals, &saved_actions) |sig, *saved| std.posix.sigaction(sig, saved, null);
     cancel_flag.store(null, .release);
-    sigint_count.store(0, .monotonic);
+    signal_count.store(0, .monotonic);
 }
 
 // ---------------------------------------------------------------- tests
@@ -504,20 +508,22 @@ test "makeTitle keeps 60 characters on one line as valid UTF-8" {
     try std.testing.expectEqualStrings("a?b c ", makeTitle(&buf, "a\xffb\xc2\x9bc\x1b"));
 }
 
-test "SIGINT sets the cancel flag once installed, and restore puts the old handler back" {
-    var flag = std.atomic.Value(bool).init(false);
-    var before: std.posix.Sigaction = undefined;
-    std.posix.sigaction(.INT, null, &before);
-    {
-        installSigint(&flag);
-        defer restoreSigint();
-        try std.posix.raise(.INT);
+test "SIGINT, SIGTERM and SIGHUP set the cancel flag once installed, and restore puts the old handlers back" {
+    var before: [cancel_signals.len]std.posix.Sigaction = undefined;
+    for (cancel_signals, &before) |sig, *b| std.posix.sigaction(sig, null, b);
+    for (cancel_signals) |sig| {
+        var flag = std.atomic.Value(bool).init(false);
+        installCancelSignals(&flag);
+        defer restoreCancelSignals();
+        try std.posix.raise(sig);
         try std.testing.expect(flag.load(.acquire));
-        try std.testing.expectEqual(@as(u8, 1), sigint_count.load(.monotonic));
+        try std.testing.expectEqual(@as(u8, 1), signal_count.load(.monotonic));
     }
-    var after: std.posix.Sigaction = undefined;
-    std.posix.sigaction(.INT, null, &after);
-    try std.testing.expectEqual(before.handler.handler, after.handler.handler);
+    for (cancel_signals, before) |sig, b| {
+        var after: std.posix.Sigaction = undefined;
+        std.posix.sigaction(sig, null, &after);
+        try std.testing.expectEqual(b.handler.handler, after.handler.handler);
+    }
     try std.testing.expect(cancel_flag.load(.acquire) == null);
 }
 
