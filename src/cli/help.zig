@@ -16,7 +16,7 @@ pub const text =
     \\
     \\ask options:
     \\  --json            Emit NDJSON events
-    \\  --model <p/m>     provider/model, e.g. anthropic/claude-sonnet-4-5
+    \\  --model <p/m>     provider/model, e.g. anthropic/claude-sonnet-5-5
     \\  --yes             Approve every permission prompt for this run
     \\  -c, --continue    Continue the newest session in this project
     \\  -r, --resume <id> Continue the given session
@@ -31,4 +31,16 @@ test "help names every M1a subcommand" {
 
 test "version is semver" {
     try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, version, "."));
+}
+
+test "the --model example is in the built-in model table" {
+    const models = @import("../gateway/gateway.zig").models;
+    const tag = "e.g. ";
+    const at = std.mem.indexOf(u8, text, tag).? + tag.len;
+    const end = std.mem.indexOfScalarPos(u8, text, at, '\n').?;
+    const ref = try models.splitRef(text[at..end]);
+    for (models.table) |m| {
+        if (std.mem.eql(u8, m.provider, ref.provider) and std.mem.eql(u8, m.id, ref.model)) return;
+    }
+    return error.ExampleModelNotInTable;
 }
