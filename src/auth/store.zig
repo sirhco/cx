@@ -1,0 +1,429 @@
+//! Credential store: `<home>/auth.json`, a JSON object `{ "<provider>":
+//! Credential }`. On macOS (unless `CX_NO_KEYCHAIN=1`) the file holds
+//! `cx1:` + base64(nonce(24) ‖ ciphertext ‖ tag(16)), XChaCha20-Poly1305 under
+//! a 32-byte key kept in the login Keychain (see keychain.zig).
+//!
+//! Every write goes to a fresh temp file created 0600, then renamed over
+//! `auth.json`; the home dir is created 0700. A file that cannot be read,
+//! decrypted, or parsed is an error and is never overwritten. Plaintext only
+//! lives in memory from a wiping allocator.
+const std = @import("std");
+const builtin = @import("builtin");
+const shared = @import("../shared/shared.zig");
+const keychain = @import("keychain.zig");
+const secret = shared.secret;
+
+pub const OAuth = struct { refresh_token: []const u8, access_token: []const u8 = "", expires_ms: i64 = 0 };
+pub const Credential = union(enum) { api_key: []const u8, oauth: OAuth };
+pub const Entry = struct { provider: []const u8, kind: []const u8 };
+pub const Map = std.json.ArrayHashMap(Credential);
+const XC = std.crypto.aead.chacha_poly.XChaCha20Poly1305;
+const b64 = std.base64.standard;
+
+/// Cap on `auth.json` size, enforced on read and write.
+pub const max_file_bytes: usize = 1 << 20;
+const file_name = "auth.json";
+const magic = "cx1:";
+const aad = "cx-auth-v1";
+const nonce_len = XC.nonce_length;
+const tag_len = XC.tag_length;
+
+const Permissions = std.Io.File.Permissions;
+const file_perm: Permissions = if (@hasDecl(Permissions, "fromMode")) .fromMode(0o600) else .default_file;
+const dir_perm: Permissions = if (@hasDecl(Permissions, "fromMode")) .fromMode(0o700) else .default_dir;
+
+pub const Store = struct {
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    env: *const std.process.Environ.Map,
+    home: []const u8,
+    /// When set, encrypt with this key on every platform and never touch the
+    /// Keychain. For tests.
+    key_override: ?[32]u8 = null,
+
+    pub fn init(gpa: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.Map, home: []const u8) Store {
+        return .{ .gpa = gpa, .io = io, .env = env, .home = home };
+    }
+
+    fn encrypts(self: *const Store) bool {
+        if (self.key_override != null) return true;
+        return builtin.os.tag == .macos and self.env.get("CX_NO_KEYCHAIN") == null;
+    }
+
+    /// The key for an existing `cx1:` file. Never creates one: a new key could
+    /// not open the file.
+    fn readKey(self: *const Store, gpa: std.mem.Allocator) ![32]u8 {
+        if (self.key_override) |k| return k;
+        if (!self.encrypts()) return error.AuthFileEncrypted;
+        return (try keychain.loadKey(gpa, self.io, self.env)) orelse error.KeychainKeyMissing;
+    }
+
+    fn writeKey(self: *const Store, gpa: std.mem.Allocator) ![32]u8 {
+        if (self.key_override) |k| return k;
+        return keychain.loadOrCreateKey(gpa, self.io, self.env);
+    }
+
+    fn readMap(self: *Store, arena: std.mem.Allocator) !Map {
+        const path = try std.fs.path.join(arena, &.{ self.home, file_name });
+        const raw = std.Io.Dir.cwd().readFileAlloc(self.io, path, arena, .limited(max_file_bytes)) catch |e| switch (e) {
+            error.FileNotFound => return .{},
+            error.StreamTooLong => return error.AuthFileTooLarge,
+            else => return e,
+        };
+        if (!std.mem.startsWith(u8, raw, magic)) return parse(arena, raw, null);
+        var key = try self.readKey(arena);
+        defer std.crypto.secureZero(u8, &key);
+        return parse(arena, raw, key);
+    }
+
+    fn writeMap(self: *Store, map: Map) !void {
+        var wiping: secret.Wiping = .init(self.gpa);
+        var arena = std.heap.ArenaAllocator.init(wiping.allocator());
+        defer arena.deinit();
+        const a = arena.allocator();
+        const json = try std.json.Stringify.valueAlloc(a, map, .{});
+        const data = if (self.encrypts()) blk: {
+            var key = try self.writeKey(a);
+            defer std.crypto.secureZero(u8, &key);
+            var nonce: [nonce_len]u8 = undefined;
+            self.io.random(&nonce);
+            break :blk try seal(a, key, nonce, json);
+        } else json;
+        if (data.len > max_file_bytes) return error.AuthFileTooLarge;
+
+        const cwd = std.Io.Dir.cwd();
+        _ = try cwd.createDirPathStatus(self.io, self.home, dir_perm);
+        var rnd: [8]u8 = undefined;
+        self.io.random(&rnd);
+        const tmp_name = try std.fmt.allocPrint(a, file_name ++ ".{s}.tmp", .{&std.fmt.bytesToHex(rnd, .lower)});
+        const tmp = try std.fs.path.join(a, &.{ self.home, tmp_name });
+        const final = try std.fs.path.join(a, &.{ self.home, file_name });
+        {
+            // Exclusive: a stale or planted temp file with a looser mode is never reused.
+            var f = try cwd.createFile(self.io, tmp, .{ .exclusive = true, .permissions = file_perm });
+            defer f.close(self.io);
+            errdefer cwd.deleteFile(self.io, tmp) catch {};
+            try f.writeStreamingAll(self.io, data);
+            try f.sync(self.io);
+        }
+        cwd.rename(tmp, cwd, final, self.io) catch |e| {
+            cwd.deleteFile(self.io, tmp) catch {};
+            return e;
+        };
+    }
+
+    /// The credential for `provider`, copied into `arena`, or null.
+    pub fn get(self: *Store, arena: std.mem.Allocator, provider: []const u8) !?Credential {
+        var wiping: secret.Wiping = .init(self.gpa);
+        var scratch = std.heap.ArenaAllocator.init(wiping.allocator());
+        defer scratch.deinit();
+        const m = try self.readMap(scratch.allocator());
+        const c = m.map.get(provider) orelse return null;
+        return switch (c) {
+            .api_key => |k| .{ .api_key = try arena.dupe(u8, k) },
+            .oauth => |o| .{ .oauth = .{
+                .refresh_token = try arena.dupe(u8, o.refresh_token),
+                .access_token = try arena.dupe(u8, o.access_token),
+                .expires_ms = o.expires_ms,
+            } },
+        };
+    }
+
+    pub fn put(self: *Store, provider: []const u8, cred: Credential) !void {
+        var wiping: secret.Wiping = .init(self.gpa);
+        var arena = std.heap.ArenaAllocator.init(wiping.allocator());
+        defer arena.deinit();
+        var m = try self.readMap(arena.allocator());
+        try m.map.put(arena.allocator(), provider, cred);
+        try self.writeMap(m);
+    }
+
+    /// Returns whether `provider` had a credential.
+    pub fn remove(self: *Store, provider: []const u8) !bool {
+        var wiping: secret.Wiping = .init(self.gpa);
+        var arena = std.heap.ArenaAllocator.init(wiping.allocator());
+        defer arena.deinit();
+        var m = try self.readMap(arena.allocator());
+        const had = m.map.orderedRemove(provider);
+        if (had) try self.writeMap(m);
+        return had;
+    }
+
+    /// Provider names and credential kinds, copied into `arena`. No secrets.
+    pub fn list(self: *Store, arena: std.mem.Allocator) ![]const Entry {
+        var wiping: secret.Wiping = .init(self.gpa);
+        var scratch = std.heap.ArenaAllocator.init(wiping.allocator());
+        defer scratch.deinit();
+        const m = try self.readMap(scratch.allocator());
+        const out = try arena.alloc(Entry, m.map.count());
+        for (m.map.keys(), m.map.values(), out) |k, v, *e| e.* = .{ .provider = try arena.dupe(u8, k), .kind = @tagName(v) };
+        return out;
+    }
+};
+
+/// Decodes `auth.json` bytes into `arena`. A `cx1:` envelope needs `key` and
+/// must authenticate before its JSON is parsed.
+pub fn parse(arena: std.mem.Allocator, bytes: []const u8, key: ?[32]u8) !Map {
+    const json = if (std.mem.startsWith(u8, bytes, magic))
+        try open(arena, key orelse return error.AuthFileEncrypted, bytes)
+    else
+        bytes;
+    return std.json.parseFromSliceLeaky(Map, arena, json, .{
+        .ignore_unknown_fields = true,
+        .allocate = .alloc_always,
+    }) catch |e| switch (e) {
+        error.OutOfMemory => error.OutOfMemory,
+        else => error.AuthFileCorrupt,
+    };
+}
+
+/// `cx1:` + base64(nonce ‖ ciphertext ‖ tag). Caller owns the result.
+pub fn seal(gpa: std.mem.Allocator, key: [32]u8, nonce: [nonce_len]u8, plain: []const u8) ![]u8 {
+    const raw = try gpa.alloc(u8, nonce_len + plain.len + tag_len);
+    defer gpa.free(raw);
+    @memcpy(raw[0..nonce_len], &nonce);
+    var tag: [tag_len]u8 = undefined;
+    XC.encrypt(raw[nonce_len .. nonce_len + plain.len], &tag, plain, aad, nonce, key);
+    @memcpy(raw[nonce_len + plain.len ..], &tag);
+    const out = try gpa.alloc(u8, magic.len + b64.Encoder.calcSize(raw.len));
+    @memcpy(out[0..magic.len], magic);
+    _ = b64.Encoder.encode(out[magic.len..], raw);
+    return out;
+}
+
+/// Authenticates and decrypts a `seal` result. Caller owns the plaintext and
+/// should free it with `secret.zeroAndFree`.
+pub fn open(gpa: std.mem.Allocator, key: [32]u8, sealed: []const u8) ![]u8 {
+    if (!std.mem.startsWith(u8, sealed, magic)) return error.AuthFileCorrupt;
+    const enc = std.mem.trim(u8, sealed[magic.len..], " \r\n");
+    const n = b64.Decoder.calcSizeForSlice(enc) catch return error.AuthFileCorrupt;
+    if (n < nonce_len + tag_len) return error.AuthFileCorrupt;
+    const raw = try gpa.alloc(u8, n);
+    defer gpa.free(raw);
+    b64.Decoder.decode(raw, enc) catch return error.AuthFileCorrupt;
+    const nonce = raw[0..nonce_len].*;
+    const ct = raw[nonce_len .. n - tag_len];
+    const tag = raw[n - tag_len ..][0..tag_len].*;
+    const plain = try gpa.alloc(u8, ct.len);
+    errdefer gpa.free(plain);
+    XC.decrypt(plain, ct, tag, aad, nonce, key) catch return error.AuthFileCorrupt;
+    return plain;
+}
+
+test "put/get/list/remove round-trip with 0600 file" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(home);
+    var env: std.process.Environ.Map = .init(gpa);
+    defer env.deinit();
+    try env.put("CX_NO_KEYCHAIN", "1");
+    var st = Store.init(gpa, io, &env, home);
+    try st.put("anthropic", .{ .api_key = "sk-ant-1" });
+    try st.put("google-cloud", .{ .oauth = .{ .refresh_token = "1//r" } });
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const got = (try st.get(arena.allocator(), "anthropic")).?;
+    try std.testing.expectEqualStrings("sk-ant-1", got.api_key);
+    const entries = try st.list(arena.allocator());
+    try std.testing.expectEqual(@as(usize, 2), entries.len);
+    try std.testing.expect(try st.remove("anthropic"));
+    try std.testing.expect((try st.get(arena.allocator(), "anthropic")) == null);
+    const stat = try tmp.dir.statFile(io, "auth.json", .{});
+    try std.testing.expectEqual(@as(std.posix.mode_t, 0o600), stat.permissions.toMode() & 0o777);
+}
+
+test "encrypted envelope round-trips and rejects tampering" {
+    const gpa = std.testing.allocator;
+    const key: [32]u8 = @splat(7);
+    var nonce: [24]u8 = @splat(1);
+    const sealed = try seal(gpa, key, nonce, "{\"a\":1}");
+    defer gpa.free(sealed);
+    try std.testing.expect(std.mem.startsWith(u8, sealed, "cx1:"));
+    const opened = try open(gpa, key, sealed);
+    defer gpa.free(opened);
+    try std.testing.expectEqualStrings("{\"a\":1}", opened);
+    var bad = try gpa.dupe(u8, sealed);
+    defer gpa.free(bad);
+    bad[bad.len - 2] ^= 1;
+    try std.testing.expectError(error.AuthFileCorrupt, open(gpa, key, bad));
+    nonce[0] = 2;
+}
+
+fn testEnv(gpa: std.mem.Allocator) !std.process.Environ.Map {
+    var env: std.process.Environ.Map = .init(gpa);
+    errdefer env.deinit();
+    try env.put("CX_NO_KEYCHAIN", "1");
+    return env;
+}
+
+test "encrypted store round-trips with an injected key and hides plaintext" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root);
+    const home = try std.fs.path.join(gpa, &.{ root, "cxhome" });
+    defer gpa.free(home);
+    var env = try testEnv(gpa);
+    defer env.deinit();
+    var st = Store.init(gpa, io, &env, home);
+    st.key_override = @splat(9);
+    try st.put("anthropic", .{ .api_key = "sk-ant-secret" });
+    try st.put("google-cloud", .{ .oauth = .{ .refresh_token = "1//refresh", .access_token = "ya29", .expires_ms = 42 } });
+
+    const raw = try tmp.dir.readFileAlloc(io, "cxhome/auth.json", gpa, .limited(1 << 16));
+    defer gpa.free(raw);
+    try std.testing.expect(std.mem.startsWith(u8, raw, "cx1:"));
+    try std.testing.expect(std.mem.indexOf(u8, raw, "sk-ant-secret") == null);
+    try std.testing.expect(std.mem.indexOf(u8, raw, "anthropic") == null);
+
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const got = (try st.get(arena.allocator(), "google-cloud")).?;
+    try std.testing.expectEqualStrings("1//refresh", got.oauth.refresh_token);
+    try std.testing.expectEqualStrings("ya29", got.oauth.access_token);
+    try std.testing.expectEqual(@as(i64, 42), got.oauth.expires_ms);
+    const entries = try st.list(arena.allocator());
+    try std.testing.expectEqual(@as(usize, 2), entries.len);
+    try std.testing.expectEqualStrings("anthropic", entries[0].provider);
+    try std.testing.expectEqualStrings("api_key", entries[0].kind);
+    try std.testing.expectEqualStrings("oauth", entries[1].kind);
+
+    const fst = try tmp.dir.statFile(io, "cxhome/auth.json", .{});
+    try std.testing.expectEqual(@as(std.posix.mode_t, 0o600), fst.permissions.toMode() & 0o777);
+    const dst = try tmp.dir.statFile(io, "cxhome", .{});
+    try std.testing.expectEqual(@as(std.posix.mode_t, 0o700), dst.permissions.toMode() & 0o777);
+    // Only auth.json is left: no temp files.
+    var dir = try tmp.dir.openDir(io, "cxhome", .{ .iterate = true });
+    defer dir.close(io);
+    var it = dir.iterate();
+    var count: usize = 0;
+    while (try it.next(io)) |e| {
+        try std.testing.expectEqualStrings("auth.json", e.name);
+        count += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 1), count);
+}
+
+/// Asserts every operation fails with `want` and `auth.json` keeps its bytes.
+fn expectUntouched(st: *Store, dir: std.Io.Dir, want: anyerror, before: []const u8) !void {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    try std.testing.expectError(want, st.get(arena.allocator(), "anthropic"));
+    try std.testing.expectError(want, st.list(arena.allocator()));
+    try std.testing.expectError(want, st.put("anthropic", .{ .api_key = "new" }));
+    try std.testing.expectError(want, st.remove("anthropic"));
+    const after = try dir.readFileAlloc(io, "auth.json", gpa, .limited(1 << 16));
+    defer gpa.free(after);
+    try std.testing.expectEqualStrings(before, after);
+}
+
+test "tampered, wrong-key, or keychain-disabled cx1 file is an error and never overwritten" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(home);
+    var env = try testEnv(gpa);
+    defer env.deinit();
+    var st = Store.init(gpa, io, &env, home);
+    st.key_override = @splat(3);
+    try st.put("anthropic", .{ .api_key = "sk-1" });
+    const good = try tmp.dir.readFileAlloc(io, "auth.json", gpa, .limited(1 << 16));
+    defer gpa.free(good);
+
+    // Wrong key.
+    st.key_override = @splat(4);
+    try expectUntouched(&st, tmp.dir, error.AuthFileCorrupt, good);
+
+    // Keychain disabled: the store refuses rather than reading or replacing.
+    st.key_override = null;
+    try expectUntouched(&st, tmp.dir, error.AuthFileEncrypted, good);
+
+    // Tampered ciphertext.
+    st.key_override = @splat(3);
+    const bad = try gpa.dupe(u8, good);
+    defer gpa.free(bad);
+    bad[10] = if (bad[10] == 'A') 'B' else 'A';
+    try tmp.dir.writeFile(io, .{ .sub_path = "auth.json", .data = bad });
+    try expectUntouched(&st, tmp.dir, error.AuthFileCorrupt, bad);
+}
+
+test "corrupt plain file is an error and never overwritten" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(home);
+    var env = try testEnv(gpa);
+    defer env.deinit();
+    var st = Store.init(gpa, io, &env, home);
+    for ([_][]const u8{
+        "{\"anthropic\":{\"api_key\":\"sk\"}",
+        "{\"anthropic\":{\"api_key\":\"a\"},\"anthropic\":{\"api_key\":\"b\"}}",
+        "{\"anthropic\":{\"password\":\"x\"}}",
+        "{} trailing",
+        "",
+    }) |text| {
+        try tmp.dir.writeFile(io, .{ .sub_path = "auth.json", .data = text });
+        try expectUntouched(&st, tmp.dir, error.AuthFileCorrupt, text);
+    }
+}
+
+test "open rejects malformed envelopes" {
+    const gpa = std.testing.allocator;
+    const key: [32]u8 = @splat(5);
+    try std.testing.expectError(error.AuthFileCorrupt, open(gpa, key, "{\"a\":1}"));
+    try std.testing.expectError(error.AuthFileCorrupt, open(gpa, key, "cx1:"));
+    try std.testing.expectError(error.AuthFileCorrupt, open(gpa, key, "cx1:!!!!"));
+    // Valid base64 but shorter than nonce + tag.
+    try std.testing.expectError(error.AuthFileCorrupt, open(gpa, key, "cx1:" ++ @as([52]u8, @splat('A'))));
+    // Exactly nonce + tag with a bad tag: an empty plaintext must still authenticate.
+    try std.testing.expectError(error.AuthFileCorrupt, open(gpa, key, "cx1:" ++ @as([56]u8, @splat('A'))));
+    const sealed = try seal(gpa, key, @splat(0), "");
+    defer gpa.free(sealed);
+    const plain = try open(gpa, key, sealed);
+    defer gpa.free(plain);
+    try std.testing.expectEqual(@as(usize, 0), plain.len);
+}
+
+test "fuzz: auth_store_parse" {
+    const Probe = struct {
+        fn run(_: void, smith: *std.testing.Smith) !void {
+            var buf: [4096]u8 = undefined;
+            const n = smith.slice(&buf);
+            const bytes = buf[0..n];
+            const key: [32]u8 = @splat(0x5a);
+            var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+            defer arena.deinit();
+            const a = arena.allocator();
+            // Plain-JSON path, or the cx1: path with a fixed key.
+            const direct = parse(a, bytes, key);
+            if (direct) |m| {
+                for (m.map.values()) |v| _ = @tagName(v);
+            } else |e| try std.testing.expect(e == error.AuthFileCorrupt);
+            // Sealed bytes always open to themselves, and parse exactly as the
+            // plaintext does.
+            const sealed = try seal(a, key, @splat(1), bytes);
+            try std.testing.expectEqualSlices(u8, bytes, try open(a, key, sealed));
+            if (!std.mem.startsWith(u8, bytes, "cx1:")) {
+                const via = parse(a, sealed, key);
+                if (direct) |m| {
+                    try std.testing.expectEqual(m.map.count(), (try via).map.count());
+                } else |_| try std.testing.expectError(error.AuthFileCorrupt, via);
+            }
+        }
+    };
+    try std.testing.fuzz({}, Probe.run, .{ .corpus = &(@import("fuzz_seed").slices(.{
+        "{\"anthropic\":{\"api_key\":\"sk-ant-1\"},\"google-cloud\":{\"oauth\":{\"refresh_token\":\"1//r\",\"expires_ms\":5}}}",
+        "cx1:AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEB",
+    }) ++ @import("fuzz_corpus").auth_store_parse.*) });
+}

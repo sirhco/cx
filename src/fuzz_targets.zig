@@ -2,6 +2,7 @@
 //! `test "fuzz: <name>"` listed in tests/fuzz/targets.json.
 test {
     _ = @import("fuzz_seed");
+    _ = @import("auth/store.zig");
     _ = @import("config/jsonc.zig");
     _ = @import("gateway/sse.zig");
     _ = @import("gateway/protocols/anthropic.zig");

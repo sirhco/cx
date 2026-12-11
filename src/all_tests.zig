@@ -1,4 +1,5 @@
 test {
+    _ = @import("auth/auth.zig");
     _ = @import("cli/cli.zig");
     _ = @import("config/config.zig");
     _ = @import("gateway/gateway.zig");
