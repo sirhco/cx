@@ -53,6 +53,8 @@ fn runTodo(ctx: *Context, args: std.json.Value) anyerror!Output {
 
     // Validated: replace the list. Only allocation can fail from here on.
     const list_ = ctx.todos;
+    list_.mutex.lockUncancelable(ctx.io);
+    defer list_.mutex.unlock(ctx.io);
     list_.items = .empty;
     _ = list_.arena.reset(.retain_capacity);
     const a_alloc = list_.arena.allocator();
@@ -359,4 +361,49 @@ test "read_tool_result replaces invalid bytes in stored raw output" {
     const all = try pageAll(reg, &t.ctx, h, null);
     try std.testing.expectEqual(@as(usize, 1000), std.mem.count(u8, all, tool.replacement));
     try std.testing.expectEqual(@as(usize, 2000), std.mem.count(u8, all, "a"));
+}
+
+test "concurrent todo calls each see a whole list, never a mix" {
+    const TestEnv = @import("registry.zig").TestEnv;
+    const Registry = @import("registry.zig").Registry;
+    const t = try TestEnv.init(1 << 16);
+    defer t.deinit();
+    const reg = Registry.init(&list);
+    const Worker = struct {
+        fn run(env: *TestEnv, r: *const Registry, args: []const u8, want: []const u8, bad: *std.atomic.Value(u32)) void {
+            for (0..300) |_| {
+                var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+                defer arena.deinit();
+                var ctx = env.ctx;
+                ctx.arena = arena.allocator();
+                const res = r.execute(&ctx, .{ .id = "c", .name = "todo", .args_json = args });
+                if (!std.mem.eql(u8, res.content, want)) _ = bad.fetchAdd(1, .monotonic);
+            }
+        }
+        /// `n` items whose content is `letter` repeated: long lists widen any race window.
+        fn lists(a: std.mem.Allocator, letter: u8, n: usize) ![2][]const u8 {
+            var args: std.Io.Writer.Allocating = .init(a);
+            var want: std.Io.Writer.Allocating = .init(a);
+            try args.writer.writeAll("{\"todos\":[");
+            for (0..n) |i| {
+                const content: [max_todo_bytes]u8 = @splat(letter);
+                try args.writer.print("{s}{{\"content\":\"{s}\",\"status\":\"done\"}}", .{ if (i == 0) "" else ",", &content });
+                try want.writer.print("- [x] {s}\n", .{&content});
+            }
+            try args.writer.writeAll("]}");
+            return .{ args.written(), want.written() };
+        }
+    };
+    const a = try Worker.lists(t.ctx.arena, 'a', max_todos);
+    const b = try Worker.lists(t.ctx.arena, 'b', max_todos - 1);
+    var bad = std.atomic.Value(u32).init(0);
+    const io = std.testing.io;
+    var group: std.Io.Group = .init;
+    defer group.cancel(io);
+    try group.concurrent(io, Worker.run, .{ t, &reg, a[0], a[1], &bad });
+    try group.concurrent(io, Worker.run, .{ t, &reg, b[0], b[1], &bad });
+    try group.await(io);
+    try std.testing.expectEqual(@as(u32, 0), bad.load(.monotonic));
+    const n = t.todos.items.items.len;
+    try std.testing.expect(n == max_todos or n == max_todos - 1);
 }

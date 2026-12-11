@@ -1,0 +1,727 @@
+//! One user turn: model steps until the model stops calling tools, the step cap, a
+//! failure, or cancellation. Each step streams one model response through the gateway,
+//! persists it, then runs its tool calls through the permission gate:
+//! - consecutive read/meta calls run concurrently in an `std.Io.Group`, each with its own
+//!   arena; any other call first waits for that group and runs alone;
+//! - results are persisted in call order, one per call of the assistant message just
+//!   written, so the session log always replays (see `session.replay.load`);
+//! - tools run only after `gw.run` returned `.completed`, so a gateway retry never
+//!   re-runs a tool (R14);
+//! - every task in the group has ended before `runBatch` returns, on every path,
+//!   because tools use the session, which the caller closes afterwards.
+//!
+//! Bounds: each step handles at most `max_calls_per_step` calls (the rest get a failed
+//! result without running), and every tool result is capped by the registry. The
+//! history grows by one turn's messages per turn and is only bounded by the session
+//! log cap (`session.max_log_bytes`) and the provider's context window, which fails the
+//! step with `context_overflow`; compaction arrives in M2.
+const std = @import("std");
+const shared = @import("../shared/shared.zig");
+const config = @import("../config/config.zig");
+const gateway = @import("../gateway/gateway.zig");
+const tools = @import("../tools/tools.zig");
+const session = @import("../session/session.zig");
+const permissions = @import("../permissions/permissions.zig");
+const prompt = @import("prompt.zig");
+const surface = @import("surface.zig");
+const chat = shared.chat;
+
+pub const final_step_note = "This is the final step: tools are disabled. Summarize what you did and what remains.";
+pub const cancelled_text = "cancelled before start";
+pub const denied_by_user_text = "permission denied by user: this call did not run";
+pub const denied_noninteractive_text = "permission required: rerun with --yes to approve tools in headless mode (denied by policy: no one could approve this call, so it did not run)";
+pub const denied_by_policy_text = "permission denied by policy: this call did not run";
+pub const final_step_text = "denied by policy: tools are disabled on the final step (step limit reached), so this call did not run";
+/// Most tool calls run per step; later calls get `too_many_calls_text`.
+pub const max_calls_per_step = 128;
+pub const too_many_calls_text = "not run: more than 128 tool calls in one step; make fewer calls at once";
+
+pub const Turn = struct {
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    env: *const std.process.Environ.Map,
+    cfg: *const config.Config,
+    gw: *gateway.Gateway,
+    registry: *const tools.Registry,
+    session: *session.Session,
+    /// Owned by the caller; messages and their strings live in `history_arena`.
+    history: *std.ArrayList(chat.Message),
+    history_arena: std.mem.Allocator,
+    surface: surface.Surface,
+    cancel: *std.atomic.Value(bool),
+    model_ref: []const u8,
+    root: []const u8,
+    cwd: []const u8,
+    /// Approve every `ask` without asking (`--yes`).
+    yes: bool,
+    tool_state: *tools.State,
+    /// `tools.Context.net`, for `web_fetch`.
+    net: *shared.net.Client,
+};
+
+pub const TurnResult = struct {
+    pub const Status = enum { done, cancelled, failed, denied_noninteractive };
+    status: Status,
+    steps: u32,
+    usage: chat.Usage,
+};
+
+/// Runs one user turn. Writes `turn_start`, the messages, and `turn_end` to the session.
+/// Returns an error only for session I/O, allocation, or a surface callback error.
+pub fn runTurn(t: *Turn, user_text: []const u8) !TurnResult {
+    const ha = t.history_arena;
+    const user: chat.Message = .{ .role = .user, .text = try ha.dupe(u8, user_text) };
+    try t.history.append(ha, user);
+    try t.session.append(.{ .turn_start = .{ .model = t.model_ref } });
+    try t.session.append(.{ .message = user });
+
+    var result: TurnResult = .{ .status = .done, .steps = 0, .usage = .{} };
+    var turn_arena = std.heap.ArenaAllocator.init(t.gpa);
+    defer turn_arena.deinit();
+    const base_prompt = try prompt.build(turn_arena.allocator(), t.io, t.env, t.cfg, t.root, t.cwd, std.Io.Timestamp.now(t.io, .real).toMilliseconds());
+    var step: u32 = 1;
+    while (step <= t.cfg.max_steps) : (step += 1) {
+        result.steps = step;
+        if (try runStep(t, &result, base_prompt, step == t.cfg.max_steps) == .stop) break;
+    }
+    try t.session.append(.{ .turn_end = .{ .status = @tagName(result.status) } });
+    try t.session.sync();
+    return result;
+}
+
+const Next = enum { next, stop };
+
+fn runStep(t: *Turn, result: *TurnResult, base_prompt: []const u8, final: bool) !Next {
+    const ha = t.history_arena;
+    var arena = std.heap.ArenaAllocator.init(t.gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const specs: []const chat.ToolSpec = if (final) &.{} else try t.registry.specs(a);
+    const system = if (final) try std.mem.concat(a, u8, &.{ base_prompt, "\n\n", final_step_note }) else base_prompt;
+
+    var acc = gateway.Accumulator.init(t.gpa);
+    defer acc.deinit();
+    var tee: Tee = .{ .acc = &acc, .surface = t.surface };
+    const req: gateway.Request = .{ .model = t.model_ref, .system = system, .messages = t.history.items, .tools = specs };
+    const out = t.gw.run(req, t.model_ref, tee.sink(), t.cancel) catch |err| {
+        if (tee.surface_err) |e| return e;
+        if (err == error.OutOfMemory) return error.OutOfMemory;
+        var buf: [512]u8 = undefined;
+        try t.surface.onEvent(.{ .failure = .{ .kind = .config, .message = runErrorMessage(&buf, err, t.model_ref) } });
+        result.status = .failed;
+        return .stop;
+    };
+    switch (out) {
+        .cancelled => {
+            // Partial text only: a partial tool call must never reach the log.
+            const partial = try acc.message();
+            if (partial.text.len > 0) try persist(t, .{ .role = .assistant, .text = try ha.dupe(u8, partial.text) });
+            try t.session.sync();
+            result.status = .cancelled;
+            return .stop;
+        },
+        .failed => {
+            result.status = .failed;
+            return .stop;
+        },
+        .completed => {},
+    }
+
+    const msg = try dupeMessage(ha, try acc.message());
+    try persist(t, msg);
+    try t.session.append(.{ .usage = acc.usage });
+    addUsage(&result.usage, acc.usage);
+    try t.session.sync();
+    if (msg.tool_calls.len == 0) return .stop;
+
+    const results = if (final) try fixedResults(ha, msg.tool_calls, .denied, final_step_text) else try runBatch(t, msg.tool_calls, result);
+    // Persist the whole batch before reporting it, so a failing surface cannot leave
+    // calls without results.
+    for (results) |r| try persist(t, .{ .role = .tool, .tool_result = r });
+    try t.session.sync();
+    for (results) |r| try t.surface.onToolResult(r);
+    if (t.cancel.load(.acquire)) {
+        result.status = .cancelled;
+        return .stop;
+    }
+    return if (final) .stop else .next;
+}
+
+const Slot = struct {
+    arena: std.heap.ArenaAllocator,
+    result: chat.ToolResult = undefined,
+};
+
+/// Decides and runs `calls`, returning one result per call in call order, allocated in
+/// the history arena.
+fn runBatch(t: *Turn, calls: []const chat.ToolCall, result: *TurnResult) ![]chat.ToolResult {
+    var batch_arena = std.heap.ArenaAllocator.init(t.gpa);
+    defer batch_arena.deinit();
+    const slots = try batch_arena.allocator().alloc(Slot, calls.len);
+    for (slots) |*s| s.* = .{ .arena = .init(t.gpa) };
+    // Runs after the group is drained below (defers run in reverse).
+    defer for (slots) |*s| s.arena.deinit();
+
+    var group: std.Io.Group = .init;
+    // Every exit, error paths included, waits for running tools: they use the session
+    // and the slot arenas. A no-op after a successful `await`.
+    defer group.cancel(t.io);
+
+    for (calls, slots, 0..) |call, *slot, i| {
+        if (i >= max_calls_per_step) {
+            slot.result = fixed(call, .failed, too_many_calls_text);
+            continue;
+        }
+        if (t.cancel.load(.acquire)) {
+            slot.result = fixed(call, .cancelled, cancelled_text);
+            continue;
+        }
+        // Unknown tool: the registry produces the failed result.
+        const tool = t.registry.find(call.name) orelse {
+            runOne(t, call, slot);
+            continue;
+        };
+        if (decide(t, tool, call, result)) |denied| {
+            slot.result = fixed(call, .denied, denied);
+            continue;
+        }
+        if (concurrentSafe(tool)) {
+            try t.surface.onToolStart(call);
+            group.concurrent(t.io, runOne, .{ t, call, slot }) catch runOne(t, call, slot);
+            continue;
+        }
+        try group.await(t.io);
+        if (t.cancel.load(.acquire)) {
+            slot.result = fixed(call, .cancelled, cancelled_text);
+            continue;
+        }
+        try t.surface.onToolStart(call);
+        runOne(t, call, slot);
+    }
+    try group.await(t.io);
+
+    const out = try t.history_arena.alloc(chat.ToolResult, calls.len);
+    for (slots, out) |s, *r| r.* = try dupeResult(t.history_arena, s.result);
+    return out;
+}
+
+/// Read and bookkeeping tools may overlap. `question` talks to the user, so it runs alone.
+fn concurrentSafe(tool: tools.Tool) bool {
+    return (tool.effect == .read or tool.effect == .meta) and !std.mem.eql(u8, tool.name, "question");
+}
+
+/// Null when the call may run; otherwise the text of its denied result.
+fn decide(t: *Turn, tool: tools.Tool, call: chat.ToolCall, result: *TurnResult) ?[]const u8 {
+    switch (permissions.m1Default(tool.effect)) {
+        .allow => return null,
+        .deny => return denied_by_policy_text,
+        .ask => {},
+    }
+    if (t.yes) return null;
+    return switch (t.surface.askPermission(call.name, call.args_json)) {
+        .allow => null,
+        .deny => denied_by_user_text,
+        .deny_noninteractive => blk: {
+            result.status = .denied_noninteractive;
+            break :blk denied_noninteractive_text;
+        },
+    };
+}
+
+/// Runs one call into `slot`. Never fails: the registry turns every error into a result.
+fn runOne(t: *Turn, call: chat.ToolCall, slot: *Slot) void {
+    var ctx: tools.Context = .{
+        .gpa = t.gpa,
+        .io = t.io,
+        .arena = slot.arena.allocator(),
+        .env = t.env,
+        .root = t.root,
+        .cfg = t.cfg,
+        .session = t.session,
+        .reads = &t.tool_state.reads,
+        .todos = &t.tool_state.todos,
+        .cancel = t.cancel,
+        .net = t.net,
+        .shells = &t.tool_state.shells,
+        .asker = t.surface.asker,
+    };
+    slot.result = t.registry.execute(&ctx, call);
+}
+
+fn fixed(call: chat.ToolCall, status: chat.ToolStatus, text: []const u8) chat.ToolResult {
+    return .{ .call_id = call.id, .name = call.name, .content = text, .status = status };
+}
+
+fn fixedResults(a: std.mem.Allocator, calls: []const chat.ToolCall, status: chat.ToolStatus, text: []const u8) ![]chat.ToolResult {
+    const out = try a.alloc(chat.ToolResult, calls.len);
+    for (calls, out) |c, *r| r.* = fixed(c, status, text);
+    return out;
+}
+
+/// User-facing text for an error `gw.run` returned instead of an outcome.
+fn runErrorMessage(buf: []u8, err: anyerror, model_ref: []const u8) []const u8 {
+    var ref_buf: [96]u8 = undefined;
+    var provider_buf: [64]u8 = undefined;
+    const ref = printable(&ref_buf, model_ref);
+    const provider = if (gateway.models.splitRef(model_ref)) |r| printable(&provider_buf, r.provider) else |_| "";
+    const msg: anyerror![]const u8 = switch (err) {
+        error.InvalidModelRef => std.fmt.bufPrint(buf, "invalid model \"{s}\": use provider/model, for example anthropic/claude-sonnet-5-5", .{ref}),
+        error.UnknownProvider => std.fmt.bufPrint(buf, "unknown provider \"{s}\": add provider.{s}.baseURL to ~/.cx/config.jsonc, or use a built-in provider", .{ provider, provider }),
+        error.MissingProject => "google-cloud needs a project: set provider.google-cloud.project in ~/.cx/config.jsonc or GOOGLE_CLOUD_PROJECT",
+        error.InvalidProject => "the google-cloud project is not a valid project id",
+        error.InvalidLocation => "provider.google-cloud.location is not a valid location name",
+        error.InvalidModelId => std.fmt.bufPrint(buf, "\"{s}\" is not a valid model id for this provider", .{ref}),
+        error.NoFakeScript => "the fake provider needs CX_FAKE_SCRIPT to name a script file",
+        error.FakeScriptExhausted => "the fake provider script has no steps left",
+        else => if (std.mem.eql(u8, provider, "fake"))
+            "the fake provider could not read or parse its script (CX_FAKE_SCRIPT)"
+        else
+            "the request to the model could not be prepared or sent",
+    };
+    return msg catch "the model request failed";
+}
+
+/// `s` with control bytes as '?', cut to fit `buf`.
+fn printable(buf: []u8, s: []const u8) []const u8 {
+    const n = @min(s.len, buf.len);
+    for (s[0..n], buf[0..n]) |c, *o| o.* = if (c < 0x20 or c == 0x7f) '?' else c;
+    return buf[0..n];
+}
+
+fn persist(t: *Turn, msg: chat.Message) !void {
+    try t.history.append(t.history_arena, msg);
+    try t.session.append(.{ .message = msg });
+}
+
+fn dupeMessage(a: std.mem.Allocator, m: chat.Message) !chat.Message {
+    const calls = try a.alloc(chat.ToolCall, m.tool_calls.len);
+    for (m.tool_calls, calls) |c, *o| o.* = .{
+        .id = try a.dupe(u8, c.id),
+        .name = try a.dupe(u8, c.name),
+        .args_json = try a.dupe(u8, c.args_json),
+        .signature = try a.dupe(u8, c.signature),
+    };
+    return .{
+        .role = m.role,
+        .text = try a.dupe(u8, m.text),
+        .reasoning = try a.dupe(u8, m.reasoning),
+        .tool_calls = calls,
+        .tool_result = if (m.tool_result) |r| try dupeResult(a, r) else null,
+    };
+}
+
+fn dupeResult(a: std.mem.Allocator, r: chat.ToolResult) !chat.ToolResult {
+    return .{ .call_id = try a.dupe(u8, r.call_id), .name = try a.dupe(u8, r.name), .content = try a.dupe(u8, r.content), .status = r.status };
+}
+
+fn addUsage(sum: *chat.Usage, u: chat.Usage) void {
+    sum.input_tokens +|= u.input_tokens;
+    sum.output_tokens +|= u.output_tokens;
+    sum.cache_read_tokens +|= u.cache_read_tokens;
+    sum.cache_write_tokens +|= u.cache_write_tokens;
+}
+
+/// Feeds every event to the accumulator and the surface. Remembers a surface error so
+/// it can be told apart from a gateway error.
+const Tee = struct {
+    acc: *gateway.Accumulator,
+    surface: surface.Surface,
+    surface_err: ?anyerror = null,
+
+    fn sink(self: *Tee) gateway.Sink {
+        return .{ .ctx = self, .emitFn = emit };
+    }
+
+    fn emit(ctx: *anyopaque, ev: gateway.Event) anyerror!void {
+        const self: *Tee = @ptrCast(@alignCast(ctx));
+        try self.acc.add(ev);
+        self.surface.onEvent(ev) catch |e| {
+            self.surface_err = e;
+            return e;
+        };
+    }
+};
+
+// ---------------------------------------------------------------- tests
+
+const auth = @import("../auth/auth.zig");
+
+fn slowRead(ctx: *tools.Context, _: std.json.Value) anyerror!tools.Output {
+    try ctx.io.sleep(.fromMilliseconds(200), .awake);
+    return .{ .text = "r" };
+}
+fn slowExec(ctx: *tools.Context, _: std.json.Value) anyerror!tools.Output {
+    try ctx.io.sleep(.fromMilliseconds(200), .awake);
+    return .{ .text = "e" };
+}
+const test_tools = [_]tools.Tool{
+    .{ .name = "sr", .description = "", .schema_json = "{}", .effect = .read, .run = slowRead },
+    .{ .name = "se", .description = "", .schema_json = "{}", .effect = .exec, .run = slowExec },
+};
+
+const RecordingSurface = struct {
+    events: u32 = 0,
+    tool_results: u32 = 0,
+    decision: surface.Decision = .allow,
+    asks: u32 = 0,
+    last_failure: [256]u8 = undefined,
+    last_failure_len: usize = 0,
+    fn of(ctx: *anyopaque) *RecordingSurface {
+        return @ptrCast(@alignCast(ctx));
+    }
+    fn onEvent(ctx: *anyopaque, ev: gateway.Event) anyerror!void {
+        const self = of(ctx);
+        self.events += 1;
+        if (ev == .failure) {
+            const n = @min(ev.failure.message.len, self.last_failure.len);
+            @memcpy(self.last_failure[0..n], ev.failure.message[0..n]);
+            self.last_failure_len = n;
+        }
+    }
+    fn onToolStart(_: *anyopaque, _: chat.ToolCall) anyerror!void {}
+    fn onToolResult(ctx: *anyopaque, _: chat.ToolResult) anyerror!void {
+        of(ctx).tool_results += 1;
+    }
+    fn ask(ctx: *anyopaque, _: []const u8, _: []const u8) surface.Decision {
+        of(ctx).asks += 1;
+        return of(ctx).decision;
+    }
+    fn get(self: *RecordingSurface) surface.Surface {
+        return .{ .ctx = self, .onEventFn = onEvent, .onToolStartFn = onToolStart, .onToolResultFn = onToolResult, .askPermissionFn = ask, .asker = null };
+    }
+    fn failure(self: *const RecordingSurface) []const u8 {
+        return self.last_failure[0..self.last_failure_len];
+    }
+};
+
+/// Heap-allocated so the pointers between fields stay valid.
+const LoopHarness = struct {
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    tmp: std.testing.TmpDir,
+    base: [:0]u8,
+    root: []u8,
+    env: std.process.Environ.Map,
+    cfg: config.Config,
+    net: shared.net.Client,
+    creds: auth.credentials.Credentials,
+    gw: gateway.Gateway,
+    store: session.Store,
+    sess: *session.Session,
+    history_arena: std.heap.ArenaAllocator,
+    history: std.ArrayList(chat.Message),
+    registry: tools.Registry,
+    tool_state: tools.State,
+    cancel: std.atomic.Value(bool),
+    surface_state: RecordingSurface,
+    yes: bool,
+    t: Turn,
+    canceller: ?std.Io.Future(void),
+    model_ref: []const u8,
+
+    fn init(script: []const u8, max_steps: u32, list: []const tools.Tool) !*LoopHarness {
+        const gpa = std.testing.allocator;
+        const io = std.testing.io;
+        const h = try gpa.create(LoopHarness);
+        errdefer gpa.destroy(h);
+        h.gpa = gpa;
+        h.io = io;
+        h.tmp = std.testing.tmpDir(.{});
+        errdefer h.tmp.cleanup();
+        try h.tmp.dir.createDirPath(io, "repo/.git");
+        try h.tmp.dir.createDirPath(io, "home");
+        try h.tmp.dir.writeFile(io, .{ .sub_path = "script.jsonl", .data = script });
+        h.base = try h.tmp.dir.realPathFileAlloc(io, ".", gpa);
+        h.root = try std.fs.path.join(gpa, &.{ h.base, "repo" });
+        h.history_arena = std.heap.ArenaAllocator.init(gpa);
+        const a = h.history_arena.allocator();
+        const home = try std.fs.path.join(a, &.{ h.base, "home" });
+        h.env = .init(gpa);
+        try h.env.put("CX_HOME", home);
+        try h.env.put("CX_NO_KEYCHAIN", "1");
+        try h.env.put("CX_FAKE_SCRIPT", try std.fs.path.join(a, &.{ h.base, "script.jsonl" }));
+        try h.env.put("CX_FAKE_LOG", try std.fs.path.join(a, &.{ h.base, "fake.log" }));
+        h.cfg = .{ .model = "fake/m", .max_steps = max_steps };
+        h.net = try shared.net.Client.init(gpa, io, &h.env);
+        h.creds = auth.credentials.Credentials.init(gpa, io, &h.env, home, &h.cfg, &h.net);
+        h.gw = gateway.Gateway.init(gpa, io, &h.env, &h.cfg, &h.net, &h.creds);
+        h.store = session.Store.init(gpa, io, home);
+        h.sess = try h.store.create(h.root, "fake/m");
+        h.history = .empty;
+        h.registry = tools.Registry.init(list);
+        h.tool_state = tools.State.init(gpa);
+        h.cancel = std.atomic.Value(bool).init(false);
+        h.surface_state = .{};
+        h.yes = false;
+        h.canceller = null;
+        h.model_ref = "fake/m";
+        return h;
+    }
+
+    fn deinit(h: *LoopHarness) void {
+        if (h.canceller) |*f| f.cancel(h.io);
+        h.tool_state.deinit(h.io);
+        h.sess.close();
+        h.gw.deinit();
+        h.creds.deinit();
+        h.net.deinit();
+        h.env.deinit();
+        h.history_arena.deinit();
+        h.gpa.free(h.root);
+        h.gpa.free(h.base);
+        h.tmp.cleanup();
+        h.gpa.destroy(h);
+    }
+
+    /// Rebuilds the Turn from the current harness fields (picks up `yes` and `surface_state.decision`).
+    fn turn(h: *LoopHarness) *Turn {
+        h.t = .{
+            .gpa = h.gpa,
+            .io = h.io,
+            .env = &h.env,
+            .cfg = &h.cfg,
+            .gw = &h.gw,
+            .registry = &h.registry,
+            .session = h.sess,
+            .history = &h.history,
+            .history_arena = h.history_arena.allocator(),
+            .surface = h.surface_state.get(),
+            .cancel = &h.cancel,
+            .model_ref = h.model_ref,
+            .root = h.root,
+            .cwd = h.root,
+            .yes = h.yes,
+            .tool_state = &h.tool_state,
+            .net = &h.net,
+        };
+        return &h.t;
+    }
+
+    fn readFakeLog(h: *LoopHarness) ![]u8 {
+        return h.tmp.dir.readFileAlloc(h.io, "fake.log", h.history_arena.allocator(), .limited(1 << 20));
+    }
+
+    fn sessionLog(h: *LoopHarness) ![]u8 {
+        const bytes = try h.sess.logBytes(h.gpa);
+        defer h.gpa.free(bytes);
+        return h.history_arena.allocator().dupe(u8, bytes);
+    }
+
+    /// Sets the cancel flag after `ms` milliseconds, from a concurrent task.
+    fn cancelAfterMs(h: *LoopHarness, ms: u64) void {
+        const Flip = struct {
+            fn go(c: *std.atomic.Value(bool), i: std.Io, delay: u64) void {
+                i.sleep(.fromMilliseconds(@intCast(delay)), .awake) catch return;
+                c.store(true, .release);
+            }
+        };
+        h.canceller = h.io.concurrent(Flip.go, .{ &h.cancel, h.io, ms }) catch null;
+    }
+
+    /// The session log replays to the in-memory history with nothing to repair.
+    fn expectReplayable(h: *LoopHarness) !void {
+        var arena = std.heap.ArenaAllocator.init(h.gpa);
+        defer arena.deinit();
+        const hist = try session.replay.load(arena.allocator(), try h.sessionLog());
+        try std.testing.expectEqual(@as(usize, 0), hist.repaired);
+        try std.testing.expectEqual(h.history.items.len, hist.messages.len);
+    }
+};
+
+test "R12: stops at the step cap and the final request has no tools" {
+    const h = try LoopHarness.init(
+        "{\"tool_calls\":[{\"name\":\"sr\"}]}\n{\"tool_calls\":[{\"name\":\"sr\"}]}\n{\"text\":\"summary\",\"finish\":\"stop\"}\n",
+        3,
+        &test_tools,
+    );
+    defer h.deinit();
+    const r = try runTurn(h.turn(), "go");
+    try std.testing.expectEqual(@as(u32, 3), r.steps);
+    const log = try h.readFakeLog();
+    var lines = std.mem.splitScalar(u8, std.mem.trim(u8, log, "\n"), '\n');
+    var last: []const u8 = "";
+    while (lines.next()) |l| last = l;
+    try std.testing.expect(std.mem.indexOf(u8, last, "\"tools\":[]") != null);
+}
+
+test "R13: read calls overlap, exec calls do not" {
+    const h = try LoopHarness.init(
+        "{\"tool_calls\":[{\"name\":\"sr\"},{\"name\":\"sr\"},{\"name\":\"sr\"}]}\n{\"text\":\"ok\"}\n" ++
+            "{\"tool_calls\":[{\"name\":\"se\"},{\"name\":\"se\"}]}\n{\"text\":\"ok\"}\n",
+        10,
+        &test_tools,
+    );
+    defer h.deinit();
+    h.yes = true;
+    var t0 = std.Io.Timestamp.now(h.io, .awake).toMilliseconds();
+    _ = try runTurn(h.turn(), "reads");
+    const reads_ms = std.Io.Timestamp.now(h.io, .awake).toMilliseconds() - t0;
+    t0 = std.Io.Timestamp.now(h.io, .awake).toMilliseconds();
+    _ = try runTurn(h.turn(), "execs");
+    const execs_ms = std.Io.Timestamp.now(h.io, .awake).toMilliseconds() - t0;
+    try std.testing.expect(reads_ms < 450); // 3 × 200 ms concurrently
+    try std.testing.expect(execs_ms >= 400); // 2 × 200 ms sequentially
+}
+
+test "R14: a 429 after tools ran does not re-run them" {
+    const h = try LoopHarness.init(
+        "{\"tool_calls\":[{\"name\":\"se\"}]}\n{\"fail\":{\"status\":429}}\n{\"text\":\"done\"}\n",
+        10,
+        &test_tools,
+    );
+    defer h.deinit();
+    h.yes = true;
+    h.gw.retry_scale = 0.001;
+    const r = try runTurn(h.turn(), "go");
+    try std.testing.expectEqual(TurnResult.Status.done, r.status);
+    try std.testing.expectEqual(@as(u32, 1), h.surface_state.tool_results);
+}
+
+test "headless ask without --yes denies writes and reports denied_noninteractive" {
+    const h = try LoopHarness.init("{\"tool_calls\":[{\"name\":\"se\"}]}\n{\"text\":\"ok\"}\n", 10, &test_tools);
+    defer h.deinit();
+    h.surface_state.decision = .deny_noninteractive;
+    const r = try runTurn(h.turn(), "go");
+    try std.testing.expectEqual(TurnResult.Status.denied_noninteractive, r.status);
+    try std.testing.expect(std.mem.indexOf(u8, try h.sessionLog(), "\"denied\"") != null);
+}
+
+test "cancel during a step yields cancelled results for unstarted calls" {
+    const h = try LoopHarness.init("{\"tool_calls\":[{\"name\":\"se\"},{\"name\":\"se\"}]}\n", 10, &test_tools);
+    defer h.deinit();
+    h.yes = true;
+    h.cancelAfterMs(100);
+    const r = try runTurn(h.turn(), "go");
+    try std.testing.expectEqual(TurnResult.Status.cancelled, r.status);
+    try std.testing.expect(std.mem.indexOf(u8, try h.sessionLog(), "cancelled before start") != null);
+    try h.expectReplayable();
+}
+
+test "deny_noninteractive continues the batch and outranks a later done" {
+    // A denied exec, then a read in the same batch that still runs; the model then stops.
+    const h = try LoopHarness.init("{\"tool_calls\":[{\"name\":\"se\"},{\"name\":\"sr\"},{\"name\":\"se\"}]}\n{\"text\":\"ok\"}\n", 10, &test_tools);
+    defer h.deinit();
+    h.surface_state.decision = .deny_noninteractive;
+    const r = try runTurn(h.turn(), "go");
+    try std.testing.expectEqual(TurnResult.Status.denied_noninteractive, r.status);
+    try std.testing.expectEqual(@as(u32, 2), r.steps);
+    try std.testing.expectEqual(@as(u32, 2), h.surface_state.asks);
+    const items = h.history.items;
+    // user, assistant, 3 results, assistant
+    try std.testing.expectEqual(@as(usize, 6), items.len);
+    const rs = [_]chat.ToolResult{ items[2].tool_result.?, items[3].tool_result.?, items[4].tool_result.? };
+    try std.testing.expectEqual(chat.ToolStatus.denied, rs[0].status);
+    try std.testing.expect(std.mem.indexOf(u8, rs[0].content, "denied by policy") != null);
+    try std.testing.expect(std.mem.indexOf(u8, rs[0].content, "rerun with --yes") != null);
+    try std.testing.expectEqual(chat.ToolStatus.ok, rs[1].status);
+    try std.testing.expectEqualStrings("r", rs[1].content);
+    try std.testing.expectEqual(chat.ToolStatus.denied, rs[2].status);
+    // Results are in call order and match the assistant's calls.
+    for (items[1].tool_calls, rs) |c, res| try std.testing.expectEqualStrings(c.id, res.call_id);
+    try h.expectReplayable();
+}
+
+test "a user deny says so and the turn still ends done" {
+    const h = try LoopHarness.init("{\"tool_calls\":[{\"name\":\"se\"}]}\n{\"text\":\"ok\"}\n", 10, &test_tools);
+    defer h.deinit();
+    h.surface_state.decision = .deny;
+    const r = try runTurn(h.turn(), "go");
+    try std.testing.expectEqual(TurnResult.Status.done, r.status);
+    try std.testing.expect(std.mem.indexOf(u8, h.history.items[2].tool_result.?.content, "denied by user") != null);
+}
+
+test "cancel while the model streams keeps partial text, never a tool call" {
+    const h = try LoopHarness.init("{\"text\":\"partial\",\"tool_calls\":[{\"name\":\"se\"}],\"sleep_ms\":2000}\n", 10, &test_tools);
+    defer h.deinit();
+    h.yes = true;
+    h.cancelAfterMs(50);
+    const r = try runTurn(h.turn(), "go");
+    try std.testing.expectEqual(TurnResult.Status.cancelled, r.status);
+    try std.testing.expectEqual(@as(u32, 0), h.surface_state.tool_results);
+    for (h.history.items) |m| try std.testing.expectEqual(@as(usize, 0), m.tool_calls.len);
+    const log = try h.sessionLog();
+    try std.testing.expect(std.mem.indexOf(u8, log, "\"turn_end\":{\"status\":\"cancelled\"}") != null);
+    try h.expectReplayable();
+}
+
+test "concurrent todo calls in one batch keep the list whole" {
+    const list = [_]tools.Tool{} ++ tools.meta_tools.list;
+    const one = "{\"name\":\"todo\",\"args\":{\"todos\":[{\"content\":\"a\",\"status\":\"done\"}]}}";
+    const two = "{\"name\":\"todo\",\"args\":{\"todos\":[{\"content\":\"b\",\"status\":\"pending\"},{\"content\":\"c\",\"status\":\"pending\"}]}}";
+    const h = try LoopHarness.init("{\"tool_calls\":[" ++ one ++ "," ++ two ++ "," ++ one ++ "," ++ two ++ "]}\n{\"text\":\"ok\"}\n", 10, &list);
+    defer h.deinit();
+    const r = try runTurn(h.turn(), "plan");
+    try std.testing.expectEqual(TurnResult.Status.done, r.status);
+    const items = h.history.items;
+    try std.testing.expectEqualStrings("- [x] a\n", items[2].tool_result.?.content);
+    try std.testing.expectEqualStrings("- [ ] b\n- [ ] c\n", items[3].tool_result.?.content);
+    try std.testing.expectEqualStrings("- [x] a\n", items[4].tool_result.?.content);
+    try std.testing.expectEqualStrings("- [ ] b\n- [ ] c\n", items[5].tool_result.?.content);
+    const n = h.tool_state.todos.items.items.len;
+    try std.testing.expect(n == 1 or n == 2);
+}
+
+test "tool calls on the final step are refused, not run" {
+    const h = try LoopHarness.init("{\"tool_calls\":[{\"name\":\"se\"}]}\n", 1, &test_tools);
+    defer h.deinit();
+    h.yes = true;
+    const r = try runTurn(h.turn(), "go");
+    try std.testing.expectEqual(TurnResult.Status.done, r.status);
+    try std.testing.expectEqual(@as(u32, 1), r.steps);
+    const res = h.history.items[2].tool_result.?;
+    try std.testing.expectEqual(chat.ToolStatus.denied, res.status);
+    try std.testing.expect(std.mem.indexOf(u8, res.content, "final step") != null);
+    try h.expectReplayable();
+}
+
+test "gateway config errors fail the turn with a readable message" {
+    const cases = [_]struct { ref: []const u8, want: []const u8 }{
+        .{ .ref = "nope", .want = "invalid model \"nope\"" },
+        .{ .ref = "ollama/llama", .want = "unknown provider \"ollama\"" },
+    };
+    for (cases) |c| {
+        const h = try LoopHarness.init("", 10, &test_tools);
+        defer h.deinit();
+        h.model_ref = c.ref;
+        const r = try runTurn(h.turn(), "go");
+        try std.testing.expectEqual(TurnResult.Status.failed, r.status);
+        try std.testing.expect(std.mem.startsWith(u8, h.surface_state.failure(), c.want));
+    }
+    // An exhausted fake script.
+    const h = try LoopHarness.init("", 10, &test_tools);
+    defer h.deinit();
+    const r = try runTurn(h.turn(), "go");
+    try std.testing.expectEqual(TurnResult.Status.failed, r.status);
+    try std.testing.expectEqualStrings("the fake provider script has no steps left", h.surface_state.failure());
+    try std.testing.expect(std.mem.indexOf(u8, try h.sessionLog(), "\"turn_end\":{\"status\":\"failed\"}") != null);
+}
+
+test "unknown tools and the per-step call cap give failed results" {
+    var script: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer script.deinit();
+    try script.writer.writeAll("{\"tool_calls\":[{\"name\":\"nope\"}");
+    for (0..max_calls_per_step) |_| try script.writer.writeAll(",{\"name\":\"todo\",\"args\":{\"todos\":[]}}");
+    try script.writer.writeAll("]}\n{\"text\":\"ok\"}\n");
+    const h = try LoopHarness.init(script.written(), 10, &tools.meta_tools.list);
+    defer h.deinit();
+    const r = try runTurn(h.turn(), "go");
+    try std.testing.expectEqual(TurnResult.Status.done, r.status);
+    const items = h.history.items;
+    try std.testing.expectEqual(chat.ToolStatus.failed, items[2].tool_result.?.status);
+    try std.testing.expect(std.mem.indexOf(u8, items[2].tool_result.?.content, "unknown tool") != null);
+    try std.testing.expectEqual(chat.ToolStatus.ok, items[3].tool_result.?.status);
+    const last = items[2 + max_calls_per_step].tool_result.?;
+    try std.testing.expectEqual(chat.ToolStatus.failed, last.status);
+    try std.testing.expectEqualStrings(too_many_calls_text, last.content);
+    try h.expectReplayable();
+}
+
+test "a provider failure fails the turn and reaches the surface" {
+    const h = try LoopHarness.init("{\"fail\":{\"status\":400}}\n", 10, &test_tools);
+    defer h.deinit();
+    const r = try runTurn(h.turn(), "go");
+    try std.testing.expectEqual(TurnResult.Status.failed, r.status);
+    try std.testing.expectEqualStrings("HTTP 400", h.surface_state.failure());
+    try std.testing.expectEqual(@as(usize, 1), h.history.items.len);
+    try h.expectReplayable();
+}

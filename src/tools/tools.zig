@@ -25,6 +25,30 @@ pub const ShellJobs = tool.ShellJobs;
 pub const decodeArgs = tool.decodeArgs;
 pub const Registry = registry.Registry;
 
+/// Per-session tool state shared by every call: what the model has read, its todo list,
+/// and its background shell jobs.
+pub const State = struct {
+    reads: ReadTracker,
+    todos: TodoList,
+    shells: ShellJobs,
+
+    pub fn init(gpa: std.mem.Allocator) State {
+        return .{
+            .reads = ReadTracker.init(gpa),
+            .todos = .{ .arena = std.heap.ArenaAllocator.init(gpa) },
+            .shells = ShellJobs.init(gpa),
+        };
+    }
+
+    /// Kills every background job's process group, then frees everything.
+    pub fn deinit(self: *State, io: std.Io) void {
+        self.shells.deinit(io);
+        self.todos.arena.deinit();
+        self.reads.deinit();
+        self.* = undefined;
+    }
+};
+
 const builtin_list = file_tools.list ++ search_tools.list ++ [_]Tool{ shell_tool.tool, web_tools.web_fetch } ++ meta_tools.list;
 
 /// The built-in tools offered to the model. `web_search` is left out until a search

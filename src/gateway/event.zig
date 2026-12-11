@@ -3,7 +3,9 @@ const std = @import("std");
 const shared = @import("../shared/shared.zig");
 const chat = shared.chat;
 
-pub const ErrorKind = enum { transport, http_status, context_overflow, auth_expired, stream_malformed, deadline, cancelled };
+/// `config`: the request could not be built (unknown provider, bad model ref, missing
+/// project); reported by the agent loop, never by a provider stream.
+pub const ErrorKind = enum { transport, http_status, context_overflow, auth_expired, stream_malformed, deadline, cancelled, config };
 pub const ToolStart = struct { index: u32, id: []const u8, name: []const u8, signature: []const u8 = "" };
 pub const ToolDelta = struct { index: u32, args_fragment: []const u8 };
 pub const ToolEnd = struct { index: u32 };

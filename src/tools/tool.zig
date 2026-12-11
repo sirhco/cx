@@ -23,12 +23,14 @@ pub const Asker = struct {
 };
 
 /// The model's plan, replaced wholesale by each `todo` call. `items` and their strings
-/// live in `arena`.
+/// live in `arena`. `todo` calls may run concurrently (the agent loop batches `.meta`
+/// tools), so every read or write of `items`/`arena` holds `mutex`.
 pub const TodoList = struct {
     pub const Item = struct { content: []const u8, status: []const u8 };
 
     items: std.ArrayList(Item) = .empty,
     arena: std.heap.ArenaAllocator,
+    mutex: std.Io.Mutex = .init,
 };
 
 pub const Context = struct {
