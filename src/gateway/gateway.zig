@@ -2,6 +2,8 @@ const std = @import("std");
 pub const event = @import("event.zig");
 pub const sse = @import("sse.zig");
 pub const recovery = @import("recovery.zig");
+pub const models = @import("models.zig");
+pub const providers = @import("providers.zig");
 pub const Event = event.Event;
 pub const Sink = event.Sink;
 pub const Request = event.Request;
@@ -11,4 +13,6 @@ test {
     _ = @import("event.zig");
     _ = @import("sse.zig");
     _ = @import("recovery.zig");
+    _ = @import("models.zig");
+    _ = @import("providers.zig");
 }
