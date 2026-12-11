@@ -1,1 +1,3 @@
-{ "targets": [] }
+{ "targets": [
+  {"name": "jsonc_config", "module": "cx", "test": "fuzz: jsonc_config", "iterations": 200000}
+] }

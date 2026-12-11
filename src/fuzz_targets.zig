@@ -2,4 +2,5 @@
 //! `test "fuzz: <name>"` listed in tests/fuzz/targets.json.
 test {
     _ = @import("fuzz_seed");
+    _ = @import("config/jsonc.zig");
 }
