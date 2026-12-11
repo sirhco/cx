@@ -1,0 +1,23 @@
+version: "3"
+
+tasks:
+  build:
+    desc: Debug build
+    cmds: [zig build]
+  build:release:
+    desc: ReleaseSmall stripped build
+    cmds: [zig build -Doptimize=ReleaseSmall]
+  run:
+    desc: "Run cx: task run -- <args>"
+    cmds:
+      - '{{if not .CLI_ARGS}}echo "usage: task run -- <cx args>" >&2; exit 2{{end}}'
+      - zig build run -- {{.CLI_ARGS}}
+  test:
+    desc: Unit tests
+    cmds: [zig build test --summary all]
+  fmt:
+    desc: Format sources
+    cmds: [zig fmt src tests build.zig]
+  clean:
+    desc: Remove build outputs
+    cmds: [rm -rf zig-out .zig-cache]
