@@ -4,8 +4,9 @@ const shared = @import("../shared/shared.zig");
 const chat = shared.chat;
 
 /// `config`: the request could not be built (unknown provider, bad model ref, missing
-/// project); reported by the agent loop, never by a provider stream.
-pub const ErrorKind = enum { transport, http_status, context_overflow, auth_expired, stream_malformed, deadline, cancelled, config };
+/// project). `internal`: cx itself could not run it (out of threads or file handles).
+/// Both are reported by the agent loop, never by a provider stream.
+pub const ErrorKind = enum { transport, http_status, context_overflow, auth_expired, stream_malformed, deadline, cancelled, config, internal };
 pub const ToolStart = struct { index: u32, id: []const u8, name: []const u8, signature: []const u8 = "" };
 pub const ToolDelta = struct { index: u32, args_fragment: []const u8 };
 pub const ToolEnd = struct { index: u32 };

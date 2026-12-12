@@ -105,11 +105,15 @@ fn runStep(t: *Turn, result: *TurnResult, base_prompt: []const u8, final: bool) 
     defer acc.deinit();
     var tee: Tee = .{ .acc = &acc, .surface = t.surface };
     const req: gateway.Request = .{ .model = t.model_ref, .system = system, .messages = t.history.items, .tools = specs };
-    const out = t.gw.run(req, t.model_ref, tee.sink(), t.cancel) catch |err| {
+    const out = t.gw.run(req, t.model_ref, tee.sink(), t.cancel) catch |err| out: {
         if (tee.surface_err) |e| return e;
-        if (err == error.OutOfMemory) return error.OutOfMemory;
+        const kind = runErrorKind(err, t.model_ref) orelse switch (err) {
+            // The task itself was cancelled: end the turn like a user's cancel.
+            error.Canceled => break :out .cancelled,
+            else => return err,
+        };
         var buf: [512]u8 = undefined;
-        try t.surface.onEvent(.{ .failure = .{ .kind = .config, .message = runErrorMessage(&buf, err, t.model_ref) } });
+        try t.surface.onEvent(.{ .failure = .{ .kind = kind, .message = runErrorMessage(&buf, err, t.model_ref) } });
         result.status = .failed;
         return .stop;
     };
@@ -263,6 +267,26 @@ fn fixedResults(a: std.mem.Allocator, calls: []const chat.ToolCall, status: chat
     return out;
 }
 
+/// How an error from `Gateway.run` is reported, or null for the two that are not a failed
+/// request: cancellation and running out of memory.
+fn runErrorKind(err: anyerror, model_ref: []const u8) ?gateway.event.ErrorKind {
+    return switch (err) {
+        error.Canceled, error.OutOfMemory => null,
+        error.InvalidModelRef,
+        error.UnknownProvider,
+        error.MissingProject,
+        error.InvalidProject,
+        error.InvalidLocation,
+        error.InvalidModelId,
+        error.InvalidBaseUrl,
+        error.NoFakeScript,
+        error.FakeScriptExhausted,
+        => .config,
+        // Whatever else the fake provider reports is about its script file.
+        else => if (std.mem.startsWith(u8, model_ref, "fake/")) .config else .internal,
+    };
+}
+
 /// User-facing text for an error `gw.run` returned instead of an outcome.
 fn runErrorMessage(buf: []u8, err: anyerror, model_ref: []const u8) []const u8 {
     var ref_buf: [96]u8 = undefined;
@@ -276,12 +300,13 @@ fn runErrorMessage(buf: []u8, err: anyerror, model_ref: []const u8) []const u8 {
         error.InvalidProject => "the google-cloud project is not a valid project id",
         error.InvalidLocation => "provider.google-cloud.location is not a valid location name",
         error.InvalidModelId => std.fmt.bufPrint(buf, "\"{s}\" is not a valid model id for this provider", .{ref}),
+        error.InvalidBaseUrl => std.fmt.bufPrint(buf, "provider.{s}.baseURL must start with https:// or http://", .{provider}),
         error.NoFakeScript => "the fake provider needs CX_FAKE_SCRIPT to name a script file",
         error.FakeScriptExhausted => "the fake provider script has no steps left",
         else => if (std.mem.eql(u8, provider, "fake"))
             "the fake provider could not read or parse its script (CX_FAKE_SCRIPT)"
         else
-            "the request to the model could not be prepared or sent",
+            std.fmt.bufPrint(buf, "cx could not run the request to the model ({t})", .{err}),
     };
     return msg catch "the model request failed";
 }
@@ -772,4 +797,41 @@ test "a log holding an empty assistant message replays and encodes for every pro
         try std.testing.expectEqual(@as(usize, 2), items.len); // hi, continue
         for (items) |it| try std.testing.expect(!std.mem.eql(u8, it.object.get("role").?.string, "assistant") and !std.mem.eql(u8, it.object.get("role").?.string, "model"));
     }
+}
+
+test "gateway errors are config only when the user can fix them in config" {
+    const Kind = gateway.event.ErrorKind;
+    for ([_]anyerror{ error.UnknownProvider, error.MissingProject, error.InvalidBaseUrl, error.InvalidModelId }) |e|
+        try std.testing.expectEqual(@as(?Kind, .config), runErrorKind(e, "openai/gpt-5.5"));
+    try std.testing.expectEqual(@as(?Kind, .internal), runErrorKind(error.ConcurrencyUnavailable, "openai/gpt-5.5"));
+    try std.testing.expectEqual(@as(?Kind, .config), runErrorKind(error.FileNotFound, "fake/m"));
+    try std.testing.expectEqual(@as(?Kind, null), runErrorKind(error.Canceled, "openai/gpt-5.5"));
+    try std.testing.expectEqual(@as(?Kind, null), runErrorKind(error.OutOfMemory, "openai/gpt-5.5"));
+    var buf: [128]u8 = undefined;
+    try std.testing.expectEqualStrings("cx could not run the request to the model (ConcurrencyUnavailable)", runErrorMessage(&buf, error.ConcurrencyUnavailable, "openai/gpt-5.5"));
+}
+
+test "cancelling the task that runs the turn ends it as cancelled, not failed" {
+    const h = try LoopHarness.init("{\"text\":\"late\",\"sleep_ms\":10000}\n", 10, &test_tools);
+    defer h.deinit();
+    const Task = struct {
+        fn run(t: *Turn) anyerror!TurnResult {
+            return runTurn(t, "go");
+        }
+    };
+    var fut = try h.io.concurrent(Task.run, .{h.turn()});
+    errdefer _ = fut.cancel(h.io) catch {};
+    // The fake provider creates its log first, so from here on the task is in `gw.run`.
+    var waited: u32 = 0;
+    while (true) : (waited += 1) {
+        if (h.tmp.dir.access(h.io, "fake.log", .{})) |_| break else |_| {}
+        if (waited == 500) return error.TurnNeverStarted;
+        try h.io.sleep(.fromMilliseconds(10), .awake);
+    }
+    const r = try fut.cancel(h.io);
+    try std.testing.expectEqual(TurnResult.Status.cancelled, r.status);
+    try std.testing.expectEqualStrings("", h.surface_state.failure());
+    try std.testing.expectEqual(@as(usize, 1), h.history.items.len);
+    try std.testing.expect(std.mem.indexOf(u8, try h.sessionLog(), "\"turn_end\":{\"status\":\"cancelled\"}") != null);
+    try h.expectReplayable();
 }
