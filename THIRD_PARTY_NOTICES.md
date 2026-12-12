@@ -10,6 +10,8 @@ Each ported file starts with `// Ported from vercel-labs/fx <path> (Apache-2.0).
 | `src/shared/text.zig` | `repeat` from `src/core/shared/text_utils.zig` |
 | `src/shared/deadlines.zig` | `src/gateway/request_deadlines.zig` |
 | `src/gateway/sse.zig` | `src/gateway/sse.zig` (adds `line_events`; tests using fx `testing_allocator.ReleaseScan` dropped) |
+| `src/auth/jwt.zig` | `src/core/auth/jwt_claims.zig`; the account claim from `src/core/auth/chatgpt_oauth.zig` |
+| `src/auth/chatgpt.zig` | endpoints, client id, scopes and refresh rules from `src/core/auth/chatgpt_oauth.zig` (token cache is cx-only) |
 | `src/gateway/protocols/openai_responses.zig` | `src/gateway/responses_protocol.zig` (encoder and decoder rewritten for cx events; unsupported parts dropped) |
 | `tests/fixtures/openai_responses/text.sse` | `tests/e2e/fixtures/custom-endpoint-captures/responses-text.sse` (unchanged) |
 | `tests/fixtures/openai_responses/tool_call.sse` | `tests/e2e/fixtures/custom-endpoint-captures/responses-tool-call.sse` (unchanged) |

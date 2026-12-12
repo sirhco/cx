@@ -6,6 +6,8 @@ pub const store = @import("store.zig");
 pub const keychain = @import("keychain.zig");
 pub const oauth = @import("oauth.zig");
 pub const google_cloud = @import("google_cloud.zig");
+pub const jwt = @import("jwt.zig");
+pub const chatgpt = @import("chatgpt.zig");
 pub const credentials = @import("credentials.zig");
 pub const Store = store.Store;
 pub const Credential = store.Credential;
@@ -19,5 +21,7 @@ test {
     _ = @import("keychain.zig");
     _ = @import("oauth.zig");
     _ = @import("google_cloud.zig");
+    _ = @import("jwt.zig");
+    _ = @import("chatgpt.zig");
     _ = @import("credentials.zig");
 }

@@ -4,7 +4,8 @@
 //! a 32-byte key kept in the login Keychain (see keychain.zig).
 //!
 //! Every write goes to a fresh temp file created 0600, then renamed over
-//! `auth.json`; the home dir is created 0700. A file that cannot be read,
+//! `auth.json`; the home dir is created 0700. Writers hold `auth.lock` from the
+//! read to the rename; readers need no lock. A file that cannot be read,
 //! decrypted, or parsed is an error and is never overwritten. Plaintext only
 //! lives in memory from a wiping allocator.
 const std = @import("std");
@@ -23,6 +24,7 @@ const b64 = std.base64.standard;
 /// Cap on `auth.json` size, enforced on read and write.
 pub const max_file_bytes: usize = 1 << 20;
 const file_name = "auth.json";
+const lock_name = "auth.lock";
 const magic = "cx1:";
 const aad = "cx-auth-v1";
 const nonce_len = XC.nonce_length;
@@ -132,7 +134,33 @@ pub const Store = struct {
         };
     }
 
+    /// Held while `auth.json` is read, changed and written back, so cx processes never
+    /// lose each other's updates. A second `lock`, even in this process, waits for the
+    /// first `release`: call only the `…Locked` methods while holding one.
+    pub const Lock = struct {
+        io: std.Io,
+        file: std.Io.File,
+        pub fn release(self: Lock) void {
+            self.file.close(self.io);
+        }
+    };
+
+    pub fn lock(self: *Store) !Lock {
+        const cwd = std.Io.Dir.cwd();
+        _ = try cwd.createDirPathStatus(self.io, self.home, dir_perm);
+        var buf: [std.fs.max_path_bytes]u8 = undefined;
+        const path = std.fmt.bufPrint(&buf, "{s}/" ++ lock_name, .{self.home}) catch return error.NameTooLong;
+        return .{ .io = self.io, .file = try cwd.createFile(self.io, path, .{ .truncate = false, .lock = .exclusive, .permissions = file_perm }) };
+    }
+
     pub fn put(self: *Store, provider: []const u8, cred: Credential) !void {
+        const held = try self.lock();
+        defer held.release();
+        return self.putLocked(provider, cred);
+    }
+
+    /// `put` for a caller that holds `lock`.
+    pub fn putLocked(self: *Store, provider: []const u8, cred: Credential) !void {
         var wiping: secret.Wiping = .init(self.gpa);
         var arena = std.heap.ArenaAllocator.init(wiping.allocator());
         defer arena.deinit();
@@ -143,6 +171,8 @@ pub const Store = struct {
 
     /// Returns whether `provider` had a credential.
     pub fn remove(self: *Store, provider: []const u8) !bool {
+        const held = try self.lock();
+        defer held.release();
         var wiping: secret.Wiping = .init(self.gpa);
         var arena = std.heap.ArenaAllocator.init(wiping.allocator());
         defer arena.deinit();
@@ -238,6 +268,63 @@ test "put/get/list/remove round-trip with 0600 file" {
     try std.testing.expectEqual(@as(std.posix.mode_t, 0o600), stat.permissions.toMode() & 0o777);
 }
 
+test "concurrent writers do not lose each other's credentials" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(home);
+    var env = try testEnv(gpa);
+    defer env.deinit();
+    const Writer = struct {
+        fn go(i: std.Io, e: *const std.process.Environ.Map, h: []const u8, n: u8) anyerror!void {
+            // Its own Store, as another cx process would have.
+            var st = Store.init(std.testing.allocator, i, e, h);
+            const id = [_]u8{ 'p', 'a' + n };
+            try st.put(&id, .{ .api_key = "k" });
+        }
+    };
+    var futs: [8]std.Io.Future(anyerror!void) = undefined;
+    for (&futs, 0..) |*f, i| f.* = try io.concurrent(Writer.go, .{ io, &env, home, @as(u8, @intCast(i)) });
+    var first_err: ?anyerror = null;
+    for (&futs) |*f| f.await(io) catch |e| {
+        first_err = e;
+    };
+    if (first_err) |e| return e;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    var st = Store.init(gpa, io, &env, home);
+    try std.testing.expectEqual(@as(usize, 8), (try st.list(arena.allocator())).len);
+}
+
+test "waiting for the lock can be cancelled" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(home);
+    var env = try testEnv(gpa);
+    defer env.deinit();
+    var st = Store.init(gpa, io, &env, home);
+    const held = try st.lock();
+    var released = false;
+    defer if (!released) held.release();
+    const Waiter = struct {
+        fn go(s: *Store) anyerror!void {
+            try s.put("p", .{ .api_key = "k" });
+        }
+    };
+    var fut = try io.concurrent(Waiter.go, .{&st});
+    io.sleep(.fromMilliseconds(20), .awake) catch {};
+    try std.testing.expectError(error.Canceled, fut.cancel(io));
+    held.release();
+    released = true;
+    // Nothing was written, and the cancelled wait holds no lock.
+    try std.testing.expect(!try st.remove("p"));
+}
+
 test "encrypted envelope round-trips and rejects tampering" {
     const gpa = std.testing.allocator;
     const key: [32]u8 = @splat(7);
@@ -306,6 +393,7 @@ test "encrypted store round-trips with an injected key and hides plaintext" {
     var it = dir.iterate();
     var count: usize = 0;
     while (try it.next(io)) |e| {
+        if (std.mem.eql(u8, e.name, "auth.lock")) continue;
         try std.testing.expectEqualStrings("auth.json", e.name);
         count += 1;
     }
