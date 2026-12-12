@@ -611,23 +611,56 @@ test "R12: stops at the step cap and the final request has no tools" {
     try std.testing.expect(std.mem.indexOf(u8, last, "\"tools\":[]") != null);
 }
 
+/// Counts how many calls of a tool run at the same time. No wall-clock limit decides the
+/// result, so a slow machine cannot change it.
+const Overlap = struct {
+    var active: std.atomic.Value(u32) = .init(0);
+    var most: std.atomic.Value(u32) = .init(0);
+
+    fn enter() void {
+        _ = most.fetchMax(active.fetchAdd(1, .acq_rel) + 1, .acq_rel);
+    }
+    fn leave() void {
+        _ = active.fetchSub(1, .acq_rel);
+    }
+    /// Returns once three calls have met here; alone it gives up after 10 s.
+    fn read(ctx: *tools.Context, _: std.json.Value) anyerror!tools.Output {
+        enter();
+        defer leave();
+        for (0..1000) |_| {
+            if (most.load(.acquire) >= 3) break;
+            try ctx.io.sleep(.fromMilliseconds(10), .awake);
+        }
+        return .{ .text = "r" };
+    }
+    /// Stays long enough for a second call to show up, were it started meanwhile.
+    fn exec(ctx: *tools.Context, _: std.json.Value) anyerror!tools.Output {
+        enter();
+        defer leave();
+        try ctx.io.sleep(.fromMilliseconds(100), .awake);
+        return .{ .text = "e" };
+    }
+    const list = [_]tools.Tool{
+        .{ .name = "or", .description = "", .schema_json = "{}", .effect = .read, .run = read },
+        .{ .name = "oe", .description = "", .schema_json = "{}", .effect = .exec, .run = exec },
+    };
+};
+
 test "R13: read calls overlap, exec calls do not" {
     const h = try LoopHarness.init(
-        "{\"tool_calls\":[{\"name\":\"sr\"},{\"name\":\"sr\"},{\"name\":\"sr\"}]}\n{\"text\":\"ok\"}\n" ++
-            "{\"tool_calls\":[{\"name\":\"se\"},{\"name\":\"se\"}]}\n{\"text\":\"ok\"}\n",
+        "{\"tool_calls\":[{\"name\":\"or\"},{\"name\":\"or\"},{\"name\":\"or\"}]}\n{\"text\":\"ok\"}\n" ++
+            "{\"tool_calls\":[{\"name\":\"oe\"},{\"name\":\"oe\"}]}\n{\"text\":\"ok\"}\n",
         10,
-        &test_tools,
+        &Overlap.list,
     );
     defer h.deinit();
     h.yes = true;
-    var t0 = std.Io.Timestamp.now(h.io, .awake).toMilliseconds();
+    Overlap.most.store(0, .release);
     _ = try runTurn(h.turn(), "reads");
-    const reads_ms = std.Io.Timestamp.now(h.io, .awake).toMilliseconds() - t0;
-    t0 = std.Io.Timestamp.now(h.io, .awake).toMilliseconds();
+    try std.testing.expectEqual(@as(u32, 3), Overlap.most.load(.acquire));
+    Overlap.most.store(0, .release);
     _ = try runTurn(h.turn(), "execs");
-    const execs_ms = std.Io.Timestamp.now(h.io, .awake).toMilliseconds() - t0;
-    try std.testing.expect(reads_ms < 450); // 3 × 200 ms concurrently
-    try std.testing.expect(execs_ms >= 400); // 2 × 200 ms sequentially
+    try std.testing.expectEqual(@as(u32, 1), Overlap.most.load(.acquire));
 }
 
 test "R14: a 429 after tools ran does not re-run them" {
