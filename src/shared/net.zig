@@ -503,14 +503,21 @@ pub const Loopback = struct {
 
     /// Listens on a fixed port. `error.AddressInUse` when something else listens on it.
     ///
-    /// std's `reuse_address` would also let two listeners share the port, so two sign-ins
-    /// could swap callbacks. But without it a port that served a callback stays busy for
-    /// a minute or so (TIME_WAIT). So reuse is turned on only when nothing answers there.
+    /// std's `reuse_address` also sets SO_REUSEPORT, which would let two listeners share the
+    /// port, so two sign-ins could swap callbacks. But without any reuse a port that served
+    /// a callback stays busy for a minute or so (TIME_WAIT). So the first try binds without
+    /// reuse, and a retry with it happens only when nothing answers on the port.
+    ///
+    /// Linux lets that retry past TIME_WAIT only if the earlier listener had SO_REUSEADDR
+    /// too, so it is set here once the port is ours. Alone it never lets a second listener in.
     /// Two calls at the same instant can still both get the port; the sign-in's `state`
     /// check then refuses a callback meant for the other.
     pub fn listenPort(io: std.Io, fixed: u16) !Loopback {
         const addr = try std.Io.net.IpAddress.parse("127.0.0.1", fixed);
-        if (addr.listen(io, .{ .reuse_address = false })) |server| {
+        if (addr.listen(io, .{ .reuse_address = false })) |listening| {
+            var server = listening;
+            errdefer server.deinit(io);
+            try std.posix.setsockopt(server.socket.handle, std.posix.SOL.SOCKET, std.posix.SO.REUSEADDR, &std.mem.toBytes(@as(c_int, 1)));
             return .{ .server = server };
         } else |err| if (err != error.AddressInUse) return err;
         if (addr.connect(io, .{ .mode = .stream })) |stream| {
@@ -1087,5 +1094,9 @@ test "a fixed port that just served a callback can be used again at once" {
         defer std.testing.allocator.free(target);
         try std.testing.expectEqualStrings("/x", target);
         try lb.respondRaw(io, "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
+        // Read to the end as a browser does. Closing with the response unread would reset
+        // the connection, and the port would never be in TIME_WAIT.
+        var r = conn.reader(io, &buf);
+        _ = try r.interface.discardRemaining();
     }
 }
