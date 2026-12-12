@@ -1,5 +1,8 @@
 # cx
 
+> [!WARNING]
+> **cx is in active development and is not ready for use yet.** Features are missing, some providers have not been tested against the real service, and commands, config and session files can change without notice. There are no releases.
+
 cx is a lightweight, zero-dependency agentic coding harness written in Zig 0.17.1. It runs headless turns against configured model providers from the command line, with sessions, permission prompts, and credentials kept local under `~/.cx/`. It sends no telemetry.
 
 ## Quick start
