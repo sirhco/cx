@@ -49,9 +49,10 @@ pub fn sendable(m: Message) bool {
 
 /// Token counts, the same for every provider: protocol decoders convert to this.
 pub const Usage = struct {
-    /// The whole prompt, including the cached tokens counted below. So this is what fills
-    /// the context window, and `input_tokens - cache_read_tokens - cache_write_tokens` is
-    /// what was neither read from nor written to a cache.
+    /// The whole prompt of one response, including the cached tokens counted below. Sums
+    /// (`event.Accumulator` over retries, a turn, a session) count the prompt once per
+    /// response, so they can be more than what fills the context window. For the uncached
+    /// part use `input_tokens -| cache_read_tokens -| cache_write_tokens`.
     input_tokens: u64 = 0,
     /// Includes reasoning tokens.
     output_tokens: u64 = 0,

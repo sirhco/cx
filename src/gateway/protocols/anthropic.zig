@@ -134,6 +134,7 @@ pub fn buildRequest(gpa: std.mem.Allocator, req: event.Request) ![]u8 {
 }
 
 const WireUsage = struct { input_tokens: ?u64 = null, output_tokens: ?u64 = null, cache_read_input_tokens: ?u64 = null, cache_creation_input_tokens: ?u64 = null };
+const WireError = struct { type: []const u8 = "", message: []const u8 = "" };
 const Wire = struct {
     type: []const u8,
     index: ?u32 = null,
@@ -141,7 +142,7 @@ const Wire = struct {
     content_block: ?struct { type: []const u8, id: ?[]const u8 = null, name: ?[]const u8 = null } = null,
     delta: ?struct { type: ?[]const u8 = null, text: ?[]const u8 = null, partial_json: ?[]const u8 = null, thinking: ?[]const u8 = null, stop_reason: ?[]const u8 = null } = null,
     usage: ?WireUsage = null,
-    @"error": ?struct { type: []const u8 = "", message: []const u8 = "" } = null,
+    @"error": ?WireError = null,
 };
 
 /// Most `tool_use` blocks one response may open; more is treated as a malformed stream.
@@ -155,8 +156,10 @@ pub const Decoder = struct {
     arena: std.heap.ArenaAllocator,
     /// Indexes of open `tool_use` blocks, capped at `max_tool_blocks`.
     tool_blocks: std.AutoHashMapUnmanaged(u32, void) = .empty,
-    /// Output tokens already reported. `message_delta` carries a running total.
-    output_tokens: u64 = 0,
+    /// The latest value of each count on the wire.
+    latest: WireUsage = .{},
+    /// The sum of the `.usage` events emitted so far.
+    reported: chat.Usage = .{},
 
     pub fn init(gpa: std.mem.Allocator) Decoder {
         return .{ .gpa = gpa, .arena = .init(gpa) };
@@ -171,16 +174,7 @@ pub const Decoder = struct {
         const w = std.json.parseFromSliceLeaky(Wire, self.arena.allocator(), payload, .{ .ignore_unknown_fields = true }) catch
             return malformed(sink, "malformed anthropic stream event");
         if (std.mem.eql(u8, w.type, "message_start")) {
-            // Anthropic's `input_tokens` leaves cached tokens out; `chat.Usage` counts them in.
-            if (w.message) |m| if (m.usage) |u| {
-                const read = u.cache_read_input_tokens orelse 0;
-                const written = u.cache_creation_input_tokens orelse 0;
-                try sink.emit(.{ .usage = .{
-                    .input_tokens = (u.input_tokens orelse 0) +| read +| written,
-                    .cache_read_tokens = read,
-                    .cache_write_tokens = written,
-                } });
-            };
+            if (w.message) |m| if (m.usage) |u| try self.reportUsage(u, sink);
         } else if (std.mem.eql(u8, w.type, "content_block_start")) {
             const cb = w.content_block orelse return;
             const idx = w.index orelse return;
@@ -199,16 +193,46 @@ pub const Decoder = struct {
             const idx = w.index orelse return;
             if (self.tool_blocks.contains(idx)) try sink.emit(.{ .tool_call_end = .{ .index = idx } });
         } else if (std.mem.eql(u8, w.type, "message_delta")) {
-            if (w.usage) |u| if (u.output_tokens) |total| if (total > self.output_tokens) {
-                try sink.emit(.{ .usage = .{ .output_tokens = total - self.output_tokens } });
-                self.output_tokens = total;
-            };
+            if (w.usage) |u| try self.reportUsage(u, sink);
             if (w.delta) |d| if (d.stop_reason) |r| try sink.emit(.{ .finish = mapStop(r) });
         } else if (std.mem.eql(u8, w.type, "error")) {
-            const e = w.@"error" orelse return sink.emit(.{ .failure = .{ .kind = .http_status, .status = 500, .message = "the provider reported an error without details" } });
+            const e = w.@"error" orelse WireError{};
+            if (e.type.len == 0 and e.message.len == 0)
+                return sink.emit(.{ .failure = .{ .kind = .http_status, .status = 500, .message = "the provider reported an error without details" } });
             const overloaded = std.mem.eql(u8, e.type, "overloaded_error") or std.mem.eql(u8, e.type, "api_error");
             try sink.emit(.{ .failure = .{ .kind = .http_status, .status = if (overloaded) 529 else 400, .message = e.message } });
         }
+    }
+
+    /// Emits what `u` adds to the usage reported so far. Wire counts are running totals,
+    /// and a null or absent one is unchanged.
+    fn reportUsage(self: *Decoder, u: WireUsage, sink: event.Sink) !void {
+        inline for (@typeInfo(WireUsage).@"struct".field_names) |name| {
+            if (@field(u, name)) |n| @field(self.latest, name) = n;
+        }
+        const read = self.latest.cache_read_input_tokens orelse 0;
+        const written = self.latest.cache_creation_input_tokens orelse 0;
+        // Anthropic's `input_tokens` leaves cached tokens out; `chat.Usage` counts them in.
+        // The increase is taken on the whole prompt, as tokens may move between its parts.
+        const total: chat.Usage = .{
+            .input_tokens = (self.latest.input_tokens orelse 0) +| read +| written,
+            .output_tokens = self.latest.output_tokens orelse 0,
+            .cache_read_tokens = read,
+            .cache_write_tokens = written,
+        };
+        const added: chat.Usage = .{
+            .input_tokens = total.input_tokens -| self.reported.input_tokens,
+            .output_tokens = total.output_tokens -| self.reported.output_tokens,
+            .cache_read_tokens = total.cache_read_tokens -| self.reported.cache_read_tokens,
+            .cache_write_tokens = total.cache_write_tokens -| self.reported.cache_write_tokens,
+        };
+        if (std.meta.eql(added, chat.Usage{})) return;
+        try sink.emit(.{ .usage = added });
+        // Cannot overflow: each sum is the larger of `total` and the old `reported`.
+        self.reported.input_tokens += added.input_tokens;
+        self.reported.output_tokens += added.output_tokens;
+        self.reported.cache_read_tokens += added.cache_read_tokens;
+        self.reported.cache_write_tokens += added.cache_write_tokens;
     }
 
     pub fn finish(_: *Decoder, _: event.Sink) !void {}
@@ -394,6 +418,92 @@ test "cached tokens count as input, and null counts do not drop the stop reason"
     try std.testing.expectEqual(chat.FinishReason.stop, acc.finish.?);
     try d.feed("{\"type\":\"error\"}", acc.sink());
     try std.testing.expectEqual(@as(u16, 500), acc.failure.?.status);
+}
+
+fn expectUsage(expected: chat.Usage, payloads: []const []const u8) !void {
+    var acc = event.Accumulator.init(std.testing.allocator);
+    defer acc.deinit();
+    try feedAll(std.testing.allocator, payloads, &acc);
+    try std.testing.expectEqual(null, acc.failure);
+    try std.testing.expectEqual(expected, acc.usage);
+}
+
+test "anthropic usage: message_delta can raise or first give the prompt size" {
+    // A server that only knows the prompt size at the end.
+    try expectUsage(.{ .input_tokens = 70, .output_tokens = 4, .cache_read_tokens = 20 }, &.{
+        "{\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":0,\"output_tokens\":0}}}",
+        "{\"type\":\"message_delta\",\"usage\":{\"input_tokens\":50,\"cache_read_input_tokens\":20,\"output_tokens\":4}}",
+    });
+    try expectUsage(.{ .input_tokens = 50, .output_tokens = 4 }, &.{
+        "{\"type\":\"message_start\",\"message\":{}}",
+        "{\"type\":\"message_delta\",\"usage\":{\"input_tokens\":50,\"output_tokens\":4}}",
+    });
+    // Server-side tools grow the prompt; null and absent counts keep their old value.
+    try expectUsage(.{ .input_tokens = 10_782, .output_tokens = 510, .cache_write_tokens = 100 }, &.{
+        "{\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":2679,\"cache_creation_input_tokens\":100,\"output_tokens\":3}}}",
+        "{\"type\":\"message_delta\",\"usage\":{\"input_tokens\":10682,\"cache_creation_input_tokens\":null,\"output_tokens\":510}}",
+    });
+}
+
+test "anthropic usage: repeated or reclassified counts are not added again" {
+    const start = "{\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":100,\"output_tokens\":1}}}";
+    const delta = "{\"type\":\"message_delta\",\"usage\":{\"input_tokens\":100,\"output_tokens\":9}}";
+    try expectUsage(.{ .input_tokens = 100, .output_tokens = 9 }, &.{ start, delta, delta });
+    try expectUsage(.{ .input_tokens = 100, .output_tokens = 9 }, &.{ start, start, delta });
+    // The same 100-token prompt, now split into uncached and cached.
+    try expectUsage(.{ .input_tokens = 100, .output_tokens = 1, .cache_read_tokens = 80 }, &.{
+        start,
+        "{\"type\":\"message_delta\",\"usage\":{\"input_tokens\":20,\"cache_read_input_tokens\":80}}",
+    });
+}
+
+test "anthropic usage: an unchanged or lower report emits no event" {
+    const Count = struct {
+        n: usize = 0,
+        fn emit(ctx: *anyopaque, ev: event.Event) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (ev == .usage) self.n += 1;
+        }
+    };
+    var count: Count = .{};
+    const sink: event.Sink = .{ .ctx = &count, .emitFn = Count.emit };
+    var d = Decoder.init(std.testing.allocator);
+    defer d.deinit();
+    try d.feed("{\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":0}}}", sink);
+    try std.testing.expectEqual(@as(usize, 0), count.n);
+    try d.feed("{\"type\":\"message_delta\",\"usage\":{\"input_tokens\":10,\"output_tokens\":5}}", sink);
+    try d.feed("{\"type\":\"message_delta\",\"usage\":{\"input_tokens\":10,\"output_tokens\":5}}", sink);
+    try d.feed("{\"type\":\"message_delta\",\"usage\":{\"input_tokens\":3,\"output_tokens\":2}}", sink);
+    try std.testing.expectEqual(@as(usize, 1), count.n);
+}
+
+test "anthropic usage: huge counts saturate, and later lower ones do not underflow" {
+    const max = std.math.maxInt(u64);
+    try expectUsage(.{ .input_tokens = max, .output_tokens = max, .cache_read_tokens = max, .cache_write_tokens = 7 }, &.{
+        "{\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":5,\"cache_read_input_tokens\":18446744073709551615,\"cache_creation_input_tokens\":7,\"output_tokens\":18446744073709551615}}}",
+        "{\"type\":\"message_delta\",\"usage\":{\"input_tokens\":1,\"cache_read_input_tokens\":0,\"cache_creation_input_tokens\":0,\"output_tokens\":0}}",
+    });
+}
+
+test "anthropic error events without details are a retryable failure" {
+    const gpa = std.testing.allocator;
+    for ([_][]const u8{
+        "{\"type\":\"error\"}",
+        "{\"type\":\"error\",\"error\":{}}",
+        "{\"type\":\"error\",\"error\":{\"type\":\"\",\"message\":\"\"}}",
+    }) |payload| {
+        var acc = event.Accumulator.init(gpa);
+        defer acc.deinit();
+        try feedAll(gpa, &.{payload}, &acc);
+        try std.testing.expectEqual(@as(u16, 500), acc.failure.?.status);
+        try std.testing.expectEqualStrings("the provider reported an error without details", acc.failure.?.message);
+    }
+    // One of the two is still detail enough to keep.
+    var acc = event.Accumulator.init(gpa);
+    defer acc.deinit();
+    try feedAll(gpa, &.{"{\"type\":\"error\",\"error\":{\"message\":\"bad\"}}"}, &acc);
+    try std.testing.expectEqual(@as(u16, 400), acc.failure.?.status);
+    try std.testing.expectEqualStrings("bad", acc.failure.?.message);
 }
 
 test "fuzz: anthropic_decode" {
