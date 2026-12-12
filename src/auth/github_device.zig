@@ -16,7 +16,6 @@ pub const token_endpoint = "https://github.com/login/oauth/access_token";
 pub const default_client_id = "Ov23liNvyZyqKthwNsRN";
 pub const scope = "read:user";
 
-const reply_cap = 64 * 1024;
 /// Consecutive polls that may fail to reach GitHub before login gives up.
 const max_poll_failures = 5;
 
@@ -101,7 +100,7 @@ pub const Options = struct {
     /// Milliseconds per second of polling interval. Tests lower it.
     second_ms: i64 = 1000,
     /// Longest one request may take, so that a stalled connection cannot hold up the sign-in.
-    request_limit_ms: i64 = 30_000,
+    request_limit_ms: i64 = oauth.default_request_limit_ms,
 };
 
 /// Signs in and returns the GitHub token; the caller frees it with `secret.zeroAndFree`.
@@ -114,7 +113,7 @@ pub fn login(gpa: std.mem.Allocator, io: std.Io, env: *const std.process.Environ
     const sa = scratch.allocator();
 
     const ask = try oauth.formEncode(sa, &.{ .{ "client_id", opts.client_id }, .{ "scope", scope } });
-    const first = try postWithin(gpa, io, client, opts.device_url, ask, opts.request_limit_ms);
+    const first = try oauth.postFormWithin(gpa, io, client, opts.device_url, ask, opts.request_limit_ms);
     defer secret.zeroAndFree(gpa, first.body);
     const dev = try parseDevice(sa, first.status, first.body);
     try out.print("Open this URL to sign in:\n{s}\nand enter the code: {s}\n", .{ dev.verification_uri, dev.user_code });
@@ -136,7 +135,7 @@ pub fn login(gpa: std.mem.Allocator, io: std.Io, env: *const std.process.Environ
         const started = std.Io.Clock.awake.now(io);
         waited_ms += interval * 1000;
         const limit_ms = @min(opts.request_limit_ms, dev.expires_s * 1000 - waited_ms);
-        const result = postWithin(gpa, io, client, opts.token_url, form, limit_ms);
+        const result = oauth.postFormWithin(gpa, io, client, opts.token_url, form, limit_ms);
         waited_ms += started.untilNow(io, .awake).toMilliseconds();
         const r = result catch |err| {
             failures += 1;
@@ -169,41 +168,6 @@ pub fn login(gpa: std.mem.Allocator, io: std.Io, env: *const std.process.Environ
         }
     }
     return error.LoginTimedOut;
-}
-
-const Race = union(enum) { reply: anyerror!net.Fetched, timer: std.Io.Cancelable!void };
-
-/// `postForm`, or `Timeout` after `limit_ms`. The request runs in its own task, so a
-/// cancelled caller gets `Canceled` and not the error the broken-off request made of it.
-/// The caller frees the body with `secret.zeroAndFree`.
-fn postWithin(gpa: std.mem.Allocator, io: std.Io, client: *net.Client, url: []const u8, form: []const u8, limit_ms: i64) anyerror!net.Fetched {
-    var buf: [2]Race = undefined;
-    var race = std.Io.Select(Race).init(io, &buf);
-    defer while (race.cancel()) |left| switch (left) {
-        .reply => |r| if (r) |f| secret.zeroAndFree(gpa, f.body) else |_| {},
-        .timer => {},
-    };
-    try race.concurrent(.timer, sleepFor, .{ io, limit_ms });
-    try race.concurrent(.reply, post, .{ gpa, client, url, form });
-    switch (try race.await()) {
-        .reply => |r| return r,
-        .timer => {
-            // GitHub hands a token out once: use a reply that arrived together with the timer.
-            while (race.cancel()) |left| switch (left) {
-                .reply => |r| if (r) |f| return f else |_| {},
-                .timer => {},
-            };
-            return error.Timeout;
-        },
-    }
-}
-
-fn post(gpa: std.mem.Allocator, client: *net.Client, url: []const u8, form: []const u8) anyerror!net.Fetched {
-    return client.postForm(gpa, url, form, reply_cap);
-}
-
-fn sleepFor(io: std.Io, ms: i64) std.Io.Cancelable!void {
-    return io.sleep(.fromMilliseconds(ms), .awake);
 }
 
 // ---------------------------------------------------------------- tests

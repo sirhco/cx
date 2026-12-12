@@ -307,18 +307,23 @@ pub const LoginOptions = struct {
     /// How long browser mode waits for the callback.
     callback_limit: std.Io.Duration = .fromSeconds(5 * 60),
     opener: Opener = system_opener,
+    /// How long the token request may take.
+    request_limit_ms: i64 = default_request_limit_ms,
 };
 
 const paste_prompt = "After approving, copy the full URL from your browser's address bar (it will fail to load) and paste it here:";
 const token_body_limit = 64 * 1024;
+/// Longest one sign-in request may take, so that a stalled connection cannot hold it up.
+pub const default_request_limit_ms: i64 = 30_000;
 
 /// Signs in with the authorization-code flow and returns the tokens. The
-/// caller calls `deinit()`. See the file comment for the two modes.
+/// caller calls `deinit()`. See the file comment for the two modes. `Timeout` means the
+/// token endpoint did not answer, `LoginTimedOut` that no callback came.
 pub fn login(gpa: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.Map, net_client: *net.Client, flow: Flow, no_browser: bool, out: *std.Io.Writer, in: LineSource) !OwnedTokens {
     return loginWith(gpa, io, env, net_client, flow, no_browser, out, in, .{});
 }
 
-/// `login` with an injectable callback limit and browser opener.
+/// `login` with injectable time limits and browser opener.
 pub fn loginWith(gpa: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.Map, net_client: *net.Client, flow: Flow, no_browser: bool, out: *std.Io.Writer, in: LineSource, opts: LoginOptions) !OwnedTokens {
     var pkce = try newPkce(io);
     defer std.crypto.secureZero(u8, &pkce.verifier);
@@ -377,7 +382,7 @@ pub fn loginWith(gpa: std.mem.Allocator, io: std.Io, env: *const std.process.Env
         n += 1;
     }
     const form = try formEncode(sa, pairs[0..n]);
-    const fetched = try net_client.postForm(gpa, flow.token_endpoint, form, token_body_limit);
+    const fetched = try postFormWithin(gpa, io, net_client, flow.token_endpoint, form, opts.request_limit_ms);
     defer secret.zeroAndFree(gpa, fetched.body);
     const tr = try parseTokenResponseRedacting(sa, fetched.status, fetched.body, &.{ code, &pkce.verifier, flow.client_secret orelse "" });
 
@@ -390,6 +395,43 @@ pub fn loginWith(gpa: std.mem.Allocator, io: std.Io, env: *const std.process.Env
         .refresh_token = if (tr.refresh_token) |r| try a.dupe(u8, r) else null,
     };
     return .{ .value = value, .arena = arena };
+}
+
+/// `postForm`, or `Timeout` after `limit_ms`. The request runs in its own task, so a
+/// cancelled caller gets `Canceled` and not the error the broken-off request made of it.
+/// The caller frees the body, at most 64 KiB, with `secret.zeroAndFree`.
+pub fn postFormWithin(gpa: std.mem.Allocator, io: std.Io, client: *net.Client, url: []const u8, form: []const u8, limit_ms: i64) anyerror!net.Fetched {
+    return replyWithin(gpa, io, limit_ms, post, .{ gpa, client, url, form });
+}
+
+fn post(gpa: std.mem.Allocator, client: *net.Client, url: []const u8, form: []const u8) anyerror!net.Fetched {
+    return client.postForm(gpa, url, form, token_body_limit);
+}
+
+const ReplyRace = union(enum) { reply: anyerror!net.Fetched, timer: std.Io.Cancelable!void };
+
+/// `request(args...)`, whose reply body is allocated with `gpa`, or `Timeout` after `limit_ms`.
+fn replyWithin(gpa: std.mem.Allocator, io: std.Io, limit_ms: i64, comptime request: anytype, args: anytype) anyerror!net.Fetched {
+    var buf: [2]ReplyRace = undefined;
+    var race = std.Io.Select(ReplyRace).init(io, &buf);
+    defer while (race.cancel()) |left| switch (left) {
+        .reply => |r| if (r) |f| secret.zeroAndFree(gpa, f.body) else |_| {},
+        .timer => {},
+    };
+    // The timer first: once the request is sent, nothing here may fail.
+    try race.concurrent(.timer, sleepFor, .{ io, std.Io.Duration.fromMilliseconds(limit_ms) });
+    try race.concurrent(.reply, request, args);
+    switch (try race.await()) {
+        .reply => |r| return r,
+        .timer => {
+            // A code or a token is handed out once: use a reply that arrived together with the timer.
+            while (race.cancel()) |left| switch (left) {
+                .reply => |r| if (r) |f| return f else |_| {},
+                .timer => {},
+            };
+            return error.Timeout;
+        },
+    }
 }
 
 const Race = union(enum) {
@@ -597,13 +639,18 @@ fn watchdog(io: std.Io) void {
 }
 
 /// A mock token endpoint: reads one request, keeps it for the test, and answers `reply`.
+/// An empty `reply` is never sent: the connection stays open until `deinit`.
 const MockToken = struct {
     lb: net.Loopback,
     reply: []const u8,
     got: ?net.Request = null,
+    /// Set when the request has arrived.
+    arrived: std.Io.Event = .unset,
 
     fn serve(self: *MockToken, io: std.Io) void {
         self.got = self.lb.acceptRequest(std.testing.allocator, io, 64 * 1024) catch return;
+        self.arrived.set(io);
+        if (self.reply.len == 0) return;
         self.lb.respondRaw(io, self.reply) catch {};
     }
 
@@ -927,6 +974,55 @@ test "a cancel while the browser starts ends the login" {
     var fut = try io.concurrent(loginWith, .{ gpa, io, &env, &client, flow, false, &out, paste.source(), LoginOptions{ .opener = browser.opener(), .callback_limit = .fromSeconds(5) } });
     try browser.waiting.wait(io);
     try std.testing.expectError(error.Canceled, fut.cancel(io));
+}
+
+test "login gives up on a token endpoint that does not answer, and can be cancelled while it waits" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var dog = try io.concurrent(watchdog, .{io});
+    defer dog.cancel(io);
+    var env: std.process.Environ.Map = .init(gpa);
+    defer env.deinit();
+    for ([_]struct { opts: LoginOptions, want: anyerror }{
+        .{ .opts = .{ .request_limit_ms = 100 }, .want = error.Timeout },
+        // Long enough that only the cancel can end it before the watchdog does.
+        .{ .opts = .{ .request_limit_ms = 120_000 }, .want = error.Canceled },
+    }) |c| {
+        var mock: MockToken = .{ .lb = try net.Loopback.listen(io), .reply = "" };
+        defer mock.deinit(io);
+        var fut = try io.concurrent(MockToken.serve, .{ &mock, io });
+        defer fut.cancel(io);
+        var client = try net.Client.init(gpa, io, &env);
+        defer client.deinit();
+        var url_buf: [64]u8 = undefined;
+        const flow: Flow = .{ .auth_endpoint = "https://example.invalid/auth", .token_endpoint = try mock.url(&url_buf), .client_id = "cid", .scope = "s" };
+        var out_buf: [4096]u8 = undefined;
+        var out: std.Io.Writer = .fixed(&out_buf);
+        var paste: PasteFromPrintedUrl = .{ .out = &out };
+        var signing_in = try io.concurrent(loginWith, .{ gpa, io, &env, &client, flow, true, &out, paste.source(), c.opts });
+        if (c.want == error.Canceled) {
+            try mock.arrived.wait(io);
+            // Let the client get from sending to reading.
+            io.sleep(.fromMilliseconds(20), .awake) catch {};
+            try std.testing.expectError(error.Canceled, signing_in.cancel(io));
+        } else try std.testing.expectError(c.want, signing_in.await(io));
+    }
+}
+
+test "a reply that arrives together with the timer is used" {
+    const Late = struct {
+        /// Finishes after the limit and, like a reply already read, despite the cancel.
+        fn reply(gpa: std.mem.Allocator, io: std.Io) anyerror!net.Fetched {
+            const old = io.swapCancelProtection(.blocked);
+            defer _ = io.swapCancelProtection(old);
+            try io.sleep(.fromMilliseconds(100), .awake);
+            return .{ .status = 200, .body = try gpa.dupe(u8, "late") };
+        }
+    };
+    const gpa = std.testing.allocator;
+    const f = try replyWithin(gpa, std.testing.io, 1, Late.reply, .{ gpa, std.testing.io });
+    defer secret.zeroAndFree(gpa, f.body);
+    try std.testing.expectEqualStrings("late", f.body);
 }
 
 /// Test-only LineSource: reads `state=` from the URL login printed and returns the callback URL a user would paste.
