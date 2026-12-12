@@ -237,13 +237,15 @@ pub const Credentials = struct {
         return error.MissingApiKey;
     }
 
-    /// Forces fresh credentials for `provider_id`, e.g. after a 401. API keys
-    /// and Copilot tokens are never cached, so only Google and ChatGPT tokens are dropped.
-    pub fn invalidate(self: *Credentials, provider_id: []const u8) void {
+    /// Forces fresh credentials for `provider_id` after the server rejected `token`, the
+    /// bearer token it was sent (empty when there was none). API keys and Copilot tokens are
+    /// never cached, so only Google and ChatGPT tokens are dropped, and a ChatGPT token only
+    /// if it is the rejected one.
+    pub fn invalidate(self: *Credentials, provider_id: []const u8, token: []const u8) void {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
         self.invalidations += 1;
-        if (self.chatgpt) |c| if (std.mem.eql(u8, provider_id, chatgpt.store_key)) c.tokens.invalidate();
+        if (self.chatgpt) |c| if (std.mem.eql(u8, provider_id, chatgpt.store_key)) c.tokens.invalidate(self.io, token);
         const g = self.google orelse return;
         if (self.google_ids_overflow or self.isGoogleId(provider_id)) g.tokens.invalidate();
     }
@@ -456,10 +458,10 @@ test "google_cloud: bearer header from Tokens; invalidate drops only Google's ca
     try std.testing.expectEqualStrings("Bearer ya29.t", h.value);
     _ = try creds.header(a, "google-cloud", .bearer, .google_cloud, 1000);
     try std.testing.expectEqual(@as(u32, 1), fg.calls);
-    creds.invalidate("anthropic");
+    creds.invalidate("anthropic", "");
     _ = try creds.header(a, "google-cloud", .bearer, .google_cloud, 1000);
     try std.testing.expectEqual(@as(u32, 1), fg.calls);
-    creds.invalidate("google-cloud");
+    creds.invalidate("google-cloud", "ya29.t");
     _ = try creds.header(a, "google-cloud", .bearer, .google_cloud, 1000);
     try std.testing.expectEqual(@as(u32, 2), fg.calls);
     try std.testing.expectEqual(@as(u32, 2), creds.invalidations);

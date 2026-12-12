@@ -83,6 +83,10 @@ pub const Tokens = struct {
     deps: Deps,
     /// One refresh at a time; the waiters then find the new token.
     mutex: std.Io.Mutex = .init,
+    /// Guards the cached token and `stale`, so that `invalidate` compares with a whole token
+    /// without waiting for a refresh. Never held during I/O, and taken after `mutex` where
+    /// both are. Only a holder of `mutex` changes the token, so it may read it without this.
+    cache: std.Io.Mutex = .init,
     /// Set by `invalidate`: the cached token was rejected. Cleared when another replaces it.
     stale: std.atomic.Value(bool) = .init(false),
     token_buf: [max_token_bytes]u8 = undefined,
@@ -101,12 +105,15 @@ pub const Tokens = struct {
         return .{ .deps = deps };
     }
 
-    /// Forces the next `access` to replace the token, e.g. after a 401.
-    pub fn invalidate(self: *Tokens) void {
-        self.stale.store(true, .release);
+    /// Reports that the server rejected `token`, e.g. with a 401: it is not used again. When
+    /// another has replaced it in the meantime, that one is kept. Does not wait for a refresh.
+    pub fn invalidate(self: *Tokens, io: std.Io, token: []const u8) void {
+        self.cache.lockUncancelable(io);
+        defer self.cache.unlock(io);
+        if (std.mem.eql(u8, token, self.token_buf[0..self.token_len])) self.stale.store(true, .release);
     }
 
-    /// Wipes everything held. Not safe while another caller is in `access`.
+    /// Wipes everything held. Not safe while another caller is in `access` or `invalidate`.
     pub fn wipe(self: *Tokens) void {
         self.wipeAccess();
         self.dropUnsaved();
@@ -178,7 +185,7 @@ pub const Tokens = struct {
         // The rejected token itself must not come back from the store, hence `isRejected`.
         const unexpired = stored.access_token.len > 0 and now_ms < stored.expires_ms;
         if (unexpired and now_ms < stored.expires_ms - refresh_margin_ms and !self.isRejected(stored.access_token))
-            return self.adopt(sa, stored);
+            return self.adopt(io, sa, stored);
 
         // Whatever can fail for want of memory does so before the old token is used up.
         const account_before = if (jwt.parse(sa, stored.access_token)) |c| c.account_id else |e| switch (e) {
@@ -193,7 +200,7 @@ pub const Tokens = struct {
         defer _ = io.swapCancelProtection(old);
         const tr = self.deps.refreshFn(self.deps.ctx, sa, stored.refresh_token) catch |e| {
             // A token that has not expired yet still beats a network error.
-            if (unexpired and !self.isRejected(stored.access_token) and e != error.ChatgptSignInExpired and e != error.OutOfMemory) return self.adopt(sa, stored);
+            if (unexpired and !self.isRejected(stored.access_token) and e != error.ChatgptSignInExpired and e != error.OutOfMemory) return self.adopt(io, sa, stored);
             return e;
         };
         const fresh = try credential(sa, tr, stored.refresh_token, now_ms);
@@ -201,7 +208,7 @@ pub const Tokens = struct {
             const after = (try jwt.parse(sa, fresh.access_token)).account_id.?;
             if (!std.mem.eql(u8, before, after)) return error.ChatgptAccountChanged;
         }
-        try self.adopt(sa, fresh);
+        try self.adopt(io, sa, fresh);
         self.dropUnsaved();
         self.deps.saveFn(self.deps.ctx, fresh) catch {
             // The old token is used up: losing this one would end the sign-in.
@@ -218,13 +225,15 @@ pub const Tokens = struct {
         return out;
     }
 
-    fn adopt(self: *Tokens, sa: std.mem.Allocator, cred: store.OAuth) !void {
+    fn adopt(self: *Tokens, io: std.Io, sa: std.mem.Allocator, cred: store.OAuth) !void {
         if (!plausibleToken(cred.access_token)) return error.ImplausibleToken;
         const claims = jwt.parse(sa, cred.access_token) catch |e| switch (e) {
             error.OutOfMemory => return e,
             error.InvalidJwt => return error.ChatgptAccountMissing,
         };
         const id = claims.account_id orelse return error.ChatgptAccountMissing;
+        self.cache.lockUncancelable(io);
+        defer self.cache.unlock(io);
         // No caller has the new token yet, so a 401 reported so far was not about it.
         const replaced = !std.mem.eql(u8, cred.access_token, self.token_buf[0..self.token_len]);
         self.wipeAccess();
@@ -380,7 +389,7 @@ const Fake = struct {
             @memcpy(self.sent[n][0..refresh_token.len], refresh_token);
         }
         self.refreshes.store(n + 1, .release);
-        if (self.rejects) |t| t.invalidate();
+        if (self.rejects) |t| t.invalidate(std.testing.io, self.stored.?.access_token);
         if (self.refresh_ms > 0) try std.testing.io.sleep(.fromMilliseconds(self.refresh_ms), .awake);
         return self.reply;
     }
@@ -421,7 +430,7 @@ test "after a 401 the rejected token is never reused, but one stored by another 
     var fake: Fake = .{ .stored = .{ .refresh_token = "r1", .access_token = t1, .expires_ms = 9_000_000 } };
     var tokens: Tokens = .init(fake.deps());
     _ = try tokens.access(io, a, 0);
-    tokens.invalidate();
+    tokens.invalidate(io, t1);
     // The refresh fails and the stored token is the rejected one: an error, not a reuse,
     // and the next call tries again.
     try std.testing.expectError(error.ConnectionRefused, tokens.access(io, a, 0));
@@ -448,6 +457,31 @@ test "a 401 reported while a refresh fails also rules out the token that has not
     // Still ruled out at the next call, even with time left on it.
     fake.rejects = null;
     try std.testing.expectError(error.ConnectionRefused, tokens.access(io, a, 0));
+}
+
+test "a late 401 for a replaced token leaves the new one in use" {
+    const io = std.testing.io;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var b1: [512]u8 = undefined;
+    var b2: [512]u8 = undefined;
+    const t1 = tokenFor(&b1, "acct", "1");
+    const t2 = tokenFor(&b2, "acct", "2");
+    var fake: Fake = .{ .stored = .{ .refresh_token = "r1", .access_token = t1, .expires_ms = 1_000_000 }, .reply = .{ .access_token = t2, .expires_in = 3600, .refresh_token = "r2" } };
+    var tokens: Tokens = .init(fake.deps());
+    defer tokens.wipe();
+    try std.testing.expectEqualStrings(t1, (try tokens.access(io, a, 0)).token);
+    try std.testing.expectEqualStrings(t2, (try tokens.access(io, a, 800_000)).token);
+    // Any further refresh fails, so a needless one would be an error here.
+    fake.reply = error.ConnectionRefused;
+    tokens.invalidate(io, t1);
+    try std.testing.expectEqualStrings(t2, (try tokens.access(io, a, 800_000)).token);
+    try std.testing.expectEqual(@as(u32, 1), fake.refreshes.load(.monotonic));
+    // Its own 401 still rules it out, and a late one for the old token does not undo that.
+    tokens.invalidate(io, t2);
+    tokens.invalidate(io, t1);
+    try std.testing.expectError(error.ConnectionRefused, tokens.access(io, a, 800_000));
 }
 
 test "a reply without a usable refresh token keeps the one that was sent" {
@@ -553,7 +587,7 @@ test "a refresh token that cannot be saved is kept, never replaced by the used o
     defer tokens.wipe();
     try std.testing.expectEqualStrings(t2, (try tokens.access(io, a, 0)).token);
     // Still unsaved after a 401: the next refresh sends r2, not the used r1 of the store.
-    tokens.invalidate();
+    tokens.invalidate(io, t2);
     fake.reply = .{ .access_token = t3, .expires_in = 3600, .refresh_token = "r3" };
     try std.testing.expectEqualStrings(t3, (try tokens.access(io, a, 0)).token);
     try std.testing.expectEqualStrings("r1", fake.sent[0][0..2]);

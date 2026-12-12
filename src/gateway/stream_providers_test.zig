@@ -170,3 +170,60 @@ test "signing in is asked for when chatgpt or copilot has no credential" {
         try std.testing.expect(std.mem.indexOf(u8, h.acc.failure.?.message, "cx auth login ") != null);
     }
 }
+
+test "a 401 from chatgpt rules out the token that was sent, also when the retry fails" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const rejected = kit.plainResponse("401 Unauthorized", "", "");
+    var bufs: [2][512]u8 = undefined;
+    var tokens: [2][]const u8 = undefined;
+    for (&tokens, &bufs, [_][]const u8{ "1", "2" }) |*t, *b, jti| {
+        var claims: [128]u8 = undefined;
+        t.* = auth.jwt.testToken(b, try std.fmt.bufPrint(&claims, "{{\"jti\":\"{s}\",\"https://api.openai.com/auth\":{{\"chatgpt_account_id\":\"acct_test\"}}}}", .{jti}));
+    }
+    for ([_]Outcome{ .completed, .failed }) |want| {
+        var dog = try io.concurrent(kit.watchdog, .{io});
+        defer dog.cancel(io);
+        var srv = try kit.Server.start(&.{ .{ .bytes = rejected }, .{ .bytes = if (want == .completed) responses_call else rejected } });
+        defer srv.deinit();
+        var fut = try io.concurrent(kit.Server.serve, .{ &srv, io });
+        defer fut.cancel(io);
+        const h = try kit.Harness.init("");
+        defer h.deinit();
+        var url_buf: [64]u8 = undefined;
+        try h.provider("chatgpt", srv.url(&url_buf));
+
+        // Before the retry, stores the second token, as another cx process would.
+        const SignIn = struct {
+            st: auth.Store,
+            tokens: [2][]const u8,
+            runs: usize = 0,
+            fn put(self: *@This(), i: usize) !void {
+                try self.st.put("chatgpt", .{ .oauth = .{ .refresh_token = "rt", .access_token = self.tokens[i], .expires_ms = std.math.maxInt(i64) } });
+            }
+            fn run(ctx: *anyopaque) void {
+                const self: *@This() = @ptrCast(@alignCast(ctx));
+                if (self.runs == 1) self.put(1) catch @panic("could not store the second token");
+                self.runs += 1;
+            }
+        };
+        var sign_in: SignIn = .{ .st = .init(gpa, io, &h.env, h.home), .tokens = tokens };
+        try sign_in.put(0);
+        h.gw.before_request = .{ .ctx = &sign_in, .run = SignIn.run };
+        var arena = std.heap.ArenaAllocator.init(gpa);
+        defer arena.deinit();
+        // Creates the token cache, so that no refresh can reach the real endpoint.
+        _ = try h.creds.headers(arena.allocator(), "chatgpt", .bearer, .chatgpt, 0);
+        h.creds.chatgpt.?.real.endpoint = "http://127.0.0.1:1/";
+
+        var cancel = std.atomic.Value(bool).init(false);
+        const req: event.Request = .{ .model = "", .system = "", .messages = &history, .tools = &.{} };
+        try std.testing.expectEqual(want, try h.gw.run(req, "chatgpt/gpt-5.5", h.acc.sink(), &cancel));
+        try std.testing.expectEqual(@as(usize, 2), sign_in.runs);
+        const next = h.creds.headers(arena.allocator(), "chatgpt", .bearer, .chatgpt, 0);
+        if (want == .completed)
+            try std.testing.expectEqualStrings(tokens[1], (try next)[0].value["Bearer ".len..])
+        else
+            try std.testing.expectError(error.ConnectionRefused, next);
+    }
+}

@@ -135,7 +135,6 @@ pub const Gateway = struct {
                 },
                 .refresh_auth_then_retry => {
                     attempt += 1;
-                    self.creds.invalidate(prov.id);
                     try sink.emit(.{ .retry = .{ .attempt = attempt, .delay_ms = 0, .reason = "auth_expired" } });
                 },
                 // M1a has no compaction: an overflow is a failure the caller can act on.
@@ -177,12 +176,16 @@ pub const Gateway = struct {
             return switch (try self.fake.play(self.gpa, self.io, self.env, req, sink, cancel)) {
                 .ok => .ok,
                 .cancelled => .cancelled,
-                .http => |h| .{ .failure = .{
-                    .kind = recovery.classifyStatus(h.status, ""),
-                    .retry_after_ms = h.retry_after_ms,
-                    .status = h.status,
-                    .message = std.fmt.bufPrint(msg_buf, "HTTP {d}", .{h.status}) catch "HTTP error",
-                } },
+                .http => |h| blk: {
+                    const kind = recovery.classifyStatus(h.status, "");
+                    if (kind == .auth_expired) self.creds.invalidate(prov.id, "");
+                    break :blk .{ .failure = .{
+                        .kind = kind,
+                        .retry_after_ms = h.retry_after_ms,
+                        .status = h.status,
+                        .message = std.fmt.bufPrint(msg_buf, "HTTP {d}", .{h.status}) catch "HTTP error",
+                    } };
+                },
             };
         }
         return self.httpAttempt(prov, pcfg, req, sink, cancel, msg_buf);
@@ -213,6 +216,9 @@ pub const Gateway = struct {
                 .ok => .ok,
                 .cancelled => .cancelled,
                 .failure => |f| blk: {
+                    // Here, while the attempt still holds the token, so it is not copied. Also
+                    // when no retry follows: the next request must not use it either.
+                    if (f.kind == .auth_expired) self.creds.invalidate(prov.id, att.token);
                     var copy = f;
                     const n = @min(f.message.len, msg_buf.len);
                     @memcpy(msg_buf[0..n], f.message[0..n]);
@@ -321,6 +327,8 @@ const Attempt = struct {
     body: []const u8 = "",
     last_role: ?shared.chat.Role = null,
     secrets: std.ArrayList([]const u8) = .empty,
+    /// The bearer token sent, in `arena`; empty when there is none.
+    token: []const u8 = "",
 
     sink: event.Sink,
     /// Guards `stopped` and every call into `sink`.
@@ -438,7 +446,10 @@ const Attempt = struct {
         for (auth_headers) |h| {
             try headers.append(a, h);
             try att.addSecret(h.value);
-            if (std.mem.startsWith(u8, h.value, "Bearer ")) try att.addSecret(h.value["Bearer ".len..]);
+            if (std.mem.startsWith(u8, h.value, "Bearer ")) {
+                att.token = h.value["Bearer ".len..];
+                try att.addSecret(att.token);
+            }
         }
         var fixed_buf: [6]net.Header = undefined;
         try headers.appendSlice(a, providers.fixedHeaders(att.prov, att.last_role, &fixed_buf));
@@ -696,7 +707,8 @@ test "R7: a 401 invalidates credentials and retries exactly once" {
     var rec2 = Recorder{};
     try std.testing.expectEqual(Outcome.failed, try h2.gw.run(.{ .model = "m", .system = "", .messages = &.{}, .tools = &.{} }, "fake/m", rec2.tee(h2.acc.sink()), &cancel));
     try std.testing.expectEqual(@as(u32, 1), rec2.failures);
-    try std.testing.expectEqual(@as(u32, 1), h2.creds.invalidations);
+    // The token of the retry was rejected too, so the next request must not use it.
+    try std.testing.expectEqual(@as(u32, 2), h2.creds.invalidations);
     try std.testing.expectEqual(event.ErrorKind.auth_expired, h2.acc.failure.?.kind);
 }
 

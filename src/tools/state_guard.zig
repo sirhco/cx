@@ -1,5 +1,7 @@
 //! Keeps tools out of cx's own private state under CX_HOME: the credential store
-//! (`auth.json` and its temp siblings) and every session's logs and blobs (`sessions/`).
+//! (`auth.json`, its temp siblings, and `auth.lock`) and every session's logs and blobs
+//! (`sessions/`). Replacing `auth.lock` while a cx process holds it would let a second
+//! one take the lock too, and a ChatGPT refresh by both ends the sign-in.
 //! `read` is auto-allowed, so without this an instruction planted in a repo could pull
 //! secrets or other sessions' prompts into the conversation (AGENTS.md: secrets never
 //! reach sessions). The current session's oversized outputs stay reachable through
@@ -52,8 +54,8 @@ pub const Guard = struct {
     }
 };
 
-/// True when `path` is `<home>/sessions[/...]` or `<home>/auth.json*`. Names compare
-/// ASCII case-insensitively (macOS volumes usually are).
+/// True when `path` is `<home>/sessions[/...]`, `<home>/auth.json*` or `<home>/auth.lock*`.
+/// Names compare ASCII case-insensitively (macOS volumes usually are).
 fn privateUnder(home: []const u8, path: []const u8) bool {
     const h = std.mem.trimEnd(u8, home, "/");
     if (path.len <= h.len + 1 or !std.mem.startsWith(u8, path, h) or path[h.len] != '/') return false;
@@ -61,7 +63,8 @@ fn privateUnder(home: []const u8, path: []const u8) bool {
     const end = std.mem.indexOfScalar(u8, rest, '/') orelse rest.len;
     const first = rest[0..end];
     if (std.ascii.eqlIgnoreCase(first, "sessions")) return true;
-    return end == rest.len and std.ascii.startsWithIgnoreCase(first, "auth.json");
+    if (end != rest.len) return false;
+    return std.ascii.startsWithIgnoreCase(first, "auth.json") or std.ascii.startsWithIgnoreCase(first, "auth.lock");
 }
 
 /// The real path of the absolute `abs`: symlinks resolved for the part that exists, the
@@ -88,9 +91,12 @@ pub fn realish(arena: std.mem.Allocator, io: std.Io, abs: []const u8) ![]const u
     }
 }
 
-test "privateUnder matches sessions and auth.json siblings only" {
+test "privateUnder matches sessions, auth.json siblings and auth.lock only" {
     try std.testing.expect(privateUnder("/h/.cx", "/h/.cx/auth.json"));
     try std.testing.expect(privateUnder("/h/.cx/", "/h/.cx/auth.json.12ab.tmp"));
+    try std.testing.expect(privateUnder("/h/.cx", "/h/.cx/auth.lock"));
+    try std.testing.expect(privateUnder("/h/.cx", "/h/.cx/Auth.Lock"));
+    try std.testing.expect(!privateUnder("/h/.cx", "/h/.cx/sub/auth.lock"));
     try std.testing.expect(privateUnder("/h/.cx", "/h/.cx/sessions"));
     try std.testing.expect(privateUnder("/h/.cx", "/h/.cx/Sessions/x/log.jsonl"));
     try std.testing.expect(!privateUnder("/h/.cx", "/h/.cx"));
@@ -111,11 +117,12 @@ const chat = @import("../shared/shared.zig").chat;
 
 const all_tools = file_tools.list ++ search_tools.list;
 
-/// Plants a credential store, a temp sibling, and another session's log under CX_HOME.
+/// Plants a credential store, a temp sibling, its lock, and another session's log under CX_HOME.
 fn plantState(t: *TestEnv) !void {
     const io = std.testing.io;
     try t.tmp.dir.writeFile(io, .{ .sub_path = "home/auth.json", .data = "{\"anthropic\":{\"key\":\"SECRET-KEY\"}}" });
     try t.tmp.dir.writeFile(io, .{ .sub_path = "home/auth.json.0123abcd.tmp", .data = "SECRET-KEY" });
+    try t.tmp.dir.writeFile(io, .{ .sub_path = "home/auth.lock", .data = "" });
     try t.tmp.dir.createDirPath(io, "home/sessions/abcd/other");
     try t.tmp.dir.writeFile(io, .{ .sub_path = "home/sessions/abcd/other/log.jsonl", .data = "SECRET-PROMPT\n" });
     try t.tmp.dir.writeFile(io, .{ .sub_path = "home/config.jsonc", .data = "{}" });
@@ -151,6 +158,22 @@ test "read, write, edit and grep on a path into CX_HOME's credentials or session
     try std.testing.expectEqual(chat.ToolStatus.ok, call(t, "read", "{\"path\":\"../home/config.jsonc\"}").status);
 }
 
+test "no tool replaces the credential store's lock file" {
+    const t = try TestEnv.init(32768);
+    defer t.deinit();
+    try plantState(t);
+    const io = std.testing.io;
+    const home = try std.fs.path.join(t.ctx.arena, &.{ t.base, "home" });
+    try t.tmp.dir.symLink(io, home, "repo/state", .{ .is_directory = true });
+    const before = try t.tmp.dir.statFile(io, "home/auth.lock", .{});
+    try expectDenied(call(t, "write", "{\"path\":\"../home/auth.lock\",\"content\":\"x\"}"));
+    try expectDenied(call(t, "write", "{\"path\":\"state/auth.lock\",\"content\":\"x\"}"));
+    try expectDenied(call(t, "edit", "{\"path\":\"../home/auth.lock\",\"old_string\":\"a\",\"new_string\":\"x\"}"));
+    const after = try t.tmp.dir.statFile(io, "home/auth.lock", .{});
+    try std.testing.expectEqual(before.inode, after.inode);
+    try std.testing.expectEqual(@as(u64, 0), after.size);
+}
+
 test "symlinks into CX_HOME do not get around the guard" {
     const t = try TestEnv.init(32768);
     defer t.deinit();
@@ -181,7 +204,7 @@ test "a search from above CX_HOME skips its credentials and sessions" {
     try std.testing.expect(std.mem.indexOf(u8, g.content, "SECRET-") == null);
     try std.testing.expect(std.mem.indexOf(u8, g.content, "cx's private state") != null);
     const gl = call(t, "glob", "{\"pattern\":\"**\",\"path\":\"..\"}");
-    try std.testing.expect(std.mem.indexOf(u8, gl.content, "auth.json") == null);
+    try std.testing.expect(std.mem.indexOf(u8, gl.content, "auth.") == null);
     try std.testing.expect(std.mem.indexOf(u8, gl.content, "sessions") == null);
     try std.testing.expect(std.mem.indexOf(u8, gl.content, "config.jsonc") != null);
 }
