@@ -590,6 +590,8 @@ pub const Step = struct {
     owned: bool = false,
     /// The file before a delete or update, in `ctx.arena`.
     old: []const u8 = "",
+    /// The file to add, or the destination of a move, exists and is overwritten.
+    replaces: bool = false,
     /// Bytes read from disk to validate the step.
     read_len: usize = 0,
 };
@@ -693,7 +695,7 @@ fn identity(ctx: *Context, abs: []const u8) ![]const u8 {
 fn validate(ctx: *Context, s: *Step, diag: *Diag) !?Output {
     switch (s.op) {
         .add => |x| {
-            if (try checkTarget(ctx, s.abs, x.path)) |o| return o;
+            if (try checkTarget(ctx, s.abs, x.path, &s.replaces)) |o| return o;
             s.content = x.content;
         },
         .delete => |p| {
@@ -713,7 +715,7 @@ fn validate(ctx: *Context, s: *Step, diag: *Diag) !?Output {
             s.read_len = bytes.len;
             s.old = bytes;
             ctx.reads.checkContent(ctx.io, s.abs, bytes) catch |e| return try file_tools.refusal(ctx, "edit", x.path, e);
-            if (x.move_to) |dest| if (try checkTarget(ctx, s.abs_dest, dest)) |o| return o;
+            if (x.move_to) |dest| if (try checkTarget(ctx, s.abs_dest, dest, &s.replaces)) |o| return o;
             if (x.hunks.len == 0) {
                 s.content = bytes;
             } else {
@@ -745,21 +747,17 @@ fn readExisting(ctx: *Context, abs: []const u8, shown: []const u8) !Existing {
 
 /// Checks a file about to be created or replaced (Add File, Move to): fine when missing;
 /// when it exists it must have been read and be unchanged, like `write`. Directories and
-/// dangling symlinks are refused here so the write phase does not fail on them.
-fn checkTarget(ctx: *Context, abs: []const u8, shown: []const u8) !?Output {
-    const cwd = std.Io.Dir.cwd();
-    const st = cwd.statFile(ctx.io, abs, .{ .follow_symlinks = false }) catch |e| switch (e) {
-        error.FileNotFound => return null,
+/// dangling symlinks are refused here so the write phase does not fail on them. Sets
+/// `replaces` when a file is there.
+fn checkTarget(ctx: *Context, abs: []const u8, shown: []const u8, replaces: *bool) !?Output {
+    const st = std.Io.Dir.cwd().statFile(ctx.io, abs, .{}) catch |e| switch (e) {
+        error.FileNotFound => return file_tools.missingLink(ctx, abs, shown),
         error.NotDir => return try file_tools.failed(ctx, "cannot create {s}: a parent is not a directory", .{shown}),
         else => return e,
     };
-    var kind = st.kind;
-    if (kind == .sym_link) kind = (cwd.statFile(ctx.io, abs, .{}) catch |e| switch (e) {
-        error.FileNotFound => return try file_tools.failed(ctx, "refusing to write {s}: it is a symlink to a missing file", .{shown}),
-        else => return e,
-    }).kind;
-    if (kind == .directory) return try file_tools.failed(ctx, "{s} is a directory, not a file", .{shown});
+    if (st.kind == .directory) return try file_tools.failed(ctx, "{s} is a directory, not a file", .{shown});
     ctx.reads.check(ctx.io, abs) catch |e| return try file_tools.refusal(ctx, "write", shown, e);
+    replaces.* = true;
     return null;
 }
 

@@ -6,6 +6,7 @@ const shared = @import("../shared/shared.zig");
 const tool = @import("tool.zig");
 const file_tools = @import("file_tools.zig");
 const patch = @import("patch.zig");
+const registry = @import("registry.zig");
 const chat = shared.chat;
 
 const Context = tool.Context;
@@ -25,6 +26,11 @@ pub const File = struct {
     /// The file that `path` or `to` really names when a symlink leads somewhere else; else empty.
     real: []const u8 = "",
     real_to: []const u8 = "",
+    /// A moved file overwrites the file that is at `to` now, whose text is not shown here.
+    replaces: bool = false,
+    /// `path` is a symlink and the delete removes only that: the file it leads to, in `real`,
+    /// stays. `old` is empty.
+    link_only: bool = false,
     old: []const u8,
     new: []const u8,
 };
@@ -41,82 +47,116 @@ pub const Preview = struct {
 /// Like `Registry.execute`, works with task cancellation unblocked whatever the caller's
 /// setting; a cancel gives null and `ctx.task_canceled`.
 pub fn preview(ctx: *Context, call: chat.ToolCall) ?Preview {
-    const files = (build(ctx, call) catch |e| {
+    return build(ctx, call) catch |e| {
         if (e == error.Canceled) ctx.task_canceled = true;
         return null;
-    }) orelse return null;
-    var total: usize = 0;
-    var large = false;
-    for (files) |f| {
-        if (f.old.len > max_preview_bytes or f.new.len > max_preview_bytes) large = true;
-        total += f.old.len + f.new.len;
-    }
-    if (!large and total <= max_total_bytes) return .{ .files = files };
-    for (files) |*f| {
-        f.old = "";
-        f.new = "";
-    }
-    return .{ .files = files, .texts = false };
+    };
 }
 
-fn build(ctx: *Context, call: chat.ToolCall) !?[]File {
-    const run = for ([_]struct { []const u8, *const fn (*Context, std.json.Value) anyerror!?[]File }{
+fn build(ctx: *Context, call: chat.ToolCall) !?Preview {
+    const run = for ([_]struct { []const u8, *const fn (*Context, std.json.Value, *Texts) anyerror!?[]File }{
         .{ "write", ofWrite }, .{ "edit", ofEdit }, .{ "apply_patch", ofPatch },
     }) |t| {
         if (std.mem.eql(u8, call.name, t[0])) break t[1];
     } else return null;
+    if (call.args_json.len > registry.max_args_bytes) return null;
     const args = try std.json.parseFromSliceLeaky(std.json.Value, ctx.arena, call.args_json, .{});
     const was = ctx.io.swapCancelProtection(.unblocked);
     defer _ = ctx.io.swapCancelProtection(was);
-    return run(ctx, args);
+    var texts: Texts = .{};
+    const files = try run(ctx, args, &texts) orelse return null;
+    if (texts.large) for (files) |*f| {
+        f.old = "";
+        f.new = "";
+    };
+    return .{ .files = files, .texts = !texts.large };
 }
 
-fn ofWrite(ctx: *Context, args: std.json.Value) anyerror!?[]File {
+/// Counts the texts of one call against the limits, so that none is loaded past them.
+const Texts = struct {
+    total: usize = 0,
+    /// Over a limit: the preview has no texts.
+    large: bool = false,
+
+    fn count(self: *Texts, len: u64) void {
+        if (len > max_preview_bytes or len > max_total_bytes - self.total) {
+            self.large = true;
+        } else self.total += @intCast(len);
+    }
+
+    /// The content of the file at `abs`; empty once over a limit.
+    fn load(self: *Texts, ctx: *Context, abs: []const u8) ![]const u8 {
+        if (self.large) return "";
+        const file = try std.Io.Dir.cwd().openFile(ctx.io, abs, .{});
+        defer file.close(ctx.io);
+        const size = (try file.stat(ctx.io)).size;
+        self.count(size);
+        if (self.large) return "";
+        // One allocation of the right size: a growing one would leave its old buffers in the arena.
+        const buf = try ctx.arena.alloc(u8, @intCast(size + 1));
+        const n = try file.readPositionalAll(ctx.io, buf, 0);
+        if (n == buf.len) self.large = true; // it grew meanwhile
+        return buf[0..n];
+    }
+};
+
+fn ofWrite(ctx: *Context, args: std.json.Value, texts: *Texts) anyerror!?[]File {
     const p = switch (try file_tools.planWrite(ctx, args)) {
         .failed => return null,
         .ok => |p| p,
     };
-    const old = if (p.exists) try readSmall(ctx, p.abs) else "";
+    texts.count(p.content.len);
+    const old = if (p.exists) try texts.load(ctx, p.abs) else "";
     return try one(ctx, .{ .kind = if (p.exists) .changed else .created, .path = p.path, .real = try redirected(ctx, p.abs, true), .old = old, .new = p.content });
 }
 
-fn ofEdit(ctx: *Context, args: std.json.Value) anyerror!?[]File {
+fn ofEdit(ctx: *Context, args: std.json.Value, texts: *Texts) anyerror!?[]File {
     const p = switch (try file_tools.planEdit(ctx, args)) {
         .failed => return null,
         .ok => |p| p,
     };
     defer ctx.gpa.free(p.applied.text);
-    return try one(ctx, .{ .kind = .changed, .path = p.path, .real = try redirected(ctx, p.abs, true), .old = p.old, .new = try ctx.arena.dupe(u8, p.applied.text) });
+    texts.count(p.old.len);
+    texts.count(p.applied.text.len);
+    const new = if (texts.large) "" else try ctx.arena.dupe(u8, p.applied.text);
+    return try one(ctx, .{ .kind = .changed, .path = p.path, .real = try redirected(ctx, p.abs, true), .old = p.old, .new = new });
 }
 
-fn ofPatch(ctx: *Context, args: std.json.Value) anyerror!?[]File {
+fn ofPatch(ctx: *Context, args: std.json.Value, texts: *Texts) anyerror!?[]File {
     const steps = switch (try patch.plan(ctx, args)) {
         .failed => return null,
         .ok => |s| s,
     };
     defer patch.freeSteps(ctx, steps);
     const files = try ctx.arena.alloc(File, steps.len);
+    // What the plan holds comes first, so that nothing is loaded or copied in vain.
     for (steps, files) |s, *f| {
         f.* = try ofStep(ctx, s);
-        // A file that goes away is removed itself, not what it links to.
-        f.real = try redirected(ctx, s.abs, f.kind == .created or f.kind == .changed);
-        if (s.abs_dest.len > 0) f.real_to = try redirected(ctx, s.abs_dest, true);
+        texts.count(f.old.len);
+        texts.count(f.new.len);
+    }
+    for (steps, files) |s, *f| {
+        if (s.op == .add and s.replaces) f.old = try texts.load(ctx, s.abs);
+        // The plan's own copy is freed above.
+        if (s.owned) f.new = if (texts.large) "" else try ctx.arena.dupe(u8, s.content);
     }
     return files;
 }
 
+/// Without the old text of an added file that replaces one. `new` may belong to the step.
 fn ofStep(ctx: *Context, s: patch.Step) !File {
-    return switch (s.op) {
-        .add => |x| add: {
-            const old = readSmall(ctx, s.abs) catch |e| switch (e) {
-                error.FileNotFound => break :add .{ .kind = .created, .path = x.path, .old = "", .new = x.content },
-                else => return e,
-            };
-            break :add .{ .kind = .changed, .path = x.path, .old = old, .new = x.content };
+    switch (s.op) {
+        .add => |x| return .{ .kind = if (s.replaces) .changed else .created, .path = x.path, .real = try redirected(ctx, s.abs, true), .old = "", .new = s.content },
+        .delete => |path| {
+            // A file that goes away is removed itself, not what it links to.
+            const link = (try std.Io.Dir.cwd().statFile(ctx.io, s.abs, .{ .follow_symlinks = false })).kind == .sym_link;
+            return .{ .kind = .deleted, .path = path, .real = try redirected(ctx, s.abs, link), .link_only = link, .old = if (link) "" else s.old, .new = "" };
         },
-        .delete => |path| .{ .kind = .deleted, .path = path, .old = s.old, .new = "" },
-        .update => |x| .{ .kind = if (x.move_to != null) .moved else .changed, .path = x.path, .to = x.move_to orelse "", .old = s.old, .new = try ctx.arena.dupe(u8, s.content) },
-    };
+        .update => |x| {
+            const dest = x.move_to orelse return .{ .kind = .changed, .path = x.path, .real = try redirected(ctx, s.abs, true), .old = s.old, .new = s.content };
+            return .{ .kind = .moved, .path = x.path, .to = dest, .real = try redirected(ctx, s.abs, false), .real_to = try redirected(ctx, s.abs_dest, true), .replaces = s.replaces, .old = s.old, .new = s.content };
+        },
+    }
 }
 
 /// The real path behind `abs` when a symlink below the project's root, or anywhere in a path
@@ -148,13 +188,7 @@ fn one(ctx: *Context, f: File) ![]File {
     return out;
 }
 
-fn readSmall(ctx: *Context, abs: []const u8) ![]const u8 {
-    return std.Io.Dir.cwd().readFileAlloc(ctx.io, abs, ctx.arena, .limited(file_tools.max_file_bytes));
-}
-
 // ---------------------------------------------------------------- tests
-
-const registry = @import("registry.zig");
 
 fn expectFile(p: ?Preview, want: File) !void {
     try std.testing.expectEqual(@as(usize, 1), p.?.files.len);
@@ -225,9 +259,12 @@ test "R14: a preview names the file that a symlink leads to" {
     try std.testing.expectEqualStrings(try std.fs.path.join(a, &.{ outside, "a/new.txt" }), new.files[0].real);
     const plain = preview(&t.ctx, .{ .id = "1", .name = "write", .args_json = "{\"path\":\"b/new.txt\",\"content\":\"x\"}" }).?;
     try std.testing.expectEqualStrings("", plain.files[0].real);
-    // Deleting a link removes the link.
+    // Deleting a link removes the link, and no text.
     const gone = preview(&t.ctx, .{ .id = "1", .name = "apply_patch", .args_json = "{\"patch\":\"*** Begin Patch\\n*** Delete File: notes.md\\n*** End Patch\"}" }).?;
-    try std.testing.expectEqualStrings("", gone.files[0].real);
+    try std.testing.expectEqual(File.Kind.deleted, gone.files[0].kind);
+    try std.testing.expect(gone.files[0].link_only);
+    try std.testing.expectEqualStrings(target, gone.files[0].real);
+    try std.testing.expectEqualStrings("", gone.files[0].old);
     const moved = preview(&t.ctx, .{ .id = "1", .name = "apply_patch", .args_json = "{\"patch\":\"*** Begin Patch\\n*** Update File: notes.md\\n*** Move to: up/m.txt\\n@@\\n-one\\n+2\\n*** End Patch\"}" }).?;
     try std.testing.expectEqualStrings("", moved.files[0].real);
     try std.testing.expectEqualStrings(try std.fs.path.join(a, &.{ outside, "m.txt" }), moved.files[0].real_to);
@@ -261,4 +298,80 @@ test "R13: a preview stopped by a cancel of its task says so" {
     };
     try registry.runCanceled(S.go, .{&t.ctx});
     try std.testing.expect(t.ctx.task_canceled);
+}
+
+test "R14: a preview of a move says when it overwrites a file" {
+    const t = try registry.TestEnv.init(32768);
+    defer t.deinit();
+    const reg = registry.Registry.init(&file_tools.list);
+    try t.writeProjectFile("a.txt", "one\n");
+    try t.writeProjectFile("b.txt", "PRECIOUS\n");
+    for ([_][]const u8{ "{\"path\":\"a.txt\"}", "{\"path\":\"b.txt\"}" }) |args| _ = reg.execute(&t.ctx, .{ .id = "0", .name = "read", .args_json = args });
+    for ([_]struct { []const u8, bool }{ .{ "b.txt", true }, .{ "c.txt", false } }) |c| {
+        const args = try std.fmt.allocPrint(t.ctx.arena, "{{\"patch\":\"*** Begin Patch\\n*** Update File: a.txt\\n*** Move to: {s}\\n@@\\n-one\\n+2\\n*** End Patch\"}}", .{c[0]});
+        const p = preview(&t.ctx, .{ .id = "1", .name = "apply_patch", .args_json = args }).?;
+        try std.testing.expectEqual(File.Kind.moved, p.files[0].kind);
+        try std.testing.expectEqualStrings(c[0], p.files[0].to);
+        try std.testing.expectEqual(c[1], p.files[0].replaces);
+    }
+}
+
+test "R14: no preview of a call that the tool refuses for a dangling symlink or its size" {
+    const t = try registry.TestEnv.init(32768);
+    defer t.deinit();
+    const io = t.ctx.io;
+    const reg = registry.Registry.init(&file_tools.list);
+    try t.tmp.dir.symLink(io, "../nowhere.txt", "repo/d.md", .{});
+    try t.tmp.dir.symLink(io, "../nowhere", "repo/dir", .{ .is_directory = true });
+    for ([_]chat.ToolCall{
+        .{ .id = "1", .name = "write", .args_json = "{\"path\":\"d.md\",\"content\":\"x\"}" },
+        .{ .id = "1", .name = "write", .args_json = "{\"path\":\"dir/sub/f.md\",\"content\":\"x\"}" },
+        .{ .id = "1", .name = "apply_patch", .args_json = "{\"patch\":\"*** Begin Patch\\n*** Add File: dir/sub/f.md\\n+x\\n*** End Patch\"}" },
+    }) |call| {
+        try std.testing.expect(preview(&t.ctx, call) == null);
+        const res = reg.execute(&t.ctx, call);
+        try std.testing.expectEqual(chat.ToolStatus.failed, res.status);
+        try std.testing.expect(std.mem.indexOf(u8, res.content, "symlink to a missing") != null);
+    }
+    const body = try t.ctx.arena.alloc(u8, registry.max_args_bytes);
+    @memset(body, 'x');
+    const large: chat.ToolCall = .{ .id = "1", .name = "write", .args_json = try std.fmt.allocPrint(t.ctx.arena, "{{\"path\":\"b\",\"content\":\"{s}\"}}", .{body}) };
+    try std.testing.expect(preview(&t.ctx, large) == null);
+    try std.testing.expectEqual(chat.ToolStatus.failed, reg.execute(&t.ctx, large).status);
+}
+
+test "R14: a preview of large files names them all and loads little" {
+    const Case = struct { files: usize, size: usize, texts: bool, most: usize };
+    for ([_]Case{
+        .{ .files = 6, .size = 3 * max_preview_bytes, .texts = false, .most = 1 << 20 },
+        // Each is small enough; together they are not.
+        .{ .files = 20, .size = max_preview_bytes - 8, .texts = false, .most = 2 * max_total_bytes },
+        .{ .files = 1, .size = max_preview_bytes, .texts = true, .most = 4 * max_preview_bytes },
+    }) |c| {
+        const t = try registry.TestEnv.init(32768);
+        defer t.deinit();
+        const body = try t.ctx.arena.alloc(u8, c.size);
+        @memset(body, 'x');
+        var patch_text: std.Io.Writer.Allocating = .init(t.ctx.arena);
+        try patch_text.writer.writeAll("{\"patch\":\"*** Begin Patch\\n");
+        for (0..c.files) |i| {
+            const name = try std.fmt.allocPrint(t.ctx.arena, "f{d}.txt", .{i});
+            try t.writeProjectFile(name, body);
+            try t.ctx.reads.record(t.ctx.io, try file_tools.resolve(&t.ctx, name), body);
+            try patch_text.writer.print("*** Add File: {s}\\n+new\\n", .{name});
+        }
+        try patch_text.writer.writeAll("*** End Patch\"}");
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        var ctx = t.ctx;
+        ctx.arena = arena.allocator();
+        const p = preview(&ctx, .{ .id = "1", .name = "apply_patch", .args_json = patch_text.written() }).?;
+        try std.testing.expectEqual(c.texts, p.texts);
+        try std.testing.expectEqual(c.files, p.files.len);
+        for (p.files) |f| {
+            try std.testing.expectEqual(File.Kind.changed, f.kind);
+            try std.testing.expectEqual(if (c.texts) c.size else 0, f.old.len);
+        }
+        try std.testing.expect(arena.queryCapacity() <= c.most);
+    }
 }

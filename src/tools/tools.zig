@@ -48,13 +48,15 @@ pub const State = struct {
     }
 
     /// Forgets what belongs to one session: files read, todos, and background jobs, which
-    /// are killed. Returns how many of those were still running.
+    /// are killed. Returns how many of those still had something running. Job ids go on, so
+    /// that an id from before never names a new job.
     pub fn resetSession(self: *State, io: std.Io) usize {
         const gpa = self.shells.gpa;
-        var running: usize = 0;
-        for (self.shells.jobs.items) |job| running += @intFromBool(!job.exited.load(.acquire));
+        const running = self.shells.liveCount();
+        const next_id = self.shells.next_id;
         self.shells.deinit(io);
         self.shells = ShellJobs.init(gpa);
+        self.shells.next_id = next_id;
         self.reads.deinit();
         self.reads = ReadTracker.init(gpa);
         self.todos.items = .empty;
@@ -105,6 +107,44 @@ test "R27: resetSession forgets reads and todos and kills background jobs" {
     try std.testing.expectError(error.NotRead, s.reads.check(io, "/x"));
     try std.testing.expectError(error.ProcessNotFound, std.posix.kill(pid, @fromBackingInt(@intCast(0))));
     try std.testing.expectEqual(@as(usize, 0), s.resetSession(io));
+}
+
+test "R27: resetSession counts a job whose shell ended but whose child still runs" {
+    const t = try registry.TestEnv.init(32768);
+    defer t.deinit();
+    const io = t.ctx.io;
+    var s = State.init(std.testing.allocator);
+    defer s.deinit(io);
+    _ = try s.shells.startInSession(io, t.ctx.env, t.ctx.root, &.{ "/bin/sh", "-c", "echo first; sleep 30 &" }, t.ctx.session.dir_path);
+    for (0..500) |_| {
+        if (s.shells.jobs.items[0].exited.load(.acquire)) break;
+        try io.sleep(.fromMilliseconds(10), .awake);
+    } else return error.JobStillRunning;
+    try std.testing.expectEqual(@as(usize, 1), s.resetSession(io));
+}
+
+test "R27: a job started after resetSession leaves the logs of earlier jobs alone" {
+    const t = try registry.TestEnv.init(32768);
+    defer t.deinit();
+    const io = t.ctx.io;
+    var s = State.init(std.testing.allocator);
+    defer s.deinit(io);
+    const dir = t.ctx.session.dir_path;
+    const first = try s.shells.startInSession(io, t.ctx.env, t.ctx.root, &.{ "/bin/sh", "-c", "echo first" }, dir);
+    try s.shells.stop(io, first);
+    const log = try std.fs.path.join(t.ctx.arena, &.{ dir, "blobs/job-1.log" });
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = log, .data = "first\n" });
+    _ = s.resetSession(io);
+    const second = try s.shells.startInSession(io, t.ctx.env, t.ctx.root, &.{ "/bin/sh", "-c", "echo second" }, dir);
+    try std.testing.expectEqualStrings("first\n", try std.Io.Dir.cwd().readFileAlloc(io, log, t.ctx.arena, .limited(64)));
+    try std.testing.expectEqual(first + 1, second);
+    // The old id is as unknown as any other, also through the tool.
+    t.ctx.shells = &s.shells;
+    const reg = Registry.init(&.{shell_tool.tool});
+    for ([_][]const u8{ "{\"action\":\"status\",\"id\":1}", "{\"action\":\"stop\",\"id\":1}" }) |args| {
+        const r = reg.execute(&t.ctx, .{ .id = "1", .name = "shell", .args_json = args });
+        try std.testing.expectEqualStrings("no background job with id 1", r.content);
+    }
 }
 
 test "builtin list hides web_search and includes core tools" {

@@ -342,7 +342,7 @@ fn decide(t: *Turn, tool: tools.Tool, call: chat.ToolCall, result: *TurnResult) 
     var arena = std.heap.ArenaAllocator.init(t.gpa);
     defer arena.deinit();
     var ctx = context(t, arena.allocator());
-    const preview = tools.preview(&ctx, call);
+    const preview = if (t.surface.wants_previews) tools.preview(&ctx, call) else null;
     if (ctx.task_canceled) {
         t.cancel.store(true, .release);
         return null; // the caller looks at the flag first

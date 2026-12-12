@@ -184,6 +184,26 @@ pub fn refusal(ctx: *Context, verb: []const u8, path: []const u8, err: anyerror)
     };
 }
 
+/// For a new file at `abs`: the refusal if it, or a folder above it, is a symlink that leads
+/// nowhere, so that writing would fail. Null when the file can be created.
+pub fn missingLink(ctx: *Context, abs: []const u8, path: []const u8) !?Output {
+    const cwd = std.Io.Dir.cwd();
+    var part = abs;
+    const st = while (true) {
+        break cwd.statFile(ctx.io, part, .{ .follow_symlinks = false }) catch |e| switch (e) {
+            error.FileNotFound => {
+                part = std.fs.path.dirnamePosix(part) orelse return null;
+                continue;
+            },
+            else => return e,
+        };
+    };
+    if (st.kind != .sym_link) return null;
+    if (cwd.statFile(ctx.io, part, .{})) |_| return null else |e| if (e != error.FileNotFound) return e;
+    if (part.len == abs.len) return try failed(ctx, "refusing to write {s}: it is a symlink to a missing file", .{path});
+    return try failed(ctx, "refusing to write {s}: a folder in its path is a symlink to a missing folder", .{path});
+}
+
 pub const WritePlan = union(enum) {
     failed: Output,
     ok: struct { path: []const u8, abs: []const u8, content: []const u8, exists: bool },
@@ -200,7 +220,7 @@ pub fn planWrite(ctx: *Context, args: std.json.Value) !WritePlan {
         ctx.reads.check(ctx.io, abs) catch |e| return .{ .failed = try refusal(ctx, "write", a.path, e) };
         break :exists true;
     } else |e| switch (e) {
-        error.FileNotFound => false,
+        error.FileNotFound => if (try missingLink(ctx, abs, a.path)) |o| return .{ .failed = o } else false,
         else => return e,
     };
     return .{ .ok = .{ .path = a.path, .abs = abs, .content = a.content, .exists = exists } };

@@ -409,6 +409,7 @@ const Ui = union(enum) {
             .onToolStartFn = onToolStart,
             .onToolResultFn = onToolResult,
             .askPermissionFn = askPermission,
+            .wants_previews = false,
             .asker = null,
         };
     }

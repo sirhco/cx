@@ -24,6 +24,8 @@ const shared = @import("../shared/shared.zig");
 /// Most jobs at once. When all slots are taken, the oldest finished job is forgotten
 /// (its log stays); with eight still running, `start` fails with `error.TooManyJobs`.
 pub const max_jobs = 8;
+/// Most ids tried in one `startInSession` to find one without a log.
+const max_log_tries = 10_000;
 /// Hard cap on one job's log file.
 pub const max_log_bytes: u64 = 8 << 20;
 /// Newest bytes kept when the log reaches the cap.
@@ -168,31 +170,56 @@ pub const ShellJobs = struct {
         self.jobs.deinit(self.gpa);
     }
 
-    /// Starts `command` (an argv) in `cwd` with its output in `log_path`, which is
-    /// created or truncated. Returns the job id.
+    /// The jobs that `deinit` would have to kill: their shell still runs, or something it
+    /// started holds the log pipe open.
+    pub fn liveCount(self: *const ShellJobs) usize {
+        var n: usize = 0;
+        for (self.jobs.items) |job| n += @intFromBool(job.live());
+        return n;
+    }
+
+    /// Starts `command` (an argv) in `cwd` with its output in `log_path`, a new file:
+    /// `error.PathAlreadyExists` if there is one. Returns the job id.
     pub fn start(self: *ShellJobs, io: Io, env: *const std.process.Environ.Map, cwd: []const u8, command: []const []const u8, log_path: []const u8) !u32 {
         try self.mutex.lock(io);
         defer self.mutex.unlock(io);
-        return self.startLocked(io, env, cwd, command, log_path);
+        try self.makeRoom(io);
+        return self.startLocked(io, env, cwd, command, try createLog(io, log_path));
     }
 
     /// `start` with the log at `<session_dir>/blobs/job-<id>.log`, the id and path picked
-    /// under the lock so concurrent starts never share a log.
+    /// under the lock so concurrent starts never share a log. Ids whose log exists are
+    /// skipped: it belongs to an earlier job of the session, maybe from another cx process.
+    /// `error.TooManyJobLogs` after `max_log_tries` of them; the next call goes on from there.
     pub fn startInSession(self: *ShellJobs, io: Io, env: *const std.process.Environ.Map, cwd: []const u8, command: []const []const u8, session_dir: []const u8) !u32 {
         try self.mutex.lock(io);
         defer self.mutex.unlock(io);
+        try self.makeRoom(io);
         var buf: [std.fs.max_path_bytes]u8 = undefined;
-        const log_path = try std.fmt.bufPrint(&buf, "{s}/blobs/job-{d}.log", .{ session_dir, self.next_id });
-        return self.startLocked(io, env, cwd, command, log_path);
+        for (0..max_log_tries) |_| {
+            const log_path = try std.fmt.bufPrint(&buf, "{s}/blobs/job-{d}.log", .{ session_dir, self.next_id });
+            const log = createLog(io, log_path) catch |e| switch (e) {
+                error.PathAlreadyExists => {
+                    self.next_id += 1;
+                    continue;
+                },
+                else => return e,
+            };
+            return self.startLocked(io, env, cwd, command, log);
+        }
+        return error.TooManyJobLogs;
     }
 
-    fn startLocked(self: *ShellJobs, io: Io, env: *const std.process.Environ.Map, cwd: []const u8, command: []const []const u8, log_path: []const u8) !u32 {
-        try self.makeRoom(io);
+    /// Never opens a file that is there already.
+    fn createLog(io: Io, path: []const u8) !File {
+        return Io.Dir.cwd().createFile(io, path, .{ .read = true, .exclusive = true, .permissions = log_perm });
+    }
+
+    /// Takes over `log`, also on failure. The caller made room for the job.
+    fn startLocked(self: *ShellJobs, io: Io, env: *const std.process.Environ.Map, cwd: []const u8, command: []const []const u8, log: File) !u32 {
+        errdefer log.close(io);
         const gpa = self.gpa;
         try self.jobs.ensureUnusedCapacity(gpa, 1);
-
-        const log = try Io.Dir.cwd().createFile(io, log_path, .{ .read = true, .truncate = true, .permissions = log_perm });
-        errdefer log.close(io);
         const fds = try Io.Threaded.pipe2(.{ .CLOEXEC = true });
         const pipe_r: File = .{ .handle = fds[0], .flags = .{ .nonblocking = false } };
         const pipe_w: File = .{ .handle = fds[1], .flags = .{ .nonblocking = false } };
@@ -584,4 +611,29 @@ test "a cancel while stop waits for the last output is not lost" {
     };
     try std.testing.expectError(error.Canceled, @import("registry.zig").runCanceled(S.go, .{&s.jobs}));
     try std.testing.expect(job.joined);
+}
+
+test "a new cx process takes the next free job id and leaves the logs of a resumed session alone" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var env = try testEnv(gpa);
+    defer env.deinit();
+    const dir = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(dir);
+    try tmp.dir.createDirPath(io, "blobs");
+    for ([_][]const u8{ "blobs/job-1.log", "blobs/job-2.log" }) |p| try tmp.dir.writeFile(io, .{ .sub_path = p, .data = "old\n" });
+    var jobs = ShellJobs.init(gpa);
+    defer jobs.deinit(io);
+    const id = try jobs.startInSession(io, &env, dir, &.{ "/bin/sh", "-c", "echo new" }, dir);
+    for ([_][]const u8{ "blobs/job-1.log", "blobs/job-2.log" }) |p| {
+        const text = try tmp.dir.readFileAlloc(io, p, gpa, .limited(64));
+        defer gpa.free(text);
+        try std.testing.expectEqualStrings("old\n", text);
+    }
+    try std.testing.expectEqual(@as(u32, 3), id);
+    try tmp.dir.access(io, "blobs/job-3.log", .{});
+    try std.testing.expectError(error.UnknownJob, jobs.status(io, gpa, 1, 10));
+    try std.testing.expectError(error.UnknownJob, jobs.stop(io, 1));
 }

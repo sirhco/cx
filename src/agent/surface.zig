@@ -26,6 +26,9 @@ pub const Surface = struct {
     /// `call` is model-supplied and untrusted. `preview` is the change it would make to files,
     /// if that could be worked out; both are valid during the call.
     askPermissionFn: *const fn (*anyopaque, call: chat.ToolCall, preview: ?tools.Preview) Decision,
+    /// False when `askPermission` does not show the preview: then none is worked out, and it
+    /// gets null.
+    wants_previews: bool = true,
     /// Passed to tools as `Context.asker` (the `question` tool); null when headless.
     asker: ?tools.Asker,
 
