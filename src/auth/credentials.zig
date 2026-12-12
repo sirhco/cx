@@ -80,7 +80,7 @@ fn nonEmpty(s: ?[]const u8) ?[]const u8 {
     return if (v.len == 0) null else v;
 }
 
-/// The message for an error from `header`, or null for errors without one.
+/// The message for an error from `headers`, or null for errors without one.
 /// Never includes a secret; `provider_id` is printed only if valid.
 pub fn describe(buf: []u8, err: anyerror, provider_id: []const u8) ?[]const u8 {
     const id = if (validProviderId(provider_id)) provider_id else "<invalid>";
@@ -95,6 +95,8 @@ pub fn describe(buf: []u8, err: anyerror, provider_id: []const u8) ?[]const u8 {
         error.ChatgptSignInExpired => "the ChatGPT sign-in has expired or was revoked: run `cx auth login chatgpt`",
         error.ChatgptAccountChanged => "OpenAI returned a token for another ChatGPT account: run `cx auth login chatgpt`",
         error.ChatgptAccountMissing => "the ChatGPT token names no account: run `cx auth login chatgpt`",
+        // The refresh was refused for a reason cx does not know, or its reply was unusable.
+        error.OAuthRejected, error.ImplausibleToken => std.fmt.bufPrint(buf, "the sign-in for {s} could not be renewed: run `cx auth login {s}`", .{ id, id }) catch null,
         error.ChatgptRefreshTimedOut => "refreshing the ChatGPT sign-in timed out",
         else => storeErrorMessage(err),
     };
@@ -186,8 +188,8 @@ pub const Credentials = struct {
     /// The auth header for `provider_id`, allocated in `arena`, or null when
     /// the provider takes none. Errors: `InvalidProviderId`, `MissingApiKey`,
     /// `InvalidApiKey`, `NoGoogleCredentials`, `NotSignedIn`, and store errors
-    /// (see `describe`). ChatGPT needs two headers: use `headers`.
-    pub fn header(self: *Credentials, arena: std.mem.Allocator, provider_id: []const u8, style: HeaderStyle, auth: AuthKind, now_ms: i64) !?net.Header {
+    /// (see `describe`). Not for ChatGPT, which needs two headers: see `headers`.
+    fn header(self: *Credentials, arena: std.mem.Allocator, provider_id: []const u8, style: HeaderStyle, auth: AuthKind, now_ms: i64) !?net.Header {
         switch (auth) {
             .none => return null,
             .google_cloud => {
@@ -196,7 +198,7 @@ pub const Credentials = struct {
                 const tok = try tokens.bearer(self.io, arena, now_ms);
                 return .{ .name = "authorization", .value = try std.fmt.allocPrint(arena, "Bearer {s}", .{tok}) };
             },
-            .chatgpt => return error.NotSignedIn,
+            .chatgpt => unreachable, // `headers` handles it
             .oauth_token => {
                 if (!validProviderId(provider_id)) return error.InvalidProviderId;
                 var wiping: secret.Wiping = .init(self.gpa);
@@ -375,6 +377,9 @@ test "missing, invalid, and none" {
     const msg = describe(&buf, error.MissingApiKey, "my-llm").?;
     try std.testing.expect(std.mem.indexOf(u8, msg, "MY_LLM_API_KEY") != null);
     try std.testing.expect(std.mem.indexOf(u8, msg, "cx auth login my-llm") != null);
+    for ([_]anyerror{ error.OAuthRejected, error.ImplausibleToken }) |e| {
+        try std.testing.expect(std.mem.indexOf(u8, describe(&buf, e, "chatgpt").?, "cx auth login chatgpt") != null);
+    }
     const gmsg = describe(&buf, error.NoGoogleCredentials, "google-cloud").?;
     try std.testing.expect(std.mem.indexOf(u8, gmsg, "cx auth login google-cloud") != null);
     try std.testing.expect(std.mem.indexOf(u8, gmsg, "gcloud auth application-default login") != null);

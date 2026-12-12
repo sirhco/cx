@@ -84,7 +84,9 @@ fn report(err: *std.Io.Writer, e: anyerror) !void {
         error.CallbackPortsBusy => try err.writeAll("cx: ports 1455 and 1457 are both in use (another sign-in?); close it, or add --no-browser\n"),
         error.ChatgptAccountMissing => try err.writeAll("cx: OpenAI's reply names no ChatGPT account; nothing stored\n"),
         error.StateMismatch => try err.writeAll("cx: the pasted URL is from another sign-in attempt; try again\n"),
-        error.AccessDenied => try err.writeAll("cx: sign-in was denied in the browser\n"),
+        error.SignInDenied => try err.writeAll("cx: sign-in was denied in the browser\n"),
+        error.AccessDenied, error.PermissionDenied, error.ReadOnlyFileSystem => try err.writeAll("cx: the directory that holds cx's credentials (~/.cx, or CX_HOME if set) cannot be read or written; check its owner and permissions\n"),
+        error.ImplausibleToken => try err.writeAll("cx: the sign-in server's reply holds no usable token; nothing stored\n"),
         error.MissingCode => try err.writeAll("cx: the pasted URL has no authorization code\n"),
         error.NoRefreshToken => try err.writeAll("cx: the provider returned no refresh token; run the sign-in again\n"),
         error.EndOfStream => try err.writeAll("cx: no input on stdin\n"),
@@ -215,6 +217,7 @@ const oauth_logins = [_]struct {
 
 fn loginChatgpt(ctx: Ctx, st: *auth.Store, no_browser: bool, out: *std.Io.Writer, _: *std.Io.Writer) anyerror!u8 {
     const cg = auth.chatgpt;
+    try st.check();
     const flow: auth.oauth.Flow = .{
         .auth_endpoint = ctx.endpoints.chatgpt_auth,
         .token_endpoint = ctx.endpoints.chatgpt_token,
@@ -238,6 +241,7 @@ fn loginChatgpt(ctx: Ctx, st: *auth.Store, no_browser: bool, out: *std.Io.Writer
 
 fn loginCopilot(ctx: Ctx, st: *auth.Store, no_browser: bool, out: *std.Io.Writer, err: *std.Io.Writer) anyerror!u8 {
     const gd = auth.github_device;
+    try st.check();
     var net_client = try shared.net.Client.init(ctx.gpa, ctx.io, ctx.env);
     defer net_client.deinit();
     const token = gd.login(ctx.gpa, ctx.io, ctx.env, &net_client, out, .{
@@ -645,6 +649,10 @@ test "sign-in errors become messages that name the way out" {
         .{ .e = error.Timeout, .want = "did not answer" },
         .{ .e = error.LoginTimedOut, .want = "timed out waiting" },
         .{ .e = error.FileLocksUnsupported, .want = "CX_HOME" },
+        .{ .e = error.SignInDenied, .want = "denied in the browser" },
+        .{ .e = error.AccessDenied, .want = "CX_HOME" },
+        .{ .e = error.ReadOnlyFileSystem, .want = "CX_HOME" },
+        .{ .e = error.ImplausibleToken, .want = "no usable token" },
     }) |c| {
         var buf: [512]u8 = undefined;
         var err: std.Io.Writer = .fixed(&buf);
@@ -652,4 +660,102 @@ test "sign-in errors become messages that name the way out" {
         try std.testing.expect(std.mem.indexOf(u8, err.buffered(), c.want) != null);
         try std.testing.expect(std.mem.indexOf(u8, err.buffered(), @errorName(c.e)) == null);
     }
+}
+
+/// Runs `cx auth login <id>` against a server that would refuse the sign-in. Returns its
+/// result and whether the server was asked.
+fn refusedLogin(h: *TestHome, id: []const u8) !struct { r: TestHome.Result, asked: bool } {
+    const io = std.testing.io;
+    var srv: SignInServer = .{ .lb = try shared.net.Loopback.listen(io), .bodies = &.{"{\"error\":\"unauthorized_client\"}"} };
+    defer srv.lb.deinit(io);
+    var fut = try io.concurrent(SignInServer.serve, .{ &srv, io });
+    defer fut.cancel(io);
+    var url_buf: [64]u8 = undefined;
+    const url = try std.fmt.bufPrint(&url_buf, "http://127.0.0.1:{d}/x", .{srv.lb.port()});
+    h.endpoints = .{ .chatgpt_token = url, .device = url, .device_token = url, .second_ms = 1 };
+    const r = try h.call("pasted-code\n", &.{ "login", id, "--no-browser" });
+    return .{ .r = r, .asked = srv.last_len > 0 };
+}
+
+test "a store problem shows before the sign-in, not after it" {
+    const io = std.testing.io;
+    for ([_][]const u8{ "chatgpt", "copilot" }) |id| {
+        var h = try TestHome.init();
+        defer h.deinit();
+        try h.tmp.dir.writeFile(io, .{ .sub_path = "auth.json", .data = "{\"anthropic\":" });
+        const damaged = try refusedLogin(&h, id);
+        defer freeResult(damaged.r);
+        try std.testing.expectEqual(@as(u8, 1), damaged.r.code);
+        try std.testing.expect(std.mem.indexOf(u8, damaged.r.err, "damaged") != null);
+        try std.testing.expectEqualStrings("", damaged.r.out);
+        try std.testing.expect(!damaged.asked);
+
+        // A directory that can no longer be written, with the lock file of earlier use in it,
+        // and one that cannot be created.
+        try h.tmp.dir.createDirPath(io, "ro");
+        try h.tmp.dir.writeFile(io, .{ .sub_path = "ro/auth.lock", .data = "" });
+        var ro = try h.tmp.dir.openDir(io, "ro", .{ .iterate = true });
+        defer ro.close(io);
+        try ro.setPermissions(io, .fromMode(0o555));
+        defer ro.setPermissions(io, .fromMode(0o755)) catch {};
+        // Root ignores the mode; nothing to test then.
+        if (ro.createFile(io, "probe", .{})) |f| {
+            f.close(io);
+            continue;
+        } else |_| {}
+        for ([_][]const u8{ "ro", "ro/new/home" }) |sub| {
+            const home = try std.fs.path.join(std.testing.allocator, &.{ h.home, sub });
+            defer std.testing.allocator.free(home);
+            try h.env.put("CX_HOME", home);
+            const denied = try refusedLogin(&h, id);
+            defer freeResult(denied.r);
+            try std.testing.expectEqual(@as(u8, 1), denied.r.code);
+            try std.testing.expect(std.mem.indexOf(u8, denied.r.err, "directory") != null);
+            try std.testing.expect(std.mem.indexOf(u8, denied.r.err, "browser") == null);
+            try std.testing.expectEqualStrings("", denied.r.out);
+            try std.testing.expect(!denied.asked);
+        }
+    }
+}
+
+test "a failed sign-in leaves no new state directory behind, and does not hold the lock" {
+    const io = std.testing.io;
+    for ([_][]const u8{ "chatgpt", "copilot" }) |id| {
+        var h = try TestHome.init();
+        defer h.deinit();
+        const home = try std.fs.path.join(std.testing.allocator, &.{ h.home, "new/home" });
+        defer std.testing.allocator.free(home);
+        try h.env.put("CX_HOME", home);
+        const f = try refusedLogin(&h, id);
+        defer freeResult(f.r);
+        try std.testing.expectEqual(@as(u8, 1), f.r.code);
+        try std.testing.expect(f.asked);
+        var dir = try h.tmp.dir.openDir(io, ".", .{ .iterate = true });
+        defer dir.close(io);
+        var it = dir.iterate();
+        try std.testing.expect(try it.next(io) == null);
+    }
+    var h = try TestHome.init();
+    defer h.deinit();
+    const HoldsLock = struct {
+        var free: bool = false;
+        fn read(_: *std.Io.Reader, _: *std.Io.Writer, _: std.Io.Limit) std.Io.Reader.StreamError!usize {
+            // The pasted code is read in the middle of the sign-in.
+            const lock = dir.?.createFile(std.testing.io, "auth.lock", .{ .truncate = false, .lock = .exclusive, .lock_nonblocking = true }) catch return error.EndOfStream;
+            lock.close(std.testing.io);
+            free = true;
+            return error.EndOfStream;
+        }
+        var dir: ?std.Io.Dir = null;
+    };
+    HoldsLock.dir = h.tmp.dir;
+    var buf: [64]u8 = undefined;
+    var stdin: std.Io.Reader = .{ .vtable = &.{ .stream = HoldsLock.read }, .buffer = &buf, .seek = 0, .end = 0 };
+    var sink_buf: [4096]u8 = undefined;
+    var out: std.Io.Writer = .fixed(&sink_buf);
+    var err_buf: [512]u8 = undefined;
+    var err: std.Io.Writer = .fixed(&err_buf);
+    const code = try runWith(.{ .gpa = std.testing.allocator, .io = io, .env = &h.env, .stdin = &stdin, .tty = null, .now_ms = 0 }, &.{ "login", "chatgpt", "--no-browser" }, &out, &err);
+    try std.testing.expectEqual(@as(u8, 1), code);
+    try std.testing.expect(HoldsLock.free);
 }

@@ -104,7 +104,7 @@ pub const Options = struct {
 };
 
 /// Signs in and returns the GitHub token; the caller frees it with `secret.zeroAndFree`.
-/// Errors: `DeviceFlowRejected`, `AccessDenied`, `LoginTimedOut` (the code expired),
+/// Errors: `DeviceFlowRejected`, `SignInDenied`, `LoginTimedOut` (the code expired),
 /// `Timeout` (a request took too long), and network errors.
 pub fn login(gpa: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.Map, client: *net.Client, out: *std.Io.Writer, opts: Options) ![]u8 {
     var wiping: secret.Wiping = .init(gpa);
@@ -159,7 +159,7 @@ pub fn login(gpa: std.mem.Allocator, io: std.Io, env: *const std.process.Environ
                 interval = @max(interval + 5, s orelse 0);
             },
             .expired => return error.LoginTimedOut,
-            .denied => return error.AccessDenied,
+            .denied => return error.SignInDenied,
             .rejected => return error.DeviceFlowRejected,
             .unreadable => {
                 failures += 1;
@@ -329,7 +329,7 @@ test "login polls through pending and slow_down, and reports the other ends" {
         .{ .replies = &.{ test_device_reply, "a", "b", "c", "d", test_token_reply } },
         .{ .replies = &.{ test_device_reply, "a", "b", "c", "d", "e" }, .want = error.DeviceFlowRejected },
         .{ .replies = &.{ test_device_reply, "{\"error\":\"incorrect_client_credentials\"}" }, .want = error.DeviceFlowRejected },
-        .{ .replies = &.{ test_device_reply, "{\"error\":\"access_denied\"}" }, .want = error.AccessDenied },
+        .{ .replies = &.{ test_device_reply, "{\"error\":\"access_denied\"}" }, .want = error.SignInDenied },
         .{ .replies = &.{ test_device_reply, "{\"error\":\"expired_token\"}" }, .want = error.LoginTimedOut },
         .{ .replies = &.{"{\"error\":\"unauthorized_client\"}"}, .want = error.DeviceFlowRejected },
     };

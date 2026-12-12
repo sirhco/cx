@@ -153,6 +153,43 @@ pub const Store = struct {
         return .{ .io = self.io, .file = try cwd.createFile(self.io, path, .{ .truncate = false, .lock = .exclusive, .permissions = file_perm }) };
     }
 
+    /// Fails where a later `put` would, so that nobody signs in for a credential that cannot
+    /// be stored. Holds the lock only meanwhile, and creates no state directory.
+    pub fn check(self: *Store) !void {
+        const cwd = std.Io.Dir.cwd();
+        if (cwd.access(self.io, self.home, .{})) |_| {
+            const held = try self.lock();
+            defer held.release();
+            // An old lock file can be opened in a directory that takes no new files.
+            try cwd.access(self.io, self.home, .{ .write = true });
+            var wiping: secret.Wiping = .init(self.gpa);
+            var arena = std.heap.ArenaAllocator.init(wiping.allocator());
+            defer arena.deinit();
+            _ = try self.readMap(arena.allocator());
+            return;
+        } else |e| if (e != error.FileNotFound) return e;
+
+        // Try the same in a directory of its own, next to where the missing one would go.
+        var parent: []const u8 = std.fs.path.dirname(self.home) orelse ".";
+        while (true) {
+            cwd.access(self.io, parent, .{}) catch |e| {
+                if (e != error.FileNotFound or std.mem.eql(u8, parent, ".")) return e;
+                parent = std.fs.path.dirname(parent) orelse ".";
+                continue;
+            };
+            break;
+        }
+        var rnd: [8]u8 = undefined;
+        self.io.random(&rnd);
+        const name: []const u8 = &(".cx-check-".* ++ std.fmt.bytesToHex(rnd, .lower));
+        var trial = self.*;
+        trial.home = try std.fs.path.join(self.gpa, &.{ parent, name });
+        defer self.gpa.free(trial.home);
+        defer cwd.deleteTree(self.io, trial.home) catch {};
+        const held = try trial.lock();
+        held.release();
+    }
+
     pub fn put(self: *Store, provider: []const u8, cred: Credential) !void {
         const held = try self.lock();
         defer held.release();

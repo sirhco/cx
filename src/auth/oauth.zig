@@ -84,7 +84,7 @@ pub fn authorizeUrl(gpa: std.mem.Allocator, p: AuthorizeParams) ![]u8 {
     return std.fmt.allocPrint(gpa, "{s}{c}{s}", .{ p.endpoint, sep, q });
 }
 
-pub const CallbackError = error{ StateMismatch, AccessDenied, MissingCode } || std.mem.Allocator.Error;
+pub const CallbackError = error{ StateMismatch, SignInDenied, MissingCode } || std.mem.Allocator.Error;
 
 /// The authorization code from what the provider redirected to. `input` is a
 /// request target (`/callback?code=…&state=…`), a full URL (what a
@@ -92,7 +92,7 @@ pub const CallbackError = error{ StateMismatch, AccessDenied, MissingCode } || s
 /// Every form but the bare code must carry exactly one `state`, equal to
 /// `expected_state` (compared in constant time); otherwise `StateMismatch`,
 /// even when the reply is an `error=`. An `error=` reply with the right state
-/// is `AccessDenied`. No single non-empty `code` is `MissingCode`. The query
+/// is `SignInDenied`. No single non-empty `code` is `MissingCode`. The query
 /// ends at `#`. The code is allocated in `arena`.
 pub fn parseCallback(arena: std.mem.Allocator, input: []const u8, expected_state: []const u8) CallbackError![]const u8 {
     const t = std.mem.trim(u8, input, " \t\r\n");
@@ -121,7 +121,7 @@ pub fn parseCallback(arena: std.mem.Allocator, input: []const u8, expected_state
     }
     if (states != 1) return error.StateMismatch;
     if (!eqlConstantTime(try percentDecode(arena, state.?), expected_state)) return error.StateMismatch;
-    if (denied) return error.AccessDenied;
+    if (denied) return error.SignInDenied;
     if (codes != 1) return error.MissingCode;
     const c = try percentDecode(arena, code.?);
     if (c.len == 0) return error.MissingCode;
@@ -544,7 +544,7 @@ test "parseCallback handles target, pasted URL, bare code, errors" {
     try std.testing.expectEqualStrings("xyz", try parseCallback(a, "http://127.0.0.1:9/callback?state=s1&code=xyz&scope=q", "s1"));
     try std.testing.expectEqualStrings("rawcode", try parseCallback(a, "  rawcode \n", "s1"));
     try std.testing.expectError(error.StateMismatch, parseCallback(a, "/cb?code=x&state=evil", "s1"));
-    try std.testing.expectError(error.AccessDenied, parseCallback(a, "/cb?error=access_denied&state=s1", "s1"));
+    try std.testing.expectError(error.SignInDenied, parseCallback(a, "/cb?error=access_denied&state=s1", "s1"));
     try std.testing.expectError(error.MissingCode, parseCallback(a, "/cb?state=s1", "s1"));
 }
 
