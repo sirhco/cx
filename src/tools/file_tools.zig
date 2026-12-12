@@ -87,16 +87,23 @@ pub fn writeFileAtomic(io: std.Io, arena: std.mem.Allocator, abs_path: []const u
         // Exclusive: a stale or planted file at the temp name is never reused.
         var f = try cwd.createFile(io, tmp, .{ .exclusive = true, .permissions = keep_mode orelse .default_file });
         defer f.close(io);
-        errdefer cwd.deleteFile(io, tmp) catch {};
+        errdefer deleteTemp(io, tmp);
         // The create mode is filtered by the umask; set the original mode exactly.
         if (keep_mode) |m| try f.setPermissions(io, m);
         try f.writeStreamingAll(io, data);
         try f.sync(io);
     }
     cwd.rename(tmp, cwd, target, io) catch |e| {
-        cwd.deleteFile(io, tmp) catch {};
+        deleteTemp(io, tmp);
         return e;
     };
+}
+
+/// Removes a temp file after a failure. Does not take up a cancel that comes in meanwhile.
+fn deleteTemp(io: std.Io, tmp: []const u8) void {
+    const was = io.swapCancelProtection(.blocked);
+    defer _ = io.swapCancelProtection(was);
+    std.Io.Dir.cwd().deleteFile(io, tmp) catch {};
 }
 
 // ---------------------------------------------------------------- read

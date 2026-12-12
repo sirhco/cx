@@ -113,7 +113,7 @@ fn describe(ctx: *Context, url: []const u8, err: anyerror) !Output {
         error.CredentialsInUrl => failed(ctx, "refused {s}: URLs with a user name or password are not fetched", .{url}),
         // The registry turns both into a cancelled result.
         error.Canceled, error.Cancelled => err,
-        error.TooManyFetches => failed(ctx, "not fetched: {d} earlier fetches that were stopped are still ending; try again later", .{tool_mod.FetchJobs.max_kept}),
+        error.TooManyFetches => failed(ctx, "not fetched: {d} other fetches are still running or ending; try again later", .{tool_mod.FetchJobs.max_kept}),
         error.Timeout => failed(ctx, "fetching {s} timed out after {d}s", .{ url, fetch_timeout_ms / 1000 }),
         error.OutOfMemory => err,
         else => failed(ctx, "fetching {s} failed: {t}", .{ url, err }),

@@ -77,14 +77,17 @@ pub fn realish(arena: std.mem.Allocator, io: std.Io, abs: []const u8) ![]const u
     while (true) {
         if (std.Io.Dir.realPathFileAbsoluteAlloc(io, path, arena)) |r| {
             return if (tail.len == 0) r else try std.fs.path.join(arena, &.{ r, tail });
-        } else |e| if (e == error.OutOfMemory) return e;
+        } else |e| switch (e) {
+            error.OutOfMemory, error.Canceled => return e,
+            else => {},
+        }
         const dir = std.fs.path.dirnamePosix(path) orelse
             return if (tail.len == 0) path else try std.fs.path.join(arena, &.{ path, tail });
         if (hops < max_link_hops) if (std.Io.Dir.readLinkAbsolute(io, path, &buf)) |n| {
             hops += 1;
             path = try std.fs.path.resolvePosix(arena, &.{ dir, buf[0..n] });
             continue;
-        } else |_| {};
+        } else |e| if (e == error.Canceled) return error.Canceled;
         const base = std.fs.path.basenamePosix(path);
         tail = if (tail.len == 0) base else try std.fs.path.join(arena, &.{ base, tail });
         path = dir;

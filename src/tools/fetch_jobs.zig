@@ -1,12 +1,14 @@
 //! Runs `web_fetch` requests so that a stopped one never holds up the turn. A request runs on
 //! its own task and owns everything it uses but the HTTP client. A stopped one gets
 //! `grace_ms` to end; one that does not (a name lookup cannot be interrupted everywhere) is
-//! kept here until it ends, at most `max_kept` of them. The client must outlive `deinit`.
+//! kept here until it ends. At most `max_kept` requests exist at once, running and kept
+//! together. The client must outlive `deinit`.
 const std = @import("std");
 const shared = @import("../shared/shared.zig");
 const net = shared.net;
 
 pub const FetchJobs = struct {
+    /// Hard cap on requests that run or are kept.
     pub const max_kept = 4;
     const poll_ms = 50;
 
@@ -17,6 +19,8 @@ pub const FetchJobs = struct {
     /// Replaced by tests.
     fetchFn: FetchFn = fetchWeb,
     mutex: std.Io.Mutex = .init,
+    /// `running + kept.items.len` is never above `max_kept`. Both are guarded by `mutex`.
+    running: usize = 0,
     kept: std.ArrayList(*Job) = .empty,
 
     pub fn init(gpa: std.mem.Allocator) FetchJobs {
@@ -39,10 +43,12 @@ pub const FetchJobs = struct {
 
     /// `net.Client.fetchWeb` that returns `error.Cancelled` soon after `cancel` is set,
     /// `error.Canceled` when this task is cancelled, `error.Timeout` after `timeout_ms`, and
-    /// `error.TooManyFetches` while `max_kept` stopped requests have not ended. The response
+    /// `error.TooManyFetches` while `max_kept` others run or are kept. The response
     /// belongs to the caller (`deinit(self.gpa)`).
     pub fn fetch(self: *FetchJobs, io: std.Io, client: *net.Client, url: []const u8, opts: net.WebOptions, cancel: *const std.atomic.Value(bool), timeout_ms: i64) !net.WebResponse {
-        if (self.full(io)) return error.TooManyFetches;
+        if (!self.admit(io)) return error.TooManyFetches;
+        var kept = false;
+        defer if (!kept) self.leave(io);
         const job = try self.gpa.create(Job);
         job.* = .{ .gpa = self.gpa, .client = client, .url = &.{}, .opts = opts, .fetchFn = self.fetchFn };
         job.url = self.gpa.dupe(u8, url) catch |e| {
@@ -59,7 +65,7 @@ pub const FetchJobs = struct {
             job.done.waitTimeout(io, after(poll_ms)) catch |e| switch (e) {
                 error.Timeout => {},
                 error.Canceled => {
-                    self.giveUp(io, job);
+                    kept = self.giveUp(io, job);
                     return error.Canceled;
                 },
             };
@@ -70,16 +76,26 @@ pub const FetchJobs = struct {
                 return result;
             }
             const stop: anyerror = if (cancel.load(.acquire)) error.Cancelled else if (nowMs(io) - start >= timeout_ms) error.Timeout else continue;
-            self.giveUp(io, job);
+            kept = self.giveUp(io, job);
             return stop;
         }
     }
 
-    fn full(self: *FetchJobs, io: std.Io) bool {
+    /// Takes a place for a request that will run; false when there is none.
+    fn admit(self: *FetchJobs, io: std.Io) bool {
         self.reapEnded(io);
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
-        return self.kept.items.len >= max_kept;
+        if (self.running + self.kept.items.len >= max_kept) return false;
+        self.running += 1;
+        return true;
+    }
+
+    /// Gives back the place of a request that ended.
+    fn leave(self: *FetchJobs, io: std.Io) void {
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        self.running -= 1;
     }
 
     fn reapEnded(self: *FetchJobs, io: std.Io) void {
@@ -91,8 +107,9 @@ pub const FetchJobs = struct {
         }
     }
 
-    /// Stops `job` and frees it, or keeps it when it does not end in time.
-    fn giveUp(self: *FetchJobs, io: std.Io, job: *Job) void {
+    /// Stops `job` and frees it, or keeps it, with its place, when it does not end in time.
+    /// Returns whether it was kept.
+    fn giveUp(self: *FetchJobs, io: std.Io, job: *Job) bool {
         const was = io.swapCancelProtection(.blocked);
         defer _ = io.swapCancelProtection(was);
         job.reaper = io.concurrent(Job.reap, .{ job, io }) catch null;
@@ -101,10 +118,14 @@ pub const FetchJobs = struct {
             if (!job.reaped.isSet()) {
                 self.mutex.lockUncancelable(io);
                 defer self.mutex.unlock(io);
-                if (self.kept.append(self.gpa, job)) |_| return else |_| {}
+                if (self.kept.append(self.gpa, job)) |_| {
+                    self.running -= 1;
+                    return true;
+                } else |_| {}
             }
         }
         job.finish(io);
+        return false;
     }
 };
 
@@ -183,4 +204,30 @@ test "R11: a fetch that cannot be interrupted is left behind within 400 ms, and 
     }
     try std.testing.expect(jobs.busy(io));
     try std.testing.expectError(error.TooManyFetches, jobs.fetch(io, &client, "http://x/", .{ .limit = 1 }, &cancel, 60_000));
+}
+
+test "fetches that run at the same time never get past the cap" {
+    const io = std.testing.io;
+    var env: std.process.Environ.Map = .init(std.testing.allocator);
+    defer env.deinit();
+    var client = try net.Client.init(std.testing.allocator, io, &env);
+    defer client.deinit();
+    var jobs = FetchJobs.init(std.testing.allocator);
+    defer jobs.deinit(io);
+    jobs.fetchFn = stubborn;
+    jobs.grace_ms = 20;
+    const S = struct {
+        fn go(j: *FetchJobs, c: *net.Client, cancel: *const std.atomic.Value(bool)) anyerror {
+            if (j.fetch(std.testing.io, c, "http://x/", .{ .limit = 1 }, cancel, 60_000)) |_| unreachable else |e| return e;
+        }
+    };
+    const cancel = std.atomic.Value(bool).init(true);
+    var futs: [2 * FetchJobs.max_kept]std.Io.Future(anyerror) = undefined;
+    for (&futs) |*f| f.* = try io.concurrent(S.go, .{ &jobs, &client, &cancel });
+    var refused: usize = 0;
+    for (&futs) |*f| if (f.await(io) == error.TooManyFetches) {
+        refused += 1;
+    };
+    try std.testing.expectEqual(futs.len - FetchJobs.max_kept, refused);
+    try std.testing.expectEqual(FetchJobs.max_kept, jobs.kept.items.len);
 }

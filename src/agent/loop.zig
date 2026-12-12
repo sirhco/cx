@@ -1145,19 +1145,40 @@ const TaskCancel = struct {
         io.sleep(.fromMilliseconds(150), .awake) catch {};
     }
 
+    /// The cancel is pending before the tool starts.
+    fn startSeen(_: *anyopaque, _: chat.ToolCall) anyerror!void {
+        const io = std.testing.io;
+        reached.set(io);
+        io.sleep(.fromMilliseconds(150), .awake) catch {}; // the loop blocks cancels here
+    }
+    /// Holds the read tracker, so that a patch stays in its first operation until the cancel is pending.
+    fn holdFirstWrite(h: *LoopHarness) void {
+        while (true) {
+            if (h.tmp.dir.access(h.io, "repo/p0.txt", .{})) |_| break else |_| {}
+            h.io.sleep(.fromMilliseconds(1), .awake) catch break;
+        }
+        reached.set(h.io);
+        h.io.sleep(.fromMilliseconds(150), .awake) catch {};
+        h.tool_state.reads.mutex.unlock(h.io);
+    }
+
     const list = [_]tools.Tool{
         .{ .name = "block_read", .description = "", .schema_json = "{}", .effect = .read, .run = block },
         .{ .name = "block_exec", .description = "", .schema_json = "{}", .effect = .exec, .run = block },
         .{ .name = "spin_exec", .description = "", .schema_json = "{}", .effect = .exec, .run = spin },
         .{ .name = "spin_read", .description = "", .schema_json = "{}", .effect = .read, .run = spin },
         tools.web_tools.web_fetch,
-    };
+    } ++ tools.file_tools.list;
 
     const Case = struct {
         script: []const u8,
         calls: usize = 0,
         cancelled: usize = 0,
-        hook: enum { none, permission, finish, fetch } = .none,
+        hook: enum { none, permission, finish, fetch, start, patch } = .none,
+        /// Part of the one result.
+        text: []const u8 = "",
+        /// A file in the project that must not be there afterwards.
+        absent: []const u8 = "never",
     };
 
     fn check(c: Case) !void {
@@ -1171,7 +1192,11 @@ const TaskCancel = struct {
             .permission => h.t.surface = .{ .ctx = h, .onEventFn = quietEvent, .onToolStartFn = RecordingSurface.onToolStart, .onToolResultFn = quietResult, .askPermissionFn = askBlock, .asker = null },
             .finish => h.t.surface.onEventFn = finishSeen,
             .fetch => h.tool_state.fetches.fetchFn = fetchBlock,
+            .start => h.t.surface.onToolStartFn = startSeen,
+            .patch => h.tool_state.reads.mutex.lockUncancelable(h.io),
         }
+        var holder = if (c.hook == .patch) try h.io.concurrent(holdFirstWrite, .{h}) else null;
+        defer if (holder) |*f| f.cancel(h.io);
         var fut = try h.io.concurrent(run, .{&h.t});
         reached.waitTimeout(h.io, .{ .duration = .{ .raw = .fromSeconds(10), .clock = .awake } }) catch |e| {
             _ = fut.cancel(h.io) catch {};
@@ -1187,7 +1212,10 @@ const TaskCancel = struct {
             results += 1;
             if (res.status == .cancelled) cancelled += 1;
             try std.testing.expect(res.status != .denied);
+            try std.testing.expect(std.mem.indexOf(u8, res.content, c.text) != null);
         };
+        const absent = try std.fs.path.join(h.history_arena.allocator(), &.{ "repo", c.absent });
+        try std.testing.expectError(error.FileNotFound, h.tmp.dir.access(h.io, absent, .{}));
         try std.testing.expectEqual(c.calls, results);
         try std.testing.expectEqual(c.cancelled, cancelled);
         try std.testing.expect(std.mem.endsWith(u8, try h.sessionLog(), "{\"turn_end\":{\"status\":\"cancelled\"}}\n"));
@@ -1220,6 +1248,13 @@ test "R13: a task cancelled at a permission prompt" {
 test "R13: a task cancelled where no wait notices it, between steps" {
     try TaskCancel.check(.{ .script = comptime callsScript(&.{"spin_exec"}), .calls = 1, .cancelled = 0 });
     try TaskCancel.check(.{ .script = comptime callsScript(&.{"spin_read"}), .calls = 1, .cancelled = 0 });
+}
+test "R13: a task cancelled just before a file tool starts" {
+    try TaskCancel.check(.{ .script = "{\"tool_calls\":[{\"name\":\"write\",\"args\":{\"path\":\"new.txt\",\"content\":\"x\"}}]}\n{\"text\":\"no\"}\n", .calls = 1, .cancelled = 1, .hook = .start, .absent = "new.txt" });
+    try TaskCancel.check(.{ .script = "{\"tool_calls\":[{\"name\":\"apply_patch\",\"args\":{\"patch\":\"*** Begin Patch\\n*** Add File: new.txt\\n+x\\n*** End Patch\"}}]}\n{\"text\":\"no\"}\n", .calls = 1, .cancelled = 1, .hook = .start, .absent = "new.txt" });
+}
+test "R13: a task cancelled in the middle of a patch says what was applied" {
+    try TaskCancel.check(.{ .script = "{\"tool_calls\":[{\"name\":\"apply_patch\",\"args\":{\"patch\":\"*** Begin Patch\\n*** Add File: p0.txt\\n+x\\n*** Add File: p1.txt\\n+x\\n*** End Patch\"}}]}\n{\"text\":\"no\"}\n", .calls = 1, .cancelled = 1, .hook = .patch, .text = "applied:\nA p0.txt\nnot applied:\nA p1.txt", .absent = "p1.txt" });
 }
 test "R13: a task cancelled after the last step" {
     try TaskCancel.check(.{ .script = "{\"text\":\"all\"}\n", .hook = .finish });

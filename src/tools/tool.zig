@@ -50,8 +50,9 @@ pub const Context = struct {
     shells: *ShellJobs,
     fetches: *FetchJobs,
     asker: ?Asker,
-    /// Set by `Registry.execute` when the tool ended with `error.Canceled`: the task that
-    /// ran it was cancelled, and `std.Io` will not report that again.
+    /// Set by `Registry.execute` when the tool ended with `error.Canceled`, and by a tool that
+    /// got it and returns a result all the same: the task that ran it was cancelled, and
+    /// `std.Io` will not report that again.
     task_canceled: bool = false,
     /// Set by `decodeArgs` (or a tool) before returning `error.InvalidArguments`.
     arg_error: []const u8 = "",

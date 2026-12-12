@@ -111,6 +111,24 @@ fn unstoredPreview(ctx: *Context, text: []const u8, err: anyerror) []const u8 {
     return std.fmt.allocPrint(ctx.arena, "{s}\n[output truncated: {d} bytes total; the rest could not be stored ({t})]", .{ preview, text.len, err }) catch preview;
 }
 
+/// Runs `f(args)` on its own task with a cancel of that task already pending, for tests.
+pub fn runCanceled(comptime f: anytype, args: anytype) anyerror!void {
+    const io = std.testing.io;
+    const S = struct {
+        fn go(ready: *std.Io.Event, a: @TypeOf(args)) anyerror!void {
+            const was = io.swapCancelProtection(.blocked);
+            ready.set(io);
+            io.sleep(.fromMilliseconds(150), .awake) catch {};
+            _ = io.swapCancelProtection(was);
+            return @call(.auto, f, a);
+        }
+    };
+    var ready: std.Io.Event = .unset;
+    var fut = try io.concurrent(S.go, .{ &ready, args });
+    ready.waitUncancelable(io);
+    return fut.cancel(io);
+}
+
 /// Shared by the tool tests in Tasks 22–26 via `@import("registry.zig").TestEnv`.
 pub const TestEnv = struct {
     gpa: std.mem.Allocator,

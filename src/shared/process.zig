@@ -159,6 +159,8 @@ pub fn run(gpa: std.mem.Allocator, io: Io, opts: RunOptions) !RunResult {
     var reaper_fut = io.concurrent(Reaper.go, .{ &reaper, io }) catch |err| {
         if (stdin_file) |f| f.close(io);
         killGroup(pid, .KILL);
+        const was = io.swapCancelProtection(.blocked);
+        defer _ = io.swapCancelProtection(was);
         _ = child.wait(io) catch {};
         return err;
     };
@@ -166,7 +168,7 @@ pub fn run(gpa: std.mem.Allocator, io: Io, opts: RunOptions) !RunResult {
     var reaped = false;
     defer if (!reaped) {
         killGroup(pid, .KILL);
-        _ = reaper_fut.await(io) catch {};
+        _ = awaitReaper(&reaper_fut, io) catch {};
     };
 
     var feeder: ?Io.Future(void) = null;
@@ -188,6 +190,7 @@ pub fn run(gpa: std.mem.Allocator, io: Io, opts: RunOptions) !RunResult {
     var pump: Pump = .{ .mr = &mr, .reaper = &reaper, .max_output_bytes = opts.max_output_bytes };
     const start = nowMs(io);
     var stop: Stop = .none;
+    var canceled = false;
     // When the direct child was first seen exited while output stayed open.
     var exited_at: ?u64 = null;
     while (!pump.finished()) {
@@ -215,20 +218,21 @@ pub fn run(gpa: std.mem.Allocator, io: Io, opts: RunOptions) !RunResult {
         const grace_end = nowMs(io) + opts.kill_grace_ms;
         while (!pump.finished() and !pump.overCap() and nowMs(io) < grace_end) {
             pump.step(io) catch |e| {
-                // Reported again by the next wait, after the group is dead.
-                if (e == error.Canceled) io.recancel();
+                // Reported below, once the child is reaped.
+                canceled = e == error.Canceled;
                 break;
             };
         }
         killGroup(pid, .KILL);
     }
 
-    const term = try reaper_fut.await(io);
+    const term = try awaitReaper(&reaper_fut, io);
     reaped = true;
     // Members that closed or redirected their output are still running; the
     // group id stays reserved while any member is alive, so this reaches them.
     killGroup(pid, .KILL);
 
+    if (canceled) return error.Canceled;
     // The grace-period drain ignores errors; surface any it hit.
     try mr.checkAnyError();
     // Interrupt reads still pending after a kill before taking the buffers.
@@ -258,6 +262,14 @@ pub fn run(gpa: std.mem.Allocator, io: Io, opts: RunOptions) !RunResult {
 
 fn nowMs(io: Io) u64 {
     return @intCast(Io.Timestamp.now(io, .awake).toMilliseconds());
+}
+
+/// Waits for the child to be reaped. A cancel of this task waits too: `Future.await` would pass
+/// it on to the reaper, which would then leave the child a zombie.
+fn awaitReaper(fut: *Io.Future(Child.WaitError!Child.Term), io: Io) Child.WaitError!Child.Term {
+    const was = io.swapCancelProtection(.blocked);
+    defer _ = io.swapCancelProtection(was);
+    return fut.await(io);
 }
 
 /// Signals every process in the group led by `pid`. A group that is already
@@ -584,4 +596,39 @@ test "a background child with its output redirected is killed when the run ends"
     try std.testing.expect(!r.timed_out);
     try std.testing.expectEqual(@as(?u8, 0), r.exit_code);
     try expectGone(io, try firstLinePid(r.output));
+}
+
+test "a cancel of the task during the grace period leaves no zombie" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(dir);
+    var env = try testEnv(gpa);
+    defer env.deinit();
+    const S = struct {
+        fn go(cwd: []const u8, e: *const std.process.Environ.Map) anyerror!void {
+            const r = try run(std.testing.allocator, std.testing.io, .{
+                .argv = &.{ "/bin/sh", "-c", "trap 'echo > termed' TERM; echo $$ > pid; while :; do sleep 0.05; done" },
+                .cwd = cwd,
+                .env = e,
+                .timeout_ms = 300,
+                .kill_grace_ms = 10_000,
+            });
+            std.testing.allocator.free(r.output);
+        }
+    };
+    var fut = try io.concurrent(S.go, .{ dir, &env });
+    // The trap shows that the grace period has begun.
+    var waited: u32 = 0;
+    while (waited < 5_000) : (waited += 10) {
+        if (tmp.dir.access(io, "termed", .{})) |_| break else |_| {}
+        try io.sleep(.fromMilliseconds(10), .awake);
+    }
+    try std.testing.expectError(error.Canceled, fut.cancel(io));
+    try std.testing.expect(waited < 5_000);
+    var buf: [32]u8 = undefined;
+    // A zombie of ours would stay: nobody else reaps it.
+    try expectGone(io, try firstLinePid(try tmp.dir.readFile(io, "pid", &buf)));
 }

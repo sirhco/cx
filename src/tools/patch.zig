@@ -21,6 +21,7 @@
 //! as a whole is not: if a write fails midway, the operations before it stay applied, and
 //! the result lists which were applied and which were not.
 const std = @import("std");
+const builtin = @import("builtin");
 const tool = @import("tool.zig");
 const file_tools = @import("file_tools.zig");
 
@@ -575,6 +576,9 @@ pub const apply_patch: Tool = .{
 
 const Args = struct { patch: []const u8 };
 
+/// Tests set this to act between the two halves of a move.
+var test_before_remove: ?*const fn (std.Io) void = null;
+
 /// One validated operation, ready to write.
 const Step = struct {
     op: Op,
@@ -623,7 +627,8 @@ fn runApplyPatch(ctx: *Context, args: std.json.Value) anyerror!Output {
     var out: std.Io.Writer.Allocating = .init(ctx.arena);
     for (steps, 0..) |*s, i| {
         writeStep(ctx, s) catch |e| return stopped(ctx, steps, i, e, false);
-        if (s.abs_dest.len > 0) std.Io.Dir.cwd().deleteFile(ctx.io, s.abs) catch |e| return stopped(ctx, steps, i, e, true);
+        if (builtin.is_test and s.abs_dest.len > 0) if (test_before_remove) |hook| hook(ctx.io);
+        if (s.abs_dest.len > 0) removeMoved(ctx.io, s.abs) catch |e| return stopped(ctx, steps, i, e, true);
         if (i > 0) try out.writer.writeByte('\n');
         try summary(&out.writer, s.op);
     }
@@ -641,7 +646,10 @@ fn opPath(op: Op) []const u8 {
 /// Fails if another operation already uses the file at `abs`. Paths are compared after
 /// resolving symlinks (of the file, or of its parent directory when it does not exist).
 fn claim(ctx: *Context, seen: *std.StringHashMapUnmanaged([]const u8), abs: []const u8, shown: []const u8) !?Output {
-    const key = identity(ctx, abs) catch abs;
+    const key = identity(ctx, abs) catch |e| switch (e) {
+        error.OutOfMemory, error.Canceled => return e,
+        else => abs,
+    };
     const gop = try seen.getOrPut(ctx.arena, key);
     if (gop.found_existing)
         return try file_tools.failed(ctx, "invalid patch: {s} is the same file as {s}; use one operation per file", .{ shown, gop.value_ptr.* });
@@ -650,7 +658,10 @@ fn claim(ctx: *Context, seen: *std.StringHashMapUnmanaged([]const u8), abs: []co
 }
 
 fn identity(ctx: *Context, abs: []const u8) ![]const u8 {
-    if (std.Io.Dir.realPathFileAbsoluteAlloc(ctx.io, abs, ctx.arena)) |r| return r else |_| {}
+    if (std.Io.Dir.realPathFileAbsoluteAlloc(ctx.io, abs, ctx.arena)) |r| return r else |e| switch (e) {
+        error.OutOfMemory, error.Canceled => return e,
+        else => {},
+    }
     const dir = std.fs.path.dirnamePosix(abs) orelse return abs;
     const real_dir = try std.Io.Dir.realPathFileAbsoluteAlloc(ctx.io, dir, ctx.arena);
     return std.fs.path.join(ctx.arena, &.{ real_dir, std.fs.path.basenamePosix(abs) });
@@ -742,6 +753,14 @@ fn writeStep(ctx: *Context, s: *const Step) !void {
     }
 }
 
+/// Removes the source of a move whose destination is written. A cancel waits until it is done,
+/// so that it never leaves both files; the next wait reports it.
+fn removeMoved(io: std.Io, abs: []const u8) !void {
+    const was = io.swapCancelProtection(.blocked);
+    defer _ = io.swapCancelProtection(was);
+    return std.Io.Dir.cwd().deleteFile(io, abs);
+}
+
 fn summary(w: *std.Io.Writer, op: Op) !void {
     switch (op) {
         .add => |x| try w.print("A {s}", .{x.path}),
@@ -752,7 +771,8 @@ fn summary(w: *std.Io.Writer, op: Op) !void {
 
 /// The result when the write phase fails at step `i`. Earlier steps stay applied (each
 /// was atomic on its own); nothing is rolled back. `moved` means step `i` wrote its move
-/// destination but could not remove the source.
+/// destination but could not remove the source. A cancel of the task gives a cancelled result
+/// that still lists what was applied.
 fn stopped(ctx: *Context, steps: []const Step, i: usize, err: anyerror, moved: bool) !Output {
     var out: std.Io.Writer.Allocating = .init(ctx.arena);
     const w = &out.writer;
@@ -776,7 +796,9 @@ fn stopped(ctx: *Context, steps: []const Step, i: usize, err: anyerror, moved: b
         try w.writeByte('\n');
         try summary(w, s.op);
     }
-    return .{ .text = out.written(), .status = .failed };
+    if (err != error.Canceled) return .{ .text = out.written(), .status = .failed };
+    ctx.task_canceled = true;
+    return .{ .text = out.written(), .status = .cancelled };
 }
 
 // ---------------------------------------------------------------- tests
@@ -1128,4 +1150,39 @@ test "fuzz: patch_apply" {
         }
     };
     try std.testing.fuzz({}, Probe.run, .{ .corpus = &(@import("fuzz_seed").slices(.{"*** Begin Patch\n*** Update File: a\n@@\n-a\n+b\n*** End Patch\n"}) ++ @import("fuzz_corpus").patch_apply.*) });
+}
+
+test "a cancel in the middle of a move finishes the move, then stops the patch" {
+    const t = try TestEnv.init(32768);
+    defer t.deinit();
+    const io = std.testing.io;
+    try t.writeProjectFile("a.txt", "one\n");
+    const S = struct {
+        var half: std.Io.Event = .unset;
+        fn wait(i: std.Io) void {
+            half.set(i);
+            const was = i.swapCancelProtection(.blocked);
+            defer _ = i.swapCancelProtection(was);
+            i.sleep(.fromMilliseconds(150), .awake) catch {};
+        }
+        fn go(env: *TestEnv) chat.ToolResult {
+            const reg = Registry.init(&file_tools.list);
+            _ = reg.execute(&env.ctx, .{ .id = "1", .name = "read", .args_json = "{\"path\":\"a.txt\"}" });
+            return reg.execute(&env.ctx, .{ .id = "2", .name = "apply_patch", .args_json =
+                \\{"patch":"*** Begin Patch\n*** Update File: a.txt\n*** Move to: b.txt\n@@\n-one\n+two\n*** Add File: c.txt\n+c\n*** End Patch"}
+            });
+        }
+    };
+    S.half = .unset;
+    test_before_remove = S.wait;
+    defer test_before_remove = null;
+    var fut = try io.concurrent(S.go, .{t});
+    S.half.waitUncancelable(io);
+    const r = fut.cancel(io);
+    try std.testing.expectEqual(chat.ToolStatus.cancelled, r.status);
+    try std.testing.expect(t.ctx.task_canceled);
+    try std.testing.expect(std.mem.indexOf(u8, r.content, "applied:\nR a.txt -> b.txt\nnot applied:\nA c.txt") != null);
+    try std.testing.expectEqualStrings("two\n", try t.readProjectFile("b.txt"));
+    try std.testing.expectError(error.FileNotFound, t.readProjectFile("a.txt"));
+    try std.testing.expectError(error.FileNotFound, t.readProjectFile("c.txt"));
 }

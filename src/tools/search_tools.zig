@@ -151,7 +151,7 @@ fn globWith(ctx: *Context, args: std.json.Value, limits: Limits) anyerror!Output
             if (gm.over) break;
             continue;
         }
-        const mtime: i96 = if (cwd.statFile(ctx.io, e.abs, .{ .follow_symlinks = false })) |s| s.mtime.nanoseconds else |_| 0;
+        const mtime: i96 = if (cwd.statFile(ctx.io, e.abs, .{ .follow_symlinks = false })) |s| s.mtime.nanoseconds else |err| if (err == error.Canceled) return err else 0;
         const shown = display(base, e);
         const p = if (e.kind == .dir) try std.fmt.allocPrint(ctx.arena, "{s}/", .{shown}) else try ctx.arena.dupe(u8, shown);
         try hits.append(ctx.arena, .{ .path = p, .mtime = mtime });
@@ -231,7 +231,7 @@ const Search = struct {
     fn file(s: *Search, abs: []const u8, shown: []const u8) !void {
         const gpa = s.ctx.gpa;
         const bytes = (walk.readFileNoFollow(s.ctx.io, abs, gpa, max_grep_file_bytes) catch |e| switch (e) {
-            error.OutOfMemory => return e,
+            error.OutOfMemory, error.Canceled => return e,
             else => return,
         }) orelse return;
         defer gpa.free(bytes);
@@ -563,4 +563,21 @@ test "grep charges empty lines, so an epsilon-heavy pattern over many empty line
     const args = try std.fmt.allocPrint(t.ctx.arena, "{{\"pattern\":\"{s}\"}}", .{&pattern});
     const r = try grepWith(&t.ctx, try testArgs(t, args), .{ .regex_work = 10_000_000 });
     try std.testing.expect(std.mem.indexOf(u8, r.text, "regex work limit reached") != null);
+}
+
+test "a cancel that meets a file does not skip it" {
+    const t = try TestEnv.init(32768);
+    defer t.deinit();
+    try t.writeProjectFile("a.txt", "main\n");
+    const S = struct {
+        fn go(ctx: *Context) anyerror!void {
+            var re = try regex.compile(ctx.gpa, "main");
+            defer re.deinit(ctx.gpa);
+            var out: std.Io.Writer.Allocating = .init(ctx.arena);
+            var s: Search = .{ .ctx = ctx, .re = &re, .fold = false, .max_results = 1, .out = &out.writer };
+            defer s.line_buf.deinit(ctx.gpa);
+            try s.file(try std.fs.path.join(ctx.arena, &.{ ctx.root, "a.txt" }), "a.txt");
+        }
+    };
+    try std.testing.expectError(error.Canceled, registry.runCanceled(S.go, .{&t.ctx}));
 }

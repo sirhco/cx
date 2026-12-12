@@ -191,7 +191,7 @@ pub const Walker = struct {
         }
         const abs = try self.arena.dupe(u8, try self.absOf(rel_path));
         const contents = (readFileNoFollow(self.io, abs, self.gpa, max_ignore_file_bytes) catch |e| switch (e) {
-            error.OutOfMemory => return e,
+            error.OutOfMemory, error.Canceled => return e,
             else => return,
         }) orelse return;
         defer self.gpa.free(contents);
@@ -233,7 +233,10 @@ pub const Walker = struct {
                 const kind: Kind = switch (e.kind) {
                     .file => .file,
                     .directory => .dir,
-                    .unknown => switch ((dir.statFile(self.io, e.name, .{ .follow_symlinks = false }) catch continue).kind) {
+                    .unknown => switch ((dir.statFile(self.io, e.name, .{ .follow_symlinks = false }) catch |err| switch (err) {
+                        error.Canceled => return error.Canceled,
+                        else => continue,
+                    }).kind) {
                         .file => .file,
                         .directory => .dir,
                         else => continue,
@@ -420,4 +423,16 @@ test "walker stops with ignore_limit when hostile .gitignore patterns exhaust th
     // (which costs ~20x this budget here).
     try testing.expect(w.ignore_work > w.max_ignore_work);
     try testing.expect(w.ignore_work < w.max_ignore_work + 1000);
+}
+
+test "a cancel that meets an ignore file ends the walk" {
+    var t = try Tree.init(&.{.{ "a.txt", "" }});
+    defer t.deinit();
+    const S = struct {
+        fn go(tree: *Tree) anyerror!void {
+            var w = Walker.init(tree.arena.allocator(), testing.allocator, testing.io, tree.root, "");
+            _ = try collect(tree.arena.allocator(), &w);
+        }
+    };
+    try testing.expectError(error.Canceled, @import("../registry.zig").runCanceled(S.go, .{&t}));
 }

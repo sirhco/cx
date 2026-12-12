@@ -78,7 +78,8 @@ const Job = struct {
             const n = job.pipe.readStreaming(io, &.{&buf}) catch return;
             if (n == 0) continue;
             if (builtin.is_test and test_pump_delay_ms > 0) io.sleep(.fromMilliseconds(test_pump_delay_ms), .awake) catch return;
-            job.append(io, buf[0..n]) catch {}; // a full disk loses output, not the job
+            // A full disk loses output, not the job.
+            job.append(io, buf[0..n]) catch |e| if (e == error.Canceled) return;
         }
     }
 
@@ -127,14 +128,17 @@ const Job = struct {
     }
 
     /// Kills what is left, reaps, stops the pump and closes the pipe. The log stays open
-    /// for `status` until `destroy`. Idempotent.
+    /// for `status` until `destroy`. Idempotent. A cancel of the calling task waits until it
+    /// is done: passed on to the reaper, it would leave a zombie.
     fn join(job: *Job, io: Io) void {
         if (job.joined) return;
+        const was = io.swapCancelProtection(.blocked);
+        defer _ = io.swapCancelProtection(was);
         if (job.live()) killGroup(job.pid, .KILL);
         if (job.reaper) |*f| f.await(io);
         // Give the pump a moment to copy what the pipe still holds, then interrupt a
         // read that a process outside the group keeps open.
-        job.awaitDrain(io) catch {};
+        job.awaitDrain(io) catch unreachable; // blocked
         if (job.pump) |*f| f.cancel(io);
         job.pipe.close(io);
         job.joined = true;
@@ -210,6 +214,9 @@ pub const ShellJobs = struct {
         pipe_w.close(io);
         const spawned = try child;
 
+        // From here on a cancel waits: the clean-up below must reap the child.
+        const was = io.swapCancelProtection(.blocked);
+        defer _ = io.swapCancelProtection(was);
         const job = gpa.create(Job) catch |e| {
             var c = spawned;
             killGroup(c.id.?, .KILL);
@@ -269,7 +276,8 @@ pub const ShellJobs = struct {
     }
 
     /// SIGTERM to the job's group, SIGKILL after `stop_grace_ms`, then reap. Stopping a
-    /// finished job only kills group members that still hold its log open.
+    /// finished job only kills group members that still hold its log open. A cancel of the
+    /// calling task cuts the wait short; the job is ended before that is reported.
     pub fn stop(self: *ShellJobs, io: Io, id: u32) !void {
         try self.mutex.lock(io);
         defer self.mutex.unlock(io);
@@ -279,7 +287,10 @@ pub const ShellJobs = struct {
             killGroup(job.pid, .TERM);
             var waited: u32 = 0;
             while (!job.exited.load(.acquire) and waited < stop_grace_ms) : (waited += poll_ms)
-                try io.sleep(.fromMilliseconds(poll_ms), .awake);
+                io.sleep(.fromMilliseconds(poll_ms), .awake) catch |e| {
+                    job.join(io);
+                    return e;
+                };
         }
         job.join(io);
     }
@@ -510,4 +521,67 @@ test "a finished job whose child holds the pipe delays one status only, and a ca
     // 20 full waits would take 4 s.
     try std.testing.expect(Io.Timestamp.now(io, .awake).toMilliseconds() - start < 2000);
     try std.testing.expect(!jobs.jobs.items[0].drained.load(.acquire)); // still held
+}
+
+/// A temporary folder with a job in it, for the tests that cancel `stop`.
+const StopEnv = struct {
+    tmp: std.testing.TmpDir,
+    dir: [:0]u8,
+    env: std.process.Environ.Map,
+    jobs: ShellJobs,
+
+    fn init(script: []const u8) !StopEnv {
+        const gpa = std.testing.allocator;
+        const io = std.testing.io;
+        var s: StopEnv = .{ .tmp = std.testing.tmpDir(.{}), .dir = undefined, .env = undefined, .jobs = .init(gpa) };
+        errdefer s.tmp.cleanup();
+        try s.tmp.dir.createDirPath(io, "blobs");
+        s.dir = try s.tmp.dir.realPathFileAlloc(io, ".", gpa);
+        errdefer gpa.free(s.dir);
+        s.env = try testEnv(gpa);
+        errdefer s.env.deinit();
+        _ = try s.jobs.startInSession(io, &s.env, s.dir, &.{ "/bin/sh", "-c", script }, s.dir);
+        return s;
+    }
+
+    fn deinit(s: *StopEnv) void {
+        s.jobs.deinit(std.testing.io);
+        s.env.deinit();
+        std.testing.allocator.free(s.dir);
+        s.tmp.cleanup();
+    }
+};
+
+test "a cancel while stop waits for a stubborn job still ends and reaps it" {
+    const io = std.testing.io;
+    var s = try StopEnv.init("trap '' TERM; echo up; while :; do sleep 1; done");
+    defer s.deinit();
+    const job = s.jobs.jobs.items[0];
+    while (true) {
+        const st = try s.jobs.status(io, std.testing.allocator, 1, 64);
+        defer std.testing.allocator.free(st.output_tail);
+        if (st.output_tail.len > 0) break;
+        try io.sleep(.fromMilliseconds(10), .awake);
+    }
+    try std.testing.expectError(error.Canceled, @import("registry.zig").runCanceled(ShellJobs.stop, .{ &s.jobs, io, 1 }));
+    try std.testing.expect(job.joined);
+    try expectGone(io, job.pid);
+}
+
+test "a cancel while stop waits for the last output is not lost" {
+    const io = std.testing.io;
+    test_pump_delay_ms = 600;
+    defer test_pump_delay_ms = 0;
+    var s = try StopEnv.init("echo hi");
+    defer s.deinit();
+    const job = s.jobs.jobs.items[0];
+    while (!job.exited.load(.acquire)) try io.sleep(.fromMilliseconds(1), .awake);
+    const S = struct {
+        fn go(jobs: *ShellJobs) anyerror!void {
+            try jobs.stop(std.testing.io, 1);
+            try std.testing.io.checkCancel();
+        }
+    };
+    try std.testing.expectError(error.Canceled, @import("registry.zig").runCanceled(S.go, .{&s.jobs}));
+    try std.testing.expect(job.joined);
 }
