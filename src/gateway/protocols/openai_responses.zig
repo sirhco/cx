@@ -109,6 +109,7 @@ const Err = struct { code: ?std.json.Value = null, type: ?[]const u8 = null, mes
 /// know never makes the whole payload malformed.
 const Item = struct {
     type: []const u8 = "",
+    id: ?std.json.Value = null,
     call_id: ?[]const u8 = null,
     name: ?[]const u8 = null,
     arguments: ?std.json.Value = null,
@@ -117,6 +118,7 @@ const Item = struct {
 const Wire = struct {
     type: []const u8 = "",
     output_index: ?u32 = null,
+    item_id: ?[]const u8 = null,
     delta: ?std.json.Value = null,
     arguments: ?std.json.Value = null,
     item: ?Item = null,
@@ -148,6 +150,13 @@ const Seen = struct {
     sent: usize = 0,
     /// Hash of a function call's `call_id`.
     id: u64 = 0,
+    /// Hash of its item's `id`, when it was opened with one.
+    item: ?u64 = null,
+    /// Hash of the argument bytes forwarded, however they were split.
+    content: std.hash.Wyhash = .init(0),
+    /// An argument event named an item cx does not know, so only its index says the
+    /// arguments are this call's. Cleared when the finished item has the same ones.
+    doubt: bool = false,
 };
 
 /// Turns Responses SSE `data:` payloads into `event.Event`s. Payload bytes are
@@ -201,17 +210,21 @@ pub const Decoder = struct {
             const call = (try self.startCall(index, item, sink)) orelse return;
             try self.args(index, call, string(item.arguments) orelse "", sink);
         } else if (is(w.type, "response.function_call_arguments.delta")) {
-            const call = self.calls.getPtr(index) orelse return self.malformed(sink, "responses stream sent arguments for an unknown tool call");
+            const at = (try self.route(w.output_index, w.item_id, sink)) orelse return;
+            const call = self.calls.getPtr(at).?;
             if (!call.open) return self.malformed(sink, "responses stream reused a finished tool call");
-            try self.args(index, call, string(w.delta) orelse "", sink);
+            try self.args(at, call, string(w.delta) orelse "", sink);
         } else if (is(w.type, "response.function_call_arguments.done")) {
-            const call = self.calls.getPtr(index) orelse return self.malformed(sink, "responses stream sent arguments for an unknown tool call");
-            if (call.open) _ = try self.settleArgs(index, call, string(w.arguments) orelse "", sink);
+            const at = (try self.route(w.output_index, w.item_id, sink)) orelse return;
+            const call = self.calls.getPtr(at).?;
+            if (call.open) _ = try self.settleArgs(at, call, string(w.arguments) orelse "", sink);
         } else if (is(w.type, "response.output_item.done")) {
             const item = w.item orelse return;
-            // Without an index a message cannot be matched with the text already sent.
+            // Without an index a message cannot be matched with the text already sent. Limit:
+            // a server that sends only finished items, without indexes, gets just its first
+            // message through.
             if (w.output_index == null and self.saw_text and is(item.type, "message")) return;
-            try self.finishItem(index, item, sink);
+            try self.finishItem(w.output_index, item, sink);
         } else if (is(w.type, "response.completed") or is(w.type, "response.done") or is(w.type, "response.incomplete") or is(w.type, "response.failed")) {
             try self.terminal(w, sink);
         } else if (is(w.type, "error")) {
@@ -256,25 +269,59 @@ pub const Decoder = struct {
             try self.malformed(sink, "responses stream reused a tool call's call_id");
             return null;
         }
+        const item_id = itemHash(string(item.id));
+        if (item_id) |h| if (self.findItem(h) != null) {
+            try self.malformed(sink, "responses stream reused a tool call's item id");
+            return null;
+        };
         const call = (try self.slot(&self.calls, index, sink)) orelse return null;
         call.open = true;
         call.id = std.hash.Wyhash.hash(0, id);
+        call.item = item_id;
         try sink.emit(.{ .tool_call_start = .{ .index = index, .id = id, .name = item.name orelse "" } });
         return call;
+    }
+
+    /// The index of the call an argument event is for. Its labels must not name two calls,
+    /// and one of them must name a call. Null after reporting a malformed stream.
+    fn route(self: *Decoder, output_index: ?u32, item_id: ?[]const u8, sink: event.Sink) !?u32 {
+        const item = itemHash(item_id);
+        const named: ?u32 = if (item) |h| self.findItem(h) else null;
+        const index = output_index orelse named orelse {
+            try self.malformed(sink, "responses stream sent arguments without saying for which tool call");
+            return null;
+        };
+        const call = self.calls.getPtr(index) orelse {
+            try self.malformed(sink, "responses stream sent arguments for an unknown tool call");
+            return null;
+        };
+        if (named) |n| if (n != index) {
+            try self.malformed(sink, "responses stream sent arguments labelled for two tool calls");
+            return null;
+        };
+        // Not malformed yet: GitHub Copilot sends a new item id with every event.
+        if (item != null and named == null) call.doubt = true;
+        return index;
+    }
+
+    fn findItem(self: *Decoder, item: u64) ?u32 {
+        for (self.calls.keys(), self.calls.values()) |index, c| if (c.item == item) return index;
+        return null;
     }
 
     fn args(_: *Decoder, index: u32, call: *Seen, fragment: []const u8, sink: event.Sink) !void {
         if (fragment.len == 0) return;
         call.sent += fragment.len;
+        call.content.update(fragment);
         try sink.emit(.{ .tool_call_delta = .{ .index = index, .args_fragment = fragment } });
     }
 
     /// Reconciles the complete arguments with the fragments already sent: all of them when
-    /// none were, else the lengths must agree. False after reporting a malformed stream.
+    /// none were, else both must be the same bytes. False after reporting a malformed stream.
     fn settleArgs(self: *Decoder, index: u32, call: *Seen, full: []const u8, sink: event.Sink) !bool {
         if (call.sent == 0) {
             try self.args(index, call, full, sink);
-        } else if (full.len != 0 and full.len != call.sent) {
+        } else if (full.len != 0 and (full.len != call.sent or std.hash.Wyhash.hash(0, full) != call.content.final())) {
             try self.malformed(sink, "responses tool call arguments do not match their fragments");
             return false;
         }
@@ -290,23 +337,29 @@ pub const Decoder = struct {
     }
 
     /// A completed output item. Servers that stream no deltas send everything here.
-    fn finishItem(self: *Decoder, at: u32, item: Item, sink: event.Sink) !void {
+    fn finishItem(self: *Decoder, at: ?u32, item: Item, sink: event.Sink) !void {
         if (is(item.type, "function_call")) {
-            const index = self.findCall(item.call_id orelse "") orelse at;
+            const index = self.findCall(item.call_id orelse "") orelse if (item.call_id == null)
+                (try self.route(at, string(item.id), sink)) orelse return
+            else
+                at orelse 0;
             const call = self.calls.getPtr(index) orelse (try self.startCall(index, item, sink)) orelse return;
             // Another call's arguments must never reach this one's tool.
             if (item.call_id) |id| if (call.id != std.hash.Wyhash.hash(0, id))
                 return self.malformed(sink, "responses stream finished a different tool call than it opened");
             if (!call.open) return;
-            const full = string(item.arguments);
-            // Left open: the final list may bring the arguments, else `terminal` fails.
-            if (full == null and call.sent == 0) return;
-            if (!try self.settleArgs(index, call, full orelse "", sink)) return;
+            // Left open without complete arguments: the final list may bring them, and
+            // `terminal` decides. An empty string means the call has none.
+            const full = string(item.arguments) orelse return;
+            if (full.len == 0 and call.sent > 0) return;
+            if (!try self.settleArgs(index, call, full, sink)) return;
+            if (item.call_id != null) call.doubt = false;
+            if (call.doubt) return;
             call.open = false;
             try sink.emit(.{ .tool_call_end = .{ .index = index } });
         } else if (is(item.type, "message")) {
             if (self.unplaced_text) return;
-            const seen = (try self.slot(&self.texts, at, sink)) orelse return;
+            const seen = (try self.slot(&self.texts, at orelse 0, sink)) orelse return;
             if (seen.sent > 0) return;
             const parts = item.content orelse return;
             if (parts != .array) return;
@@ -320,14 +373,14 @@ pub const Decoder = struct {
 
     fn terminal(self: *Decoder, w: Wire, sink: event.Sink) !void {
         const r = w.response orelse return self.malformed(sink, "responses stream ended without a response");
-        const status = r.status orelse if (is(w.type, "response.incomplete")) "incomplete" else if (is(w.type, "response.failed")) "failed" else "completed";
+        const status = r.status orelse if (is(w.type, "response.incomplete")) "incomplete" else "completed";
         if (r.usage) |u| try sink.emit(.{ .usage = .{
             .input_tokens = u.input_tokens orelse 0,
             .output_tokens = u.output_tokens orelse 0,
             .cache_read_tokens = if (u.input_tokens_details) |d| d.cached_tokens orelse 0 else 0,
         } });
         const incomplete = is(status, "incomplete");
-        if (!incomplete and !is(status, "completed")) return self.fail(r.@"error" orelse .{}, sink);
+        if (is(w.type, "response.failed") or r.@"error" != null or (!incomplete and !is(status, "completed"))) return self.fail(r.@"error" orelse .{}, sink);
         // The final list repeats what was streamed, and may hold what was not. It may also
         // leave items out, so its positions do not match earlier indexes: calls are matched
         // by `call_id`, and text counts only when none was streamed.
@@ -340,6 +393,8 @@ pub const Decoder = struct {
             try self.finishItem(free, item, sink);
             if (self.done) return;
         }
+        for (self.calls.values()) |call| if (call.open and call.doubt)
+            return self.malformed(sink, "responses stream sent arguments for an unknown item");
         // Better to fail the turn than to run a call with made-up empty arguments.
         if (!incomplete) for (self.calls.values()) |call| if (call.open and call.sent == 0)
             return self.malformed(sink, "responses stream ended without a tool call's arguments");
@@ -400,6 +455,12 @@ fn statusOf(code: []const u8) ?u16 {
 
 fn is(a: []const u8, b: []const u8) bool {
     return std.mem.eql(u8, a, b);
+}
+
+/// Hash of an item id; null without one.
+fn itemHash(id: ?[]const u8) ?u64 {
+    const s = id orelse return null;
+    return if (s.len == 0) null else std.hash.Wyhash.hash(0, s);
 }
 
 fn string(v: ?std.json.Value) ?[]const u8 {
@@ -566,6 +627,9 @@ test "errors map to retryable and terminal statuses" {
         .{ .wire = "{\"type\":\"response.failed\",\"response\":{\"error\":{\"code\":\"context_length_exceeded\",\"message\":\"big\"}}}", .status = 400, .text = "the input exceeds the context window of this model" },
         .{ .wire = "{\"type\":\"response.failed\",\"response\":{\"error\":{\"type\":\"usage_limit_reached\",\"message\":\"later\"}}}", .status = 400, .text = "later" },
         .{ .wire = "{\"type\":\"error\",\"error\":{\"type\":\"context_length_exceeded\",\"code\":\"x\",\"message\":\"big\"}}", .status = 400, .text = "the input exceeds the context window of this model" },
+        .{ .wire = "{\"type\":\"response.failed\",\"response\":{\"status\":\"completed\",\"error\":{\"code\":\"rate_limit_exceeded\",\"message\":\"slow\"}}}", .status = 429, .text = "slow" },
+        .{ .wire = "{\"type\":\"response.failed\",\"response\":{\"status\":\"incomplete\"}}", .status = 500, .text = "the provider reported an error without a message" },
+        .{ .wire = "{\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"error\":{\"message\":\"oops\"}}}", .status = 500, .text = "oops" },
         .{ .wire = "{\"type\":\"error\",\"error\":{\"type\":\"invalid_request_error\",\"code\":null,\"message\":\"bad\"}}", .status = 400, .text = "bad" },
         .{ .wire = "{\"type\":\"error\",\"error\":{\"code\":503,\"message\":\"busy\"}}", .status = 500, .text = "busy" },
         .{ .wire = "{\"type\":\"error\"}", .status = 500, .text = "the provider reported an error without a message" },
@@ -682,6 +746,97 @@ test "output items are capped, streamed or in the final list" {
     }
 }
 
+/// Two open calls, `a`/`read` at index 0 and `b`/`shell` at index 1, for the routing tests.
+const two_calls = [_][]const u8{
+    "{\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"type\":\"function_call\",\"id\":\"fa\",\"call_id\":\"a\",\"name\":\"read\"}}",
+    "{\"type\":\"response.output_item.added\",\"output_index\":1,\"item\":{\"type\":\"function_call\",\"id\":\"fb\",\"call_id\":\"b\",\"name\":\"shell\"}}",
+};
+const two_done = [_][]const u8{
+    "{\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"type\":\"function_call\",\"id\":\"fa\",\"call_id\":\"a\",\"name\":\"read\",\"arguments\":\"[1,2]\"}}",
+    "{\"type\":\"response.output_item.done\",\"output_index\":1,\"item\":{\"type\":\"function_call\",\"id\":\"fb\",\"call_id\":\"b\",\"name\":\"shell\",\"arguments\":\"[3,4]\"}}",
+};
+const completed = "{\"type\":\"response.completed\",\"response\":{}}";
+
+/// An arguments delta labelled with `labels`, JSON fields that end in a comma.
+fn argsDelta(comptime labels: []const u8, comptime fragment: []const u8) []const u8 {
+    return "{\"type\":\"response.function_call_arguments.delta\"," ++ labels ++ "\"delta\":\"" ++ fragment ++ "\"}";
+}
+
+test "an argument event that could be another call's is malformed" {
+    const gpa = std.testing.allocator;
+    const at0 = "\"output_index\":0,";
+    const at1 = "\"output_index\":1,";
+    const fa = "\"item_id\":\"fa\",";
+    const fb = "\"item_id\":\"fb\",";
+    const new = "\"item_id\":\"new\",";
+    for ([_][]const []const u8{
+        // Indexes swapped, with and without the complete arguments after them.
+        &(two_calls ++ .{ argsDelta(at1 ++ fa, "[1,2]"), argsDelta(at0 ++ fb, "[3,4]") } ++ two_done ++ .{completed}),
+        &(two_calls ++ .{ argsDelta(at1 ++ fa, "[1,2]"), argsDelta(at0 ++ fb, "[3,4]"), completed }),
+        // Swapped without ids: only the content tells, at the same length.
+        &(two_calls ++ .{ argsDelta(at1, "[1,2]"), argsDelta(at0, "[3,4]") } ++ two_done ++ .{completed}),
+        // Nothing names the call.
+        &(two_calls ++ .{argsDelta("", "[3,4]")} ++ two_done ++ .{completed}),
+        &(two_calls ++ .{argsDelta(new, "[3,4]")} ++ two_done ++ .{completed}),
+        &(two_calls ++ .{"{\"type\":\"response.function_call_arguments.done\",\"arguments\":\"[3,4]\"}"} ++ two_done ++ .{completed}),
+        &(two_calls ++ .{"{\"type\":\"response.output_item.done\",\"item\":{\"type\":\"function_call\",\"arguments\":\"[3,4]\"}}"} ++ two_done ++ .{completed}),
+        // An id of no known call, and nothing later that confirms the index.
+        &(two_calls ++ .{ argsDelta(at0 ++ new, "[3,4]"), argsDelta(at1 ++ new, "[1,2]"), completed }),
+        // Two items with one id.
+        &.{ two_calls[0], "{\"type\":\"response.output_item.added\",\"output_index\":1,\"item\":{\"type\":\"function_call\",\"id\":\"fa\",\"call_id\":\"b\",\"name\":\"shell\"}}" },
+    }, 0..) |payloads, i| {
+        errdefer std.debug.print("case {d}\n", .{i});
+        var acc = event.Accumulator.init(gpa);
+        defer acc.deinit();
+        try feedAll(gpa, payloads, &acc);
+        try std.testing.expectEqual(null, acc.finish);
+        try std.testing.expect(acc.failure != null);
+        try std.testing.expectEqual(event.ErrorKind.stream_malformed, acc.failure.?.kind);
+    }
+}
+
+test "argument events reach their call by index, by item id, or by both" {
+    const gpa = std.testing.allocator;
+    for ([_][]const []const u8{
+        // No `output_index`: the item id names the call.
+        &(two_calls ++ .{ argsDelta("\"item_id\":\"fb\",", "[3,4]"), argsDelta("\"item_id\":\"fa\",", "[1,2]") } ++ two_done ++ .{completed}),
+        // No `item_id`, complete arguments or not.
+        &(two_calls ++ .{ argsDelta("\"output_index\":1,", "[3,"), argsDelta("\"output_index\":0,", "[1,2]"), argsDelta("\"output_index\":1,", "4]"), completed }),
+        // GitHub Copilot sends a new item id with every event; the finished item confirms.
+        &(two_calls ++ .{ argsDelta("\"output_index\":1,\"item_id\":\"x\",", "[3,"), argsDelta("\"output_index\":1,\"item_id\":\"y\",", "4]") } ++ two_done ++ .{completed}),
+    }, 0..) |payloads, i| {
+        errdefer std.debug.print("case {d}\n", .{i});
+        var acc = event.Accumulator.init(gpa);
+        defer acc.deinit();
+        try feedAll(gpa, payloads, &acc);
+        try std.testing.expectEqual(null, acc.failure);
+        const m = try acc.message();
+        try std.testing.expectEqualStrings("[1,2]", m.tool_calls[0].args_json);
+        try std.testing.expectEqualStrings("[3,4]", m.tool_calls[1].args_json);
+    }
+}
+
+test "the content check does not depend on how arguments were split" {
+    const gpa = std.testing.allocator;
+    var full: [130]u8 = undefined;
+    for (&full, 0..) |*c, i| c.* = 'a' + @as(u8, @intCast(i % 26));
+    for (1..full.len + 1) |step| for ([_]bool{ true, false }) |same| {
+        var d = Decoder.init(gpa);
+        defer d.deinit();
+        var acc = event.Accumulator.init(gpa);
+        defer acc.deinit();
+        try d.feed(two_calls[0], acc.sink());
+        var buf: [512]u8 = undefined;
+        var at: usize = 0;
+        while (at < full.len) : (at += step)
+            try d.feed(try std.fmt.bufPrint(&buf, "{{\"type\":\"response.function_call_arguments.delta\",\"output_index\":0,\"delta\":\"{s}\"}}", .{full[at..@min(at + step, full.len)]}), acc.sink());
+        var other = full;
+        if (!same) other[step - 1] = '0';
+        try d.feed(try std.fmt.bufPrint(&buf, "{{\"type\":\"response.function_call_arguments.done\",\"output_index\":0,\"arguments\":\"{s}\"}}", .{other}), acc.sink());
+        try std.testing.expectEqual(same, acc.failure == null);
+    };
+}
+
 test "fuzz: openai_responses_decode" {
     const Probe = struct {
         fn run(_: void, smith: *std.testing.Smith) !void {
@@ -699,6 +854,55 @@ test "fuzz: openai_responses_decode" {
             // A response both finished and failed would be persisted and retried.
             try std.testing.expect(acc.finish == null or acc.failure == null);
             _ = try acc.message();
+            try routing(smith);
+        }
+
+        /// Feeds two calls whose argument events carry right, wrong, unknown or no labels.
+        /// Property: a finished response never gives a call the other one's arguments.
+        fn routing(smith: *std.testing.Smith) !void {
+            const own = [_][]const u8{ "[1,2]", "[3,4]" };
+            const items = [_][]const u8{ "fa", "fb" };
+            const Label = enum { right, wrong, none, unknown };
+            var acc = event.Accumulator.init(std.testing.allocator);
+            defer acc.deinit();
+            var d = Decoder.init(std.testing.allocator);
+            defer d.deinit();
+            for (two_calls) |p| try d.feed(p, acc.sink());
+            const finished_items = smith.value(bool);
+            var next = [_]usize{ 0, 0 };
+            while (next[0] + next[1] < own[0].len + own[1].len) {
+                var k: usize = @intFromBool(smith.value(bool));
+                if (next[k] == own[k].len) k = 1 - k;
+                const fragment = own[k][next[k]..@min(next[k] + 1 + smith.value(u2), own[k].len)];
+                next[k] += fragment.len;
+                var index = smith.value(Label);
+                const id = smith.value(Label);
+                // Labels that agree on the wrong call can only be caught by a finished item.
+                if (!finished_items and (id == .wrong or id == .none) and index != .right) index = .right;
+                var buf: [256]u8 = undefined;
+                var w: std.Io.Writer = .fixed(&buf);
+                try w.writeAll("{\"type\":\"response.function_call_arguments.delta\",");
+                switch (index) {
+                    .right => try w.print("\"output_index\":{d},", .{k}),
+                    .wrong => try w.print("\"output_index\":{d},", .{1 - k}),
+                    .unknown => try w.writeAll("\"output_index\":9,"),
+                    .none => {},
+                }
+                switch (id) {
+                    .right => try w.print("\"item_id\":\"{s}\",", .{items[k]}),
+                    .wrong => try w.print("\"item_id\":\"{s}\",", .{items[1 - k]}),
+                    .unknown => try w.writeAll("\"item_id\":\"new\","),
+                    .none => {},
+                }
+                try w.print("\"delta\":\"{s}\"}}", .{fragment});
+                try d.feed(w.buffered(), acc.sink());
+            }
+            if (finished_items) for (two_done) |p| try d.feed(p, acc.sink());
+            try d.feed(completed, acc.sink());
+            if (acc.finish == null) return;
+            const m = try acc.message();
+            try std.testing.expectEqual(own.len, m.tool_calls.len);
+            for (own, m.tool_calls) |want, got| try std.testing.expectEqualStrings(want, got.args_json);
         }
     };
     try std.testing.fuzz({}, Probe.run, .{ .corpus = &(@import("fuzz_seed").slices(.{
