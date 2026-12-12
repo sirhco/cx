@@ -15,6 +15,7 @@
 //! group id long after its last known member could hit an unrelated group that reused
 //! the id.
 const std = @import("std");
+const builtin = @import("builtin");
 const Io = std.Io;
 const File = Io.File;
 const Child = std.process.Child;
@@ -30,7 +31,12 @@ pub const rotate_keep_bytes: u64 = 1 << 20;
 /// SIGTERM to SIGKILL.
 pub const stop_grace_ms = 300;
 const poll_ms = 20;
+/// How long `status` and `join` let the pump copy what an exited job left in the pipe.
+const drain_limit_ms = 200;
+const drain_poll_ms = 5;
 const pump_chunk = 64 * 1024;
+/// Tests set this to make the pump lag behind the job: the delay before each log write.
+var test_pump_delay_ms: u32 = 0;
 const rotated_notice = "[cx: earlier output dropped; the log is capped at 8 MiB]\n";
 
 pub const Status = struct {
@@ -54,6 +60,8 @@ const Job = struct {
     drained: std.atomic.Value(bool) = .init(false),
     reaper: ?Io.Future(void) = null,
     pump: ?Io.Future(void) = null,
+    /// Set once a `status` waited for the pump in full; later ones do not wait again.
+    drain_waited: bool = false,
     /// Set once the reaper and pump were joined and the files closed.
     joined: bool = false,
     gpa: std.mem.Allocator,
@@ -69,6 +77,7 @@ const Job = struct {
         while (true) {
             const n = job.pipe.readStreaming(io, &.{&buf}) catch return;
             if (n == 0) continue;
+            if (builtin.is_test and test_pump_delay_ms > 0) io.sleep(.fromMilliseconds(test_pump_delay_ms), .awake) catch return;
             job.append(io, buf[0..n]) catch {}; // a full disk loses output, not the job
         }
     }
@@ -104,6 +113,14 @@ const Job = struct {
         return gpa.realloc(out, got);
     }
 
+    /// Waits for the pump to reach the end of the pipe, at most `drain_limit_ms`, as a
+    /// process that outlives the job can hold the pipe open.
+    fn awaitDrain(job: *const Job, io: Io) Io.Cancelable!void {
+        var waited: u32 = 0;
+        while (!job.drained.load(.acquire) and waited < drain_limit_ms) : (waited += drain_poll_ms)
+            try io.sleep(.fromMilliseconds(drain_poll_ms), .awake);
+    }
+
     /// True while the direct child runs or a group member still holds the log pipe.
     fn live(job: *const Job) bool {
         return !job.exited.load(.acquire) or !job.drained.load(.acquire);
@@ -117,9 +134,7 @@ const Job = struct {
         if (job.reaper) |*f| f.await(io);
         // Give the pump a moment to copy what the pipe still holds, then interrupt a
         // read that a process outside the group keeps open.
-        var waited: u32 = 0;
-        while (!job.drained.load(.acquire) and waited < 200) : (waited += poll_ms)
-            io.sleep(.fromMilliseconds(poll_ms), .awake) catch break;
+        job.awaitDrain(io) catch {};
         if (job.pump) |*f| f.cancel(io);
         job.pipe.close(io);
         job.joined = true;
@@ -235,11 +250,17 @@ pub const ShellJobs = struct {
         return error.UnknownJob;
     }
 
+    /// The first call after the job exited may wait up to `drain_limit_ms`, with other calls
+    /// held off meanwhile, so that the tail has everything the job wrote.
     pub fn status(self: *ShellJobs, io: Io, gpa: std.mem.Allocator, id: u32, tail_bytes: usize) !Status {
         try self.mutex.lock(io);
         defer self.mutex.unlock(io);
         const job = try self.find(id);
         const running = !job.exited.load(.acquire);
+        if (!running and !job.drain_waited) {
+            try job.awaitDrain(io);
+            job.drain_waited = true;
+        }
         const code: ?u8 = if (running) null else if (job.term) |t| switch (t) {
             .exited => |c| c,
             else => null,
@@ -411,4 +432,82 @@ test "at most max_jobs run at once; finished jobs make room" {
     try std.testing.expectError(error.UnknownJob, jobs.status(io, gpa, quick, 1));
     const p10 = try std.fmt.bufPrint(&path_buf, "{s}/s10.log", .{dir});
     try std.testing.expectError(error.TooManyJobs, jobs.start(io, &env, dir, &.{ "/bin/sleep", "30" }, p10));
+}
+
+/// Waits until the job's process was reaped, without `status`.
+fn awaitExit(jobs: *ShellJobs, io: Io) !void {
+    var i: usize = 0;
+    while (i < 4000) : (i += 1) {
+        if (jobs.jobs.items[0].exited.load(.acquire)) return;
+        try io.sleep(.fromMilliseconds(1), .awake);
+    }
+    return error.JobStillRunning;
+}
+
+test "the first status of a finished job has its last output, however late the pump is" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    defer test_pump_delay_ms = 0;
+    for ([_]struct { script: []const u8, delay_ms: u32, len: usize }{
+        .{ .script = "echo END; exit 3", .delay_ms = 80, .len = 4 },
+        // Several pipe buffers; the last one is still in the pipe when the job exits.
+        .{ .script = "head -c 300000 /dev/zero; echo END; exit 3", .delay_ms = 25, .len = 300_004 },
+    }) |c| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var env = try testEnv(gpa);
+        defer env.deinit();
+        const dir = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+        defer gpa.free(dir);
+        const log = try std.fs.path.join(gpa, &.{ dir, "job.log" });
+        defer gpa.free(log);
+        test_pump_delay_ms = c.delay_ms;
+        var jobs = ShellJobs.init(gpa);
+        defer jobs.deinit(io);
+        const id = try jobs.start(io, &env, dir, &.{ "/bin/sh", "-c", c.script }, log);
+        try awaitExit(&jobs, io);
+        const s = try jobs.status(io, gpa, id, 1 << 20);
+        defer gpa.free(s.output_tail);
+        try std.testing.expect(!s.running);
+        try std.testing.expectEqual(@as(?u8, 3), s.exit_code);
+        try std.testing.expectEqual(c.len, s.output_tail.len);
+        try std.testing.expect(std.mem.endsWith(u8, s.output_tail, "END\n"));
+    }
+}
+
+test "a finished job whose child holds the pipe delays one status only, and a cancel ends that wait" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var env = try testEnv(gpa);
+    defer env.deinit();
+    const dir = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(dir);
+    const log = try std.fs.path.join(gpa, &.{ dir, "job.log" });
+    defer gpa.free(log);
+    var jobs = ShellJobs.init(gpa);
+    defer jobs.deinit(io);
+    const id = try jobs.start(io, &env, dir, &.{ "/bin/sh", "-c", "sleep 30 & echo END; exit 3" }, log);
+    try awaitExit(&jobs, io);
+
+    var fut = try io.concurrent(ShellJobs.status, .{ &jobs, io, gpa, id, 64 });
+    try io.sleep(.fromMilliseconds(30), .awake); // well inside the wait
+    if (fut.cancel(io)) |s| {
+        gpa.free(s.output_tail);
+        return error.TestExpectedCanceled;
+    } else |e| try std.testing.expectEqual(error.Canceled, e);
+
+    // The cancelled call released the lock; the next one waits, the others do not.
+    const start = Io.Timestamp.now(io, .awake).toMilliseconds();
+    for (0..20) |_| {
+        const s = try jobs.status(io, gpa, id, 64);
+        defer gpa.free(s.output_tail);
+        try std.testing.expect(!s.running);
+        try std.testing.expectEqual(@as(?u8, 3), s.exit_code);
+        try std.testing.expectEqualStrings("END\n", s.output_tail);
+    }
+    // 20 full waits would take 4 s.
+    try std.testing.expect(Io.Timestamp.now(io, .awake).toMilliseconds() - start < 2000);
+    try std.testing.expect(!jobs.jobs.items[0].drained.load(.acquire)); // still held
 }
