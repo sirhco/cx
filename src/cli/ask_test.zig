@@ -297,3 +297,30 @@ test "ask plain into a pipe: a stream retried partway prints the answer once" {
     try std.testing.expectEqualStrings("The answer\n", o.out);
     try std.testing.expect(std.mem.indexOf(u8, o.err, "retrying (attempt 1)") != null);
 }
+
+test "ask: an incomplete reply says why on stderr; without text the exit code is 1" {
+    const limit = "cx: note: the reply is incomplete: it reached the output token limit\n";
+    const filter = "cx: note: the reply is incomplete: the provider's content filter stopped it\n";
+    for ([_]struct { script: []const u8, code: u8, out: []const u8, err: []const u8 }{
+        .{ .script = "{\"text\":\"half\",\"finish\":\"length\"}\n", .code = 0, .out = "half\n", .err = limit },
+        .{ .script = "{\"text\":\"half\",\"finish\":\"content_filter\"}\n", .code = 0, .out = "half\n", .err = filter },
+        .{ .script = "{\"finish\":\"length\"}\n", .code = 1, .out = "\n", .err = "cx: error: the model sent no answer: it reached the output token limit\n" },
+        // Only the last reply counts.
+        .{ .script = "{\"text\":\"a\",\"tool_calls\":[{\"name\":\"todo\"}],\"finish\":\"length\"}\n{\"text\":\"b\"}\n", .code = 0, .out = "ab\n", .err = "\u{2022} todo failed: not run: " },
+        .{ .script = "{\"text\":\"half\",\"finish\":\"other\"}\n", .code = 0, .out = "half\n", .err = "" },
+    }) |c| {
+        const h = try Harness.init(c.script);
+        defer h.deinit();
+        const o = try h.ask_(&.{ "--model", "fake/m", "hi" }, null);
+        try std.testing.expectEqual(c.code, o.code);
+        try std.testing.expectEqualStrings(c.out, o.out);
+        try std.testing.expect(std.mem.indexOf(u8, o.err, c.err) != null);
+        const noted = std.mem.eql(u8, c.err, limit) or std.mem.eql(u8, c.err, filter);
+        try std.testing.expectEqual(noted, std.mem.indexOf(u8, o.err, "incomplete:") != null);
+    }
+    // NDJSON carries the reason in its `finish` event.
+    const h = try Harness.init("{\"text\":\"half\",\"finish\":\"length\"}\n");
+    defer h.deinit();
+    const o = try h.ask_(&.{ "--json", "--model", "fake/m", "hi" }, null);
+    try std.testing.expect(std.mem.indexOf(u8, o.out, "{\"type\":\"finish\",\"reason\":\"length\"}") != null);
+}

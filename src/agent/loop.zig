@@ -7,6 +7,8 @@
 //!   written, so the session log always replays (see `session.replay.load`);
 //! - tools run only after `gw.run` returned `.completed`, so a gateway retry never
 //!   re-runs a tool (R14);
+//! - calls of a reply that was cut off (output limit, content filter) do not run, as their
+//!   arguments may be incomplete; `max_cut_off_replies` such replies in a row end the turn;
 //! - every task in the group has ended before `runBatch` returns, on every path,
 //!   because tools use the session, which the caller closes afterwards.
 //!
@@ -35,6 +37,8 @@ pub const final_step_text = "denied by policy: tools are disabled on the final s
 /// Most tool calls run per step; later calls get `too_many_calls_text`.
 pub const max_calls_per_step = 128;
 pub const too_many_calls_text = "not run: more than 128 tool calls in one step; make fewer calls at once";
+/// After this many replies in a row that were cut off while calling tools, the turn fails.
+pub const max_cut_off_replies = 3;
 
 pub const Turn = struct {
     /// Must be thread-safe: concurrent read/meta tools and their per-call arenas
@@ -81,10 +85,11 @@ pub fn runTurn(t: *Turn, user_text: []const u8) !TurnResult {
     var turn_arena = std.heap.ArenaAllocator.init(t.gpa);
     defer turn_arena.deinit();
     const base_prompt = try prompt.build(turn_arena.allocator(), t.io, t.env, t.cfg, t.root, t.cwd, std.Io.Timestamp.now(t.io, .real).toMilliseconds());
+    var cut_off_replies: u32 = 0;
     var step: u32 = 1;
     while (step <= t.cfg.max_steps) : (step += 1) {
         result.steps = step;
-        if (try runStep(t, &result, base_prompt, step == t.cfg.max_steps) == .stop) break;
+        if (try runStep(t, &result, base_prompt, step == t.cfg.max_steps, &cut_off_replies) == .stop) break;
     }
     try t.session.append(.{ .turn_end = .{ .status = @tagName(result.status) } });
     try t.session.sync();
@@ -93,7 +98,7 @@ pub fn runTurn(t: *Turn, user_text: []const u8) !TurnResult {
 
 const Next = enum { next, stop };
 
-fn runStep(t: *Turn, result: *TurnResult, base_prompt: []const u8, final: bool) !Next {
+fn runStep(t: *Turn, result: *TurnResult, base_prompt: []const u8, final: bool, cut_off_replies: *u32) !Next {
     const ha = t.history_arena;
     var arena = std.heap.ArenaAllocator.init(t.gpa);
     defer arena.deinit();
@@ -133,7 +138,11 @@ fn runStep(t: *Turn, result: *TurnResult, base_prompt: []const u8, final: bool) 
         .completed => {},
     }
 
-    const msg = try dupeMessage(ha, try acc.message());
+    const finish = acc.finish orelse .stop;
+    const cut_off = finish.cutOff();
+    var reply = try acc.message();
+    if (cut_off != null) reply.tool_calls = try withWholeArgs(a, reply.tool_calls);
+    const msg = try dupeMessage(ha, reply);
     // A response with no text and no tool calls (only a stop reason) carries nothing a
     // provider accepts back; persisting it would make every later request fail. Replay
     // does not need it: the next user message simply follows the previous one.
@@ -141,9 +150,16 @@ fn runStep(t: *Turn, result: *TurnResult, base_prompt: []const u8, final: bool) 
     try t.session.append(.{ .usage = acc.usage });
     addUsage(&result.usage, acc.usage);
     try t.session.sync();
-    if (msg.tool_calls.len == 0) return .stop;
+    if (msg.tool_calls.len == 0) {
+        // Incomplete text is kept; the surface knows from the finish event.
+        if (chat.isBlank(msg.text) and (cut_off != null or finish == .other))
+            try failTurn(t, result, try a.print("the model sent no answer: {s}", .{cut_off orelse "it stopped for a reason cx does not know"}));
+        return .stop;
+    }
 
-    const results = if (final) try fixedResults(ha, msg.tool_calls, .denied, final_step_text) else try runBatch(t, msg.tool_calls, result);
+    const results = if (cut_off) |why|
+        try fixedResults(ha, msg.tool_calls, .failed, try ha.print("not run: the reply was cut off before its end ({s}), so this call may be incomplete; call again, with less in one reply", .{why}))
+    else if (final) try fixedResults(ha, msg.tool_calls, .denied, final_step_text) else try runBatch(t, msg.tool_calls, result);
     // Persist the whole batch before reporting it, so a failing surface cannot leave
     // calls without results.
     for (results) |r| try persist(t, .{ .role = .tool, .tool_result = r });
@@ -153,7 +169,28 @@ fn runStep(t: *Turn, result: *TurnResult, base_prompt: []const u8, final: bool) 
         result.status = .cancelled;
         return .stop;
     }
+    cut_off_replies.* = if (cut_off == null) 0 else cut_off_replies.* + 1;
+    if (cut_off) |why| if (cut_off_replies.* >= max_cut_off_replies) {
+        try failTurn(t, result, try a.print("{d} replies in a row were cut off while calling tools; the last one: {s}", .{ cut_off_replies.*, why }));
+        return .stop;
+    };
     return if (final) .stop else .next;
+}
+
+/// Ends the turn as failed over a reply that completed but is of no use.
+fn failTurn(t: *Turn, result: *TurnResult, message: []const u8) !void {
+    try t.surface.onEvent(.{ .failure = .{ .kind = .stream_malformed, .message = message } });
+    result.status = .failed;
+}
+
+/// `calls`, with arguments that were cut off as `{}`: servers that parse the arguments in a
+/// history would refuse every later request.
+fn withWholeArgs(a: std.mem.Allocator, calls: []const chat.ToolCall) ![]const chat.ToolCall {
+    const out = try a.dupe(chat.ToolCall, calls);
+    for (out) |*c| if (!try gateway.protocols.rawjson.isObject(a, c.args_json)) {
+        c.args_json = "{}";
+    };
+    return out;
 }
 
 const Slot = struct {
@@ -660,7 +697,7 @@ test "a user deny says so and the turn still ends done" {
     try std.testing.expect(std.mem.indexOf(u8, h.history.items[2].tool_result.?.content, "denied by user") != null);
 }
 
-test "cancel while the model streams keeps partial text, never a tool call" {
+test "cancel before the model answers leaves no tool call in the log" {
     const h = try LoopHarness.init("{\"text\":\"partial\",\"tool_calls\":[{\"name\":\"se\"}],\"sleep_ms\":2000}\n", 10, &test_tools);
     defer h.deinit();
     h.yes = true;
@@ -834,4 +871,109 @@ test "cancelling the task that runs the turn ends it as cancelled, not failed" {
     try std.testing.expectEqual(@as(usize, 1), h.history.items.len);
     try std.testing.expect(std.mem.indexOf(u8, try h.sessionLog(), "\"turn_end\":{\"status\":\"cancelled\"}") != null);
     try h.expectReplayable();
+}
+
+test "calls of a cut-off reply are not run, and the model gets to try again" {
+    for ([_]struct { finish: []const u8, want: []const u8 }{
+        .{ .finish = "length", .want = "output token limit" },
+        .{ .finish = "content_filter", .want = "content filter" },
+    }) |c| {
+        var buf: [512]u8 = undefined;
+        // The second call's arguments were cut off.
+        const script = try std.fmt.bufPrint(&buf, "{{\"text\":\"so\",\"tool_calls\":[{{\"name\":\"se\",\"args\":{{\"a\":1}}}},{{\"name\":\"sr\",\"args\":\"{{cut\"}}],\"finish\":\"{s}\"}}\n{{\"text\":\"ok\"}}\n", .{c.finish});
+        const h = try LoopHarness.init(script, 10, &test_tools);
+        defer h.deinit();
+        const r = try runTurn(h.turn(), "go");
+        try std.testing.expectEqual(TurnResult.Status.done, r.status);
+        try std.testing.expectEqual(@as(u32, 2), r.steps);
+        try std.testing.expectEqual(@as(u32, 0), h.surface_state.asks);
+        try std.testing.expectEqual(@as(u32, 2), h.surface_state.tool_results);
+        const items = h.history.items;
+        try std.testing.expectEqual(@as(usize, 5), items.len); // user, assistant, 2 results, assistant
+        for (items[1].tool_calls, items[2..4]) |call, m| {
+            try std.testing.expectEqualStrings(call.id, m.tool_result.?.call_id);
+            try std.testing.expectEqual(chat.ToolStatus.failed, m.tool_result.?.status);
+            try std.testing.expect(std.mem.startsWith(u8, m.tool_result.?.content, "not run: "));
+            try std.testing.expect(std.mem.indexOf(u8, m.tool_result.?.content, c.want) != null);
+        }
+        // Some servers refuse a history whose arguments are not JSON.
+        try std.testing.expectEqualStrings("{\"a\":1}", items[1].tool_calls[0].args_json);
+        try std.testing.expectEqualStrings("{}", items[1].tool_calls[1].args_json);
+        try h.expectReplayable();
+    }
+}
+
+test "calls of a reply with an unknown finish reason run" {
+    const h = try LoopHarness.init("{\"tool_calls\":[{\"name\":\"sr\"}],\"finish\":\"other\"}\n{\"text\":\"ok\"}\n", 10, &test_tools);
+    defer h.deinit();
+    const r = try runTurn(h.turn(), "go");
+    try std.testing.expectEqual(TurnResult.Status.done, r.status);
+    try std.testing.expectEqual(chat.ToolStatus.ok, h.history.items[2].tool_result.?.status);
+}
+
+test "three cut-off replies with calls in a row fail the turn" {
+    const cut = "{\"tool_calls\":[{\"name\":\"sr\"}],\"finish\":\"length\"}\n";
+    const good = "{\"tool_calls\":[{\"name\":\"sr\"}]}\n";
+    {
+        const h = try LoopHarness.init(cut ++ cut ++ cut ++ "{\"text\":\"never\"}\n", 10, &test_tools);
+        defer h.deinit();
+        const r = try runTurn(h.turn(), "go");
+        try std.testing.expectEqual(TurnResult.Status.failed, r.status);
+        try std.testing.expectEqual(@as(u32, 3), r.steps);
+        try std.testing.expect(std.mem.indexOf(u8, h.surface_state.failure(), "3 replies in a row") != null);
+        try std.testing.expect(std.mem.indexOf(u8, h.surface_state.failure(), "output token limit") != null);
+        try std.testing.expectEqual(@as(usize, 1 + 3 * 2), h.history.items.len);
+        try h.expectReplayable();
+    }
+    {
+        const h = try LoopHarness.init(cut ++ cut ++ good ++ cut ++ cut ++ "{\"text\":\"ok\"}\n", 10, &test_tools);
+        defer h.deinit();
+        const r = try runTurn(h.turn(), "go");
+        try std.testing.expectEqual(TurnResult.Status.done, r.status);
+        try std.testing.expectEqual(@as(u32, 6), r.steps);
+    }
+}
+
+test "a cut-off reply without calls: text is kept, none fails the turn" {
+    for ([_]struct { script: []const u8, want: []const u8 }{
+        .{ .script = "{\"reasoning\":\"hm\",\"finish\":\"length\"}\n", .want = "output token limit" },
+        .{ .script = "{\"text\":\" \\n\",\"finish\":\"length\"}\n", .want = "output token limit" },
+        .{ .script = "{\"finish\":\"content_filter\"}\n", .want = "content filter" },
+        .{ .script = "{\"finish\":\"other\"}\n", .want = "no answer" },
+    }) |c| {
+        const h = try LoopHarness.init(c.script, 10, &test_tools);
+        defer h.deinit();
+        const r = try runTurn(h.turn(), "go");
+        try std.testing.expectEqual(TurnResult.Status.failed, r.status);
+        try std.testing.expect(std.mem.indexOf(u8, h.surface_state.failure(), c.want) != null);
+        try std.testing.expect(std.mem.indexOf(u8, try h.sessionLog(), "\"turn_end\":{\"status\":\"failed\"}") != null);
+        try h.expectReplayable();
+    }
+    for ([_][]const u8{ "length", "content_filter", "other" }) |finish| {
+        var buf: [64]u8 = undefined;
+        const h = try LoopHarness.init(try std.fmt.bufPrint(&buf, "{{\"text\":\"half an\",\"finish\":\"{s}\"}}\n", .{finish}), 10, &test_tools);
+        defer h.deinit();
+        const r = try runTurn(h.turn(), "go");
+        try std.testing.expectEqual(TurnResult.Status.done, r.status);
+        try std.testing.expectEqualStrings("", h.surface_state.failure());
+        try std.testing.expectEqualStrings("half an", h.history.items[1].text);
+    }
+}
+
+test "a cut-off final step still ends the turn with its summary" {
+    for ([_][]const u8{
+        "{\"text\":\"did half\",\"finish\":\"length\"}\n",
+        "{\"text\":\"did half\",\"tool_calls\":[{\"name\":\"se\"}],\"finish\":\"length\"}\n",
+    }) |last| {
+        var buf: [256]u8 = undefined;
+        const script = try std.fmt.bufPrint(&buf, "{{\"tool_calls\":[{{\"name\":\"sr\"}}]}}\n{s}", .{last});
+        const h = try LoopHarness.init(script, 2, &test_tools);
+        defer h.deinit();
+        const r = try runTurn(h.turn(), "go");
+        try std.testing.expectEqual(TurnResult.Status.done, r.status);
+        try std.testing.expectEqual(@as(u32, 2), r.steps);
+        try std.testing.expectEqual(@as(u32, 0), h.surface_state.asks);
+        try std.testing.expectEqualStrings("did half", h.history.items[3].text);
+        try h.expectReplayable();
+    }
 }

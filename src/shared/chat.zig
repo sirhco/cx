@@ -62,7 +62,23 @@ pub const Usage = struct {
     cache_write_tokens: u64 = 0,
 };
 
-pub const FinishReason = enum { stop, tool_calls, length, content_filter, other };
+pub const FinishReason = enum {
+    stop,
+    tool_calls,
+    length,
+    content_filter,
+    other,
+
+    /// Why the reply was cut off, as a clause about the reply, or null when it was not.
+    /// `.other` is not a cut: custom servers send finish reasons of their own.
+    pub fn cutOff(self: FinishReason) ?[]const u8 {
+        return switch (self) {
+            .length => "it reached the output token limit",
+            .content_filter => "the provider's content filter stopped it",
+            .stop, .tool_calls, .other => null,
+        };
+    }
+};
 
 pub const ToolSpec = struct {
     name: []const u8,

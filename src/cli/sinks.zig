@@ -134,6 +134,8 @@ pub const PlainSink = struct {
     overflowed: bool = false,
     /// The start of a UTF-8 sequence a text delta ended in, completed by the next one.
     pending: Pending = .{},
+    /// How the last reply finished; `turnEnd` says so when it was cut off.
+    finish: chat.FinishReason = .stop,
 
     pub fn deinit(self: *PlainSink) void {
         if (self.hold) |gpa| self.held.deinit(gpa);
@@ -143,7 +145,9 @@ pub const PlainSink = struct {
     pub fn event(self: *PlainSink, ev: gateway.Event) !void {
         switch (ev) {
             .text_delta => |t| try self.text(t),
+            .finish => |f| self.finish = f,
             .retry => |r| {
+                self.finish = .stop;
                 // This attempt's text is void: the next one sends the whole answer again.
                 self.held.clearRetainingCapacity();
                 const restart = self.attempt_written;
@@ -161,13 +165,14 @@ pub const PlainSink = struct {
                 try self.err.flush();
             },
             .failure => |f| {
+                self.finish = .stop; // the error says what went wrong
                 try self.settle();
                 try self.err.writeAll("cx: error: ");
                 try lineSafe(self.err, f.message);
                 try self.err.writeByte('\n');
                 try self.err.flush();
             },
-            .reasoning_delta, .tool_call_start, .tool_call_delta, .tool_call_end, .usage, .finish => {},
+            .reasoning_delta, .tool_call_start, .tool_call_delta, .tool_call_end, .usage => {},
         }
     }
 
@@ -231,7 +236,10 @@ pub const PlainSink = struct {
         try self.settle();
         try self.out.writeByte('\n');
         try self.out.flush();
-        if (std.mem.eql(u8, status, "cancelled")) try self.err.writeAll("cancelled\n");
+        if (std.mem.eql(u8, status, "cancelled"))
+            try self.err.writeAll("cancelled\n")
+        else if (self.finish.cutOff()) |why|
+            try self.err.print("cx: note: the reply is incomplete: {s}\n", .{why});
         try self.err.print("session: {s}\n", .{session_id});
         try self.err.flush();
     }

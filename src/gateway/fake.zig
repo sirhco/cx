@@ -98,7 +98,7 @@ pub const Script = struct {
 };
 
 fn finishReason(step: Step) shared.chat.FinishReason {
-    if (std.mem.eql(u8, step.finish, "length")) return .length;
+    for ([_]shared.chat.FinishReason{ .length, .content_filter, .other }) |f| if (std.mem.eql(u8, step.finish, @tagName(f))) return f;
     if (step.tool_calls.len > 0 or std.mem.eql(u8, step.finish, "tool_calls")) return .tool_calls;
     return .stop;
 }

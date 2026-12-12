@@ -8,7 +8,8 @@ pub fn writeObjectOrEmpty(gpa: std.mem.Allocator, js: *std.json.Stringify, text:
     if (try isObject(gpa, text)) try js.print("{s}", .{text}) else try js.print("{{}}", .{});
 }
 
-fn isObject(gpa: std.mem.Allocator, text: []const u8) error{OutOfMemory}!bool {
+/// Whether `text` is exactly one JSON object.
+pub fn isObject(gpa: std.mem.Allocator, text: []const u8) error{OutOfMemory}!bool {
     var scanner = std.json.Scanner.initCompleteInput(gpa, text);
     defer scanner.deinit();
     const first = scanner.next() catch |e| return switch (e) {
