@@ -10,10 +10,14 @@ const posix = std.posix;
 pub const usage_text =
     \\Usage:
     \\  cx auth login google-cloud [--no-browser]   Sign in to Google Cloud (OAuth)
+    \\  cx auth login chatgpt [--no-browser]        Sign in with a ChatGPT plan (OAuth)
+    \\  cx auth login copilot [--no-browser]        Sign in to GitHub Copilot (device code)
     \\  cx auth login <provider>                    Store an API key read from stdin
     \\  cx auth list                                List stored credentials (never secrets)
     \\  cx auth logout <provider>                   Remove a stored credential
     \\
+    \\--no-browser prints the URL instead of opening it. Afterwards paste the URL or code you
+    \\end up with; copilot needs no paste.
     \\Provider ids are 1-64 characters of a-z, 0-9 and '-'.
     \\
 ;
@@ -30,6 +34,17 @@ pub const Ctx = struct {
     /// Set when stdin is a terminal: echo is turned off while a key is typed.
     tty: ?posix.fd_t,
     now_ms: i64,
+    /// Replaced by tests.
+    endpoints: Endpoints = .{},
+};
+
+pub const Endpoints = struct {
+    chatgpt_auth: []const u8 = auth.chatgpt.auth_endpoint,
+    chatgpt_token: []const u8 = auth.chatgpt.token_endpoint,
+    device: []const u8 = auth.github_device.device_endpoint,
+    device_token: []const u8 = auth.github_device.token_endpoint,
+    /// Milliseconds per second of device polling.
+    second_ms: i64 = 1000,
 };
 
 /// argv after "auth". Returns the exit code.
@@ -62,11 +77,16 @@ fn report(err: *std.Io.Writer, e: anyerror) !void {
     if (auth.credentials.storeErrorMessage(e)) |msg| {
         try err.print("cx: {s}\n", .{msg});
     } else switch (e) {
-        error.OAuthRejected => try err.print("cx: Google rejected the sign-in: {s}\n", .{auth.oauth.lastError()}),
+        error.OAuthRejected => try err.print("cx: the provider rejected the sign-in: {s}\n", .{auth.oauth.lastError()}),
+        error.DeviceFlowRejected => try err.writeAll("cx: GitHub refused the sign-in; check CX_COPILOT_CLIENT_ID if you set it, or try again later\n"),
+        error.LoginTimedOut => try err.writeAll("cx: timed out waiting for the sign-in; try again\n"),
+        error.Timeout => try err.writeAll("cx: the sign-in server did not answer in time; check the network and try again\n"),
+        error.CallbackPortsBusy => try err.writeAll("cx: ports 1455 and 1457 are both in use (another sign-in?); close it, or add --no-browser\n"),
+        error.ChatgptAccountMissing => try err.writeAll("cx: OpenAI's reply names no ChatGPT account; nothing stored\n"),
         error.StateMismatch => try err.writeAll("cx: the pasted URL is from another sign-in attempt; try again\n"),
         error.AccessDenied => try err.writeAll("cx: sign-in was denied in the browser\n"),
         error.MissingCode => try err.writeAll("cx: the pasted URL has no authorization code\n"),
-        error.NoRefreshToken => try err.writeAll("cx: Google returned no refresh token; run the sign-in again\n"),
+        error.NoRefreshToken => try err.writeAll("cx: the provider returned no refresh token; run the sign-in again\n"),
         error.EndOfStream => try err.writeAll("cx: no input on stdin\n"),
         error.StreamTooLong, error.LineTooLong => try err.print("cx: input line longer than {d} bytes\n", .{max_line_bytes - 1}),
         else => try err.print("cx: auth failed: {t}\n", .{e}),
@@ -121,10 +141,10 @@ fn dispatch(ctx: Ctx, args: []const []const u8, out: *std.Io.Writer, err: *std.I
         if (args.len < 2) return usage(err);
         const provider = args[1];
         if (!try checkProvider(err, provider)) return 1;
-        if (std.mem.eql(u8, provider, auth.google_cloud.store_key)) {
+        for (oauth_logins) |l| if (std.mem.eql(u8, provider, l.id)) {
             if (args.len > 3 or (args.len == 3 and !std.mem.eql(u8, args[2], "--no-browser"))) return usage(err);
-            return loginGoogleCloud(ctx, &st, args.len == 3, out, err);
-        }
+            return l.run(ctx, &st, args.len == 3, out, err);
+        };
         if (args.len != 2) return usage(err);
         return loginApiKey(ctx, &st, provider, out, err);
     }
@@ -150,7 +170,7 @@ const StdinLines = struct {
 
 pub const google_client_missing = "cx auth login google-cloud needs CX_GOOGLE_CLOUD_CLIENT_ID and CX_GOOGLE_CLOUD_CLIENT_SECRET (or build with -Dgoogle-cloud-client-id/-secret). Alternatively run: gcloud auth application-default login — cx uses those credentials automatically.\n";
 
-fn loginGoogleCloud(ctx: Ctx, st: *auth.Store, no_browser: bool, out: *std.Io.Writer, err: *std.Io.Writer) !u8 {
+fn loginGoogleCloud(ctx: Ctx, st: *auth.Store, no_browser: bool, out: *std.Io.Writer, err: *std.Io.Writer) anyerror!u8 {
     const client = auth.credentials.googleOAuthClient(ctx.env);
     const client_id = client.id orelse {
         try err.writeAll(google_client_missing);
@@ -181,6 +201,62 @@ fn loginGoogleCloud(ctx: Ctx, st: *auth.Store, no_browser: bool, out: *std.Io.Wr
         .expires_ms = ctx.now_ms + ttl * 1000,
     } });
     try out.writeAll("signed in to google-cloud\n");
+    return 0;
+}
+
+const oauth_logins = [_]struct {
+    id: []const u8,
+    run: *const fn (ctx: Ctx, st: *auth.Store, no_browser: bool, out: *std.Io.Writer, err: *std.Io.Writer) anyerror!u8,
+}{
+    .{ .id = auth.google_cloud.store_key, .run = loginGoogleCloud },
+    .{ .id = auth.chatgpt.store_key, .run = loginChatgpt },
+    .{ .id = auth.github_device.store_key, .run = loginCopilot },
+};
+
+fn loginChatgpt(ctx: Ctx, st: *auth.Store, no_browser: bool, out: *std.Io.Writer, _: *std.Io.Writer) anyerror!u8 {
+    const cg = auth.chatgpt;
+    const flow: auth.oauth.Flow = .{
+        .auth_endpoint = ctx.endpoints.chatgpt_auth,
+        .token_endpoint = ctx.endpoints.chatgpt_token,
+        .client_id = auth.credentials.chatgptClientId(ctx.env),
+        .scope = cg.scope,
+        .extra_auth = &cg.extra_auth,
+        .redirect = cg.redirect,
+    };
+    var net_client = try shared.net.Client.init(ctx.gpa, ctx.io, ctx.env);
+    defer net_client.deinit();
+    var lines: StdinLines = .{ .r = ctx.stdin };
+    const tr = try auth.oauth.login(ctx.gpa, ctx.io, ctx.env, &net_client, flow, no_browser, out, .{ .ctx = &lines, .readLineFn = StdinLines.readLine });
+    defer tr.deinit();
+    var wiping: shared.secret.Wiping = .init(ctx.gpa);
+    var scratch = std.heap.ArenaAllocator.init(wiping.allocator());
+    defer scratch.deinit();
+    try st.put(cg.store_key, .{ .oauth = try cg.credential(scratch.allocator(), tr.value, null, ctx.now_ms) });
+    try out.writeAll("signed in to chatgpt\n");
+    return 0;
+}
+
+fn loginCopilot(ctx: Ctx, st: *auth.Store, no_browser: bool, out: *std.Io.Writer, err: *std.Io.Writer) anyerror!u8 {
+    const gd = auth.github_device;
+    var net_client = try shared.net.Client.init(ctx.gpa, ctx.io, ctx.env);
+    defer net_client.deinit();
+    const token = gd.login(ctx.gpa, ctx.io, ctx.env, &net_client, out, .{
+        .client_id = auth.credentials.copilotClientId(ctx.env),
+        .no_browser = no_browser,
+        .device_url = ctx.endpoints.device,
+        .token_url = ctx.endpoints.device_token,
+        .second_ms = ctx.endpoints.second_ms,
+    }) catch |e| switch (e) {
+        error.LoginTimedOut => {
+            try err.writeAll("cx: the code expired before the sign-in was approved; run the command again for a new one\n");
+            return 1;
+        },
+        else => return e,
+    };
+    defer shared.secret.zeroAndFree(ctx.gpa, token);
+    // GitHub issues no refresh token here, and the token has no expiry.
+    try st.put(gd.store_key, .{ .oauth = .{ .refresh_token = "", .access_token = token } });
+    try out.writeAll("signed in to copilot\n");
     return 0;
 }
 
@@ -266,6 +342,7 @@ const TestHome = struct {
     tmp: std.testing.TmpDir,
     home: [:0]u8,
     env: std.process.Environ.Map,
+    endpoints: Endpoints = .{},
 
     fn init() !TestHome {
         const gpa = std.testing.allocator;
@@ -295,7 +372,7 @@ const TestHome = struct {
         defer out.deinit();
         var err: std.Io.Writer.Allocating = .init(gpa);
         defer err.deinit();
-        const code = try runWith(.{ .gpa = gpa, .io = std.testing.io, .env = &self.env, .stdin = &reader, .tty = null, .now_ms = 0 }, args, &out.writer, &err.writer);
+        const code = try runWith(.{ .gpa = gpa, .io = std.testing.io, .env = &self.env, .stdin = &reader, .tty = null, .now_ms = 0, .endpoints = self.endpoints }, args, &out.writer, &err.writer);
         const o = try out.toOwnedSlice();
         errdefer gpa.free(o);
         return .{ .code = code, .out = o, .err = try err.toOwnedSlice() };
@@ -441,4 +518,138 @@ test "NoEcho turns echo off and restores the terminal" {
     try std.testing.expect(!(try posix.tcgetattr(tty.handle)).lflag.ECHO);
     e.end();
     try std.testing.expectEqual(before.lflag.ECHO, (try posix.tcgetattr(tty.handle)).lflag.ECHO);
+}
+
+/// Answers each request with the next of `bodies`, status 200, and keeps the last body received.
+const SignInServer = struct {
+    lb: shared.net.Loopback,
+    bodies: []const []const u8,
+    last: [1024]u8 = undefined,
+    last_len: usize = 0,
+
+    fn serve(self: *SignInServer, io: std.Io) void {
+        const gpa = std.testing.allocator;
+        for (self.bodies) |body| {
+            var req = self.lb.acceptRequest(gpa, io, 1 << 16) catch return;
+            defer req.deinit(gpa);
+            self.last_len = @min(req.body.len, self.last.len);
+            @memcpy(self.last[0..self.last_len], req.body[0..self.last_len]);
+            var buf: [2048]u8 = undefined;
+            const reply = std.fmt.bufPrint(&buf, "HTTP/1.1 200 OK\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}", .{ body.len, body }) catch return;
+            self.lb.respondRaw(io, reply) catch return;
+        }
+    }
+};
+
+test "R9: chatgpt --no-browser login stores a token for its account" {
+    const io = std.testing.io;
+    var h = try TestHome.init();
+    defer h.deinit();
+    var token_buf: [512]u8 = undefined;
+    const token = auth.jwt.testToken(&token_buf, "{\"https://api.openai.com/auth\":{\"chatgpt_account_id\":\"acct_test\"}}");
+    var body_buf: [1024]u8 = undefined;
+    const good = try std.fmt.bufPrint(&body_buf, "{{\"access_token\":\"{s}\",\"refresh_token\":\"rt-secret\",\"expires_in\":600}}", .{token});
+    const cases = [_]struct { body: []const u8, code: u8, err: []const u8 = "" }{
+        .{ .body = "{\"access_token\":\"not-a-jwt\",\"refresh_token\":\"rt-secret\"}", .code = 1, .err = "cx: OpenAI's reply names no ChatGPT account; nothing stored\n" },
+        .{ .body = "{\"error\":\"invalid_grant\",\"error_description\":\"bad code pasted-code\"}", .code = 1, .err = "cx: the provider rejected the sign-in: invalid_grant: bad code [REDACTED]\n" },
+        .{ .body = good, .code = 0 },
+    };
+    try h.env.put("CX_CHATGPT_CLIENT_ID", "my-app");
+    for (cases) |c| {
+        var srv: SignInServer = .{ .lb = try shared.net.Loopback.listen(io), .bodies = &.{c.body} };
+        defer srv.lb.deinit(io);
+        var fut = try io.concurrent(SignInServer.serve, .{ &srv, io });
+        defer fut.cancel(io);
+        var url_buf: [64]u8 = undefined;
+        h.endpoints.chatgpt_token = try std.fmt.bufPrint(&url_buf, "http://127.0.0.1:{d}/oauth/token", .{srv.lb.port()});
+        const r = try h.call("pasted-code\n", &.{ "login", "chatgpt", "--no-browser" });
+        defer freeResult(r);
+        try std.testing.expectEqual(c.code, r.code);
+        try std.testing.expect(std.mem.indexOf(u8, r.out, "redirect_uri=http%3A%2F%2Flocalhost%3A1455%2Fauth%2Fcallback") != null);
+        try std.testing.expect(std.mem.indexOf(u8, r.out, "originator=cx") != null);
+        try std.testing.expect(std.mem.indexOf(u8, r.out, "client_id=my-app&") != null);
+        for ([_][]const u8{ "rt-secret", "acct_test", "pasted-code", token }) |s| try std.testing.expect(std.mem.indexOf(u8, r.out, s) == null);
+        try std.testing.expectEqualStrings(c.err, r.err);
+        const listed = try h.call("", &.{"list"});
+        defer freeResult(listed);
+        try std.testing.expectEqual(c.code == 0, std.mem.indexOf(u8, listed.out, "chatgpt") != null);
+    }
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var st = auth.Store.init(std.testing.allocator, io, &h.env, h.home);
+    const stored = (try st.get(arena.allocator(), "chatgpt")).?.oauth;
+    try std.testing.expectEqualStrings(token, stored.access_token);
+    try std.testing.expectEqualStrings("rt-secret", stored.refresh_token);
+    try std.testing.expectEqual(@as(i64, 600_000), stored.expires_ms);
+}
+
+test "R9: copilot --no-browser login shows the code and stores the GitHub token" {
+    const io = std.testing.io;
+    var h = try TestHome.init();
+    defer h.deinit();
+    var srv: SignInServer = .{ .lb = try shared.net.Loopback.listen(io), .bodies = &.{
+        "{\"device_code\":\"dc\",\"user_code\":\"AB12-CD34\",\"verification_uri\":\"https://github.com/login/device\",\"interval\":1}",
+        "{\"access_token\":\"gho_secret\"}",
+    } };
+    defer srv.lb.deinit(io);
+    var fut = try io.concurrent(SignInServer.serve, .{ &srv, io });
+    defer fut.cancel(io);
+    var url_buf: [64]u8 = undefined;
+    const url = try std.fmt.bufPrint(&url_buf, "http://127.0.0.1:{d}/x", .{srv.lb.port()});
+    h.endpoints = .{ .device = url, .device_token = url, .second_ms = 1 };
+    try h.env.put("CX_COPILOT_CLIENT_ID", "my-app");
+    const r = try h.call("", &.{ "login", "copilot", "--no-browser" });
+    defer freeResult(r);
+    try std.testing.expectEqual(@as(u8, 0), r.code);
+    try std.testing.expect(std.mem.indexOf(u8, r.out, "AB12-CD34") != null);
+    try std.testing.expect(std.mem.indexOf(u8, r.out, "gho_secret") == null);
+    fut.await(io);
+    try std.testing.expect(std.mem.startsWith(u8, srv.last[0..srv.last_len], "client_id=my-app&device_code=dc"));
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var st = auth.Store.init(std.testing.allocator, io, &h.env, h.home);
+    try std.testing.expectEqualStrings("gho_secret", (try st.get(arena.allocator(), "copilot")).?.oauth.access_token);
+}
+
+test "copilot login that ends without a token says why and stores nothing" {
+    const io = std.testing.io;
+    var h = try TestHome.init();
+    defer h.deinit();
+    for ([_]struct { poll: []const u8, want: []const u8 }{
+        .{ .poll = "{\"error\":\"expired_token\"}", .want = "the code expired" },
+        .{ .poll = "{\"error\":\"access_denied\"}", .want = "denied" },
+        .{ .poll = "{\"error\":\"incorrect_client_credentials\"}", .want = "CX_COPILOT_CLIENT_ID" },
+    }) |c| {
+        var srv: SignInServer = .{ .lb = try shared.net.Loopback.listen(io), .bodies = &.{
+            "{\"device_code\":\"dc-secret\",\"user_code\":\"AB12-CD34\",\"verification_uri\":\"https://github.com/login/device\",\"interval\":1}",
+            c.poll,
+        } };
+        defer srv.lb.deinit(io);
+        var fut = try io.concurrent(SignInServer.serve, .{ &srv, io });
+        defer fut.cancel(io);
+        var url_buf: [64]u8 = undefined;
+        const url = try std.fmt.bufPrint(&url_buf, "http://127.0.0.1:{d}/x", .{srv.lb.port()});
+        h.endpoints = .{ .device = url, .device_token = url, .second_ms = 1 };
+        const r = try h.call("", &.{ "login", "copilot", "--no-browser" });
+        defer freeResult(r);
+        try std.testing.expectEqual(@as(u8, 1), r.code);
+        try std.testing.expect(std.mem.indexOf(u8, r.err, c.want) != null);
+        try std.testing.expect(std.mem.indexOf(u8, r.out, "dc-secret") == null and std.mem.indexOf(u8, r.err, "dc-secret") == null);
+        try std.testing.expectError(error.FileNotFound, h.tmp.dir.statFile(io, "auth.json", .{}));
+    }
+}
+
+test "sign-in errors become messages that name the way out" {
+    for ([_]struct { e: anyerror, want: []const u8 }{
+        .{ .e = error.CallbackPortsBusy, .want = "--no-browser" },
+        .{ .e = error.Timeout, .want = "did not answer" },
+        .{ .e = error.LoginTimedOut, .want = "timed out waiting" },
+        .{ .e = error.FileLocksUnsupported, .want = "CX_HOME" },
+    }) |c| {
+        var buf: [512]u8 = undefined;
+        var err: std.Io.Writer = .fixed(&buf);
+        try report(&err, c.e);
+        try std.testing.expect(std.mem.indexOf(u8, err.buffered(), c.want) != null);
+        try std.testing.expect(std.mem.indexOf(u8, err.buffered(), @errorName(c.e)) == null);
+    }
 }

@@ -109,6 +109,7 @@ pub fn storeErrorMessage(err: anyerror) ?[]const u8 {
         error.AuthFileEncrypted => "the credential file is encrypted but CX_NO_KEYCHAIN is set; unset it to read the file",
         error.AuthFileCorrupt => "the credential file ~/.cx/auth.json is damaged or was encrypted with another key; it was left untouched",
         error.AuthFileTooLarge => "the credential file ~/.cx/auth.json is larger than 1 MiB",
+        error.FileLocksUnsupported => "the file system that holds ~/.cx does not support file locks, which cx needs to change credentials safely; set CX_HOME to a directory on one that does",
         error.EntropyUnavailable => "the system random source is unavailable",
         else => null,
     };

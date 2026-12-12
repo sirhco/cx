@@ -8,7 +8,7 @@ pub const text =
     \\
     \\Usage:
     \\  cx ask [options] "<prompt>"   Run one headless turn
-    \\  cx auth login <provider>      Sign in (google-cloud) or store an API key
+    \\  cx auth login <provider>      Sign in (chatgpt, copilot, google-cloud) or store an API key
     \\  cx auth list                  List stored credentials
     \\  cx auth logout <provider>     Remove a stored credential
     \\  cx --version                  Print the version
