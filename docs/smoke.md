@@ -10,11 +10,11 @@ Each test makes a temp git repo holding a `README.md` with `Zebra stripes are un
 cx ask --yes --model <model> "Use the read tool to read README.md, then reply with only its first word."
 ```
 
-It passes when cx exits 0, the session log has a `read` tool call, and stdout contains `Zebra`.
+It passes when cx exits 0, the session log has a `read` tool call, and stdout contains `Zebra`. The ChatGPT and Copilot tests do not check the session log.
 
 ## Environment
 
-The child process gets a temp `CX_HOME` and `CX_NO_KEYCHAIN=1`, so credentials stored with `cx auth login` in your real `~/.cx` or Keychain are not used, and the real `~/.cx` is never written. Only these variables are copied from your environment: `PATH`, `HOME`, `ANTHROPIC_API_KEY`, `SMOKE_API_KEY`, `GOOGLE_CLOUD_PROJECT`, `GOOGLE_CLOUD_LOCATION`, `CLOUDSDK_CONFIG`. `HOME` is copied so gcloud and its ADC file are found.
+The child process gets `CX_NO_KEYCHAIN=1` and a temp `CX_HOME` (the [ChatGPT and Copilot](#chatgpt-and-copilot-sign-in) tests use a home you name), so credentials stored with `cx auth login` in your real `~/.cx` or Keychain are not used, and the real `~/.cx` is never written. Only these variables are copied from your environment: `PATH`, `HOME`, `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GOOGLE_API_KEY`, `SMOKE_API_KEY`, `GOOGLE_CLOUD_PROJECT`, `GOOGLE_CLOUD_LOCATION`, `CLOUDSDK_CONFIG`. `HOME` is copied so gcloud and its ADC file are found.
 
 On failure a test prints only cx's exit code, never its output or environment, which can hold keys. Rerun the `cx ask` command above by hand to see the error.
 
@@ -26,6 +26,26 @@ CX_SMOKE_ANTHROPIC=1 task smoke
 ```
 
 Model: `anthropic/claude-haiku-5-5`.
+
+## OpenAI and Google (API keys)
+
+```sh
+OPENAI_API_KEY=... CX_SMOKE_OPENAI=1 task smoke     # openai/gpt-5.4-mini
+GOOGLE_API_KEY=... CX_SMOKE_GOOGLE=1 task smoke     # google/gemini-2.5-flash
+```
+
+## ChatGPT and Copilot (sign-in)
+
+These need a sign-in, so they run on a cx home you name, not on a temp one and not on a copy: ChatGPT replaces the refresh token on use, so a copy would end the original sign-in. Read the [ChatGPT warning](providers.md#chatgpt) first. Sign in to the home once, with the file store instead of the Keychain:
+
+```sh
+export CX_SMOKE_HOME=$HOME/.cx-smoke
+CX_HOME=$CX_SMOKE_HOME CX_NO_KEYCHAIN=1 zig-out/bin/cx auth login chatgpt
+CX_HOME=$CX_SMOKE_HOME CX_NO_KEYCHAIN=1 zig-out/bin/cx auth login copilot
+CX_SMOKE_CHATGPT=1 CX_SMOKE_COPILOT=1 task smoke    # chatgpt/gpt-5.4-mini, copilot/claude-haiku-4.5
+```
+
+`$CX_SMOKE_HOME/auth.json` then holds the tokens unencrypted (mode 0600). The sessions of these tests stay there too. Delete the directory when you are done; that does not revoke the tokens, see [providers.md](providers.md). `CX_SMOKE_HOME` must be an absolute path. Without one these two tests fail instead of being skipped.
 
 ## Google Cloud (Vertex AI)
 
@@ -58,4 +78,4 @@ The test configures provider `smoke` through `CX_CONFIG_CONTENT`, a user-level l
 {"provider":{"smoke":{"baseURL":"<CX_SMOKE_CUSTOM_BASEURL>"}}}
 ```
 
-A custom provider needs an API key. Set `SMOKE_API_KEY` if your server checks one. Otherwise the test puts a placeholder `apiKey` in the config, which keyless local servers such as Ollama ignore. The model must support tool calls.
+A custom provider needs an API key. Set `SMOKE_API_KEY` if your server checks one. Otherwise the test puts a placeholder `apiKey` in the config, which keyless local servers such as Ollama ignore. The model must support tool calls. With `CX_SMOKE_CUSTOM=1` set, a missing `CX_SMOKE_CUSTOM_BASEURL` or `CX_SMOKE_CUSTOM_MODEL` is a failure.

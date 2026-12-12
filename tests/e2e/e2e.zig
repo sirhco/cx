@@ -229,3 +229,7 @@ test "R42: a full session completes with networking disabled (Linux, unshare)" {
     try std.testing.expectEqual(@as(u8, 0), r.code);
     try std.testing.expect(try p.sessionLogHasLine(&.{ "\"role\":\"tool\"", "\"status\":\"ok\"" }));
 }
+
+test {
+    _ = @import("providers.zig");
+}

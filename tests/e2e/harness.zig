@@ -2,8 +2,9 @@
 //! provider. Std-only: the e2e module does not import cx sources.
 //!
 //! Hermetic: the child env is built from scratch (only `PATH` is copied), `HOME` and
-//! `CX_HOME` point into the temp dir, `CX_NO_KEYCHAIN=1`, and the model is `fake/m`, so
-//! no run touches the real Keychain, `~/.cx`, gcloud, or the network. `initLive` (the
+//! `CX_HOME` point into the temp dir, `CX_NO_KEYCHAIN=1`, and the model is `fake/m`
+//! (`providers.zig` uses real providers, with a `baseURL` on 127.0.0.1), so no run touches
+//! the real Keychain, `~/.cx`, gcloud, or the internet. `initLive` (the
 //! opt-in smoke tests only) also copies `HOME` and provider credentials; see its doc. Every child runs
 //! under a watchdog that SIGKILLs it after `default_timeout_ms`.
 const std = @import("std");
@@ -14,7 +15,7 @@ pub const Result = struct { code: u8, stdout: []u8, stderr: []u8, ms: i64 };
 pub const default_timeout_ms: i64 = 60_000;
 
 const copied_env = [_][]const u8{"PATH"};
-const copied_env_live = [_][]const u8{ "PATH", "HOME", "ANTHROPIC_API_KEY", "SMOKE_API_KEY", "GOOGLE_CLOUD_PROJECT", "GOOGLE_CLOUD_LOCATION", "CLOUDSDK_CONFIG" };
+const copied_env_live = [_][]const u8{ "PATH", "HOME", "ANTHROPIC_API_KEY", "OPENAI_API_KEY", "GOOGLE_API_KEY", "SMOKE_API_KEY", "GOOGLE_CLOUD_PROJECT", "GOOGLE_CLOUD_LOCATION", "CLOUDSDK_CONFIG" };
 
 /// Kills `pid` with SIGKILL unless `done` is set first. Runs on its own thread.
 const Watchdog = struct {
@@ -204,6 +205,7 @@ pub const Project = struct {
             .stdout = .{ .file = out_f },
             .stderr = .{ .file = err_f },
         });
+        errdefer child.kill(io); // does nothing once the child has been waited for
         const term = try waitBounded(&child, default_timeout_ms);
         const ms = std.Io.Timestamp.now(io, .awake).toMilliseconds() - t0;
         const r: Result = .{

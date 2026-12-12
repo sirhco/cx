@@ -18,11 +18,17 @@ cx auth login google-cloud                # OAuth in the browser (--no-browser t
 export GOOGLE_CLOUD_PROJECT=my-project    # Vertex AI project; GOOGLE_CLOUD_LOCATION defaults to global
 
 export ANTHROPIC_API_KEY=...              # or: cx auth login anthropic (reads the key from stdin)
+export OPENAI_API_KEY=...                 # or GOOGLE_API_KEY for google/<gemini model>
+cx auth login copilot                     # GitHub Copilot, with a device code
+cx auth login chatgpt                     # ChatGPT plan; read docs/providers.md first
+
 cx auth list                              # stored credentials, never the secrets
 cx auth logout anthropic
 ```
 
-Google Cloud also works without `cx auth login`: cx falls back to the Application Default Credentials file from `gcloud auth application-default login`, then to `gcloud auth print-access-token`.
+[docs/providers.md](docs/providers.md) lists every provider, its credentials, and the risk of signing in with a ChatGPT plan.
+
+`cx auth login google-cloud` needs `CX_GOOGLE_CLOUD_CLIENT_ID` and `CX_GOOGLE_CLOUD_CLIENT_SECRET`. Google Cloud also works without it: cx falls back to the Application Default Credentials file from `gcloud auth application-default login`, then to `gcloud auth print-access-token`.
 
 Run a turn:
 
@@ -47,7 +53,7 @@ cx has no telemetry, analytics, crash reporting, or update checks. It connects o
 
 ```sh
 task test        # unit tests
-task test:e2e    # end-to-end tests against the built binary and a fake provider
+task test:e2e    # end-to-end tests against the built binary, with a fake provider and local mock servers
 task fuzz        # replay fuzz corpora, then a short coverage-guided search
 task lint        # format, module boundaries, file size, network egress, fuzz registry
 task bench       # release binary size and startup time budgets
