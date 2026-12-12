@@ -22,19 +22,44 @@ const Pattern = struct {
     must_be_dir: bool,
     /// No slash in `text`: the pattern matches a basename at any depth.
     basename_only: bool,
+    /// `*X` without a slash and with no other glob character, such as `*.o`: compared with
+    /// the end of the name (cx addition). Decided once, while parsing: a pattern can be as
+    /// long as its file, too long to scan again for every entry.
+    suffix_only: bool,
+
+    /// A plain file name, such as `node_modules`: found through `PatternList.names`.
+    fn isName(self: Pattern) bool {
+        return self.basename_only and self.literal_len == self.text.len;
+    }
 };
+
+/// The last plain-name pattern for one name that applies to a file, and to a directory,
+/// each as its position in `PatternList.patterns` plus one; 0 for none.
+const NameMatch = struct { file: u32 = 0, dir: u32 = 0 };
 
 pub const PatternList = struct {
     /// Directory the list belongs to, relative to the worktree root, ending
     /// in `/`; empty for root-level sources such as `info/exclude`.
     base: []const u8,
     patterns: []const Pattern,
+    /// Positions in `patterns` of everything but plain names, in order (cx addition).
+    globs: []const u32,
+    /// Plain names, so that a list of them costs one lookup per entry (cx addition).
+    names: std.StringHashMapUnmanaged(NameMatch),
+    /// `max_patterns` cut the list short.
+    truncated: bool,
 
     /// Parses gitignore `contents` for the directory `base` (relative, empty
     /// or ending in `/`). All memory belongs to `arena`.
     pub fn parse(arena: Allocator, base: []const u8, contents: []const u8) Allocator.Error!PatternList {
+        return parseCapped(arena, base, contents, std.math.maxInt(u32) - 1);
+    }
+
+    /// `parse` that keeps only the first `max_patterns` patterns.
+    pub fn parseCapped(arena: Allocator, base: []const u8, contents: []const u8, max_patterns: usize) Allocator.Error!PatternList {
         std.debug.assert(base.len == 0 or base[base.len - 1] == '/');
         var patterns: std.ArrayList(Pattern) = .empty;
+        var truncated = false;
         var rest = contents;
         if (std.mem.startsWith(u8, rest, "\xef\xbb\xbf")) rest = rest[3..];
         var lines = std.mem.splitScalar(u8, rest, '\n');
@@ -45,18 +70,39 @@ pub const PatternList = struct {
             if (line.len == 0 or line[0] == '#') continue;
             line = trimTrailingSpaces(line);
             if (parsePattern(line)) |pattern| {
+                if (patterns.items.len >= max_patterns) {
+                    truncated = true;
+                    break;
+                }
                 try patterns.append(arena, .{
                     .text = try arena.dupe(u8, pattern.text),
                     .literal_len = pattern.literal_len,
                     .negative = pattern.negative,
                     .must_be_dir = pattern.must_be_dir,
                     .basename_only = pattern.basename_only,
+                    .suffix_only = pattern.suffix_only,
                 });
             }
+        }
+        var globs: std.ArrayList(u32) = .empty;
+        var names: std.StringHashMapUnmanaged(NameMatch) = .empty;
+        for (patterns.items, 0..) |pattern, i| {
+            const at: u32 = @intCast(i);
+            if (!pattern.isName()) {
+                try globs.append(arena, at);
+                continue;
+            }
+            const gop = try names.getOrPut(arena, pattern.text);
+            if (!gop.found_existing) gop.value_ptr.* = .{};
+            gop.value_ptr.dir = at + 1;
+            if (!pattern.must_be_dir) gop.value_ptr.file = at + 1;
         }
         return .{
             .base = try arena.dupe(u8, base),
             .patterns = try patterns.toOwnedSlice(arena),
+            .globs = try globs.toOwnedSlice(arena),
+            .names = names,
+            .truncated = truncated,
         };
     }
 };
@@ -95,13 +141,23 @@ fn parsePattern(line: []const u8) ?Pattern {
         text = text[0 .. text.len - 1];
     }
     if (text.len == 0) return null;
+    const basename_only = std.mem.findScalar(u8, text, '/') == null;
     return .{
         .text = text,
         .literal_len = @min(literalLength(text), text.len),
         .negative = negative,
         .must_be_dir = must_be_dir,
-        .basename_only = std.mem.findScalar(u8, text, '/') == null,
+        .basename_only = basename_only,
+        .suffix_only = basename_only and isSuffixPattern(text),
     };
+}
+
+/// `*` and then only literal bytes. Not when it holds a NUL, where `wildmatch` (like git)
+/// ends the pattern.
+fn isSuffixPattern(text: []const u8) bool {
+    if (text[0] != '*') return false;
+    const rest = text[1..];
+    return literalLength(rest) == rest.len and std.mem.findScalar(u8, rest, 0) == null;
 }
 
 fn literalLength(text: []const u8) usize {
@@ -130,8 +186,9 @@ pub fn decide(lists: []const *const PatternList, path: []const u8, is_dir: bool,
     return decideCounted(lists, path, is_dir, fold_case, &work, std.math.maxInt(u64)).?;
 }
 
-/// Like `decide`, with metered work (cx addition): one unit per list and pattern tried, per
-/// byte compared, and per `wildmatch.matchCounted` unit, added to the running total
+/// Like `decide`, with metered work (cx addition): one unit per list, per plain-name lookup
+/// and pattern tried, per 8 literal bytes compared, and per `wildmatch.matchCounted` unit,
+/// added to the running total
 /// `work.*`. Returns null as soon as the total passes `limit` (mid-pattern, not only
 /// between entries). A walker shares one total over every entry to cap the cost of
 /// repo-supplied patterns. When the limit is not passed the result equals `decide`.
@@ -144,19 +201,54 @@ pub fn decideCounted(lists: []const *const PatternList, path: []const u8, is_dir
         if (list.base.len > 0) {
             if (path.len <= list.base.len or !eqlFold(path[0..list.base.len], list.base, fold_case)) continue;
         }
-        for (list.patterns) |*pattern| {
-            work.* +|= 1;
-            if (work.* > limit) return null;
-            if (pattern.must_be_dir and !is_dir) continue;
-            const matched = (if (pattern.basename_only)
-                matchBasename(pattern, basename, fold_case, work, limit)
-            else
-                matchPathname(pattern, path, list.base, fold_case, work, limit)) orelse return null;
-            if (matched) result = if (pattern.negative) .included else .excluded;
-        }
+        // The last match wins: start from the last plain name that matches and look only
+        // at the patterns after it, from the end.
+        const last = (if (fold_case)
+            lastMatchFold(list, path, basename, is_dir, work, limit)
+        else
+            lastMatch(list, path, basename, is_dir, work, limit)) orelse return null;
+        if (last > 0) result = if (list.patterns[last - 1].negative) .included else .excluded;
     }
     if (work.* > limit) return null;
     return result;
+}
+
+/// Position plus one of the last pattern of `list` that matches, 0 for none, or null past
+/// `limit`.
+fn lastMatch(list: *const PatternList, path: []const u8, basename: []const u8, is_dir: bool, work: *u64, limit: u64) ?usize {
+    var best: usize = 0;
+    if (list.names.count() > 0) {
+        work.* +|= 1 + basename.len / 8;
+        if (list.names.get(basename)) |m| best = if (is_dir) m.dir else m.file;
+    }
+    var i = list.globs.len;
+    while (i > 0) {
+        i -= 1;
+        const at = list.globs[i];
+        if (at < best) break;
+        if (matchOne(&list.patterns[at], path, list.base, basename, is_dir, false, work, limit) orelse return null) return at + 1;
+    }
+    return best;
+}
+
+/// `lastMatch` when case is folded, which the plain-name table cannot do.
+fn lastMatchFold(list: *const PatternList, path: []const u8, basename: []const u8, is_dir: bool, work: *u64, limit: u64) ?usize {
+    var i = list.patterns.len;
+    while (i > 0) {
+        i -= 1;
+        if (matchOne(&list.patterns[i], path, list.base, basename, is_dir, true, work, limit) orelse return null) return i + 1;
+    }
+    return 0;
+}
+
+fn matchOne(pattern: *const Pattern, path: []const u8, base: []const u8, basename: []const u8, is_dir: bool, fold_case: bool, work: *u64, limit: u64) ?bool {
+    work.* +|= 1;
+    if (work.* > limit) return null;
+    if (pattern.must_be_dir and !is_dir) return false;
+    return if (pattern.basename_only)
+        matchBasename(pattern, basename, fold_case, work, limit)
+    else
+        matchPathname(pattern, path, base, fold_case, work, limit);
 }
 
 /// Reports whether `path` is excluded, including through an excluded
@@ -175,6 +267,12 @@ fn matchBasename(pattern: *const Pattern, basename: []const u8, fold_case: bool,
         work.* +|= @min(pattern.text.len, basename.len);
         return eqlFold(pattern.text, basename, fold_case);
     }
+    if (pattern.suffix_only) {
+        const suffix = pattern.text[1..];
+        if (suffix.len > basename.len) return false;
+        work.* +|= suffix.len / 8;
+        return eqlFold(suffix, basename[basename.len - suffix.len ..], fold_case);
+    }
     return wildmatch.matchCounted(pattern.text, basename, .{ .casefold = fold_case }, work, limit);
 }
 
@@ -192,7 +290,7 @@ fn matchPathname(pattern: *const Pattern, path: []const u8, base: []const u8, fo
     var name = path[base.len..];
     if (literal_len > 0) {
         if (literal_len > name.len) return false;
-        work.* +|= literal_len;
+        work.* +|= literal_len / 8;
         if (!eqlFold(text[0..literal_len], name[0..literal_len], fold_case)) return false;
         text = text[literal_len..];
         name = name[literal_len..];
@@ -314,4 +412,82 @@ test "gitignore keeps git's literal-prefix split before double asterisks" {
     try std.testing.expectEqual(Decision.excluded, decide(&lists, "foo/x/y", false, false));
     try std.testing.expectEqual(Decision.none, decide(&lists, "foo", true, false));
     try std.testing.expect(!wildmatch.match("a**/b", "a/x/b", .{ .pathname = true }));
+}
+
+/// `decide` without the plain-name table or the suffix shortcut: git's plain loop.
+fn decideSlowly(lists: []const *const PatternList, path: []const u8, is_dir: bool) Decision {
+    const basename = if (std.mem.findScalarLast(u8, path, '/')) |slash| path[slash + 1 ..] else path;
+    var work: u64 = 0;
+    var result: Decision = .none;
+    for (lists) |list| {
+        if (list.base.len > 0 and (path.len <= list.base.len or !std.mem.startsWith(u8, path, list.base))) continue;
+        for (list.patterns) |*p| {
+            if (p.must_be_dir and !is_dir) continue;
+            const hit = if (p.basename_only)
+                (if (p.literal_len == p.text.len) std.mem.eql(u8, p.text, basename) else wildmatch.match(p.text, basename, .{}))
+            else
+                matchPathname(p, path, list.base, false, &work, std.math.maxInt(u64)).?;
+            if (hit) result = if (p.negative) .included else .excluded;
+        }
+    }
+    return result;
+}
+
+/// For the fuzz target: the shortcuts must never change a decision. A path with a NUL is
+/// not compared: `wildmatch` ends the text there and the shortcuts do not, but `Walker`
+/// takes names from directory entries, which cannot hold one.
+pub fn expectShortcutsAgree(lists: []const *const PatternList, path: []const u8, is_dir: bool) !void {
+    if (std.mem.indexOfScalar(u8, path, 0) != null) return;
+    try std.testing.expectEqual(decideSlowly(lists, path, is_dir), decide(lists, path, is_dir, false));
+}
+
+test "plain names and suffixes keep git's last-match order" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const list = try testList(arena, "", "build\n!build/\n*.o\n!keep.o\nkeep.o/\n*\n!src\n*x\n!*x\nsrc/\n*y\x00z\n");
+    const lists = [_]*const PatternList{list};
+    for ([_][]const u8{ "build", "a/build", "a.o", "keep.o", "src", "a/src", "box", "x", ".o", "other", "why" }) |path| {
+        for ([_]bool{ false, true }) |is_dir| try expectShortcutsAgree(&lists, path, is_dir);
+    }
+    try std.testing.expectEqual(Decision.included, decide(&lists, "src", false, false));
+    try std.testing.expectEqual(Decision.excluded, decide(&lists, "src", true, false));
+}
+
+test "parseCapped drops the patterns past the cap from every index" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const list = try PatternList.parseCapped(arena_state.allocator(), "", "a\n*.b\nc\n*.d\n", 2);
+    try std.testing.expect(list.truncated);
+    const lists = [_]*const PatternList{&list};
+    try std.testing.expectEqual(Decision.excluded, decide(&lists, "a", false, false));
+    try std.testing.expectEqual(Decision.excluded, decide(&lists, "x.b", false, false));
+    try std.testing.expectEqual(Decision.none, decide(&lists, "c", false, false));
+    try std.testing.expectEqual(Decision.none, decide(&lists, "x.d", false, false));
+}
+
+test "a 200-pattern .gitignore over 100k entries uses under a tenth of the walk budget" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var text: std.Io.Writer.Allocating = .init(arena);
+    // The mix of a large real file: names, extensions, anchored paths, and a few globs.
+    for (0..100) |i| try text.writer.print("generated_dir_{d}/\n", .{i});
+    for (0..60) |i| try text.writer.print("*.ext{d}\n", .{i});
+    for (0..35) |i| try text.writer.print("/packages/app{d}/dist\n", .{i});
+    for (0..5) |i| try text.writer.print("*cache-{d}*.tmp\n", .{i});
+    const list = try testList(arena, "", text.written());
+    try std.testing.expectEqual(@as(usize, 200), list.patterns.len);
+    const lists = [_]*const PatternList{list};
+    var work: u64 = 0;
+    var buf: [96]u8 = undefined;
+    for (0..100_000) |i| {
+        const path = try std.fmt.bufPrint(&buf, "packages/lib{d}/src/component_{d}.ts", .{ i % 50, i });
+        try std.testing.expectEqual(Decision.none, decideCounted(&lists, path, false, false, &work, std.math.maxInt(u64)).?);
+    }
+    const budget = @import("walk.zig").max_ignore_work;
+    if (work >= budget / 10) {
+        std.debug.print("work {d} of budget {d}\n", .{ work, budget });
+        return error.TooMuchWork;
+    }
 }

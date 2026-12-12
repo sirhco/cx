@@ -19,8 +19,8 @@ pub const max_entries: usize = 200_000;
 pub const max_ignore_patterns: usize = 10_000;
 /// Ignore-matching work one walk may spend (`ignore.decideCounted` units, each O(1)).
 /// Measured worst case ~3.8 ns per unit (ReleaseSmall, Apple M-series, class-heavy
-/// patterns), so ~2 s; an ordinary `.gitignore` costs under 100 units per entry, so
-/// `max_entries` of them fit many times over. The check runs inside matching, so a single
+/// patterns), so ~2 s; a mixed 200-pattern `.gitignore` costs about 300 units per entry, so
+/// `max_entries` of them use about an eighth. The check runs inside matching, so a single
 /// hostile entry stops within a few units of the limit. When it runs out the walk ends
 /// with `truncated` and `ignore_limit` set.
 pub const max_ignore_work: u64 = 1 << 29;
@@ -195,12 +195,8 @@ pub const Walker = struct {
         }) orelse return;
         defer self.gpa.free(contents);
         const list = try self.arena.create(ignore.PatternList);
-        list.* = try ignore.PatternList.parse(self.arena, base, contents);
-        const room = max_ignore_patterns - self.patterns_loaded;
-        if (list.patterns.len > room) {
-            list.patterns = list.patterns[0..room];
-            self.ignore_truncated = true;
-        }
+        list.* = try ignore.PatternList.parseCapped(self.arena, base, contents, max_ignore_patterns - self.patterns_loaded);
+        if (list.truncated) self.ignore_truncated = true;
         self.patterns_loaded += list.patterns.len;
         try self.lists.append(self.arena, list);
     }

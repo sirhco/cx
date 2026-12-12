@@ -12,5 +12,5 @@ Each ported file starts with `// Ported from vercel-labs/fx <path> (Apache-2.0).
 | `src/gateway/sse.zig` | `src/gateway/sse.zig` (adds `line_events`; tests using fx `testing_allocator.ReleaseScan` dropped) |
 | `src/tools/search/regex.zig` | `src/core/regex/regex.zig` (adds `matchesBounded` with a work budget, charging epsilon-closure visits, and a cancel flag; `matches` swaps its state lists by pointer) |
 | `src/tools/search/wildmatch.zig` | `src/core/indexer/wildmatch.zig` (the `debug_trace` log on budget exhaustion dropped; adds `matchCounted` work metering) |
-| `src/tools/search/ignore.zig` | `src/core/indexer/ignore.zig` (adds `decideCounted` work metering) |
+| `src/tools/search/ignore.zig` | `src/core/indexer/ignore.zig` (adds `decideCounted` work metering, a plain-name table and a suffix shortcut) |
 | `src/tools/search/search_fuzz.zig` | `regex_compile` target from `src/core/regex/regex_fuzz.zig` (adapted as `regex_compile_match`; adds `gitignore_parse`) |

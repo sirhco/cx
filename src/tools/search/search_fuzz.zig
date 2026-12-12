@@ -102,6 +102,7 @@ fn fuzzIgnore(_: void, smith: *testing.Smith) !void {
     const nested = try ignore.PatternList.parse(arena, "sub/", contents);
     for (root.patterns) |p| try testing.expect(p.literal_len <= p.text.len and p.text.len > 0);
     const lists = [_]*const ignore.PatternList{ &root, &nested };
+    try ignore.expectShortcutsAgree(&lists, path, is_dir);
     for ([_]bool{ false, true }) |fold| {
         const excluded = ignore.isPathExcluded(&lists, path, is_dir, fold);
         try testing.expectEqual(excluded, ignore.isPathExcluded(&lists, path, is_dir, fold));
