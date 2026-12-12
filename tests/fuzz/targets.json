@@ -5,6 +5,7 @@
   {"name": "oauth_callback_query", "module": "cx", "test": "fuzz: oauth_callback_query", "iterations": 200000},
   {"name": "oauth_token_response", "module": "cx", "test": "fuzz: oauth_token_response", "iterations": 200000},
   {"name": "openai_chat_decode", "module": "cx", "test": "fuzz: openai_chat_decode", "iterations": 300000},
+  {"name": "openai_responses_decode", "module": "cx", "test": "fuzz: openai_responses_decode", "iterations": 300000},
   {"name": "edit_apply", "module": "cx", "test": "fuzz: edit_apply", "iterations": 300000},
   {"name": "patch_apply", "module": "cx", "test": "fuzz: patch_apply", "iterations": 300000},
   {"name": "fake_step", "module": "cx", "test": "fuzz: fake_step", "iterations": 100000},

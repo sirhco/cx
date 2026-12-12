@@ -9,6 +9,7 @@ pub const fake = @import("fake.zig");
 pub const protocols = struct {
     pub const anthropic = @import("protocols/anthropic.zig");
     pub const openai_chat = @import("protocols/openai_chat.zig");
+    pub const openai_responses = @import("protocols/openai_responses.zig");
     pub const gemini = @import("protocols/gemini.zig");
     pub const rawjson = @import("protocols/rawjson.zig");
 };
@@ -29,6 +30,7 @@ test {
     _ = @import("fake.zig");
     _ = @import("protocols/anthropic.zig");
     _ = @import("protocols/openai_chat.zig");
+    _ = @import("protocols/openai_responses.zig");
     _ = @import("protocols/gemini.zig");
     _ = @import("protocols/rawjson.zig");
 }
