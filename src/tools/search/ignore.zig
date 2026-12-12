@@ -33,9 +33,17 @@ const Pattern = struct {
     }
 };
 
-/// The last plain-name pattern for one name that applies to a file, and to a directory,
-/// each as its position in `PatternList.patterns` plus one; 0 for none.
-const NameMatch = struct { file: u32 = 0, dir: u32 = 0 };
+/// One distinct plain name, with the last pattern for it that applies to a file, and to a
+/// directory, each as its position in `PatternList.patterns` plus one; 0 for none.
+const Name = struct {
+    text: []const u8,
+    file: u32,
+    dir: u32,
+
+    fn lessThan(_: void, a: Name, b: Name) bool {
+        return std.mem.lessThan(u8, a.text, b.text);
+    }
+};
 
 pub const PatternList = struct {
     /// Directory the list belongs to, relative to the worktree root, ending
@@ -44,8 +52,9 @@ pub const PatternList = struct {
     patterns: []const Pattern,
     /// Positions in `patterns` of everything but plain names, in order (cx addition).
     globs: []const u32,
-    /// Plain names, so that a list of them costs one lookup per entry (cx addition).
-    names: std.StringHashMapUnmanaged(NameMatch),
+    /// The distinct plain names, sorted by text for `findName` (cx addition). Not a hash
+    /// map: a repository could choose names that all collide.
+    names: []const Name,
     /// `max_patterns` cut the list short.
     truncated: bool,
 
@@ -85,23 +94,34 @@ pub const PatternList = struct {
             }
         }
         var globs: std.ArrayList(u32) = .empty;
-        var names: std.StringHashMapUnmanaged(NameMatch) = .empty;
+        var names: std.ArrayList(Name) = .empty;
         for (patterns.items, 0..) |pattern, i| {
             const at: u32 = @intCast(i);
             if (!pattern.isName()) {
                 try globs.append(arena, at);
                 continue;
             }
-            const gop = try names.getOrPut(arena, pattern.text);
-            if (!gop.found_existing) gop.value_ptr.* = .{};
-            gop.value_ptr.dir = at + 1;
-            if (!pattern.must_be_dir) gop.value_ptr.file = at + 1;
+            try names.append(arena, .{ .text = pattern.text, .file = if (pattern.must_be_dir) 0 else at + 1, .dir = at + 1 });
         }
+        std.mem.sort(Name, names.items, {}, Name.lessThan);
+        // Merge equal names, keeping the last positions.
+        var distinct: usize = 0;
+        for (names.items) |name| {
+            if (distinct > 0 and std.mem.eql(u8, names.items[distinct - 1].text, name.text)) {
+                const kept = &names.items[distinct - 1];
+                kept.file = @max(kept.file, name.file);
+                kept.dir = @max(kept.dir, name.dir);
+            } else {
+                names.items[distinct] = name;
+                distinct += 1;
+            }
+        }
+        names.shrinkRetainingCapacity(distinct);
         return .{
             .base = try arena.dupe(u8, base),
             .patterns = try patterns.toOwnedSlice(arena),
             .globs = try globs.toOwnedSlice(arena),
-            .names = names,
+            .names = try names.toOwnedSlice(arena),
             .truncated = truncated,
         };
     }
@@ -152,12 +172,12 @@ fn parsePattern(line: []const u8) ?Pattern {
     };
 }
 
-/// `*` and then only literal bytes. Not when it holds a NUL, where `wildmatch` (like git)
-/// ends the pattern.
+/// `*` and then only literal bytes. `text` holds no NUL, which would end the pattern in
+/// `wildmatch`: `parseCapped` cuts each line at the first one.
 fn isSuffixPattern(text: []const u8) bool {
     if (text[0] != '*') return false;
     const rest = text[1..];
-    return literalLength(rest) == rest.len and std.mem.findScalar(u8, rest, 0) == null;
+    return literalLength(rest) == rest.len;
 }
 
 fn literalLength(text: []const u8) usize {
@@ -186,12 +206,12 @@ pub fn decide(lists: []const *const PatternList, path: []const u8, is_dir: bool,
     return decideCounted(lists, path, is_dir, fold_case, &work, std.math.maxInt(u64)).?;
 }
 
-/// Like `decide`, with metered work (cx addition): one unit per list, per plain-name lookup
-/// and pattern tried, per 8 literal bytes compared, and per `wildmatch.matchCounted` unit,
-/// added to the running total
-/// `work.*`. Returns null as soon as the total passes `limit` (mid-pattern, not only
-/// between entries). A walker shares one total over every entry to cap the cost of
-/// repo-supplied patterns. When the limit is not passed the result equals `decide`.
+/// Like `decide`, with metered work (cx addition): one unit per list, per pattern tried,
+/// per plain name compared in a lookup, per `wildmatch.matchCounted` unit, and per
+/// `bytes_per_unit` literal bytes compared, added to the running total `work.*`. Returns
+/// null as soon as the total passes `limit` (mid-pattern, not only between entries). A
+/// walker shares one total over every entry to cap the cost of repo-supplied patterns.
+/// When the limit is not passed the result equals `decide`.
 pub fn decideCounted(lists: []const *const PatternList, path: []const u8, is_dir: bool, fold_case: bool, work: *u64, limit: u64) ?Decision {
     const basename = if (std.mem.findScalarLast(u8, path, '/')) |slash| path[slash + 1 ..] else path;
     var result: Decision = .none;
@@ -216,11 +236,7 @@ pub fn decideCounted(lists: []const *const PatternList, path: []const u8, is_dir
 /// Position plus one of the last pattern of `list` that matches, 0 for none, or null past
 /// `limit`.
 fn lastMatch(list: *const PatternList, path: []const u8, basename: []const u8, is_dir: bool, work: *u64, limit: u64) ?usize {
-    var best: usize = 0;
-    if (list.names.count() > 0) {
-        work.* +|= 1 + basename.len / 8;
-        if (list.names.get(basename)) |m| best = if (is_dir) m.dir else m.file;
-    }
+    const best = findName(list.names, basename, is_dir, work, limit) orelse return null;
     var i = list.globs.len;
     while (i > 0) {
         i -= 1;
@@ -231,7 +247,26 @@ fn lastMatch(list: *const PatternList, path: []const u8, basename: []const u8, i
     return best;
 }
 
-/// `lastMatch` when case is folded, which the plain-name table cannot do.
+/// Binary search: position plus one of the last plain name equal to `basename` that applies,
+/// 0 for none, or null past `limit`. Each comparison is charged for all it may read.
+fn findName(names: []const Name, basename: []const u8, is_dir: bool, work: *u64, limit: u64) ?usize {
+    var low: usize = 0;
+    var high = names.len;
+    while (low < high) {
+        const mid = low + (high - low) / 2;
+        const name = &names[mid];
+        work.* +|= 1 + @min(name.text.len, basename.len) / bytes_per_unit;
+        if (work.* > limit) return null;
+        switch (std.mem.order(u8, basename, name.text)) {
+            .eq => return if (is_dir) name.dir else name.file,
+            .lt => high = mid,
+            .gt => low = mid + 1,
+        }
+    }
+    return 0;
+}
+
+/// `lastMatch` when case is folded, which the sorted names cannot do.
 fn lastMatchFold(list: *const PatternList, path: []const u8, basename: []const u8, is_dir: bool, work: *u64, limit: u64) ?usize {
     var i = list.patterns.len;
     while (i > 0) {
@@ -270,8 +305,7 @@ fn matchBasename(pattern: *const Pattern, basename: []const u8, fold_case: bool,
     if (pattern.suffix_only) {
         const suffix = pattern.text[1..];
         if (suffix.len > basename.len) return false;
-        work.* +|= suffix.len / 8;
-        return eqlFold(suffix, basename[basename.len - suffix.len ..], fold_case);
+        return eqlCounted(suffix, basename[basename.len - suffix.len ..], fold_case, work);
     }
     return wildmatch.matchCounted(pattern.text, basename, .{ .casefold = fold_case }, work, limit);
 }
@@ -290,8 +324,7 @@ fn matchPathname(pattern: *const Pattern, path: []const u8, base: []const u8, fo
     var name = path[base.len..];
     if (literal_len > 0) {
         if (literal_len > name.len) return false;
-        work.* +|= literal_len / 8;
-        if (!eqlFold(text[0..literal_len], name[0..literal_len], fold_case)) return false;
+        if (!eqlCounted(text[0..literal_len], name[0..literal_len], fold_case, work)) return false;
         text = text[literal_len..];
         name = name[literal_len..];
         if (text.len == 0 and name.len == 0) return true;
@@ -301,6 +334,22 @@ fn matchPathname(pattern: *const Pattern, path: []const u8, base: []const u8, fo
 
 fn eqlFold(a: []const u8, b: []const u8, fold_case: bool) bool {
     return if (fold_case) std.ascii.eqlIgnoreCase(a, b) else std.mem.eql(u8, a, b);
+}
+
+/// Literal bytes compared per unit of work.
+const bytes_per_unit = 2;
+
+/// `eqlFold` for slices of equal length, charged for the bytes up to the first difference,
+/// since most literals differ from a name at once. Folded, it is charged for every byte.
+fn eqlCounted(a: []const u8, b: []const u8, fold_case: bool, work: *u64) bool {
+    std.debug.assert(a.len == b.len);
+    if (fold_case) {
+        work.* +|= a.len;
+        return std.ascii.eqlIgnoreCase(a, b);
+    }
+    const same = std.mem.findDiff(u8, a, b) orelse a.len;
+    work.* +|= same / bytes_per_unit;
+    return same == a.len;
 }
 
 fn testList(arena: Allocator, base: []const u8, contents: []const u8) !*PatternList {
@@ -414,7 +463,7 @@ test "gitignore keeps git's literal-prefix split before double asterisks" {
     try std.testing.expect(!wildmatch.match("a**/b", "a/x/b", .{ .pathname = true }));
 }
 
-/// `decide` without the plain-name table or the suffix shortcut: git's plain loop.
+/// `decide` without the sorted names or the suffix shortcut: git's plain loop.
 fn decideSlowly(lists: []const *const PatternList, path: []const u8, is_dir: bool) Decision {
     const basename = if (std.mem.findScalarLast(u8, path, '/')) |slash| path[slash + 1 ..] else path;
     var work: u64 = 0;
@@ -445,7 +494,7 @@ test "plain names and suffixes keep git's last-match order" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const list = try testList(arena, "", "build\n!build/\n*.o\n!keep.o\nkeep.o/\n*\n!src\n*x\n!*x\nsrc/\n*y\x00z\n");
+    const list = try testList(arena, "", "build\n!build/\n*.o\n!keep.o\nkeep.o/\n*\n!src\n*x\n!*x\nsrc/\n*y\n");
     const lists = [_]*const PatternList{list};
     for ([_][]const u8{ "build", "a/build", "a.o", "keep.o", "src", "a/src", "box", "x", ".o", "other", "why" }) |path| {
         for ([_]bool{ false, true }) |is_dir| try expectShortcutsAgree(&lists, path, is_dir);
@@ -464,6 +513,61 @@ test "parseCapped drops the patterns past the cap from every index" {
     try std.testing.expectEqual(Decision.excluded, decide(&lists, "x.b", false, false));
     try std.testing.expectEqual(Decision.none, decide(&lists, "c", false, false));
     try std.testing.expectEqual(Decision.none, decide(&lists, "x.d", false, false));
+}
+
+test "a NUL ends a pattern line before it is classified" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const list = try testList(arena_state.allocator(), "", "*y\x00z\nname\x00*\n");
+    const lists = [_]*const PatternList{list};
+    for ([_][]const u8{ "why", "name" }) |path| {
+        try std.testing.expectEqual(Decision.excluded, decide(&lists, path, false, false));
+        try expectShortcutsAgree(&lists, path, false);
+    }
+    try std.testing.expectEqual(Decision.none, decide(&lists, "xyz", false, false));
+}
+
+test "a plain-name lookup charges a few comparisons however the names are chosen" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const count = @import("walk.zig").max_ignore_patterns;
+    const len = 96;
+    // Long shared prefixes: the costliest names to compare. Even numbers only, so that odd
+    // ones are looked up in vain. Reversed and repeated, so that parsing has to sort them.
+    var text: std.Io.Writer.Allocating = .init(arena);
+    var i: usize = count / 2;
+    while (i > 0) {
+        i -= 1;
+        try text.writer.print("{d:0>96}/\n{d:0>96}\n", .{ i * 2, i * 2 });
+    }
+    const list = try testList(arena, "", text.written());
+    try std.testing.expectEqual(count, list.patterns.len);
+    try std.testing.expectEqual(count / 2, list.names.len);
+    const distinct = try arena.dupe(u8, text.written());
+    // Turn each `name/` line into a distinct plain name: the full cap of them.
+    for (0..count / 2) |pair| distinct[pair * (2 * len + 3)] = 'x';
+    const full = try testList(arena, "", distinct);
+    try std.testing.expectEqual(count, full.names.len);
+
+    // One unit for the list, then at most 14 comparisons, since 2^14 > 10,000.
+    const most = 1 + 14 * (1 + len / bytes_per_unit);
+    var buf: [len]u8 = undefined;
+    for ([_]*const PatternList{ list, full }) |l| {
+        const lists = [_]*const PatternList{l};
+        for (0..count) |n| {
+            const path = try std.fmt.bufPrint(&buf, "{d:0>96}", .{n});
+            var work: u64 = 0;
+            const decision = decideCounted(&lists, path, false, false, &work, std.math.maxInt(u64)).?;
+            try std.testing.expectEqual(if (n % 2 == 0) Decision.excluded else Decision.none, decision);
+            try std.testing.expect(work <= most);
+        }
+        // Past the limit it gives up inside the lookup.
+        var work: u64 = 0;
+        const path = try std.fmt.bufPrint(&buf, "{d:0>96}", .{count - 1});
+        try std.testing.expectEqual(null, decideCounted(&lists, path, false, false, &work, 100));
+        try std.testing.expect(work > 100 and work <= 100 + 1 + len / bytes_per_unit);
+    }
 }
 
 test "a 200-pattern .gitignore over 100k entries uses under a tenth of the walk budget" {

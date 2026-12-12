@@ -14,13 +14,14 @@ const state_guard = @import("../state_guard.zig");
 
 /// Most directory entries read in one walk.
 pub const max_entries: usize = 200_000;
-/// Most ignore patterns loaded in one walk (each entry is checked against every live one);
-/// further `.gitignore` files are not loaded and `ignore_truncated` is set.
+/// Most ignore patterns loaded in one walk (an entry may be checked against every live one
+/// but plain names, which are looked up); further `.gitignore` files are not loaded and
+/// `ignore_truncated` is set.
 pub const max_ignore_patterns: usize = 10_000;
 /// Ignore-matching work one walk may spend (`ignore.decideCounted` units, each O(1)).
 /// Measured worst case ~3.8 ns per unit (ReleaseSmall, Apple M-series, class-heavy
-/// patterns), so ~2 s; a mixed 200-pattern `.gitignore` costs about 300 units per entry, so
-/// `max_entries` of them use about an eighth. The check runs inside matching, so a single
+/// patterns; literal comparisons cost less), so ~2 s; a mixed 200-pattern `.gitignore` costs
+/// about 430 units per entry, so `max_entries` of them use about a sixth. The check runs inside matching, so a single
 /// hostile entry stops within a few units of the limit. When it runs out the walk ends
 /// with `truncated` and `ignore_limit` set.
 pub const max_ignore_work: u64 = 1 << 29;
