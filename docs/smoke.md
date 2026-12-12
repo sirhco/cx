@@ -14,9 +14,15 @@ It passes when cx exits 0, the session log has a `read` tool call, and stdout co
 
 ## Environment
 
-The child process gets `CX_NO_KEYCHAIN=1` and a temp `CX_HOME` (the [ChatGPT and Copilot](#chatgpt-and-copilot-sign-in) tests use a home you name), so credentials stored with `cx auth login` in your real `~/.cx` or Keychain are not used, and the real `~/.cx` is never written. Only these variables are copied from your environment: `PATH`, `HOME`, `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GOOGLE_API_KEY`, `SMOKE_API_KEY`, `GOOGLE_CLOUD_PROJECT`, `GOOGLE_CLOUD_LOCATION`, `CLOUDSDK_CONFIG`. `HOME` is copied so gcloud and its ADC file are found.
+The child process gets `CX_NO_KEYCHAIN=1` and a temp `CX_HOME` (the [ChatGPT and Copilot](#chatgpt-and-copilot-sign-in) tests use a home you name), so credentials stored with `cx auth login` in your real `~/.cx` or Keychain are not used, and the real `~/.cx` is never written. Only these variables are copied from your environment: `PATH`, `HOME`, `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GOOGLE_API_KEY`, `SMOKE_API_KEY`, `GOOGLE_CLOUD_PROJECT`, `GOOGLE_CLOUD_LOCATION`, `CLOUDSDK_CONFIG`, and for ChatGPT and Copilot also `CX_CHATGPT_CLIENT_ID`. `HOME` is copied so gcloud and its ADC file are found.
 
-On failure a test prints only cx's exit code, never its output or environment, which can hold keys. Rerun the `cx ask` command above by hand to see the error.
+On failure a test prints only cx's exit code, never its output or environment, which can hold keys. To see the error, rerun the command by hand. For ChatGPT and Copilot use the commands in [their section](#chatgpt-and-copilot-sign-in), never the plain `cx ask`. For the others, an empty home keeps your real `~/.cx` and Keychain out of it, as in the test:
+
+```sh
+CX_HOME=$(mktemp -d) CX_NO_KEYCHAIN=1 zig-out/bin/cx ask --yes --model <model> "Use the read tool to read README.md, then reply with only its first word."
+```
+
+The custom provider also needs its config in `CX_CONFIG_CONTENT`, shown [below](#custom-openai-compatible-provider).
 
 ## Anthropic
 
@@ -40,12 +46,21 @@ These need a sign-in, so they run on a cx home you name, not on a temp one and n
 
 ```sh
 export CX_SMOKE_HOME=$HOME/.cx-smoke
-CX_HOME=$CX_SMOKE_HOME CX_NO_KEYCHAIN=1 zig-out/bin/cx auth login chatgpt
-CX_HOME=$CX_SMOKE_HOME CX_NO_KEYCHAIN=1 zig-out/bin/cx auth login copilot
+CX_HOME=${CX_SMOKE_HOME:?} CX_NO_KEYCHAIN=1 zig-out/bin/cx auth login chatgpt
+CX_HOME=${CX_SMOKE_HOME:?} CX_NO_KEYCHAIN=1 zig-out/bin/cx auth login copilot
 CX_SMOKE_CHATGPT=1 CX_SMOKE_COPILOT=1 task smoke    # chatgpt/gpt-5.4-mini, copilot/claude-haiku-4.5
 ```
 
-`$CX_SMOKE_HOME/auth.json` then holds the tokens unencrypted (mode 0600). The sessions of these tests stay there too. Delete the directory when you are done; that does not revoke the tokens, see [providers.md](providers.md). `CX_SMOKE_HOME` must be an absolute path. Without one these two tests fail instead of being skipped.
+If a test fails, rerun its turn on the same home to see the error:
+
+```sh
+CX_HOME=${CX_SMOKE_HOME:?} CX_NO_KEYCHAIN=1 zig-out/bin/cx ask --yes --model chatgpt/gpt-5.4-mini "Use the read tool to read README.md, then reply with only its first word."
+CX_HOME=${CX_SMOKE_HOME:?} CX_NO_KEYCHAIN=1 zig-out/bin/cx ask --yes --model copilot/claude-haiku-4.5 "Use the read tool to read README.md, then reply with only its first word."
+```
+
+**Every `cx` command that uses this home needs both variables**, `cx auth logout` and a repeated sign-in too. Without `CX_HOME`, cx uses your real `~/.cx` and its sign-ins. Without `CX_NO_KEYCHAIN=1`, cx on macOS encrypts `auth.json` with a key from the Keychain the next time it saves, for example when it refreshes the ChatGPT token, and the smoke tests can no longer read it. `${CX_SMOKE_HOME:?}` stops the command when the variable is not set. If you signed in with `CX_CHATGPT_CLIENT_ID`, keep that set as well.
+
+`$CX_SMOKE_HOME/auth.json` holds the tokens unencrypted (mode 0600). The sessions of these tests stay there too. Delete the directory when you are done; that does not revoke the tokens, which you do on the providers' sites (see [ChatGPT](providers.md#chatgpt) and [Copilot](providers.md#copilot)). `CX_SMOKE_HOME` must be an absolute path. Without one these two tests fail instead of being skipped.
 
 ## Google Cloud (Vertex AI)
 

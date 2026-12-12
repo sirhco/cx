@@ -17,10 +17,12 @@ pub const default_timeout_ms: i64 = 60_000;
 const copied_env = [_][]const u8{"PATH"};
 const copied_env_live = [_][]const u8{ "PATH", "HOME", "ANTHROPIC_API_KEY", "OPENAI_API_KEY", "GOOGLE_API_KEY", "SMOKE_API_KEY", "GOOGLE_CLOUD_PROJECT", "GOOGLE_CLOUD_LOCATION", "CLOUDSDK_CONFIG" };
 
-/// Kills `pid` with SIGKILL unless `done` is set first. Runs on its own thread.
+/// Kills `pid` with SIGKILL unless `done` is set first, after a SIGTERM `grace_ms` earlier
+/// when that is not 0. Runs on its own thread.
 const Watchdog = struct {
     pid: std.posix.pid_t,
     timeout_ms: i64,
+    grace_ms: i64,
     done: std.atomic.Value(bool) = .init(false),
     fired: std.atomic.Value(bool) = .init(false),
     thread: ?std.Thread = null,
@@ -33,10 +35,16 @@ const Watchdog = struct {
         const io = std.testing.io;
         const t0 = std.Io.Timestamp.now(io, .awake).toMilliseconds();
         while (!w.done.load(.acquire)) {
-            if (std.Io.Timestamp.now(io, .awake).toMilliseconds() - t0 >= w.timeout_ms) {
+            const waited = std.Io.Timestamp.now(io, .awake).toMilliseconds() - t0;
+            if (waited >= w.timeout_ms + w.grace_ms) {
                 w.fired.store(true, .release);
                 std.posix.kill(w.pid, .KILL) catch {};
                 return;
+            }
+            // Once only: cx exits at once on a second signal.
+            if (waited >= w.timeout_ms and !w.fired.load(.monotonic)) {
+                w.fired.store(true, .release);
+                std.posix.kill(w.pid, .TERM) catch {};
             }
             io.sleep(.fromMilliseconds(20), .awake) catch return;
         }
@@ -52,14 +60,24 @@ const Watchdog = struct {
 /// Waits for `child` for at most `timeout_ms`; past that it is SIGKILLed and
 /// `error.ChildTimedOut` is returned.
 pub fn waitBounded(child: *std.process.Child, timeout_ms: i64) !std.process.Child.Term {
-    var w: Watchdog = .{ .pid = child.id.?, .timeout_ms = timeout_ms };
+    return waitGraceful(child, timeout_ms, 0) catch |e| {
+        if (e == error.ChildTimedOut) reportTimeout(timeout_ms);
+        return e;
+    };
+}
+
+fn reportTimeout(timeout_ms: i64) void {
+    std.debug.print("e2e: child did not exit within {d} ms; stopped\n", .{timeout_ms});
+}
+
+/// `waitBounded` without its message, and past `timeout_ms` the child gets a SIGTERM and `grace_ms` more to
+/// exit before the SIGKILL. `error.ChildTimedOut` either way.
+pub fn waitGraceful(child: *std.process.Child, timeout_ms: i64, grace_ms: i64) !std.process.Child.Term {
+    var w: Watchdog = .{ .pid = child.id.?, .timeout_ms = timeout_ms, .grace_ms = grace_ms };
     try w.start();
     const term = child.wait(std.testing.io);
     w.stop();
-    if (w.fired.load(.acquire)) {
-        std.debug.print("e2e: child did not exit within {d} ms; killed\n", .{timeout_ms});
-        return error.ChildTimedOut;
-    }
+    if (w.fired.load(.acquire)) return error.ChildTimedOut;
     return term;
 }
 
@@ -97,6 +115,8 @@ pub const Project = struct {
     bin: []const u8,
     env: std.process.Environ.Map,
     seq: u32,
+    /// Time `run` gives a timed-out cx to exit on SIGTERM before the SIGKILL.
+    term_grace_ms: i64,
 
     pub fn init(script_jsonl: []const u8) !*Project {
         return initWith(script_jsonl, true, null);
@@ -123,6 +143,7 @@ pub const Project = struct {
         p.gpa = gpa;
         p.io = io;
         p.seq = 0;
+        p.term_grace_ms = 0;
         p.tmp = std.testing.tmpDir(.{});
         errdefer p.tmp.cleanup();
         p.arena = std.heap.ArenaAllocator.init(gpa);
@@ -206,7 +227,10 @@ pub const Project = struct {
             .stderr = .{ .file = err_f },
         });
         errdefer child.kill(io); // does nothing once the child has been waited for
-        const term = try waitBounded(&child, default_timeout_ms);
+        const term = waitGraceful(&child, default_timeout_ms, p.term_grace_ms) catch |e| {
+            if (e == error.ChildTimedOut) reportTimeout(default_timeout_ms);
+            return e;
+        };
         const ms = std.Io.Timestamp.now(io, .awake).toMilliseconds() - t0;
         const r: Result = .{
             .code = switch (term) {

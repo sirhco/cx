@@ -51,10 +51,15 @@ fn smokeSignedIn(flag: []const u8, model: []const u8) !void {
     const p = try H.Project.initLive(null);
     defer p.deinit();
     try p.env.put("CX_HOME", home);
+    // A refresh must use the client id the home was signed in with. Copilot never refreshes.
+    if (std.testing.environ.getPosix("CX_CHATGPT_CLIENT_ID")) |id| try p.env.put("CX_CHATGPT_CLIENT_ID", id);
+    // On SIGTERM cx ends the turn, but first finishes a ChatGPT refresh (30 s limit) and saves
+    // the new token; killed in the middle, it would lose the sign-in.
+    p.term_grace_ms = 60_000;
     try p.writeFile("README.md", "Zebra stripes are unique.\n");
     const r = try p.run(&.{ "ask", "--yes", "--model", model, prompt }, null);
     if (r.code != 0) {
-        std.debug.print("smoke {s}: cx exited {d} (output withheld; rerun cx ask by hand to see it)\n", .{ model, r.code });
+        std.debug.print("smoke {s}: cx exited {d} (output withheld; to see it, rerun as docs/smoke.md says under \"ChatGPT and Copilot (sign-in)\")\n", .{ model, r.code });
         return error.SmokeFailed;
     }
     // Only the file holds this word, so the model must have called a tool.

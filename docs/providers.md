@@ -49,7 +49,7 @@ It must start with `https://` or `http://`. Only `~/.cx/config.jsonc` and `CX_CO
 
 cx refreshes the access token shortly before it expires, or when OpenAI rejects it. OpenAI then replaces the refresh token, and the old one stops working, so cx does not break off a refresh before the new token is saved.
 
-Ctrl-C ends the turn at once even then, but the process can take longer to exit: usually at most 30 seconds, sometimes longer, because looking up the server's name and the Keychain have limits of their own. A second Ctrl-C exits at once and can lose the sign-in. If that happens, run `cx auth login chatgpt` again.
+Ctrl-C ends the turn at once even then, but the process can take longer to exit: usually at most 30 seconds, sometimes longer, because looking up the server's name and the Keychain have limits of their own. A second Ctrl-C exits at once and can lose the sign-in. If that happens, run `cx auth login chatgpt` again, with the same `CX_HOME` if you set one.
 
 ## Copilot
 

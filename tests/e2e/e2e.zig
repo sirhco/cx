@@ -2,6 +2,7 @@
 //! Run with `task test:e2e`.
 const std = @import("std");
 const H = @import("harness.zig");
+const Mock = @import("mock.zig").Mock;
 
 const io = std.testing.io;
 
@@ -228,6 +229,69 @@ test "R42: a full session completes with networking disabled (Linux, unshare)" {
     const r = try p.runRaw(&.{ "unshare", "-rn", p.bin, "ask", "r" });
     try std.testing.expectEqual(@as(u8, 0), r.code);
     try std.testing.expect(try p.sessionLogHasLine(&.{ "\"role\":\"tool\"", "\"status\":\"ok\"" }));
+}
+
+fn spawnShell(p: *H.Project, script: []const u8) !std.process.Child {
+    return std.process.spawn(io, .{
+        .argv = &.{ "/bin/sh", "-c", script },
+        .cwd = .{ .path = p.repo },
+        .environ_map = &p.env,
+        .stdin = .ignore,
+        .stdout = .ignore,
+        .stderr = .ignore,
+    });
+}
+
+test "harness: a timed-out child with a grace period can finish on SIGTERM, and is killed after it" {
+    const p = try H.Project.init("");
+    defer p.deinit();
+    {
+        var child = try spawnShell(p, "trap 'sleep 0.3; echo x > saved; exit 1' TERM; echo x > ready; while :; do sleep 0.05; done");
+        defer H.stopBounded(&child, 2000);
+        try p.waitForFile("ready", 10_000);
+        try std.testing.expectError(error.ChildTimedOut, H.waitGraceful(&child, 100, 10_000));
+        try std.testing.expect(try p.fileExists("saved"));
+    }
+    var deaf = try spawnShell(p, "trap '' TERM; echo x > deaf; exec sleep 30");
+    defer H.stopBounded(&deaf, 2000);
+    try p.waitForFile("deaf", 10_000);
+    const t0 = nowMs();
+    try std.testing.expectError(error.ChildTimedOut, H.waitGraceful(&deaf, 100, 200));
+    try std.testing.expect(nowMs() - t0 < 5000);
+}
+
+/// Ends a read that waits too long, so that a stuck mock fails its test instead of hanging it.
+fn hangUpAfter(stream: std.Io.net.Stream, ms: i64) void {
+    io.sleep(.fromMilliseconds(ms), .awake) catch return;
+    stream.shutdown(io, .both) catch {};
+}
+
+test "mock: keeps serving after a malformed request and a connection without one" {
+    const mock = try Mock.start(&.{"data: ok\n\n"});
+    defer mock.stop();
+    const cases = [_]struct { send: []const u8, want: []const u8 }{
+        .{ .send = "POST / HTTP/1.1\r\nContent-Length: x\r\n\r\n", .want = "HTTP/1.1 400 " },
+        .{ .send = "", .want = "" },
+        .{ .send = "POST /a HTTP/1.1\r\nContent-Length: 2\r\n\r\nhi", .want = "HTTP/1.1 200 " },
+    };
+    for (cases) |c| {
+        const addr = try std.Io.net.IpAddress.parse("127.0.0.1", mock.port());
+        const stream = try addr.connect(io, .{ .mode = .stream });
+        defer stream.close(io);
+        if (c.send.len == 0) continue;
+        var limit = try io.concurrent(hangUpAfter, .{ stream, 10_000 });
+        defer limit.cancel(io);
+        var wbuf: [256]u8 = undefined;
+        var w = stream.writer(io, &wbuf);
+        try w.interface.writeAll(c.send);
+        try w.interface.flush();
+        var rbuf: [256]u8 = undefined;
+        var r = stream.reader(io, &rbuf);
+        const line = (try r.interface.takeDelimiter('\n')) orelse return error.NoReply;
+        try std.testing.expect(std.mem.startsWith(u8, line, c.want));
+    }
+    try std.testing.expectEqual(@as(usize, 1), mock.count.load(.acquire));
+    try std.testing.expect(std.mem.endsWith(u8, mock.requests[0], "hi"));
 }
 
 test {
