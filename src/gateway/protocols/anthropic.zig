@@ -133,7 +133,7 @@ pub fn buildRequest(gpa: std.mem.Allocator, req: event.Request) ![]u8 {
     return out.toOwnedSlice();
 }
 
-const WireUsage = struct { input_tokens: u64 = 0, output_tokens: u64 = 0, cache_read_input_tokens: ?u64 = null, cache_creation_input_tokens: ?u64 = null };
+const WireUsage = struct { input_tokens: ?u64 = null, output_tokens: ?u64 = null, cache_read_input_tokens: ?u64 = null, cache_creation_input_tokens: ?u64 = null };
 const Wire = struct {
     type: []const u8,
     index: ?u32 = null,
@@ -155,6 +155,8 @@ pub const Decoder = struct {
     arena: std.heap.ArenaAllocator,
     /// Indexes of open `tool_use` blocks, capped at `max_tool_blocks`.
     tool_blocks: std.AutoHashMapUnmanaged(u32, void) = .empty,
+    /// Output tokens already reported. `message_delta` carries a running total.
+    output_tokens: u64 = 0,
 
     pub fn init(gpa: std.mem.Allocator) Decoder {
         return .{ .gpa = gpa, .arena = .init(gpa) };
@@ -169,11 +171,16 @@ pub const Decoder = struct {
         const w = std.json.parseFromSliceLeaky(Wire, self.arena.allocator(), payload, .{ .ignore_unknown_fields = true }) catch
             return malformed(sink, "malformed anthropic stream event");
         if (std.mem.eql(u8, w.type, "message_start")) {
-            if (w.message) |m| if (m.usage) |u| try sink.emit(.{ .usage = .{
-                .input_tokens = u.input_tokens,
-                .cache_read_tokens = u.cache_read_input_tokens orelse 0,
-                .cache_write_tokens = u.cache_creation_input_tokens orelse 0,
-            } });
+            // Anthropic's `input_tokens` leaves cached tokens out; `chat.Usage` counts them in.
+            if (w.message) |m| if (m.usage) |u| {
+                const read = u.cache_read_input_tokens orelse 0;
+                const written = u.cache_creation_input_tokens orelse 0;
+                try sink.emit(.{ .usage = .{
+                    .input_tokens = (u.input_tokens orelse 0) +| read +| written,
+                    .cache_read_tokens = read,
+                    .cache_write_tokens = written,
+                } });
+            };
         } else if (std.mem.eql(u8, w.type, "content_block_start")) {
             const cb = w.content_block orelse return;
             const idx = w.index orelse return;
@@ -192,10 +199,13 @@ pub const Decoder = struct {
             const idx = w.index orelse return;
             if (self.tool_blocks.contains(idx)) try sink.emit(.{ .tool_call_end = .{ .index = idx } });
         } else if (std.mem.eql(u8, w.type, "message_delta")) {
-            if (w.usage) |u| try sink.emit(.{ .usage = .{ .output_tokens = u.output_tokens } });
+            if (w.usage) |u| if (u.output_tokens) |total| if (total > self.output_tokens) {
+                try sink.emit(.{ .usage = .{ .output_tokens = total - self.output_tokens } });
+                self.output_tokens = total;
+            };
             if (w.delta) |d| if (d.stop_reason) |r| try sink.emit(.{ .finish = mapStop(r) });
         } else if (std.mem.eql(u8, w.type, "error")) {
-            const e = w.@"error" orelse return;
+            const e = w.@"error" orelse return sink.emit(.{ .failure = .{ .kind = .http_status, .status = 500, .message = "the provider reported an error without details" } });
             const overloaded = std.mem.eql(u8, e.type, "overloaded_error") or std.mem.eql(u8, e.type, "api_error");
             try sink.emit(.{ .failure = .{ .kind = .http_status, .status = if (overloaded) 529 else 400, .message = e.message } });
         }
@@ -297,7 +307,8 @@ test "decodes the tool_call fixture" {
     try std.testing.expectEqualStrings("toolu_1", m.tool_calls[0].id);
     try std.testing.expectEqualStrings("{\"path\":\"README.md\"}", m.tool_calls[0].args_json);
     try std.testing.expectEqual(chat.FinishReason.tool_calls, acc.finish.?);
-    try std.testing.expectEqual(@as(u64, 120), acc.usage.input_tokens);
+    // 120 uncached + 100 read from the cache.
+    try std.testing.expectEqual(@as(u64, 220), acc.usage.input_tokens);
     try std.testing.expectEqual(@as(u64, 42), acc.usage.output_tokens);
     try std.testing.expectEqual(@as(u64, 100), acc.usage.cache_read_tokens);
 }
@@ -367,6 +378,22 @@ test "buildRequest skips a run of tool rows with no results" {
     const v = try std.json.parseFromSlice(std.json.Value, gpa, body, .{});
     defer v.deinit();
     try std.testing.expectEqual(@as(usize, 1), v.value.object.get("messages").?.array.items.len);
+}
+
+test "cached tokens count as input, and null counts do not drop the stop reason" {
+    const gpa = std.testing.allocator;
+    var acc = event.Accumulator.init(gpa);
+    defer acc.deinit();
+    var d = Decoder.init(gpa);
+    defer d.deinit();
+    try d.feed("{\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":3,\"cache_read_input_tokens\":40,\"cache_creation_input_tokens\":500}}}", acc.sink());
+    try d.feed("{\"type\":\"message_delta\",\"usage\":{\"output_tokens\":5}}", acc.sink());
+    try d.feed("{\"type\":\"message_delta\",\"usage\":{\"output_tokens\":9}}", acc.sink()); // a running total
+    try d.feed("{\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":null}}", acc.sink());
+    try std.testing.expectEqual(chat.Usage{ .input_tokens = 543, .output_tokens = 9, .cache_read_tokens = 40, .cache_write_tokens = 500 }, acc.usage);
+    try std.testing.expectEqual(chat.FinishReason.stop, acc.finish.?);
+    try d.feed("{\"type\":\"error\"}", acc.sink());
+    try std.testing.expectEqual(@as(u16, 500), acc.failure.?.status);
 }
 
 test "fuzz: anthropic_decode" {

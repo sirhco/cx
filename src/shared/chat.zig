@@ -47,10 +47,17 @@ pub fn sendable(m: Message) bool {
     };
 }
 
+/// Token counts, the same for every provider: protocol decoders convert to this.
 pub const Usage = struct {
+    /// The whole prompt, including the cached tokens counted below. So this is what fills
+    /// the context window, and `input_tokens - cache_read_tokens - cache_write_tokens` is
+    /// what was neither read from nor written to a cache.
     input_tokens: u64 = 0,
+    /// Includes reasoning tokens.
     output_tokens: u64 = 0,
+    /// The part of `input_tokens` read from the provider's prompt cache.
     cache_read_tokens: u64 = 0,
+    /// The part of `input_tokens` written to it.
     cache_write_tokens: u64 = 0,
 };
 
