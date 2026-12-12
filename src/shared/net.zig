@@ -85,6 +85,8 @@ pub const Client = struct {
             .extra_headers = headers,
             .headers = .{
                 .user_agent = .{ .override = user_agent },
+                // `Stream.reader` does not decompress, and std would ask for gzip.
+                .accept_encoding = .{ .override = "identity" },
                 .content_type = if (body != null) .{ .override = content_type } else .default,
             },
             .keep_alive = false,
@@ -908,6 +910,9 @@ test "postForm sends one form Content-Type and the form body" {
     try std.testing.expectEqual(@as(usize, 1), req.content_type_count);
     try std.testing.expectEqualStrings("application/x-www-form-urlencoded", req.content_type);
     try std.testing.expectEqualStrings("a=1&b=x%20y", req.body);
+    // The body is read as it comes, so no encoding may be asked for.
+    try std.testing.expect(std.mem.indexOf(u8, req.head, "accept-encoding: identity\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, req.head, "gzip") == null);
 }
 
 test "postJson sends one JSON Content-Type and the body, and returns an error status" {

@@ -6,6 +6,7 @@ test {
     _ = @import("auth/oauth.zig");
     _ = @import("auth/google_cloud.zig");
     _ = @import("auth/jwt.zig");
+    _ = @import("auth/github_device.zig");
     _ = @import("config/jsonc.zig");
     _ = @import("gateway/sse.zig");
     _ = @import("gateway/fake.zig");
