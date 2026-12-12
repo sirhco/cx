@@ -1053,10 +1053,11 @@ test "apply_patch reports which ops were applied when a write fails midway" {
     const io = std.testing.io;
     const reg = Registry.init(&file_tools.list);
     try t.writeProjectFile("ro/keep", "");
-    var d = try t.tmp.dir.openDir(io, "repo/ro", .{});
+    // Without `iterate` Linux opens the directory O_PATH, where fchmod fails.
+    var d = try t.tmp.dir.openDir(io, "repo/ro", .{ .iterate = true });
     try d.setPermissions(io, .fromMode(0o555));
     d.close(io);
-    defer if (t.tmp.dir.openDir(io, "repo/ro", .{})) |dd| {
+    defer if (t.tmp.dir.openDir(io, "repo/ro", .{ .iterate = true })) |dd| {
         var dm = dd;
         dm.setPermissions(io, .fromMode(0o755)) catch {};
         dm.close(io);

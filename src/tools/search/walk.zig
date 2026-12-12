@@ -21,9 +21,9 @@ pub const max_ignore_patterns: usize = 10_000;
 /// Ignore-matching work one walk may spend (`ignore.decideCounted` units, each O(1)).
 /// Measured worst case ~3.8 ns per unit (ReleaseSmall, Apple M-series, class-heavy
 /// patterns; literal comparisons cost less), so ~2 s; a mixed 200-pattern `.gitignore` costs
-/// about 430 units per entry, so `max_entries` of them use about a sixth. The check runs inside matching, so a single
-/// hostile entry stops within a few units of the limit. When it runs out the walk ends
-/// with `truncated` and `ignore_limit` set.
+/// about 430 units per entry, so `max_entries` of them use about a sixth. The check runs
+/// inside matching, so a single hostile entry stops within a few units of the limit. When it
+/// runs out the walk ends with `truncated` and `ignore_limit` set.
 pub const max_ignore_work: u64 = 1 << 29;
 /// Largest `.gitignore` read, as in fx.
 pub const max_ignore_file_bytes = ignore.max_pattern_file_bytes;
