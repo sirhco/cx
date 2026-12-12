@@ -151,7 +151,7 @@ const Wire = struct {
 };
 
 /// Most function calls one response may carry; more is treated as a malformed
-/// stream. This also bounds the `call_<n>` counter.
+/// stream. This also bounds the call counter.
 pub const max_tool_calls = 256;
 
 /// Status reported for an in-stream error whose `code` is missing, not an
@@ -167,6 +167,9 @@ pub const Decoder = struct {
     arena: std.heap.ArenaAllocator,
     /// Function calls seen so far; never exceeds `max_tool_calls`.
     next_call: u32 = 0,
+    /// Part of every call id, as Gemini sends none. The gateway sets it at random, so that
+    /// ids stay unique in a session; tests leave it 0.
+    response_tag: u64 = 0,
 
     pub fn init(gpa: std.mem.Allocator) Decoder {
         return .{ .gpa = gpa, .arena = .init(gpa) };
@@ -198,8 +201,8 @@ pub const Decoder = struct {
                     } else "{}";
                     const idx = self.next_call;
                     self.next_call += 1;
-                    var idbuf: [16]u8 = undefined;
-                    const id = try std.fmt.bufPrint(&idbuf, "call_{d}", .{idx});
+                    var idbuf: [32]u8 = undefined;
+                    const id = try std.fmt.bufPrint(&idbuf, "call_{x:0>16}_{d}", .{ self.response_tag, idx });
                     try sink.emit(.{ .tool_call_start = .{ .index = idx, .id = id, .name = fc.name, .signature = p.thoughtSignature orelse "" } });
                     try sink.emit(.{ .tool_call_delta = .{ .index = idx, .args_fragment = args } });
                     try sink.emit(.{ .tool_call_end = .{ .index = idx } });
@@ -365,7 +368,7 @@ test "malformed JSON, nameless calls, and non-object args are stream_malformed" 
     try feedAll(gpa, &.{"{\"candidates\":[{\"content\":{\"parts\":[{\"functionCall\":{\"name\":\"n\",\"args\":null}},{\"functionCall\":{\"name\":\"m\"}}]}}]}"}, &acc);
     const m = try acc.message();
     try std.testing.expectEqual(null, acc.failure);
-    try std.testing.expectEqualStrings("call_1", m.tool_calls[1].id);
+    try std.testing.expectEqualStrings("call_0000000000000000_1", m.tool_calls[1].id);
     try std.testing.expectEqualStrings("{}", m.tool_calls[1].args_json);
     try std.testing.expectEqualStrings("", m.tool_calls[1].signature);
 }
@@ -374,6 +377,7 @@ test "function calls are capped at max_tool_calls" {
     const gpa = std.testing.allocator;
     var d = Decoder.init(gpa);
     defer d.deinit();
+    d.response_tag = 0xfedc_ba98_7654_3210;
     var acc = event.Accumulator.init(gpa);
     defer acc.deinit();
     const one = "{\"candidates\":[{\"content\":{\"parts\":[{\"functionCall\":{\"name\":\"n\"}}]}}]}";
@@ -383,7 +387,7 @@ test "function calls are capped at max_tool_calls" {
     try std.testing.expectEqual(event.ErrorKind.stream_malformed, acc.failure.?.kind);
     const m = try acc.message();
     try std.testing.expectEqual(@as(usize, max_tool_calls), m.tool_calls.len);
-    try std.testing.expectEqualStrings("call_255", m.tool_calls[max_tool_calls - 1].id);
+    try std.testing.expectEqualStrings("call_fedcba9876543210_255", m.tool_calls[max_tool_calls - 1].id);
 }
 
 test "buildRequest: systemInstruction, generationConfig, and omitted empties" {

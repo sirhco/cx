@@ -200,7 +200,7 @@ pub const Decoder = struct {
             if (e.type.len == 0 and e.message.len == 0)
                 return sink.emit(.{ .failure = .{ .kind = .http_status, .status = 500, .message = "the provider reported an error without details" } });
             const overloaded = std.mem.eql(u8, e.type, "overloaded_error") or std.mem.eql(u8, e.type, "api_error");
-            try sink.emit(.{ .failure = .{ .kind = .http_status, .status = if (overloaded) 529 else 400, .message = e.message } });
+            try sink.emit(.{ .failure = .{ .kind = .http_status, .status = if (overloaded) 529 else 400, .message = if (e.message.len > 0) e.message else e.type } });
         }
     }
 
@@ -504,6 +504,11 @@ test "anthropic error events without details are a retryable failure" {
     try feedAll(gpa, &.{"{\"type\":\"error\",\"error\":{\"message\":\"bad\"}}"}, &acc);
     try std.testing.expectEqual(@as(u16, 400), acc.failure.?.status);
     try std.testing.expectEqualStrings("bad", acc.failure.?.message);
+    var acc2 = event.Accumulator.init(gpa);
+    defer acc2.deinit();
+    try feedAll(gpa, &.{"{\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\"}}"}, &acc2);
+    try std.testing.expectEqual(@as(u16, 529), acc2.failure.?.status);
+    try std.testing.expectEqualStrings("overloaded_error", acc2.failure.?.message);
 }
 
 test "fuzz: anthropic_decode" {

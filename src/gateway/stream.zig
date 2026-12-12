@@ -216,9 +216,6 @@ pub const Gateway = struct {
                 .ok => .ok,
                 .cancelled => .cancelled,
                 .failure => |f| blk: {
-                    // Here, while the attempt still holds the token, so it is not copied. Also
-                    // when no retry follows: the next request must not use it either.
-                    if (f.kind == .auth_expired) self.creds.invalidate(prov.id, att.token);
                     var copy = f;
                     const n = @min(f.message.len, msg_buf.len);
                     @memcpy(msg_buf[0..n], f.message[0..n]);
@@ -428,6 +425,12 @@ const Attempt = struct {
         if (s.len > 0) try att.secrets.append(att.arena.allocator(), s);
     }
 
+    /// Rules out the token a 401 was for, also when no retry follows: the next request must
+    /// not use it either. Called once per attempt, as Google's cache drops whatever it holds.
+    fn rejectToken(att: *Attempt) void {
+        att.creds.invalidate(att.prov.id, att.token);
+    }
+
     /// `text` with every secret replaced, trimmed and capped at `max_message_bytes`.
     fn redacted(att: *Attempt, text: []const u8) ![]const u8 {
         const clean = try secret.redact(att.arena.allocator(), text, att.secrets.items);
@@ -494,7 +497,9 @@ const Attempt = struct {
     }
 
     fn statusFailure(att: *Attempt, stream: *net.Stream) !void {
-        // Before the body: reading it reuses the buffer the response head lives in.
+        // Before the body, which may never arrive, or be cut off by a cancel.
+        if (stream.status == 401) att.rejectToken();
+        // Before the body too: reading it reuses the buffer the response head lives in.
         const retry_after_ms = stream.retryAfterMs();
         // Read past the limit by the longest secret, so a secret that starts before the
         // limit is redacted whole rather than cut to a prefix that no longer matches.
@@ -510,7 +515,8 @@ const Attempt = struct {
         else
             try std.fmt.allocPrint(att.arena.allocator(), "HTTP {d}: {s}", .{ stream.status, body });
         return att.failWith(.{
-            .kind = recovery.classifyStatus(stream.status, body),
+            // The code in a 429 may come after a long message, and only a whole body parses.
+            .kind = recovery.classifyStatus(stream.status, if (stream.status == 429) clean else body),
             .retry_after_ms = retry_after_ms,
             .status = stream.status,
             .message = message,
@@ -531,7 +537,18 @@ const Attempt = struct {
         // A fresh decoder per attempt: decoders keep per-stream state (open tool blocks).
         var dec = Decoder.init(att.gpa);
         defer dec.deinit();
+        // Gemini sends no call ids, and the history may go to a provider that needs them unique.
+        if (Decoder == gemini.Decoder) att.io.random(std.mem.asBytes(&dec.response_tag));
+        // The Anthropic decoder reports only what is new. The others pass on a running
+        // total: only the last report counts, also when the stream then fails.
         var fwd: Fwd = .{ .att = att, .keep_last_usage = Decoder != anthropic.Decoder };
+        const result = att.decode(Decoder, &dec, &fwd, source);
+        if (result) |_| {} else |err| if (err != error.AttemptFailed) return err;
+        if (fwd.last_usage) |u| try att.forward(.{ .usage = u });
+        return result;
+    }
+
+    fn decode(att: *Attempt, comptime Decoder: type, dec: *Decoder, fwd: *Fwd, source: *std.Io.Reader) !void {
         var reader = sse.Reader{
             .max_event_bytes = 4 << 20,
             .max_total_bytes = 256 << 20,
@@ -552,9 +569,6 @@ const Attempt = struct {
             try dec.feed(payload, fwd.sink());
         }
         try dec.finish(fwd.sink());
-        // The Anthropic decoder reports only what is new. The others pass on a running
-        // total: only the last report counts.
-        if (fwd.last_usage) |u| try att.forward(.{ .usage = u });
         if (fwd.events == 0) return att.failWith(.{ .kind = .empty_stream, .report = .transport, .message = "the provider sent an empty response" });
         if (!fwd.saw_finish) return att.failWith(.{ .kind = .transport, .message = "the provider stream ended before the response finished" });
     }
@@ -564,6 +578,7 @@ const Attempt = struct {
         const message = try att.redacted(f.message);
         if (f.kind != .http_status) return att.failWith(.{ .kind = .client_error, .report = f.kind, .status = f.status, .message = message });
         const kind: recovery.Kind = if (recovery.classifyStatus(400, message) == .context_overflow) .context_overflow else recovery.classifyStatus(f.status, message);
+        if (kind == .auth_expired) att.rejectToken();
         return att.failWith(.{ .kind = kind, .status = f.status, .message = message });
     }
 };

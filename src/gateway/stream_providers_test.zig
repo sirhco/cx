@@ -220,10 +220,135 @@ test "a 401 from chatgpt rules out the token that was sent, also when the retry 
         const req: event.Request = .{ .model = "", .system = "", .messages = &history, .tools = &.{} };
         try std.testing.expectEqual(want, try h.gw.run(req, "chatgpt/gpt-5.5", h.acc.sink(), &cancel));
         try std.testing.expectEqual(@as(usize, 2), sign_in.runs);
+        try std.testing.expectEqual(@as(u32, if (want == .completed) 1 else 2), h.creds.invalidations);
         const next = h.creds.headers(arena.allocator(), "chatgpt", .bearer, .chatgpt, 0);
         if (want == .completed)
             try std.testing.expectEqualStrings(tokens[1], (try next)[0].value["Bearer ".len..])
         else
             try std.testing.expectError(error.ConnectionRefused, next);
+    }
+}
+
+test "a used-up quota is reported after one request, a plain 429 is retried" {
+    const io = std.testing.io;
+    const ok: kit.Resp = .{ .bytes = responses_call };
+    const filler = shared.text.repeat("x", 2000);
+    const limit_body = "{\"error\":{\"message\":\"The usage limit of " ++ key ++ " has been reached\",\"filler\":\"" ++ filler ++ "\",\"type\":\"usage_limit_reached\"}}";
+    for ([_]struct { reply: []const u8, want: Outcome }{
+        .{ .reply = kit.plainResponse("429 Too Many Requests", "Retry-After: 1\r\n", limit_body), .want = .failed },
+        .{ .reply = kit.plainResponse("429 Too Many Requests", "Retry-After: 1\r\n", "{\"error\":{\"code\":\"rate_limit_exceeded\"}}"), .want = .completed },
+    }) |c| {
+        var dog = try io.concurrent(kit.watchdog, .{io});
+        defer dog.cancel(io);
+        var srv = try kit.Server.start(&.{ .{ .bytes = c.reply }, ok });
+        defer srv.deinit();
+        var fut = try io.concurrent(kit.Server.serve, .{ &srv, io });
+        defer fut.cancel(io);
+        const h = try kit.Harness.init("");
+        defer h.deinit();
+        var url_buf: [64]u8 = undefined;
+        try h.provider("openai", srv.url(&url_buf));
+        try h.env.put("OPENAI_API_KEY", key);
+        h.gw.retry_scale = 0.01;
+        var rec: kit.Recorder = .{};
+        var cancel = std.atomic.Value(bool).init(false);
+        const req: event.Request = .{ .model = "", .system = "", .messages = &history, .tools = &.{} };
+        try std.testing.expectEqual(c.want, try h.gw.run(req, "openai/gpt-5.5", rec.tee(h.acc.sink()), &cancel));
+        const retries: u32 = if (c.want == .failed) 0 else 1;
+        try std.testing.expectEqual(retries, rec.retries);
+        try std.testing.expectEqual(retries + 1, srv.served.load(.acquire));
+        if (c.want == .completed) continue;
+        const f = h.acc.failure.?;
+        try std.testing.expectEqual(@as(u16, 429), f.status);
+        try std.testing.expect(std.mem.indexOf(u8, f.message, "The usage limit of [REDACTED] has been reached") != null);
+        try std.testing.expect(std.mem.indexOf(u8, f.message, key) == null);
+    }
+}
+
+test "a 401 rejects the token once, even when its body never arrives" {
+    const io = std.testing.io;
+    const stalled: kit.Resp = .{ .bytes = "HTTP/1.1 401 Unauthorized\r\nContent-Length: 10\r\n\r\n", .stall = true };
+    for ([_]Outcome{ .failed, .cancelled }) |want| {
+        var dog = try io.concurrent(kit.watchdog, .{io});
+        defer dog.cancel(io);
+        var srv = try kit.Server.start(&.{stalled});
+        defer srv.deinit();
+        var fut = try io.concurrent(kit.Server.serve, .{ &srv, io });
+        defer fut.cancel(io);
+        const h = try kit.Harness.init("");
+        defer h.deinit();
+        var url_buf: [64]u8 = undefined;
+        try h.provider("openai", srv.url(&url_buf));
+        try h.env.put("OPENAI_API_KEY", key);
+        h.cfg.retry.budget_ms = 0; // no retry
+        if (want == .failed) h.cfg.timeouts.idle_ms = 150;
+        var cancel = std.atomic.Value(bool).init(false);
+        const Flip = struct {
+            fn go(s: *kit.Server, c: *std.atomic.Value(bool), i: std.Io) void {
+                while (s.served.load(.acquire) == 0) i.sleep(.fromMilliseconds(5), .awake) catch return;
+                i.sleep(.fromMilliseconds(100), .awake) catch return;
+                c.store(true, .release);
+            }
+        };
+        var flip: ?std.Io.Future(void) = if (want == .cancelled) try io.concurrent(Flip.go, .{ &srv, &cancel, io }) else null;
+        defer if (flip) |*f| f.cancel(io);
+        const req: event.Request = .{ .model = "", .system = "", .messages = &history, .tools = &.{} };
+        try std.testing.expectEqual(want, try h.gw.run(req, "openai/gpt-5.5", h.acc.sink(), &cancel));
+        try std.testing.expectEqual(@as(u32, 1), h.creds.invalidations);
+    }
+}
+
+test "two Gemini responses never share a tool call id" {
+    const io = std.testing.io;
+    var dog = try io.concurrent(kit.watchdog, .{io});
+    defer dog.cancel(io);
+    var srv = try kit.Server.start(&.{ .{ .bytes = gemini_call }, .{ .bytes = gemini_call } });
+    defer srv.deinit();
+    var fut = try io.concurrent(kit.Server.serve, .{ &srv, io });
+    defer fut.cancel(io);
+    const h = try kit.Harness.init("");
+    defer h.deinit();
+    var url_buf: [64]u8 = undefined;
+    try h.provider("google", srv.url(&url_buf));
+    try h.env.put("GOOGLE_API_KEY", key);
+    var cancel = std.atomic.Value(bool).init(false);
+    const req: event.Request = .{ .model = "", .system = "", .messages = &history, .tools = &.{} };
+    var second = event.Accumulator.init(std.testing.allocator);
+    defer second.deinit();
+    var ids: [2][]const u8 = undefined;
+    for ([_]*event.Accumulator{ &h.acc, &second }, &ids) |acc, *id| {
+        try std.testing.expectEqual(Outcome.completed, try h.gw.run(req, "google/gemini-2.5-flash", acc.sink(), &cancel));
+        id.* = (try acc.message()).tool_calls[0].id;
+        // What Anthropic and OpenAI accept as an id.
+        try std.testing.expect(id.len > 0 and id.len <= 64);
+        for (id.*) |c| try std.testing.expect(std.ascii.isAlphanumeric(c) or c == '_' or c == '-');
+    }
+    try std.testing.expect(!std.mem.eql(u8, ids[0], ids[1]));
+}
+
+test "usage of a stream that fails is counted, also when a retry succeeds" {
+    const io = std.testing.io;
+    const usage = "data: {\"choices\":[{\"delta\":{\"content\":\"par\"}}],\"usage\":{\"prompt_tokens\":5,\"completion_tokens\":1}}\n\n";
+    for ([_][]const u8{
+        kit.sseResponse(usage), // breaks off
+        kit.sseResponse(usage ++ "data: {\"error\":{\"message\":\"boom\"}}\n\n"),
+    }) |broken| {
+        var dog = try io.concurrent(kit.watchdog, .{io});
+        defer dog.cancel(io);
+        var srv = try kit.Server.start(&.{ .{ .bytes = broken }, .{ .bytes = chat_call } });
+        defer srv.deinit();
+        var fut = try io.concurrent(kit.Server.serve, .{ &srv, io });
+        defer fut.cancel(io);
+        const h = try kit.Harness.init("");
+        defer h.deinit();
+        var url_buf: [64]u8 = undefined;
+        try h.provider("local", srv.url(&url_buf));
+        try h.env.put("LOCAL_API_KEY", key);
+        h.gw.retry_scale = 0.01;
+        var cancel = std.atomic.Value(bool).init(false);
+        const req: event.Request = .{ .model = "", .system = "", .messages = &history, .tools = &.{} };
+        try std.testing.expectEqual(Outcome.completed, try h.gw.run(req, "local/m", h.acc.sink(), &cancel));
+        try std.testing.expectEqual(@as(u64, 5 + 9), h.acc.usage.input_tokens);
+        try std.testing.expectEqual(@as(u64, 1 + 4), h.acc.usage.output_tokens);
     }
 }

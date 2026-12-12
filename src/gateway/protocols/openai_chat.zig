@@ -1,4 +1,5 @@
-//! OpenAI Chat Completions API (custom OpenAI-compatible providers): request body builder and SSE payload decoder.
+//! OpenAI Chat Completions API: request body builder and SSE payload decoder, for custom
+//! OpenAI-compatible providers and the `openai` and `copilot` models that do not use Responses.
 const std = @import("std");
 const shared = @import("../../shared/shared.zig");
 const chat = shared.chat;

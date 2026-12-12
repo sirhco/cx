@@ -8,6 +8,7 @@ const std = @import("std");
 const shared = @import("../../shared/shared.zig");
 const chat = shared.chat;
 const event = @import("../event.zig");
+const recovery = @import("../recovery.zig");
 const sse = @import("../sse.zig");
 const rawjson = @import("rawjson.zig");
 
@@ -118,7 +119,7 @@ const Item = struct {
 const Wire = struct {
     type: []const u8 = "",
     output_index: ?u32 = null,
-    item_id: ?[]const u8 = null,
+    item_id: ?std.json.Value = null,
     delta: ?std.json.Value = null,
     arguments: ?std.json.Value = null,
     item: ?Item = null,
@@ -210,12 +211,12 @@ pub const Decoder = struct {
             const call = (try self.startCall(index, item, sink)) orelse return;
             try self.args(index, call, string(item.arguments) orelse "", sink);
         } else if (is(w.type, "response.function_call_arguments.delta")) {
-            const at = (try self.route(w.output_index, w.item_id, sink)) orelse return;
+            const at = (try self.route(w.output_index, string(w.item_id), sink)) orelse return;
             const call = self.calls.getPtr(at).?;
             if (!call.open) return self.malformed(sink, "responses stream reused a finished tool call");
             try self.args(at, call, string(w.delta) orelse "", sink);
         } else if (is(w.type, "response.function_call_arguments.done")) {
-            const at = (try self.route(w.output_index, w.item_id, sink)) orelse return;
+            const at = (try self.route(w.output_index, string(w.item_id), sink)) orelse return;
             const call = self.calls.getPtr(at).?;
             if (call.open) _ = try self.settleArgs(at, call, string(w.arguments) orelse "", sink);
         } else if (is(w.type, "response.output_item.done")) {
@@ -349,7 +350,8 @@ pub const Decoder = struct {
                 return self.malformed(sink, "responses stream finished a different tool call than it opened");
             if (!call.open) return;
             // Left open without complete arguments: the final list may bring them, and
-            // `terminal` decides. An empty string means the call has none.
+            // `terminal` decides. An empty string means the call has none, unless fragments
+            // came before it: then it says nothing about them.
             const full = string(item.arguments) orelse return;
             if (full.len == 0 and call.sent > 0) return;
             if (!try self.settleArgs(index, call, full, sink)) return;
@@ -449,7 +451,7 @@ pub const Decoder = struct {
 /// 5xx, what it cannot is 400. Null for a code cx does not know.
 fn statusOf(code: []const u8) ?u16 {
     for ([_][]const u8{ "rate_limit_exceeded", "rate_limit_error", "slow_down" }) |c| if (is(code, c)) return 429;
-    for ([_][]const u8{ "context_length_exceeded", "insufficient_quota", "usage_limit_reached", "invalid_prompt", "invalid_request_error", "usage_not_included" }) |c| if (is(code, c)) return 400;
+    for (recovery.quota_codes ++ [_][]const u8{ "context_length_exceeded", "invalid_prompt", "invalid_request_error" }) |c| if (is(code, c)) return 400;
     return null;
 }
 
@@ -802,6 +804,8 @@ test "argument events reach their call by index, by item id, or by both" {
         &(two_calls ++ .{ argsDelta("\"item_id\":\"fb\",", "[3,4]"), argsDelta("\"item_id\":\"fa\",", "[1,2]") } ++ two_done ++ .{completed}),
         // No `item_id`, complete arguments or not.
         &(two_calls ++ .{ argsDelta("\"output_index\":1,", "[3,"), argsDelta("\"output_index\":0,", "[1,2]"), argsDelta("\"output_index\":1,", "4]"), completed }),
+        // An item id that is not a string says nothing; the index does.
+        &(two_calls ++ .{ argsDelta("\"output_index\":1,\"item_id\":7,", "[3,4]"), argsDelta("\"output_index\":0,\"item_id\":null,", "[1,2]"), completed }),
         // GitHub Copilot sends a new item id with every event; the finished item confirms.
         &(two_calls ++ .{ argsDelta("\"output_index\":1,\"item_id\":\"x\",", "[3,"), argsDelta("\"output_index\":1,\"item_id\":\"y\",", "4]") } ++ two_done ++ .{completed}),
     }, 0..) |payloads, i| {

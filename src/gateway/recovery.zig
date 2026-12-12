@@ -60,14 +60,45 @@ pub fn step(state: *State, ev: Event, now_ms: u64) Plan {
     }
 }
 
-/// Map an HTTP error status (and body, for 400/413) to a failure kind.
+/// Error codes for a used-up quota, or a plan without access to the model. Providers send
+/// them with 429, but waiting does not help within a turn.
+pub const quota_codes = [_][]const u8{ "insufficient_quota", "usage_limit_reached", "usage_not_included" };
+
+/// Whether a JSON error body has one of `quota_codes` as its code or type. A message that
+/// only mentions one does not count.
+fn quotaUsedUp(body: []const u8) bool {
+    const Codes = struct { code: ?std.json.Value = null, type: ?std.json.Value = null };
+    const Body = struct { code: ?std.json.Value = null, type: ?std.json.Value = null, @"error": ?Codes = null };
+    // Holds only the codes; a body that needs more is not one of these errors.
+    var buf: [2048]u8 = undefined;
+    var fixed: std.heap.FixedBufferAllocator = .init(&buf);
+    const b = std.json.parseFromSliceLeaky(Body, fixed.allocator(), body, .{ .ignore_unknown_fields = true, .duplicate_field_behavior = .use_last }) catch return false;
+    const inner: Codes = b.@"error" orelse .{};
+    for ([_]?std.json.Value{ b.code, b.type, inner.code, inner.type }) |v| {
+        const x = v orelse continue;
+        if (x != .string) continue;
+        for (quota_codes) |q| if (std.mem.eql(u8, x.string, q)) return true;
+    }
+    return false;
+}
+
+/// Whether `body` has `subject` and, after it, `limit`.
+fn says(body: []const u8, subject: []const u8, limit: []const u8) bool {
+    const at = std.ascii.findIgnoreCase(body, subject) orelse return false;
+    return std.ascii.findIgnoreCase(body[at..], limit) != null;
+}
+
+/// Map an HTTP error status (and body, for 400/413/429) to a failure kind.
 pub fn classifyStatus(status: u16, body: []const u8) Kind {
-    if (status == 429) return .rate_limited;
+    if (status == 429) return if (quotaUsedUp(body)) .client_error else .rate_limited;
     if (status == 401) return .auth_expired;
     if (status >= 500) return .server_error;
     if (status == 400 or status == 413) {
         const needles = [_][]const u8{ "too long", "context window", "context length", "maximum context", "exceeds the context" };
         for (needles) |n| if (std.ascii.findIgnoreCase(body, n) != null) return .context_overflow;
+        // Other limits are worded the same way, so these must be about the prompt's tokens.
+        if (says(body, "input token count", "exceeds the maximum number of tokens")) return .context_overflow; // Gemini
+        if (says(body, "prompt token count of", "exceeds the limit of")) return .context_overflow; // GitHub Copilot
     }
     return .client_error;
 }
@@ -132,6 +163,38 @@ test "classifyStatus" {
     try std.testing.expectEqual(Kind.client_error, classifyStatus(400, "bad field"));
 }
 
+test "classifyStatus: a 429 that names a used-up quota is not retried, any other 429 is" {
+    for ([_][]const u8{
+        "{\"error\":{\"message\":\"You exceeded your current quota\",\"type\":\"insufficient_quota\",\"param\":null,\"code\":\"insufficient_quota\"}}",
+        "{\"error\":{\"type\":\"usage_limit_reached\",\"message\":\"The usage limit has been reached\",\"plan_type\":\"plus\",\"resets_at\":1770000000}}",
+        "{\"error\":{\"type\":\"usage_not_included\",\"message\":\"Upgrade\"}}",
+        "{\"error\":{\"code\":7,\"type\":\"insufficient_quota\"}}",
+        "{\"type\":\"error\",\"code\":\"insufficient_quota\"}",
+    }) |body| try std.testing.expectEqual(Kind.client_error, classifyStatus(429, body));
+    for ([_][]const u8{
+        "",
+        "slow down",
+        "insufficient_quota",
+        "{\"error\":\"insufficient_quota\"}",
+        "{\"error\":{\"code\":\"rate_limit_exceeded\",\"type\":\"requests\",\"message\":\"Rate limit, not insufficient_quota or usage_limit_reached\"}}",
+        "{\"error\":{\"message\":\"see \\\"code\\\":\\\"insufficient_quota\\\"\"}}",
+        "{\"error\":{\"code\":\"insufficient_quota\"", // cut off
+        "{\"error\":{\"code\":{\"insufficient_quota\":[[[[1]]]]}}}",
+    }) |body| try std.testing.expectEqual(Kind.rate_limited, classifyStatus(429, body));
+}
+
+test "classifyStatus: overflow wordings of Gemini and Copilot, but not other limits" {
+    for ([_][]const u8{
+        "The input token count (1196265) exceeds the maximum number of tokens allowed (1048575).",
+        "prompt token count of 130000 exceeds the limit of 128000",
+    }) |body| try std.testing.expectEqual(Kind.context_overflow, classifyStatus(400, body));
+    for ([_][]const u8{
+        "max_output_tokens exceeds the maximum number of tokens allowed",
+        "the number of tools (200) exceeds the limit of 128",
+        "metadata value exceeds the limit of 512 characters, at a prompt token count of 9",
+    }) |body| try std.testing.expectEqual(Kind.client_error, classifyStatus(400, body));
+}
+
 test "clock skew and extreme values never panic" {
     // now_ms earlier than the first failure: elapsed saturates to 0, still retries.
     var st: State = .{};
@@ -176,4 +239,26 @@ test "scheduled delay near the end of the budget is clamped to the remaining tim
     var j: State = .{ .budget_ms = 300_000, .attempts = 10, .jitter_seed = 7 };
     _ = step(&j, .{ .failure = .{ .kind = .transport } }, 0);
     try std.testing.expectEqual(Plan{ .retry_after_ms = 500 }, step(&j, .{ .failure = .{ .kind = .transport } }, 299_500));
+}
+
+test "fuzz: error_body_classify" {
+    const Probe = struct {
+        fn run(_: void, smith: *std.testing.Smith) !void {
+            var buf: [768]u8 = undefined;
+            const body = buf[0..smith.slice(&buf)];
+            for ([_]u16{ 400, 413, 429 }) |status| {
+                const kind = classifyStatus(status, body);
+                // Only a body that has a quota code can end the turn on a 429.
+                if (status == 429 and kind == .client_error) {
+                    for (quota_codes) |q| {
+                        if (std.mem.indexOf(u8, body, q) != null) break;
+                    } else try std.testing.expect(std.mem.indexOfScalar(u8, body, '\\') != null); // an escaped one
+                }
+            }
+        }
+    };
+    try std.testing.fuzz({}, Probe.run, .{ .corpus = &(@import("fuzz_seed").slices(.{
+        "{\"error\":{\"code\":\"insufficient_quota\"}}",
+        "prompt token count of 130000 exceeds the limit of 128000",
+    }) ++ @import("fuzz_corpus").error_body_classify.*) });
 }

@@ -9,6 +9,7 @@ test {
     _ = @import("auth/github_device.zig");
     _ = @import("config/jsonc.zig");
     _ = @import("gateway/sse.zig");
+    _ = @import("gateway/recovery.zig");
     _ = @import("gateway/fake.zig");
     _ = @import("gateway/protocols/anthropic.zig");
     _ = @import("gateway/protocols/openai_chat.zig");
