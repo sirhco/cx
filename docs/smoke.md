@@ -42,7 +42,7 @@ OpenAI needs `OPENAI_API_KEY` in the environment, and uses `openai/gpt-5.4-mini`
 CX_SMOKE_OPENAI=1 task smoke
 ```
 
-Google needs `GOOGLE_API_KEY`, and uses `google/gemini-2.5-flash`:
+Google needs `GOOGLE_API_KEY`, and uses `google/gemini-3.8-flash`:
 
 ```sh
 CX_SMOKE_GOOGLE=1 task smoke
@@ -75,13 +75,13 @@ CX_HOME=${CX_SMOKE_HOME:?} CX_NO_KEYCHAIN=1 zig-out/bin/cx ask --yes --model cop
 
 ## Google Cloud (Vertex AI)
 
-Needs `GOOGLE_CLOUD_PROJECT` in the environment. `GOOGLE_CLOUD_LOCATION` is optional and defaults to `global`.
+Needs `GOOGLE_CLOUD_PROJECT` in the environment. `GOOGLE_CLOUD_LOCATION` is optional. The test uses `us`, the US multi-region, when it is not set; cx itself defaults to `global`, so set it to `us` when you rerun the command by hand. Not every region serves this model.
 
 ```sh
 CX_SMOKE_GOOGLE_CLOUD=1 task smoke
 ```
 
-Model: `google-cloud/gemini-2.5-flash`. The project needs the Vertex AI API enabled.
+Model: `google-cloud/gemini-3.8-flash`. The project needs the Vertex AI API enabled.
 
 cx looks for credentials in this order (R6):
 

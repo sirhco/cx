@@ -89,6 +89,10 @@ pub fn endpointUrl(gpa: std.mem.Allocator, p: Provider, cfg: ?config.ProviderCon
             if (std.mem.eql(u8, location, "global")) {
                 return std.fmt.allocPrint(gpa, "https://aiplatform.googleapis.com/v1/projects/{s}/locations/global/publishers/google/models/{s}:streamGenerateContent?alt=sse", .{ project, model });
             }
+            // The multi-regions are not served at `<location>-aiplatform.googleapis.com`.
+            if (std.mem.eql(u8, location, "us") or std.mem.eql(u8, location, "eu")) {
+                return std.fmt.allocPrint(gpa, "https://aiplatform.{s}.rep.googleapis.com/v1/projects/{s}/locations/{s}/publishers/google/models/{s}:streamGenerateContent?alt=sse", .{ location, project, location, model });
+            }
             return std.fmt.allocPrint(gpa, "https://{s}-aiplatform.googleapis.com/v1/projects/{s}/locations/{s}/publishers/google/models/{s}:streamGenerateContent?alt=sse", .{ location, project, location, model });
         },
         .fake => return gpa.dupe(u8, "fake://"),
@@ -128,6 +132,21 @@ test "vertex URL for a region and for global" {
     const url2 = try endpointUrl(gpa, p, null, &env, "gemini-2.5-flash");
     defer gpa.free(url2);
     try std.testing.expectEqualStrings("https://aiplatform.googleapis.com/v1/projects/envproj/locations/global/publishers/google/models/gemini-2.5-flash:streamGenerateContent?alt=sse", url2);
+}
+
+test "vertex multi-regions us and eu have their own hosts" {
+    const gpa = std.testing.allocator;
+    var env: std.process.Environ.Map = .init(gpa);
+    defer env.deinit();
+    const p = try resolve("google-cloud", "m", null);
+    try env.put("GOOGLE_CLOUD_PROJECT", "proj");
+    try env.put("GOOGLE_CLOUD_LOCATION", "us");
+    const us = try endpointUrl(gpa, p, null, &env, "gemini-3.8-flash");
+    defer gpa.free(us);
+    try std.testing.expectEqualStrings("https://aiplatform.us.rep.googleapis.com/v1/projects/proj/locations/us/publishers/google/models/gemini-3.8-flash:streamGenerateContent?alt=sse", us);
+    const eu = try endpointUrl(gpa, p, .{ .location = "eu" }, &env, "gemini-3.8-flash");
+    defer gpa.free(eu);
+    try std.testing.expectEqualStrings("https://aiplatform.eu.rep.googleapis.com/v1/projects/proj/locations/eu/publishers/google/models/gemini-3.8-flash:streamGenerateContent?alt=sse", eu);
 }
 
 test "missing project is an error" {

@@ -134,7 +134,7 @@ test "R9: google sends the key in a header, never in the URL" {
         .reply = gemini_call,
         .target = "/v1beta/models/gemini-2.5-flash:streamGenerateContent?alt=sse",
         .head = &.{"x-goog-api-key: " ++ key},
-        .body = &.{ "\"functionResponse\":{\"name\":\"read\"", "\"maxOutputTokens\":65536" },
+        .body = &.{ "\"functionResponse\":{\"id\":\"c1\",\"name\":\"read\"", "\"maxOutputTokens\":65536" },
     });
 }
 

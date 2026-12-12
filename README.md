@@ -19,7 +19,7 @@ Give cx a credential for a provider, in one of these ways:
 | Anthropic | `ANTHROPIC_API_KEY`, or `cx auth login anthropic`, which reads the key from stdin |
 | OpenAI | `OPENAI_API_KEY`, or `cx auth login openai` |
 | Gemini API | `GOOGLE_API_KEY`, or `cx auth login google` |
-| Google Cloud (Vertex AI) | `cx auth login google-cloud`, in the browser, and the project in `GOOGLE_CLOUD_PROJECT`; `GOOGLE_CLOUD_LOCATION` defaults to `global` |
+| Google Cloud (Vertex AI) | `cx auth login google-cloud`, in the browser, and the project in `GOOGLE_CLOUD_PROJECT`; `GOOGLE_CLOUD_LOCATION` defaults to `global`, and can be a region or `us` or `eu` |
 | GitHub Copilot | `cx auth login copilot`, with a device code |
 | ChatGPT plan | `cx auth login chatgpt`; read [docs/providers.md](docs/providers.md#chatgpt) first |
 
@@ -43,7 +43,7 @@ cx ask --model anthropic/claude-sonnet-5-5 "explain src/main.zig"
 
 ```sh
 cx ask --yes --model anthropic/claude-sonnet-5-5 "fix the failing test"
-cx ask --json --model google-cloud/gemini-2.5-flash "list the modules"
+cx ask --json --model google-cloud/gemini-3.8-flash "list the modules"
 ```
 
 `-c` continues the newest session of this project, with its model. `-r` and a session id, which cx prints after each turn, continues that one. `--model` switches either to another model.

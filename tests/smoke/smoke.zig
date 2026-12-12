@@ -32,7 +32,7 @@ test "smoke: openai" {
 }
 
 test "smoke: google" {
-    try smoke("CX_SMOKE_GOOGLE", "google/gemini-2.5-flash", null);
+    try smoke("CX_SMOKE_GOOGLE", "google/gemini-3.8-flash", null);
 }
 
 /// For providers that need a sign-in. `CX_SMOKE_HOME` names a cx home the user signed in
@@ -88,7 +88,10 @@ fn required(name: []const u8) ![]const u8 {
 }
 
 test "smoke: google-cloud" {
-    try smoke("CX_SMOKE_GOOGLE_CLOUD", "google-cloud/gemini-2.5-flash", null);
+    // The US multi-region, unless GOOGLE_CLOUD_LOCATION (copied by initLive) names another.
+    const us = "{\"provider\":{\"google-cloud\":{\"location\":\"us\"}}}";
+    const location = std.testing.environ.getPosix("GOOGLE_CLOUD_LOCATION") orelse "";
+    try smoke("CX_SMOKE_GOOGLE_CLOUD", "google-cloud/gemini-3.8-flash", if (location.len == 0) us else null);
 }
 
 test "smoke: custom openai-compatible" {

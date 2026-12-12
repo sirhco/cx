@@ -52,6 +52,11 @@ pub fn buildRequest(gpa: std.mem.Allocator, req: event.Request) ![]u8 {
                     try js.beginObject();
                     try js.objectField("functionCall");
                     try js.beginObject();
+                    // Gemini 3.8 needs the id on every result, and it must match the call's.
+                    if (c.id.len > 0) {
+                        try js.objectField("id");
+                        try js.write(c.id);
+                    }
                     try js.objectField("name");
                     try js.write(c.name);
                     try js.objectField("args");
@@ -85,6 +90,10 @@ pub fn buildRequest(gpa: std.mem.Allocator, req: event.Request) ![]u8 {
                     try js.beginObject();
                     try js.objectField("functionResponse");
                     try js.beginObject();
+                    if (r.call_id.len > 0) {
+                        try js.objectField("id");
+                        try js.write(r.call_id);
+                    }
                     try js.objectField("name");
                     try js.write(r.name);
                     try js.objectField("response");
@@ -140,7 +149,7 @@ fn writeTextPart(js: *std.json.Stringify, text: []const u8) !void {
 const Part = struct {
     text: ?[]const u8 = null,
     thought: ?bool = null,
-    functionCall: ?struct { name: []const u8 = "", args: ?std.json.Value = null } = null,
+    functionCall: ?struct { id: ?[]const u8 = null, name: []const u8 = "", args: ?std.json.Value = null } = null,
     thoughtSignature: ?[]const u8 = null,
 };
 const Wire = struct {
@@ -167,8 +176,8 @@ pub const Decoder = struct {
     arena: std.heap.ArenaAllocator,
     /// Function calls seen so far; never exceeds `max_tool_calls`.
     next_call: u32 = 0,
-    /// Part of every call id, as Gemini sends none. The gateway sets it at random, so that
-    /// ids stay unique in a session; tests leave it 0.
+    /// Part of the id of every call that Gemini sent without one, as models before Gemini 3
+    /// do. The gateway sets it at random, so that ids stay unique in a session; tests leave it 0.
     response_tag: u64 = 0,
 
     pub fn init(gpa: std.mem.Allocator) Decoder {
@@ -202,7 +211,8 @@ pub const Decoder = struct {
                     const idx = self.next_call;
                     self.next_call += 1;
                     var idbuf: [32]u8 = undefined;
-                    const id = try std.fmt.bufPrint(&idbuf, "call_{x:0>16}_{d}", .{ self.response_tag, idx });
+                    const sent_id = fc.id orelse "";
+                    const id = if (sent_id.len > 0) sent_id else try std.fmt.bufPrint(&idbuf, "call_{x:0>16}_{d}", .{ self.response_tag, idx });
                     try sink.emit(.{ .tool_call_start = .{ .index = idx, .id = id, .name = fc.name, .signature = p.thoughtSignature orelse "" } });
                     try sink.emit(.{ .tool_call_delta = .{ .index = idx, .args_fragment = args } });
                     try sink.emit(.{ .tool_call_end = .{ .index = idx } });
@@ -301,6 +311,34 @@ test "buildRequest echoes thoughtSignature and groups function responses" {
     try std.testing.expectEqualStrings("model", contents[1].object.get("role").?.string);
     try std.testing.expectEqualStrings("sig", contents[1].object.get("parts").?.array.items[0].object.get("thoughtSignature").?.string);
     try std.testing.expectEqual(@as(usize, 2), contents[2].object.get("parts").?.array.items.len);
+}
+
+test "a call keeps the id Gemini sent, and the next request sends it with the result" {
+    const gpa = std.testing.allocator;
+    var acc = event.Accumulator.init(gpa);
+    defer acc.deinit();
+    try feedAll(gpa, &.{"{\"candidates\":[{\"content\":{\"parts\":[{\"functionCall\":{\"id\":\"srv-1\",\"name\":\"read\",\"args\":{}}},{\"functionCall\":{\"id\":\"\",\"name\":\"read\"}}]}}]}"}, &acc);
+    const m = try acc.message();
+    try std.testing.expectEqualStrings("srv-1", m.tool_calls[0].id);
+    try std.testing.expectEqualStrings("call_0000000000000000_1", m.tool_calls[1].id);
+
+    const msgs = [_]chat.Message{
+        .{ .role = .user, .text = "go" },
+        .{ .role = .assistant, .tool_calls = m.tool_calls },
+        .{ .role = .tool, .tool_result = .{ .call_id = m.tool_calls[0].id, .name = "read", .content = "A" } },
+        .{ .role = .tool, .tool_result = .{ .call_id = m.tool_calls[1].id, .name = "read", .content = "B" } },
+    };
+    const body = try buildRequest(gpa, .{ .model = "gemini-3.8-flash", .system = "", .messages = &msgs, .tools = &.{} });
+    defer gpa.free(body);
+    const v = try std.json.parseFromSlice(std.json.Value, gpa, body, .{});
+    defer v.deinit();
+    const contents = v.value.object.get("contents").?.array.items;
+    const calls = contents[1].object.get("parts").?.array.items;
+    const results = contents[2].object.get("parts").?.array.items;
+    for ([_][]const u8{ "srv-1", "call_0000000000000000_1" }, calls, results) |want, c, r| {
+        try std.testing.expectEqualStrings(want, (c.object.get("functionCall").?.object.get("id") orelse return error.CallHasNoId).string);
+        try std.testing.expectEqualStrings(want, (r.object.get("functionResponse").?.object.get("id") orelse return error.ResultHasNoId).string);
+    }
 }
 
 test "finish reasons, usage sums, and cached tokens" {
