@@ -13,6 +13,10 @@ pub const Record = record.Record;
 pub const max_log_bytes: u64 = 512 * 1024 * 1024;
 /// Cap on `index.jsonl` bytes read by `newest`.
 const max_index_bytes: usize = 64 << 20;
+/// Caps on the blobs of one session. Past either, `putBlob` fails and the tool result
+/// keeps only its preview.
+pub const max_blobs: usize = 10_000;
+pub const max_blob_bytes: u64 = 1 << 30;
 /// Cap on bytes returned by one `readBlob`.
 const max_blob_read: usize = 1 << 30;
 
@@ -163,6 +167,14 @@ pub const Session = struct {
     handles: std.ArrayList([]u8) = .empty,
     /// Serializes `putBlob`: concurrent tool calls may store blobs at once.
     blob_mutex: std.Io.Mutex = .init,
+    /// What `blobs/` holds, earlier runs included. Null until the first `putBlob` and
+    /// after a failed write: the next `putBlob` counts from disk.
+    blob_use: ?BlobUse = null,
+    /// Lowered by tests.
+    max_blobs: usize = max_blobs,
+    max_blob_bytes: u64 = max_blob_bytes,
+
+    const BlobUse = struct { count: usize = 0, bytes: u64 = 0 };
 
     fn openAt(gpa: std.mem.Allocator, io: std.Io, dir_path: []const u8, id: []const u8) !*Session {
         std.debug.assert(id.len <= 20);
@@ -234,11 +246,35 @@ pub const Session = struct {
         return buf;
     }
 
+    /// Counts the blobs already on disk, stopping once there are too many anyway.
+    fn blobsOnDisk(self: *Session) !BlobUse {
+        var use: BlobUse = .{};
+        const path = try std.fs.path.join(self.gpa, &.{ self.dir_path, "blobs" });
+        defer self.gpa.free(path);
+        var dir = try std.Io.Dir.cwd().openDir(self.io, path, .{ .iterate = true });
+        defer dir.close(self.io);
+        var it = dir.iterate();
+        while (try it.next(self.io)) |e| {
+            if (use.count >= self.max_blobs) break;
+            const st = dir.statFile(self.io, e.name, .{ .follow_symlinks = false }) catch |err| switch (err) {
+                error.FileNotFound => continue, // deleted since it was listed
+                else => return err,
+            };
+            use.count += 1;
+            use.bytes +|= st.size;
+        }
+        return use;
+    }
+
     /// Stores `bytes` and returns a handle ("b" ++ 16 hex) valid until `close`.
+    /// `error.TooManyBlobs` past `max_blobs` or `max_blob_bytes`.
     /// Safe to call from concurrent tasks.
     pub fn putBlob(self: *Session, bytes: []const u8) ![]const u8 {
         try self.blob_mutex.lock(self.io);
         defer self.blob_mutex.unlock(self.io);
+        const use = self.blob_use orelse try self.blobsOnDisk();
+        self.blob_use = use;
+        if (use.count >= self.max_blobs or use.bytes +| bytes.len > self.max_blob_bytes) return error.TooManyBlobs;
         var r: [8]u8 = undefined;
         self.io.random(&r);
         const hex = std.fmt.bytesToHex(r, .lower);
@@ -246,11 +282,14 @@ pub const Session = struct {
         errdefer self.gpa.free(handle);
         const p = try std.fs.path.join(self.gpa, &.{ self.dir_path, "blobs", handle });
         defer self.gpa.free(p);
+        // A failed write can leave part of the blob behind, so the next call counts again.
+        self.blob_use = null;
         try std.Io.Dir.cwd().writeFile(self.io, .{
             .sub_path = p,
             .data = bytes,
             .flags = .{ .exclusive = true, .permissions = file_perm },
         });
+        self.blob_use = .{ .count = use.count + 1, .bytes = use.bytes + bytes.len };
         try self.handles.append(self.gpa, handle);
         return handle;
     }
@@ -469,6 +508,55 @@ test "meta, index, and newest per project; files are private" {
         const dst = try std.Io.Dir.cwd().statFile(io, a.dir_path, .{});
         try std.testing.expectEqual(@as(std.posix.mode_t, 0), dst.permissions.toMode() & 0o077);
     }
+}
+
+test "blob caps hold within a run and after a resume" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(home);
+    var store = Store.init(gpa, io, home);
+    const s = try store.create("/proj", "m");
+    const id = try gpa.dupe(u8, s.id);
+    defer gpa.free(id);
+    s.max_blobs = 2;
+    _ = try s.putBlob("aaaa");
+    _ = try s.putBlob("bbbb");
+    try std.testing.expectError(error.TooManyBlobs, s.putBlob("c"));
+    s.close();
+
+    const again = try store.open("/proj", id);
+    defer again.close();
+    again.max_blob_bytes = 10; // 8 are on disk
+    try std.testing.expectError(error.TooManyBlobs, again.putBlob("123"));
+    const h = try again.putBlob("12");
+    try std.testing.expectEqual(@as(u64, 2), try again.blobSize(h));
+    try std.testing.expectError(error.TooManyBlobs, again.putBlob("1"));
+}
+
+test "a failed blob write is followed by a fresh count" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(home);
+    var store = Store.init(gpa, io, home);
+    const s = try store.create("/proj", "m");
+    defer s.close();
+    s.max_blob_bytes = 10;
+    _ = try s.putBlob("a");
+    var dir = try std.Io.Dir.cwd().openDir(io, s.dir_path, .{});
+    defer dir.close(io);
+    try dir.deleteTree(io, "blobs");
+    try std.testing.expectError(error.FileNotFound, s.putBlob("b"));
+    // Stands in for the part of a blob that a full disk leaves behind.
+    try dir.createDir(io, "blobs", dir_perm);
+    try dir.writeFile(io, .{ .sub_path = "blobs/b0123456789abcdef", .data = "12345678" });
+    try std.testing.expectError(error.TooManyBlobs, s.putBlob("123"));
+    _ = try s.putBlob("12");
 }
 
 fn reopenWithTail(tail: []const u8) !void {
