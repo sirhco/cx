@@ -234,14 +234,12 @@ pub fn parseTokenResponseRedacting(arena: std.mem.Allocator, status: u16, body: 
 }
 
 /// Opens `url` with `open` (macOS) or `xdg-open` (Linux), the URL as its own
-/// argv element and no shell. Only `http(s)://` URLs are opened, so a URL can
+/// argument, which no shell parses. Only `http(s)://` URLs are opened, so a URL can
 /// never be read as an option. Failures are ignored: the URL is also printed.
 ///
-/// The launcher runs through `process.runDetached`: its output goes to
-/// /dev/null and it is never killed, because a generic `xdg-open` runs the
-/// browser in the foreground as its child. This returns when the launcher
-/// exits, which may be when the browser does, so `login` runs it on its own
-/// task and cancels the wait (leaving the browser up) when it is done.
+/// The launcher runs through `process.launchDetached`: its output goes to
+/// /dev/null and it is never waited for or killed, because a generic `xdg-open`
+/// runs the browser in the foreground as its child.
 pub fn openBrowser(gpa: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.Map, url: []const u8) void {
     if (!std.mem.startsWith(u8, url, "https://") and !std.mem.startsWith(u8, url, "http://")) return;
     const argv: []const []const u8 = switch (builtin.os.tag) {
@@ -249,7 +247,7 @@ pub fn openBrowser(gpa: std.mem.Allocator, io: std.Io, env: *const std.process.E
         .linux => &.{ "xdg-open", url },
         else => return,
     };
-    shared.process.runDetached(gpa, io, argv, env) catch {};
+    shared.process.launchDetached(gpa, io, argv, env) catch {};
 }
 
 pub const Flow = struct {
@@ -259,6 +257,16 @@ pub const Flow = struct {
     client_secret: ?[]const u8 = null,
     scope: []const u8,
     extra_auth: []const [2][]const u8 = &.{},
+    redirect: Redirect = .{},
+};
+
+/// The redirect URI `http://<host>:<port><path>` a provider has registered. The listener
+/// always binds 127.0.0.1.
+pub const Redirect = struct {
+    host: []const u8 = "127.0.0.1",
+    path: []const u8 = "/callback",
+    /// Tried in order. Empty: any free port, for providers that accept every loopback port.
+    ports: []const u16 = &.{},
 };
 
 /// One trimmed line, written into `buf`.
@@ -280,12 +288,15 @@ pub const OwnedTokens = struct {
     }
 };
 
-/// How browser mode shows the authorize URL. Tests replace `openBrowser`. It runs
-/// on its own task beside the callback wait and is cancelled when login is done.
+/// How browser mode shows the authorize URL. Tests replace `openBrowser`. It must return
+/// promptly: the callback wait is already running, but login reads it only afterwards.
 pub const Opener = struct {
     ctx: ?*anyopaque,
     openFn: *const fn (ctx: ?*anyopaque, gpa: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.Map, url: []const u8) void,
 };
+
+/// Opens the system browser.
+pub const system_opener: Opener = .{ .ctx = null, .openFn = systemOpen };
 
 fn systemOpen(_: ?*anyopaque, gpa: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.Map, url: []const u8) void {
     openBrowser(gpa, io, env, url);
@@ -294,7 +305,7 @@ fn systemOpen(_: ?*anyopaque, gpa: std.mem.Allocator, io: std.Io, env: *const st
 pub const LoginOptions = struct {
     /// How long browser mode waits for the callback.
     callback_limit: std.Io.Duration = .fromSeconds(5 * 60),
-    opener: Opener = .{ .ctx = null, .openFn = systemOpen },
+    opener: Opener = system_opener,
 };
 
 const paste_prompt = "After approving, copy the full URL from your browser's address bar (it will fail to load) and paste it here:";
@@ -314,11 +325,14 @@ pub fn loginWith(gpa: std.mem.Allocator, io: std.Io, env: *const std.process.Env
     try io.randomSecure(&state_bytes);
     const state = std.fmt.bytesToHex(state_bytes, .lower);
 
-    // `--no-browser` listens too, so the redirect URI it prints is a real one.
-    var lb = try net.Loopback.listen(io);
-    defer lb.deinit(io);
-    var redirect_buf: [64]u8 = undefined;
-    const redirect_uri = try std.fmt.bufPrint(&redirect_buf, "http://127.0.0.1:{d}/callback", .{lb.port()});
+    // `--no-browser` listens on a random port too, so the redirect URI it prints is a real
+    // one. With registered ports it needs none, so a busy port cannot stop it.
+    const ports = flow.redirect.ports;
+    var lb: ?net.Loopback = if (no_browser and ports.len > 0) null else try listenFor(io, ports);
+    defer if (lb) |*l| l.deinit(io);
+    const port = if (lb) |*l| l.port() else ports[0];
+    var redirect_buf: [128]u8 = undefined;
+    const redirect_uri = try std.fmt.bufPrint(&redirect_buf, "http://{s}:{d}{s}", .{ flow.redirect.host, port, flow.redirect.path });
 
     const url = try authorizeUrl(gpa, .{
         .endpoint = flow.auth_endpoint,
@@ -346,7 +360,7 @@ pub fn loginWith(gpa: std.mem.Allocator, io: std.Io, env: *const std.process.Env
         defer std.crypto.secureZero(u8, &line_buf);
         const line = try in.readLineFn(in.ctx, &line_buf);
         break :blk try parseCallback(sa, line, &state);
-    } else try awaitCallback(gpa, io, env, &lb, url, &state, sa, opts);
+    } else try awaitCallback(gpa, io, env, &lb.?, flow.redirect.path, url, &state, sa, opts);
 
     var pairs: [6][2][]const u8 = undefined;
     var n: usize = 0;
@@ -384,20 +398,17 @@ const Race = union(enum) {
 
 /// Browser mode: opens the URL, then waits for the callback or the limit,
 /// whichever comes first, and answers the browser tab.
-fn awaitCallback(gpa: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.Map, lb: *net.Loopback, url: []const u8, state: []const u8, sa: std.mem.Allocator, opts: LoginOptions) ![]const u8 {
+fn awaitCallback(gpa: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.Map, lb: *net.Loopback, path: []const u8, url: []const u8, state: []const u8, sa: std.mem.Allocator, opts: LoginOptions) ![]const u8 {
     var buf: [2]Race = undefined;
     var race = std.Io.Select(Race).init(io, &buf);
     defer while (race.cancel()) |left| switch (left) {
         .callback => |r| if (r) |t| secret.zeroAndFree(gpa, t) else |_| {},
         .timer => {},
     };
-    try race.concurrent(.callback, acceptCallback, .{ lb, gpa, io });
+    try race.concurrent(.callback, acceptCallback, .{ lb, path, gpa, io });
     try race.concurrent(.timer, sleepFor, .{ io, opts.callback_limit });
-    // The opener runs beside the race, so a callback is answered the moment it
-    // arrives even while the launcher is still up. Without a task to spare the
-    // browser is not opened; the URL is already printed.
-    var opener = io.concurrent(runOpener, .{ opts.opener, gpa, io, env, url }) catch null;
-    defer if (opener) |*f| f.cancel(io);
+    // The listener is already accepting. The opener only starts the launcher.
+    opts.opener.openFn(opts.opener.ctx, gpa, io, env, url);
     const target = switch (try race.await()) {
         .timer => |r| {
             try r;
@@ -414,8 +425,14 @@ fn awaitCallback(gpa: std.mem.Allocator, io: std.Io, env: *const std.process.Env
     return code;
 }
 
-fn runOpener(o: Opener, gpa: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.Map, url: []const u8) void {
-    o.openFn(o.ctx, gpa, io, env, url);
+/// The first free port of `ports`, or any port when there are none to choose from.
+fn listenFor(io: std.Io, ports: []const u16) !net.Loopback {
+    if (ports.len == 0) return net.Loopback.listen(io);
+    for (ports) |p| return net.Loopback.listenPort(io, p) catch |err| switch (err) {
+        error.AddressInUse => continue,
+        else => return err,
+    };
+    return error.CallbackPortsBusy;
 }
 
 fn sleepFor(io: std.Io, d: std.Io.Duration) std.Io.Cancelable!void {
@@ -425,16 +442,16 @@ fn sleepFor(io: std.Io, d: std.Io.Duration) std.Io.Cancelable!void {
 /// Connections a stray local client may make before the callback arrives.
 const max_strays = 32;
 
-/// The first request to `/callback`. Other paths (a favicon, a probe) get a 404
+/// The first request to `path`. Other paths (a favicon, a probe) get a 404
 /// and the wait goes on.
-fn acceptCallback(lb: *net.Loopback, gpa: std.mem.Allocator, io: std.Io) anyerror![]u8 {
+fn acceptCallback(lb: *net.Loopback, path: []const u8, gpa: std.mem.Allocator, io: std.Io) anyerror![]u8 {
     var strays: usize = 0;
     while (true) : (strays += 1) {
         const target = lb.acceptRequestTarget(gpa, io) catch |err| {
             if (err == error.Canceled or strays >= max_strays) return err;
             continue;
         };
-        const rest = if (std.mem.startsWith(u8, target, "/callback")) target["/callback".len..] else "x";
+        const rest = if (std.mem.startsWith(u8, target, path)) target[path.len..] else "x";
         if (rest.len == 0 or rest[0] == '?') return target;
         secret.zeroAndFree(gpa, target);
         lb.respondRaw(io, "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n") catch {};
@@ -571,10 +588,11 @@ test "fuzz: oauth_token_response" {
     try std.testing.fuzz({}, Probe.run, .{ .corpus = &(@import("fuzz_seed").slices(.{ "{\"access_token\":\"a\"}", "{\"error\":1}" }) ++ @import("fuzz_corpus").oauth_token_response.*) });
 }
 
-/// Fails a test that blocks for longer than 10 s instead of hanging the suite.
+/// Fails a test that blocks for longer than 60 s instead of hanging the suite. Generous:
+/// it must only catch a hang, never a loaded machine.
 fn watchdog(io: std.Io) void {
-    io.sleep(.fromSeconds(10), .awake) catch return;
-    @panic("oauth test timed out after 10 s");
+    io.sleep(.fromSeconds(60), .awake) catch return;
+    @panic("oauth test timed out after 60 s");
 }
 
 /// A mock token endpoint: reads one request, keeps it for the test, and answers `reply`.
@@ -709,7 +727,10 @@ const FakeBrowser = struct {
         // redirect_uri is percent-encoded: http%3A%2F%2F127.0.0.1%3A<port>%2Fcallback
         const p0 = (std.mem.lastIndexOf(u8, redirect, "%3A") orelse return) + 3;
         const p1 = std.mem.indexOfPos(u8, redirect, p0, "%2F") orelse return;
-        const t = std.fmt.bufPrint(&self.target, "http://127.0.0.1:{s}/callback?code=C&state={s}", .{ redirect[p0..p1], state }) catch return;
+        var path_buf: [64]u8 = undefined;
+        const path = path_buf[0..std.mem.replacementSize(u8, redirect[p1..], "%2F", "/")];
+        _ = std.mem.replace(u8, redirect[p1..], "%2F", "/", path);
+        const t = std.fmt.bufPrint(&self.target, "http://127.0.0.1:{s}{s}?code=C&state={s}", .{ redirect[p0..p1], path, state }) catch return;
         self.target_len = t.len;
         self.hit = self.io.concurrent(get, .{self}) catch null;
     }
@@ -762,6 +783,65 @@ test "login in browser mode accepts the loopback callback and answers the tab" {
     try std.testing.expect(std.mem.indexOf(u8, browser.page[0..browser.page_len], "You can close this tab") != null);
     try std.testing.expect(mock.formValue("client_secret") == null);
     try std.testing.expect(std.mem.indexOf(u8, out.buffered(), "paste it here") == null);
+}
+
+/// A port nothing listens on right now.
+fn freePort(io: std.Io) !u16 {
+    var lb = try net.Loopback.listen(io);
+    defer lb.deinit(io);
+    return lb.port();
+}
+
+test "a registered redirect uses its host, path, and first free port" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var dog = try io.concurrent(watchdog, .{io});
+    defer dog.cancel(io);
+    var mock: MockToken = .{ .lb = try net.Loopback.listen(io), .reply = ok_reply };
+    defer mock.deinit(io);
+    var fut = try io.concurrent(MockToken.serve, .{ &mock, io });
+    defer fut.cancel(io);
+    var env: std.process.Environ.Map = .init(gpa);
+    defer env.deinit();
+    var client = try net.Client.init(gpa, io, &env);
+    defer client.deinit();
+    var busy = try net.Loopback.listenPort(io, try freePort(io));
+    defer busy.deinit(io);
+    // Picked while `busy` is held, so the two differ.
+    const free = try freePort(io);
+    const ports = [_]u16{ busy.port(), free };
+    var url_buf: [64]u8 = undefined;
+    const flow: Flow = .{ .auth_endpoint = "https://example.invalid/auth", .token_endpoint = try mock.url(&url_buf), .client_id = "cid", .scope = "s", .redirect = .{ .host = "localhost", .path = "/auth/callback", .ports = &ports } };
+    var out_buf: [4096]u8 = undefined;
+    var out: std.Io.Writer = .fixed(&out_buf);
+    var paste: FixedLine = .{ .line = "unused" };
+    var browser: FakeBrowser = .{ .io = io };
+    const tr = try loginWith(gpa, io, &env, &client, flow, false, &out, paste.source(), .{ .opener = browser.opener() });
+    defer tr.deinit();
+    if (browser.hit) |*h| h.await(io);
+    fut.await(io);
+    var want_buf: [96]u8 = undefined;
+    const want = try std.fmt.bufPrint(&want_buf, "http%3A%2F%2Flocalhost%3A{d}%2Fauth%2Fcallback", .{free});
+    try std.testing.expectEqualStrings(want, mock.formValue("redirect_uri").?);
+}
+
+test "busy registered ports stop browser mode but not --no-browser" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var env: std.process.Environ.Map = .init(gpa);
+    defer env.deinit();
+    var client = try net.Client.init(gpa, io, &env);
+    defer client.deinit();
+    var busy = try net.Loopback.listenPort(io, try freePort(io));
+    defer busy.deinit(io);
+    const ports = [_]u16{busy.port()};
+    const flow: Flow = .{ .auth_endpoint = "https://example.invalid/auth", .token_endpoint = "http://127.0.0.1:1/token", .client_id = "cid", .scope = "s", .redirect = .{ .host = "localhost", .path = "/auth/callback", .ports = &ports } };
+    var out_buf: [4096]u8 = undefined;
+    var out: std.Io.Writer = .fixed(&out_buf);
+    var paste: FixedLine = .{ .line = "http://localhost:1/auth/callback?code=C&state=bad" };
+    try std.testing.expectError(error.CallbackPortsBusy, login(gpa, io, &env, &client, flow, false, &out, paste.source()));
+    // It gets as far as checking the pasted state.
+    try std.testing.expectError(error.StateMismatch, login(gpa, io, &env, &client, flow, true, &out, paste.source()));
 }
 
 test "login in browser mode rejects a callback with the wrong state" {
@@ -831,7 +911,7 @@ const FixedLine = struct {
 
 /// Test opener: plays the provider redirect like `FakeBrowser`, then, like an
 /// `xdg-open` that runs the browser in the foreground, launches a process that
-/// writes 128 KiB and stays up, and waits for it through `process.runDetached`.
+/// writes 128 KiB and stays up, through `process.launchDetached`.
 const LingeringBrowser = struct {
     fake: FakeBrowser,
     pid_path: []const u8,
@@ -840,7 +920,7 @@ const LingeringBrowser = struct {
         const self: *LingeringBrowser = @ptrCast(@alignCast(ctx.?));
         FakeBrowser.open(&self.fake, gpa, io, env, url);
         const script = "echo $$ > \"$1.part\"; mv \"$1.part\" \"$1\"; head -c 65536 /dev/zero; head -c 65536 /dev/zero >&2; exec sleep 30";
-        shared.process.runDetached(gpa, io, &.{ "/bin/sh", "-c", script, "sh", self.pid_path }, env) catch {};
+        shared.process.launchDetached(gpa, io, &.{ "/bin/sh", "-c", script, "sh", self.pid_path }, env) catch {};
     }
 
     fn opener(self: *LingeringBrowser) Opener {

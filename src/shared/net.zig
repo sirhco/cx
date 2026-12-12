@@ -113,7 +113,16 @@ pub const Client = struct {
     /// `secret.Wiping` and the caller frees it with `secret.zeroAndFree(gpa, body)`.
     /// A 3xx is returned as its status, never followed.
     pub fn postForm(self: *Client, gpa: std.mem.Allocator, url: []const u8, form: []const u8, limit: usize) !Fetched {
-        var s = try self.openTyped(.POST, url, &.{.{ .name = "accept", .value = "application/json" }}, form, "application/x-www-form-urlencoded");
+        return self.postSecret(gpa, url, form, "application/x-www-form-urlencoded", limit);
+    }
+
+    /// `postForm` with a JSON body.
+    pub fn postJson(self: *Client, gpa: std.mem.Allocator, url: []const u8, json: []const u8, limit: usize) !Fetched {
+        return self.postSecret(gpa, url, json, "application/json", limit);
+    }
+
+    fn postSecret(self: *Client, gpa: std.mem.Allocator, url: []const u8, body: []const u8, content_type: []const u8, limit: usize) !Fetched {
+        var s = try self.openTyped(.POST, url, &.{.{ .name = "accept", .value = "application/json" }}, body, content_type);
         defer s.deinit();
         const bytes = try secret.allocRemaining(gpa, s.reader(), .limited(limit));
         return .{ .status = s.status, .body = bytes };
@@ -490,6 +499,28 @@ pub const Loopback = struct {
     pub fn listen(io: std.Io) !Loopback {
         const addr = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
         return .{ .server = try addr.listen(io, .{ .reuse_address = true }) };
+    }
+
+    /// Listens on a fixed port. `error.AddressInUse` when something else listens on it.
+    ///
+    /// std's `reuse_address` would also let two listeners share the port, so two sign-ins
+    /// could swap callbacks. But without it a port that served a callback stays busy for
+    /// a minute or so (TIME_WAIT). So reuse is turned on only when nothing answers there.
+    /// Two calls at the same instant can still both get the port; the sign-in's `state`
+    /// check then refuses a callback meant for the other.
+    pub fn listenPort(io: std.Io, fixed: u16) !Loopback {
+        const addr = try std.Io.net.IpAddress.parse("127.0.0.1", fixed);
+        if (addr.listen(io, .{ .reuse_address = false })) |server| {
+            return .{ .server = server };
+        } else |err| if (err != error.AddressInUse) return err;
+        if (addr.connect(io, .{ .mode = .stream })) |stream| {
+            stream.close(io);
+            return error.AddressInUse;
+        } else |err| switch (err) {
+            error.ConnectionRefused => return .{ .server = try addr.listen(io, .{ .reuse_address = true }) },
+            error.Canceled => return err,
+            else => return error.AddressInUse,
+        }
     }
 
     pub fn port(self: *const Loopback) u16 {
@@ -872,6 +903,42 @@ test "postForm sends one form Content-Type and the form body" {
     try std.testing.expectEqualStrings("a=1&b=x%20y", req.body);
 }
 
+test "postJson sends one JSON Content-Type and the body, and returns an error status" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var dog = try io.concurrent(watchdog, .{io});
+    defer dog.cancel(io);
+    var lb = try Loopback.listen(io);
+    defer lb.deinit(io);
+    const Server = struct {
+        fn serve(l: *Loopback, i: std.Io, got: *?Request) void {
+            const req = l.acceptRequest(std.testing.allocator, i, 4096) catch return;
+            got.* = req;
+            l.respondRaw(i, "HTTP/1.1 403 Forbidden\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}") catch {};
+        }
+    };
+    var got: ?Request = null;
+    defer if (got) |*r| r.deinit(gpa);
+    var fut = try io.concurrent(Server.serve, .{ &lb, io, &got });
+    var env: std.process.Environ.Map = .init(gpa);
+    defer env.deinit();
+    var c = try Client.init(gpa, io, &env);
+    defer c.deinit();
+    const url = try std.fmt.allocPrint(gpa, "http://127.0.0.1:{d}/token", .{lb.port()});
+    defer gpa.free(url);
+    const f = try c.postJson(gpa, url, "{\"a\":1}", 4096);
+    defer secret.zeroAndFree(gpa, f.body);
+    fut.await(io);
+    try std.testing.expectEqual(@as(u16, 403), f.status);
+    try std.testing.expectEqualStrings("{}", f.body);
+    const req = got orelse return error.NoRequest;
+    try std.testing.expectEqualStrings("POST", req.method);
+    try std.testing.expectEqualStrings("/token", req.target);
+    try std.testing.expectEqual(@as(usize, 1), req.content_type_count);
+    try std.testing.expectEqualStrings("application/json", req.content_type);
+    try std.testing.expectEqualStrings("{\"a\":1}", req.body);
+}
+
 test "resolvePublic refuses non-public literals, embedded IPv4 and localhost" {
     const io = std.testing.io;
     var dog = try io.concurrent(watchdog, .{io});
@@ -990,5 +1057,35 @@ test "ipText round-trips through IpAddress.parse" {
         const a = try std.Io.net.IpAddress.parse(text, 0);
         const b = try std.Io.net.IpAddress.parse(ipText(a, &buf), 0);
         try std.testing.expect(a.eql(&b));
+    }
+}
+
+test "a fixed port that just served a callback can be used again at once" {
+    const io = std.testing.io;
+    const port = free: {
+        var lb = try Loopback.listen(io);
+        defer lb.deinit(io);
+        break :free lb.port();
+    };
+    for (0..3) |_| {
+        var lb = try Loopback.listenPort(io, port);
+        defer lb.deinit(io);
+        // Taken while it is open, and free again after it has served a request.
+        try std.testing.expectError(error.AddressInUse, Loopback.listenPort(io, port));
+        const addr = try std.Io.net.IpAddress.parse("127.0.0.1", port);
+        const conn = try addr.connect(io, .{ .mode = .stream });
+        defer conn.close(io);
+        var buf: [64]u8 = undefined;
+        var w = conn.writer(io, &buf);
+        try w.interface.writeAll("GET /x HTTP/1.1\r\n\r\n");
+        try w.interface.flush();
+        // The probe above is the first connection: it closed without sending a request.
+        const target = while (true) break lb.acceptRequestTarget(std.testing.allocator, io) catch |err| switch (err) {
+            error.Canceled => return err,
+            else => continue,
+        };
+        defer std.testing.allocator.free(target);
+        try std.testing.expectEqualStrings("/x", target);
+        try lb.respondRaw(io, "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
     }
 }

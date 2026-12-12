@@ -68,9 +68,13 @@ pub fn build(b: *std.Build) void {
     run_schema.setCwd(b.path("."));
     b.step("schema", "Generate (or --check) schema/config.json").dependOn(&run_schema.step);
 
-    const unit_tests = b.addTest(.{ .root_module = test_mod });
+    const test_filter = b.option([]const u8, "test-filter", "Run only unit tests whose name contains this text, every time");
+    const unit_tests = b.addTest(.{ .root_module = test_mod, .filters = if (test_filter) |f| b.allocator.dupe([]const u8, &.{f}) catch @panic("OOM") else &.{} });
     const test_step = b.step("test", "Run unit tests");
-    test_step.dependOn(&b.addRunArtifact(unit_tests).step);
+    const run_unit = b.addRunArtifact(unit_tests);
+    // A filtered run is for repeating a test; never answer it from the cache.
+    run_unit.has_side_effects = test_filter != null;
+    test_step.dependOn(&run_unit.step);
     test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .name = "fuzz_seed", .root_module = fuzz_seed })).step);
 
     const fuzz_mod = b.createModule(.{ .root_source_file = b.path("src/fuzz_targets.zig"), .target = target, .optimize = optimize });

@@ -41,23 +41,33 @@ pub const RunResult = struct {
 pub const max_stdin_bytes = 64 * 1024;
 const poll_ms = 50;
 
-/// Starts `argv` directly (no shell) with `AI_AGENT=cx`, stdin/stdout/stderr on
-/// /dev/null and its own process group, then waits for that direct child to exit.
-/// Nothing is killed and no output is read, so nothing is capped. For launchers
-/// such as `xdg-open`, which may run a browser in the foreground for as long as it
-/// is open: call it on its own task. Cancelling the wait returns `error.Canceled`
-/// and leaves the process running.
-pub fn runDetached(gpa: std.mem.Allocator, io: Io, argv: []const []const u8, env: *const std.process.Environ.Map) !void {
+/// Starts `argv` with `AI_AGENT=cx`, stdin/stdout/stderr on /dev/null, outside cx's
+/// process group, and returns as soon as it is started. cx never waits for it, reads its
+/// output, or kills it: for launchers such as `xdg-open`, which may run a browser in the
+/// foreground for as long as it is open.
+///
+/// `/bin/sh` starts it in the background and exits at once, so the launcher belongs to
+/// init, which reaps it, and cx only waits for the shell. The script is fixed and `argv`
+/// is passed as positional parameters, so nothing in it is ever parsed by the shell. A
+/// program that cannot be started is not reported.
+pub fn launchDetached(gpa: std.mem.Allocator, io: Io, argv: []const []const u8, env: *const std.process.Environ.Map) !void {
     var child_env = try childEnv(gpa, env);
     defer child_env.deinit();
+    const full = try gpa.alloc([]const u8, argv.len + 4);
+    defer gpa.free(full);
+    full[0..4].* = .{ "/bin/sh", "-c", "\"$@\" </dev/null >/dev/null 2>&1 &", "sh" };
+    @memcpy(full[4..], argv);
     var child = try std.process.spawn(io, .{
-        .argv = argv,
+        .argv = full,
         .environ_map = &child_env,
         .stdin = .ignore,
         .stdout = .ignore,
         .stderr = .ignore,
         .pgid = 0,
     });
+    // A cancelled wait would leave the shell as a zombie; it exits within milliseconds.
+    const old = io.swapCancelProtection(.blocked);
+    defer _ = io.swapCancelProtection(old);
     _ = try child.wait(io);
 }
 
@@ -470,7 +480,7 @@ test "a read error on one stream fails the run instead of losing output" {
 }
 
 /// Waits up to 2 s for `dir/name` to hold "<pid>\n<AI_AGENT>\n", written by a
-/// child of `runDetached`.
+/// child of `launchDetached`.
 fn waitForPidFile(io: std.Io, dir: std.Io.Dir, name: []const u8, buf: []u8) !struct { pid: std.posix.pid_t, agent: []const u8 } {
     var i: usize = 0;
     while (i < 100) : (i += 1) {
@@ -493,7 +503,7 @@ fn waitForPidFile(io: std.Io, dir: std.Io.Dir, name: []const u8, buf: []u8) !str
     return error.PidFileMissing;
 }
 
-test "runDetached neither caps output nor kills a child that outlives a cancelled wait" {
+test "launchDetached returns at once, and the process outlives it unreaped by cx" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
     var env = try testEnv(gpa);
@@ -503,33 +513,45 @@ test "runDetached neither caps output nor kills a child that outlives a cancelle
     var path_buf: [128]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, ".zig-cache/tmp/{s}/pid", .{tmp.sub_path});
     // 64 KiB of output (far past run's cap), then it stays up like a browser.
-    const Launch = struct {
-        const script = "printf '%s\\n%s\\n' $$ \"$AI_AGENT\" > \"$1.part\"; mv \"$1.part\" \"$1\"; head -c 65536 /dev/zero; head -c 65536 /dev/zero >&2; exec sleep 30";
-        fn go(i: std.Io, e: *const std.process.Environ.Map, p: []const u8) anyerror!void {
-            return runDetached(std.testing.allocator, i, &.{ "/bin/sh", "-c", script, "sh", p }, e);
-        }
-    };
-    var fut = try io.concurrent(Launch.go, .{ io, &env, path });
+    const script = "printf '%s\\n%s\\n' $$ \"$AI_AGENT\" > \"$1.part\"; mv \"$1.part\" \"$1\"; head -c 65536 /dev/zero; head -c 65536 /dev/zero >&2; exec sleep 30";
+    const start = std.Io.Timestamp.now(io, .awake).toMilliseconds();
+    try launchDetached(gpa, io, &.{ "/bin/sh", "-c", script, "sh", path }, &env);
+    try std.testing.expect(std.Io.Timestamp.now(io, .awake).toMilliseconds() - start < 5000);
     var buf: [64]u8 = undefined;
-    const got = waitForPidFile(io, tmp.dir, "pid", &buf) catch |err| {
-        _ = fut.cancel(io) catch {};
-        return err;
-    };
+    const got = try waitForPidFile(io, tmp.dir, "pid", &buf);
     defer std.posix.kill(got.pid, .KILL) catch {};
     try std.testing.expectEqualStrings("cx", got.agent);
     try io.sleep(.fromMilliseconds(300), .awake);
     try std.posix.kill(got.pid, @fromBackingInt(@intCast(0))); // still alive after its output
-    // Cancelling the wait returns at once and leaves the process running.
-    try std.testing.expectError(error.Canceled, fut.cancel(io));
-    try std.posix.kill(got.pid, @fromBackingInt(@intCast(0)));
+    // Not a child of this process, so it can never be left as its zombie. `$PPID` is this process.
+    const check = "p=$(ps -o ppid= -p \"$1\") && [ -n \"$p\" ] && [ \"$p\" -ne \"$PPID\" ]";
+    var pid_buf: [16]u8 = undefined;
+    const r = try std.process.run(gpa, io, .{ .argv = &.{ "/bin/sh", "-c", check, "sh", try std.fmt.bufPrint(&pid_buf, "{d}", .{got.pid}) } });
+    defer gpa.free(r.stdout);
+    defer gpa.free(r.stderr);
+    try std.testing.expectEqual(std.process.Child.Term{ .exited = 0 }, r.term);
 }
 
-test "runDetached returns when the direct child exits" {
+test "launchDetached never lets the shell parse an argument" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
     var env = try testEnv(gpa);
     defer env.deinit();
-    try runDetached(gpa, io, &.{ "/bin/sh", "-c", "head -c 65536 /dev/zero; exit 0" }, &env);
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [128]u8 = undefined;
+    const path = try std.fmt.bufPrint(&path_buf, ".zig-cache/tmp/{s}/out", .{tmp.sub_path});
+    const url = "https://x.invalid/?a=1&b=$(touch pwned);`id` 'q' \"r\"";
+    try launchDetached(gpa, io, &.{ "/bin/sh", "-c", "printf %s \"$2\" > \"$1.part\"; mv \"$1.part\" \"$1\"", "sh", path, url }, &env);
+    var tries: usize = 0;
+    var buf: [256]u8 = undefined;
+    const got = while (tries < 250) : (tries += 1) {
+        break tmp.dir.readFile(io, "out", &buf) catch {
+            try io.sleep(.fromMilliseconds(20), .awake);
+            continue;
+        };
+    } else return error.OutputMissing;
+    try std.testing.expectEqualStrings(url, got);
 }
 
 test "a background child holding stdout neither holds the run open nor outlives it" {
