@@ -3,6 +3,7 @@
 const std = @import("std");
 const ask = @import("ask_cmd.zig");
 const session = @import("../session/session.zig");
+const runtime = @import("../runtime/runtime.zig");
 const shared = @import("../shared/shared.zig");
 
 const Harness = struct {
@@ -170,7 +171,7 @@ test "ask: usage, missing model, -c without a session, bad config, unknown provi
 
     const c = try h.ask_(&.{ "-c", "--model", "fake/m", "hi" }, null);
     try std.testing.expectEqual(@as(u8, 1), c.code);
-    try std.testing.expectEqualStrings("cx: " ++ ask.no_session_text ++ "\n", c.err);
+    try std.testing.expectEqualStrings("cx: " ++ runtime.conversation.no_session_text ++ "\n", c.err);
 
     const r = try h.ask_(&.{ "-r", "../../etc", "--model", "fake/m", "hi" }, null);
     try std.testing.expectEqual(@as(u8, 1), r.code);

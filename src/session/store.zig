@@ -22,6 +22,11 @@ const max_blob_read: usize = 1 << 30;
 
 pub const Meta = struct { id: []const u8, project_root: []const u8, created_ms: i64, updated_ms: i64, title: []const u8 = "", model: []const u8 = "" };
 
+/// One session in `Store.list`.
+pub const Summary = struct { id: []const u8, title: []const u8, updated_ms: i64 };
+/// Most `meta.json` files `Store.list` reads.
+pub const max_listed_metas = 1000;
+
 const IndexLine = struct { id: []const u8, project: []const u8, created_ms: i64 };
 
 const Permissions = std.Io.File.Permissions;
@@ -133,6 +138,41 @@ pub const Store = struct {
             }
         }
         return best;
+    }
+
+    /// The project's sessions, last used first, at most `max`. Reads the metas of the newest
+    /// `max_listed_metas` sessions and skips what it cannot read. All in `arena`.
+    pub fn list(self: *Store, arena: std.mem.Allocator, project_root: []const u8, max: usize) ![]const Summary {
+        const path = try self.sessionDir(arena, project_root, "");
+        var dir = std.Io.Dir.cwd().openDir(self.io, path, .{ .iterate = true }) catch |e| switch (e) {
+            error.FileNotFound => return &.{},
+            else => return e,
+        };
+        defer dir.close(self.io);
+        var ids: std.ArrayList([]const u8) = .empty;
+        var it = dir.iterate();
+        while (try it.next(self.io)) |e| if (validId(e.name)) try ids.append(arena, try arena.dupe(u8, e.name));
+        std.mem.sort([]const u8, ids.items, {}, struct {
+            fn newer(_: void, a: []const u8, b: []const u8) bool {
+                return std.mem.lessThan(u8, b, a);
+            }
+        }.newer);
+        var out: std.ArrayList(Summary) = .empty;
+        for (ids.items[0..@min(ids.items.len, max_listed_metas)]) |id| {
+            const meta_path = try std.fs.path.join(arena, &.{ id, "meta.json" });
+            const text = dir.readFileAlloc(self.io, meta_path, arena, .limited(64 << 10)) catch |e| switch (e) {
+                error.OutOfMemory, error.Canceled => return e,
+                else => continue,
+            };
+            const m = std.json.parseFromSliceLeaky(Meta, arena, text, .{ .ignore_unknown_fields = true }) catch continue;
+            try out.append(arena, .{ .id = id, .title = m.title, .updated_ms = m.updated_ms });
+        }
+        std.mem.sort(Summary, out.items, {}, struct {
+            fn newer(_: void, a: Summary, b: Summary) bool {
+                return if (a.updated_ms != b.updated_ms) a.updated_ms > b.updated_ms else std.mem.lessThan(u8, b.id, a.id);
+            }
+        }.newer);
+        return out.items[0..@min(out.items.len, max)];
     }
 
     fn appendIndex(self: *Store, line: IndexLine) !void {
@@ -379,6 +419,32 @@ test "create, append, sync, reopen after close, read log" {
     const newest = (try store.newest(gpa, "/proj")).?;
     defer gpa.free(newest);
     try std.testing.expectEqualStrings(id, newest);
+}
+
+test "R27: list gives the project's sessions, last used first" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(home);
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    var store = Store.init(gpa, io, home);
+    try std.testing.expectEqual(@as(usize, 0), (try store.list(arena.allocator(), "/p", 50)).len);
+    var ids: [3][20]u8 = undefined;
+    for (&ids, [_]i64{ 300, 100, 200 }) |*id, at| {
+        const s = try store.create("/p", "m");
+        defer s.close();
+        @memcpy(id, s.id);
+        try s.writeMeta(.{ .id = s.id, .project_root = "/p", .created_ms = 1, .updated_ms = at, .title = "t" });
+    }
+    const other = try store.create("/other", "m");
+    other.close();
+    const got = try store.list(arena.allocator(), "/p", 2);
+    try std.testing.expectEqual(@as(usize, 2), got.len);
+    try std.testing.expectEqualStrings(&ids[0], got[0].id);
+    try std.testing.expectEqualStrings(&ids[2], got[1].id);
 }
 
 test "second writer gets SessionInUse" {

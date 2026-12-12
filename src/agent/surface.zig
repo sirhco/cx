@@ -21,6 +21,9 @@ pub const Surface = struct {
     /// it did not run (`elapsed_ms` 0). Calls that run together report from their own tasks,
     /// so unlike the others this one must be thread-safe. `result` is valid during the call.
     onToolFinishFn: ?*const fn (*anyopaque, call: chat.ToolCall, result: chat.ToolResult, elapsed_ms: u64) void = null,
+    /// Optional. Called after each usage record that the turn logs. `context_tokens`: input plus
+    /// output of the step's last attempt, or 0 for a step that was cut off. Runs on the turn's task.
+    onUsageFn: ?*const fn (*anyopaque, record: chat.Usage, context_tokens: u64) void = null,
     /// May wait for the user. When `Turn.cancel` is set, or the wait returns
     /// `error.Canceled` (then it sets `Turn.cancel` itself), it returns `deny`.
     /// `call` is model-supplied and untrusted. `preview` is the change it would make to files,
@@ -43,6 +46,9 @@ pub const Surface = struct {
     }
     pub fn onToolFinish(self: Surface, call: chat.ToolCall, result: chat.ToolResult, elapsed_ms: u64) void {
         if (self.onToolFinishFn) |f| f(self.ctx, call, result, elapsed_ms);
+    }
+    pub fn onUsage(self: Surface, record: chat.Usage, context_tokens: u64) void {
+        if (self.onUsageFn) |f| f(self.ctx, record, context_tokens);
     }
     pub fn askPermission(self: Surface, call: chat.ToolCall, preview: ?tools.Preview) Decision {
         return self.askPermissionFn(self.ctx, call, preview);

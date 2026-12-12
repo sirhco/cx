@@ -1,0 +1,215 @@
+//! One open session with everything a turn continues: its history, its recorded model and its
+//! usage ledger. Shared by `cx ask` and the inline UI.
+const std = @import("std");
+const shared = @import("../shared/shared.zig");
+const session = @import("../session/session.zig");
+const Ledger = @import("ledger.zig").Ledger;
+const chat = shared.chat;
+
+pub const no_session_text = "no session to continue in this project";
+/// A new session's title: the first this many characters of its first prompt.
+pub const title_chars = 60;
+
+/// Heap-allocated: `Turn` keeps pointers to `history`. Uses one task at a time.
+pub const Conversation = struct {
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    /// Borrowed; outlives the conversation.
+    root: []const u8,
+    sess: *session.Session,
+    /// Holds `history` and its strings, and `recorded_model`.
+    arena: std.heap.ArenaAllocator,
+    history: std.ArrayList(chat.Message) = .empty,
+    ledger: Ledger,
+    /// The model in the session's meta data; empty when unknown.
+    recorded_model: []const u8 = "",
+
+    /// Which session to open. `new` takes the model to record.
+    pub const Choice = union(enum) { new: []const u8, newest, id: []const u8 };
+
+    /// Creates a session, or opens one and loads its history. Calls that a kill left without a
+    /// result get an `interrupted` one, in the log too. On `error.Reported`, `diag` says why.
+    pub fn start(store: *session.Store, root: []const u8, choice: Choice, diag: *Diag) error{ Reported, OutOfMemory }!*Conversation {
+        var newest: ?[]u8 = null;
+        defer if (newest) |n| store.gpa.free(n);
+        var id: ?[]const u8 = null;
+        const got: anyerror!*Conversation = got: switch (choice) {
+            .new => |model| wrap(store, root, store.create(root, model) catch |e| break :got e, false),
+            .newest => {
+                newest = store.newest(store.gpa, root) catch |e| break :got e;
+                id = newest orelse break :got error.NoSession;
+                break :got wrap(store, root, store.open(root, id.?) catch |e| break :got e, true);
+            },
+            .id => |x| {
+                id = x;
+                break :got wrap(store, root, store.open(root, x) catch |e| break :got e, true);
+            },
+        };
+        return got catch |e| {
+            if (e == error.OutOfMemory) return error.OutOfMemory;
+            diag.set(id, e);
+            return error.Reported;
+        };
+    }
+
+    /// Takes over `sess`, also on errors.
+    fn wrap(store: *session.Store, root: []const u8, sess: *session.Session, load: bool) !*Conversation {
+        errdefer sess.close();
+        const self = try store.gpa.create(Conversation);
+        errdefer store.gpa.destroy(self);
+        self.* = .{ .gpa = store.gpa, .io = store.io, .root = root, .sess = sess, .arena = .init(store.gpa), .ledger = .init(store.gpa) };
+        errdefer self.arena.deinit();
+        errdefer self.ledger.deinit();
+        if (load) try self.replay();
+        return self;
+    }
+
+    /// Closes the session and frees everything.
+    pub fn close(self: *Conversation) void {
+        self.sess.close();
+        self.ledger.deinit();
+        self.arena.deinit();
+        self.gpa.destroy(self);
+    }
+
+    fn replay(self: *Conversation) !void {
+        const a = self.arena.allocator();
+        if (readMeta(a, self.io, self.sess)) |m| self.recorded_model = m.model;
+        const bytes = try self.sess.logBytes(self.gpa);
+        defer self.gpa.free(bytes);
+        const h = try session.replay.load(a, bytes);
+        try self.history.appendSlice(a, h.messages);
+        for (h.records) |r| try self.ledger.add(r.model, r.usage, r.usage.input_tokens +| r.usage.output_tokens);
+        if (h.repaired_tail == 0) return;
+        for (h.messages[h.messages.len - h.repaired_tail ..]) |m| try self.sess.append(.{ .message = m });
+        try self.sess.sync();
+    }
+
+    /// Records the turn just run in the meta data: time, model, and the title if there is none.
+    pub fn updateMeta(self: *Conversation, model: []const u8, prompt: []const u8) !void {
+        var arena = std.heap.ArenaAllocator.init(self.gpa);
+        defer arena.deinit();
+        const now = std.Io.Timestamp.now(self.io, .real).toMilliseconds();
+        var meta: session.Meta = readMeta(arena.allocator(), self.io, self.sess) orelse .{ .id = self.sess.id, .project_root = self.root, .created_ms = now, .updated_ms = now };
+        meta.updated_ms = now;
+        meta.model = model;
+        var buf: [title_chars * 4]u8 = undefined;
+        if (meta.title.len == 0) meta.title = makeTitle(&buf, prompt);
+        try self.sess.writeMeta(meta);
+    }
+};
+
+/// Why `Conversation.start` failed, for the user.
+pub const Diag = struct {
+    buf: [160]u8 = undefined,
+    text: []const u8 = "",
+
+    fn set(d: *Diag, id: ?[]const u8, err: anyerror) void {
+        d.text = if (err == error.NoSession) no_session_text else (if (id) |x| switch (err) {
+            error.SessionInUse => std.fmt.bufPrint(&d.buf, "session {s} is in use by another cx process", .{printableId(x)}),
+            error.SessionNotFound => std.fmt.bufPrint(&d.buf, "session {s} not found in this project", .{printableId(x)}),
+            else => std.fmt.bufPrint(&d.buf, "could not open session {s}: {t}", .{ printableId(x), err }),
+        } else std.fmt.bufPrint(&d.buf, "could not create a session: {t}", .{err})) catch "could not open the session";
+    }
+};
+
+/// User-typed ids are echoed only when well-formed (20 lowercase hex characters).
+fn printableId(id: []const u8) []const u8 {
+    if (id.len != 20) return "<invalid id>";
+    for (id) |c| switch (c) {
+        '0'...'9', 'a'...'f' => {},
+        else => return "<invalid id>",
+    };
+    return id;
+}
+
+/// The session's `meta.json`, or null if it is missing or unreadable. Lives in `ar`.
+fn readMeta(ar: std.mem.Allocator, io: std.Io, sess: *session.Session) ?session.Meta {
+    const path = std.fs.path.join(ar, &.{ sess.dir_path, "meta.json" }) catch return null;
+    const text = std.Io.Dir.cwd().readFileAlloc(io, path, ar, .limited(1 << 20)) catch return null;
+    return std.json.parseFromSliceLeaky(session.Meta, ar, text, .{ .ignore_unknown_fields = true }) catch null;
+}
+
+/// The first `title_chars` characters of `prompt` on one line, as valid UTF-8:
+/// whitespace and control bytes become spaces, invalid bytes '?'.
+pub fn makeTitle(buf: *[title_chars * 4]u8, prompt: []const u8) []const u8 {
+    const p = std.mem.trim(u8, prompt, " \t\r\n");
+    var n: usize = 0;
+    var chars: usize = 0;
+    var i: usize = 0;
+    while (i < p.len and chars < title_chars) : (chars += 1) {
+        const len = std.unicode.utf8ByteSequenceLength(p[i]) catch 0;
+        if (len == 0 or i + len > p.len or !std.unicode.utf8ValidateSlice(p[i .. i + len])) {
+            buf[n] = '?';
+            n += 1;
+            i += 1;
+            continue;
+        }
+        if (len == 1) {
+            const c = p[i];
+            buf[n] = if (c < 0x20 or c == 0x7f) ' ' else c;
+        } else if (len == 2 and p[i] == 0xC2 and p[i + 1] <= 0x9f) {
+            buf[n] = ' '; // C1 control
+            n += 1;
+            i += 2;
+            continue;
+        } else @memcpy(buf[n..][0..len], p[i .. i + len]);
+        n += len;
+        i += len;
+    }
+    return buf[0..n];
+}
+
+test "R2, R23: a reopened conversation has the history, the model and the same ledger" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(home);
+    var store = session.Store.init(gpa, io, home);
+    var d: Diag = .{};
+    try std.testing.expectError(error.Reported, Conversation.start(&store, "/p", .newest, &d));
+    try std.testing.expectEqualStrings(no_session_text, d.text);
+
+    const c = try Conversation.start(&store, "/p", .{ .new = "a/first" }, &d);
+    const id = try gpa.dupe(u8, c.sess.id);
+    defer gpa.free(id);
+    for ([_]session.Record{
+        .{ .turn_start = .{ .model = "anthropic/claude-sonnet-5-5" } },
+        .{ .message = .{ .role = .user, .text = "hi" } },
+        .{ .usage = .{ .input_tokens = 1_000_000 } },
+        .{ .turn_start = .{ .model = "fake/m" } },
+        .{ .usage = .{ .input_tokens = 10, .output_tokens = 5 } },
+        .{ .message = .{ .role = .assistant, .tool_calls = &.{.{ .id = "c1", .name = "shell", .args_json = "{}" }} } },
+    }) |r| try c.sess.append(r);
+    try c.updateMeta("fake/m", "hi there");
+    // `-c` names the session it found in use.
+    try std.testing.expectError(error.Reported, Conversation.start(&store, "/p", .newest, &d));
+    var want: [160]u8 = undefined;
+    try std.testing.expectEqualStrings(try std.fmt.bufPrint(&want, "session {s} is in use by another cx process", .{id}), d.text);
+    c.close();
+
+    for (0..2) |_| { // the second time the repair is already in the log
+        const r = try Conversation.start(&store, "/p", .newest, &d);
+        defer r.close();
+        try std.testing.expectEqualStrings("fake/m", r.recorded_model);
+        try std.testing.expectEqual(@as(usize, 3), r.history.items.len);
+        try std.testing.expectEqual(chat.ToolStatus.interrupted, r.history.items[2].tool_result.?.status);
+        try std.testing.expectEqual(@as(usize, 2), r.ledger.rows.items.len);
+        try std.testing.expectEqual(@as(u64, 2_000_000_000_000), r.ledger.total().row.cost);
+        try std.testing.expectEqual(@as(?u64, 15), r.ledger.context_tokens);
+    }
+    try std.testing.expectError(error.Reported, Conversation.start(&store, "/p", .{ .id = "../x" }, &d));
+    try std.testing.expectEqualStrings("session <invalid id> not found in this project", d.text);
+}
+
+test "makeTitle keeps 60 characters on one line as valid UTF-8" {
+    var buf: [title_chars * 4]u8 = undefined;
+    try std.testing.expectEqualStrings("fix the bug in x", makeTitle(&buf, "  fix the\nbug\tin x\n"));
+    const long = shared.text.repeat("é", 70);
+    const t = makeTitle(&buf, long);
+    try std.testing.expectEqual(@as(usize, 120), t.len);
+    try std.testing.expect(std.unicode.utf8ValidateSlice(t));
+    try std.testing.expectEqualStrings("a?b c ", makeTitle(&buf, "a\xffb\xc2\x9bc\x1b"));
+}

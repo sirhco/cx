@@ -12,6 +12,9 @@ const auth = @import("../auth/auth.zig");
 const gateway = @import("../gateway/gateway.zig");
 const session = @import("../session/session.zig");
 const tools = @import("../tools/tools.zig");
+pub const conversation = @import("conversation.zig");
+pub const Conversation = conversation.Conversation;
+pub const Ledger = @import("ledger.zig").Ledger;
 
 pub const Runtime = struct {
     /// Must be thread-safe: concurrent tools allocate from it (see `agent.Turn.gpa`).
@@ -171,4 +174,9 @@ test "initWith reports a broken config as ConfigInvalid" {
 
 test {
     std.testing.refAllDecls(@This());
+}
+
+test {
+    _ = @import("conversation.zig");
+    _ = @import("ledger.zig");
 }

@@ -148,7 +148,7 @@ fn runStep(t: *Turn, result: *TurnResult, base_prompt: []const u8, final: bool, 
         result.status = .failed;
         return .stop;
     };
-    if (out != .completed) try logUsage(t, result, acc.usage);
+    if (out != .completed and !std.meta.eql(acc.usage, chat.Usage{})) try logUsage(t, result, &tee, false);
     switch (out) {
         .cancelled => {
             // Partial text only: a partial tool call must never reach the log.
@@ -174,8 +174,7 @@ fn runStep(t: *Turn, result: *TurnResult, base_prompt: []const u8, final: bool, 
     // provider accepts back; persisting it would make every later request fail. Replay
     // does not need it: the next user message simply follows the previous one.
     if (chat.sendable(msg) or msg.reasoning.len > 0) try persist(t, msg);
-    try t.session.append(.{ .usage = acc.usage });
-    addUsage(&result.usage, acc.usage);
+    try logUsage(t, result, &tee, true);
     try t.session.sync();
     if (msg.tool_calls.len == 0) {
         // Incomplete text is kept; the surface knows from the finish event.
@@ -204,11 +203,13 @@ fn runStep(t: *Turn, result: *TurnResult, base_prompt: []const u8, final: bool, 
     return if (final) .stop else .next;
 }
 
-/// Records what a step that did not complete used, if the provider said.
-fn logUsage(t: *Turn, result: *TurnResult, u: chat.Usage) !void {
-    if (std.meta.eql(u, chat.Usage{})) return;
+/// Records what a step used, its retried attempts included.
+fn logUsage(t: *Turn, result: *TurnResult, tee: *const Tee, completed: bool) !void {
+    const u = tee.acc.usage;
     try t.session.append(.{ .usage = u });
     addUsage(&result.usage, u);
+    // A step that was cut off does not say how full the context is.
+    t.surface.onUsage(u, if (completed) (u.input_tokens +| u.output_tokens) -| tee.retried_tokens else 0);
 }
 
 /// Ends the turn as failed over a reply that completed but is of no use.
@@ -497,6 +498,8 @@ const Tee = struct {
     acc: *gateway.Accumulator,
     surface: surface.Surface,
     surface_err: ?anyerror = null,
+    /// Input plus output tokens of the attempts before the last retry.
+    retried_tokens: u64 = 0,
 
     fn sink(self: *Tee) gateway.Sink {
         return .{ .ctx = self, .emitFn = emit };
@@ -505,6 +508,7 @@ const Tee = struct {
     fn emit(ctx: *anyopaque, ev: gateway.Event) anyerror!void {
         const self: *Tee = @ptrCast(@alignCast(ctx));
         try self.acc.add(ev);
+        if (ev == .retry) self.retried_tokens = self.acc.usage.input_tokens +| self.acc.usage.output_tokens;
         self.surface.onEvent(ev) catch |e| {
             self.surface_err = e;
             return e;
@@ -1349,15 +1353,31 @@ test "R20: calls of a reply that was cut off report their end" {
     try std.testing.expectEqual(@as(usize, 2), Seen.n);
 }
 
-test "a failed step logs the usage it reported" {
-    const h = try LoopHarness.init("{\"text\":\"x\",\"usage\":{\"input_tokens\":7},\"finish\":\"stop\"}\n", 10, &test_tools);
+test "R22: usage is reported per step, with the context of its last attempt" {
+    const h = try LoopHarness.init("", 10, &test_tools);
     defer h.deinit();
-    var r: TurnResult = .{ .status = .failed, .steps = 1, .usage = .{} };
+    const Seen = struct {
+        var step_context: u64 = 0;
+        fn usage(_: *anyopaque, _: chat.Usage, tokens: u64) void {
+            step_context = tokens;
+        }
+    };
     _ = h.turn();
-    try logUsage(&h.t, &r, .{});
-    try logUsage(&h.t, &r, .{ .input_tokens = 7 });
-    try std.testing.expectEqual(@as(u64, 7), r.usage.input_tokens);
-    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, try h.sessionLog(), "\"usage\""));
+    h.t.surface.onUsageFn = Seen.usage;
+    var acc = gateway.Accumulator.init(h.gpa);
+    defer acc.deinit();
+    var tee: Tee = .{ .acc = &acc, .surface = h.t.surface };
+    try tee.sink().emit(.{ .usage = .{ .input_tokens = 100, .output_tokens = 1 } });
+    try tee.sink().emit(.{ .retry = .{ .attempt = 1, .delay_ms = 0, .reason = "x" } });
+    try tee.sink().emit(.{ .usage = .{ .input_tokens = 100, .output_tokens = 7 } });
+    var r: TurnResult = .{ .status = .failed, .steps = 1, .usage = .{} };
+    try logUsage(&h.t, &r, &tee, false);
+    try std.testing.expectEqual(@as(u64, 0), Seen.step_context);
+    r.usage = .{};
+    try logUsage(&h.t, &r, &tee, true);
+    try std.testing.expectEqual(@as(u64, 107), Seen.step_context);
+    try std.testing.expectEqual(@as(u64, 200), r.usage.input_tokens);
+    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, try h.sessionLog(), "\"usage\""));
 }
 
 test "R14: an edit of a file read in the same step is asked with its diff" {

@@ -3,6 +3,7 @@ pub const event = @import("event.zig");
 pub const sse = @import("sse.zig");
 pub const recovery = @import("recovery.zig");
 pub const models = @import("models.zig");
+pub const prices = @import("prices.zig");
 pub const providers = @import("providers.zig");
 pub const stream = @import("stream.zig");
 pub const fake = @import("fake.zig");
@@ -25,6 +26,7 @@ test {
     _ = @import("sse.zig");
     _ = @import("recovery.zig");
     _ = @import("models.zig");
+    _ = @import("prices.zig");
     _ = @import("providers.zig");
     _ = @import("stream.zig");
     _ = @import("stream_providers_test.zig");
