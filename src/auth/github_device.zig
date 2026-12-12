@@ -134,8 +134,10 @@ pub fn login(gpa: std.mem.Allocator, io: std.Io, env: *const std.process.Environ
     while (waited_ms + interval * 1000 < dev.expires_s * 1000) {
         try io.sleep(.fromMilliseconds(interval * opts.second_ms), .awake);
         const started = std.Io.Clock.awake.now(io);
-        const result = postWithin(gpa, io, client, opts.token_url, form, opts.request_limit_ms);
-        waited_ms += interval * 1000 + started.untilNow(io, .awake).toMilliseconds();
+        waited_ms += interval * 1000;
+        const limit_ms = @min(opts.request_limit_ms, dev.expires_s * 1000 - waited_ms);
+        const result = postWithin(gpa, io, client, opts.token_url, form, limit_ms);
+        waited_ms += started.untilNow(io, .awake).toMilliseconds();
         const r = result catch |err| {
             failures += 1;
             if (err == error.Canceled or err == error.OutOfMemory or failures >= max_poll_failures) return err;
@@ -289,12 +291,15 @@ const FakeOpener = struct {
     opened: usize = 0,
     url_buf: [256]u8 = undefined,
     url_len: usize = 0,
+    /// Set when a page was opened.
+    called: std.Io.Event = .unset,
 
-    fn open(ctx: ?*anyopaque, _: std.mem.Allocator, _: std.Io, _: *const std.process.Environ.Map, url: []const u8) void {
+    fn open(ctx: ?*anyopaque, _: std.mem.Allocator, io: std.Io, _: *const std.process.Environ.Map, url: []const u8) void {
         const self: *FakeOpener = @ptrCast(@alignCast(ctx.?));
         self.opened += 1;
         self.url_len = url.len;
         @memcpy(self.url_buf[0..url.len], url);
+        self.called.set(io);
     }
 };
 
@@ -302,6 +307,8 @@ const FakeOpener = struct {
 const Trial = struct {
     srv: TestServer,
     browser: FakeOpener = .{},
+    /// Used in place of `browser`.
+    opener: ?oauth.Opener = null,
     out_buf: [1024]u8 = undefined,
     out_len: usize = 0,
 
@@ -333,7 +340,7 @@ const Trial = struct {
         opts.client_id = "cid";
         opts.device_url = url;
         opts.token_url = url;
-        opts.opener = .{ .ctx = &self.browser, .openFn = FakeOpener.open };
+        opts.opener = self.opener orelse .{ .ctx = &self.browser, .openFn = FakeOpener.open };
         return login(gpa, io, &env, &client, &out, opts);
     }
 
@@ -425,6 +432,40 @@ test "login can be cancelled while a request is under way" {
     var fut = try io.concurrent(Trial.run, .{ &t, Options{ .no_browser = true, .second_ms = 1 } });
     io.sleep(.fromMilliseconds(100), .awake) catch {};
     try std.testing.expectError(error.Canceled, fut.cancel(io));
+}
+
+test "login cancelled while the browser starts or between polls does not poll" {
+    const io = std.testing.io;
+    var t: Trial = try .init(&.{ test_device_reply, test_token_reply });
+    defer t.deinit();
+    var browser: oauth.CancelledOpener = .{};
+    t.opener = browser.opener();
+    var fut = try io.concurrent(Trial.run, .{ &t, Options{} });
+    try browser.waiting.wait(io);
+    const r = fut.cancel(io);
+    defer if (r) |tok| secret.zeroAndFree(std.testing.allocator, tok) else |_| {};
+    try std.testing.expectError(error.Canceled, r);
+    try std.testing.expectEqual(@as(usize, 1), t.srv.served);
+
+    // The first poll is a minute away, so this cancel lands in the pause before it.
+    var paused: Trial = try .init(&.{"{\"device_code\":\"dc\",\"user_code\":\"AB\",\"verification_uri\":\"https://github.com/x\",\"interval\":60}"});
+    defer paused.deinit();
+    var paused_fut = try io.concurrent(Trial.run, .{ &paused, Options{} });
+    try paused.browser.called.wait(io);
+    io.sleep(.fromMilliseconds(50), .awake) catch {};
+    try std.testing.expectError(error.Canceled, paused_fut.cancel(io));
+}
+
+test "a request counts toward the code's expiry and is cut off at it" {
+    const io = std.testing.io;
+    var t: Trial = try .init(&.{ "{\"device_code\":\"dc\",\"user_code\":\"AB\",\"verification_uri\":\"https://github.com/x\",\"expires_in\":3,\"interval\":1}", "", test_token_reply });
+    defer t.deinit();
+    const started = std.Io.Clock.awake.now(io);
+    // The poll stalls with 2 s left. Uncounted, there would be time for another, which succeeds.
+    const r = t.run(.{ .no_browser = true, .second_ms = 1, .request_limit_ms = 30_000 });
+    defer if (r) |tok| secret.zeroAndFree(std.testing.allocator, tok) else |_| {};
+    try std.testing.expectError(error.LoginTimedOut, r);
+    try std.testing.expect(started.untilNow(io, .awake).toMilliseconds() < 20_000);
 }
 
 test "fuzz: github_device_reply" {

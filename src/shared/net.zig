@@ -489,6 +489,7 @@ pub const Stream = struct {
     pub fn deinit(self: *Stream) void {
         const gpa = self.state.gpa;
         self.state.req.deinit();
+        std.crypto.secureZero(u8, &self.state.transfer_buf); // a body may hold a token
         gpa.destroy(self.state);
     }
 };

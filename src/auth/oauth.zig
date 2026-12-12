@@ -235,7 +235,8 @@ pub fn parseTokenResponseRedacting(arena: std.mem.Allocator, status: u16, body: 
 
 /// Opens `url` with `open` (macOS) or `xdg-open` (Linux), the URL as its own
 /// argument, which no shell parses. Only `http(s)://` URLs are opened, so a URL can
-/// never be read as an option. Failures are ignored: the URL is also printed.
+/// never be read as an option. Failures are ignored: the URL is also printed. A cancel
+/// that lands here is re-armed, so the caller gets it at its next cancellation point.
 ///
 /// The launcher runs through `process.launchDetached`: its output goes to
 /// /dev/null and it is never waited for or killed, because a generic `xdg-open`
@@ -247,7 +248,7 @@ pub fn openBrowser(gpa: std.mem.Allocator, io: std.Io, env: *const std.process.E
         .linux => &.{ "xdg-open", url },
         else => return,
     };
-    shared.process.launchDetached(gpa, io, argv, env) catch {};
+    shared.process.launchDetached(gpa, io, argv, env) catch |err| if (err == error.Canceled) io.recancel();
 }
 
 pub const Flow = struct {
@@ -828,6 +829,8 @@ test "a registered redirect uses its host, path, and first free port" {
 test "busy registered ports stop browser mode but not --no-browser" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
+    var dog = try io.concurrent(watchdog, .{io});
+    defer dog.cancel(io);
     var env: std.process.Environ.Map = .init(gpa);
     defer env.deinit();
     var client = try net.Client.init(gpa, io, &env);
@@ -839,9 +842,13 @@ test "busy registered ports stop browser mode but not --no-browser" {
     var out_buf: [4096]u8 = undefined;
     var out: std.Io.Writer = .fixed(&out_buf);
     var paste: FixedLine = .{ .line = "http://localhost:1/auth/callback?code=C&state=bad" };
-    try std.testing.expectError(error.CallbackPortsBusy, login(gpa, io, &env, &client, flow, false, &out, paste.source()));
+    var browser: FakeBrowser = .{ .io = io };
+    defer if (browser.hit) |*h| h.await(io);
+    const opts: LoginOptions = .{ .opener = browser.opener() };
+    try std.testing.expectError(error.CallbackPortsBusy, loginWith(gpa, io, &env, &client, flow, false, &out, paste.source(), opts));
     // It gets as far as checking the pasted state.
-    try std.testing.expectError(error.StateMismatch, login(gpa, io, &env, &client, flow, true, &out, paste.source()));
+    try std.testing.expectError(error.StateMismatch, loginWith(gpa, io, &env, &client, flow, true, &out, paste.source(), opts));
+    try std.testing.expect(browser.hit == null);
 }
 
 test "login in browser mode rejects a callback with the wrong state" {
@@ -878,6 +885,48 @@ test "login in browser mode times out when no callback arrives" {
         fn open(_: ?*anyopaque, _: std.mem.Allocator, _: std.Io, _: *const std.process.Environ.Map, _: []const u8) void {}
     };
     try std.testing.expectError(error.LoginTimedOut, loginWith(gpa, io, &env, &client, .{ .auth_endpoint = "https://example.invalid/auth", .token_endpoint = "http://127.0.0.1:1/token", .client_id = "cid", .scope = "s" }, false, &out, paste.source(), .{ .opener = .{ .ctx = null, .openFn = Silent.open }, .callback_limit = .fromMilliseconds(50) }));
+}
+
+/// Test opener for a sign-in that is cancelled while the browser starts: it waits for the
+/// cancel, re-arms it, and then runs the real `openBrowser`. That cannot open anything: no
+/// launcher is on the `PATH` it passes.
+pub const CancelledOpener = struct {
+    /// Set when the opener waits for the cancel.
+    waiting: std.Io.Event = .unset,
+
+    fn open(ctx: ?*anyopaque, gpa: std.mem.Allocator, io: std.Io, _: *const std.process.Environ.Map, _: []const u8) void {
+        const self: *CancelledOpener = @ptrCast(@alignCast(ctx.?));
+        var env: std.process.Environ.Map = .init(gpa);
+        defer env.deinit();
+        env.put("PATH", "/nonexistent") catch return;
+        self.waiting.set(io);
+        io.sleep(.fromSeconds(120), .awake) catch io.recancel();
+        openBrowser(gpa, io, &env, "http://127.0.0.1:1/");
+    }
+
+    pub fn opener(self: *CancelledOpener) Opener {
+        return .{ .ctx = self, .openFn = open };
+    }
+};
+
+test "a cancel while the browser starts ends the login" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var dog = try io.concurrent(watchdog, .{io});
+    defer dog.cancel(io);
+    var env: std.process.Environ.Map = .init(gpa);
+    defer env.deinit();
+    var client = try net.Client.init(gpa, io, &env);
+    defer client.deinit();
+    var out_buf: [4096]u8 = undefined;
+    var out: std.Io.Writer = .fixed(&out_buf);
+    var paste: FixedLine = .{ .line = "unused" };
+    var browser: CancelledOpener = .{};
+    const flow: Flow = .{ .auth_endpoint = "https://example.invalid/auth", .token_endpoint = "http://127.0.0.1:1/token", .client_id = "cid", .scope = "s" };
+    // The limit only ends the test soon when the cancel is lost.
+    var fut = try io.concurrent(loginWith, .{ gpa, io, &env, &client, flow, false, &out, paste.source(), LoginOptions{ .opener = browser.opener(), .callback_limit = .fromSeconds(5) } });
+    try browser.waiting.wait(io);
+    try std.testing.expectError(error.Canceled, fut.cancel(io));
 }
 
 /// Test-only LineSource: reads `state=` from the URL login printed and returns the callback URL a user would paste.
