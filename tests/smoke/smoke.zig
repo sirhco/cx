@@ -70,8 +70,13 @@ test "smoke: chatgpt" {
     try smokeSignedIn("CX_SMOKE_CHATGPT", "chatgpt/gpt-5.4-mini");
 }
 
+// Copilot serves each model through one of its APIs: here Messages, below Responses.
 test "smoke: copilot" {
     try smokeSignedIn("CX_SMOKE_COPILOT", "copilot/claude-haiku-4.5");
+}
+
+test "smoke: copilot responses" {
+    try smokeSignedIn("CX_SMOKE_COPILOT", "copilot/gpt-5.4-mini");
 }
 
 /// Reports a missing variable instead of skipping: the flag says the test is wanted.

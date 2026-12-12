@@ -7,23 +7,26 @@ cx is a lightweight, zero-dependency agentic coding harness written in Zig 0.17.
 Build (needs Zig 0.17.1 and [go-task](https://taskfile.dev) v3):
 
 ```sh
-task build                  # debug build -> zig-out/bin/cx
-task build:release          # ReleaseSmall, stripped
+task build
 ```
 
-Sign in to a provider:
+This makes a debug build, `zig-out/bin/cx`. `task build:release` makes a small, stripped one in the same place. The commands below expect `cx` on your `PATH`.
+
+Give cx a credential for a provider, in one of these ways:
+
+| Provider | Credential |
+|---|---|
+| Anthropic | `ANTHROPIC_API_KEY`, or `cx auth login anthropic`, which reads the key from stdin |
+| OpenAI | `OPENAI_API_KEY`, or `cx auth login openai` |
+| Gemini API | `GOOGLE_API_KEY`, or `cx auth login google` |
+| Google Cloud (Vertex AI) | `cx auth login google-cloud`, in the browser, and the project in `GOOGLE_CLOUD_PROJECT`; `GOOGLE_CLOUD_LOCATION` defaults to `global` |
+| GitHub Copilot | `cx auth login copilot`, with a device code |
+| ChatGPT plan | `cx auth login chatgpt`; read [docs/providers.md](docs/providers.md#chatgpt) first |
+
+On a machine without a browser, add `--no-browser` to the last three. `cx auth logout` with a provider's id removes its stored credential. To list the stored ones, never the secrets:
 
 ```sh
-cx auth login google-cloud                # OAuth in the browser (--no-browser to paste a code)
-export GOOGLE_CLOUD_PROJECT=my-project    # Vertex AI project; GOOGLE_CLOUD_LOCATION defaults to global
-
-export ANTHROPIC_API_KEY=...              # or: cx auth login anthropic (reads the key from stdin)
-export OPENAI_API_KEY=...                 # or GOOGLE_API_KEY for google/<gemini model>
-cx auth login copilot                     # GitHub Copilot, with a device code
-cx auth login chatgpt                     # ChatGPT plan; read docs/providers.md first
-
-cx auth list                              # stored credentials, never the secrets
-cx auth logout anthropic
+cx auth list
 ```
 
 [docs/providers.md](docs/providers.md) lists every provider, its credentials, and the risk of signing in with a ChatGPT plan.
@@ -34,11 +37,25 @@ Run a turn:
 
 ```sh
 cx ask --model anthropic/claude-sonnet-5-5 "explain src/main.zig"
-cx ask --json --model google-cloud/gemini-2.5-flash "list the modules"   # NDJSON events on stdout
-cx ask --yes --model anthropic/claude-sonnet-5-5 "fix the failing test"  # approve every permission prompt
-cx ask -c "now add a test for it"                                        # continue the newest session here, with its model
-cx ask -r <session-id> "keep going"                                      # continue a given session; --model switches model
-git diff | cx ask --model anthropic/claude-haiku-5-5 "review this diff"    # piped stdin is appended to the prompt
+```
+
+`--yes` approves every permission prompt, and `--json` writes the events to stdout as NDJSON:
+
+```sh
+cx ask --yes --model anthropic/claude-sonnet-5-5 "fix the failing test"
+cx ask --json --model google-cloud/gemini-2.5-flash "list the modules"
+```
+
+`-c` continues the newest session of this project, with its model. `-r` and a session id, which cx prints after each turn, continues that one. `--model` switches either to another model.
+
+```sh
+cx ask -c "now add a test for it"
+```
+
+Piped stdin is appended to the prompt:
+
+```sh
+git diff | cx ask --model anthropic/claude-haiku-5-5 "review this diff"
 ```
 
 Without `--yes`, a tool call that needs permission is denied, because nobody can answer the prompt. Exit codes: `0` done, `2` a tool was denied for want of `--yes`, `1` anything else.
@@ -51,12 +68,12 @@ cx has no telemetry, analytics, crash reporting, or update checks. It connects o
 
 ## Development
 
-```sh
-task test        # unit tests
-task test:e2e    # end-to-end tests against the built binary, with a fake provider and local mock servers
-task fuzz        # replay fuzz corpora, then a short coverage-guided search
-task lint        # format, module boundaries, file size, network egress, fuzz registry
-task bench       # release binary size and startup time budgets
-task ci          # everything CI runs
-task smoke       # opt-in live provider round-trips; see docs/smoke.md
-```
+| Command | What it does |
+|---|---|
+| `task test` | unit tests |
+| `task test:e2e` | end-to-end tests against the built binary, with a fake provider and local mock servers |
+| `task fuzz` | replay fuzz corpora, then a short coverage-guided search |
+| `task lint` | format, module boundaries, file size, network egress, fuzz registry |
+| `task bench` | release binary size and startup time budgets |
+| `task ci` | everything CI runs |
+| `task smoke` | opt-in live provider round-trips; see [docs/smoke.md](docs/smoke.md) |

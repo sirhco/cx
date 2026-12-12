@@ -89,3 +89,30 @@ test "R9: chatgpt completes a tool-calling turn" {
 test "R9: copilot completes a tool-calling turn" {
     try turn("copilot/claude-sonnet-4.6", &messages, &.{ "POST /v1/messages ", "authorization: Bearer " ++ key, "x-initiator: user" });
 }
+
+test "a google session with two tool steps goes on with openai: every call has its own id" {
+    const mock = try Mock.start(&.{ gemini[0], gemini[0], gemini[1], responses[1] });
+    defer mock.stop();
+    const p = try H.Project.init("");
+    defer p.deinit();
+    const url = try std.fmt.allocPrint(p.arena.allocator(), "http://127.0.0.1:{d}", .{mock.port()});
+    try p.env.put("CX_CONFIG_CONTENT", try std.fmt.allocPrint(p.arena.allocator(), "{{\"provider\":{{\"google\":{{\"baseURL\":\"{s}\"}},\"openai\":{{\"baseURL\":\"{s}\"}}}}}}", .{ url, url }));
+    try p.env.put("OPENAI_API_KEY", key);
+    try p.env.put("GOOGLE_API_KEY", key);
+    try p.writeFile("README.md", "Zebra stripes are unique.\n");
+    try std.testing.expectEqual(@as(u8, 0), (try p.run(&.{ "ask", "--yes", "--model", "google/gemini-2.5-flash", "read it twice" }, null)).code);
+    try std.testing.expectEqual(@as(u8, 0), (try p.run(&.{ "ask", "--yes", "-c", "--model", "openai/gpt-5.5", "go on" }, null)).code);
+    try std.testing.expectEqual(@as(usize, 4), mock.count.load(.acquire));
+
+    var ids: [4][]const u8 = undefined; // call, its output, call, its output
+    var it = std.mem.splitSequence(u8, mock.requests[3], "\"call_id\":\"");
+    _ = it.next();
+    for (&ids) |*id| {
+        const rest = it.next() orelse return error.CallIdMissing;
+        id.* = rest[0..std.mem.indexOfScalar(u8, rest, '"').?];
+    }
+    try std.testing.expect(it.next() == null);
+    try std.testing.expectEqualStrings(ids[0], ids[1]);
+    try std.testing.expectEqualStrings(ids[2], ids[3]);
+    try std.testing.expect(!std.mem.eql(u8, ids[0], ids[2]));
+}
