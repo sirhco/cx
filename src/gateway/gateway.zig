@@ -27,6 +27,7 @@ test {
     _ = @import("models.zig");
     _ = @import("providers.zig");
     _ = @import("stream.zig");
+    _ = @import("stream_providers_test.zig");
     _ = @import("fake.zig");
     _ = @import("protocols/anthropic.zig");
     _ = @import("protocols/openai_chat.zig");

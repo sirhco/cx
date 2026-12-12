@@ -37,6 +37,7 @@ const providers = @import("providers.zig");
 const fake_mod = @import("fake.zig");
 const anthropic = @import("protocols/anthropic.zig");
 const openai_chat = @import("protocols/openai_chat.zig");
+const openai_responses = @import("protocols/openai_responses.zig");
 const gemini = @import("protocols/gemini.zig");
 const net = shared.net;
 const secret = shared.secret;
@@ -85,8 +86,8 @@ pub const Gateway = struct {
     /// than 1 also turns jitter off.
     retry_scale: f64 = 1.0,
     /// How long a stopped attempt may take to honour cancellation before it is
-    /// left behind as an orphan.
-    abandon_grace_ms: u64 = 1000,
+    /// left behind as an orphan. Below the 500 ms a cancelled turn has to stop in (R15).
+    abandon_grace_ms: u64 = 400,
     before_request: ?Hook = null,
     orphans: std.ArrayList(*Attempt) = .empty,
 
@@ -105,7 +106,7 @@ pub const Gateway = struct {
         self.reapFinishedOrphans();
         const ref = try models.splitRef(model_ref);
         const pcfg = self.cfg.provider.map.get(ref.provider);
-        const prov = try providers.resolve(ref.provider, pcfg);
+        const prov = try providers.resolve(ref.provider, ref.model, pcfg);
         var r = req;
         r.model = ref.model;
         if (r.max_output_tokens == default_max_output) r.max_output_tokens = models.lookup(ref.provider, ref.model).max_output;
@@ -197,7 +198,8 @@ pub const Gateway = struct {
             att.prov.id = try a.dupe(u8, prov.id);
             att.prov.base_url = try a.dupe(u8, prov.base_url);
             att.url = try providers.endpointUrl(a, prov, pcfg, self.env, req.model);
-            att.body = try buildBody(a, prov.protocol, req);
+            att.body = try buildBody(a, prov, req);
+            att.last_role = if (req.messages.len > 0) req.messages[req.messages.len - 1].role else null;
             att.fut = try self.io.concurrent(Attempt.main, .{att});
         }
 
@@ -282,10 +284,18 @@ pub const Gateway = struct {
     }
 };
 
-fn buildBody(a: std.mem.Allocator, protocol: providers.Protocol, req: event.Request) ![]u8 {
-    return switch (protocol) {
+fn buildBody(a: std.mem.Allocator, prov: providers.Provider, req: event.Request) ![]u8 {
+    return switch (prov.protocol) {
         .anthropic_messages => anthropic.buildRequest(a, req),
-        .openai_chat => openai_chat.buildRequest(a, req),
+        .openai_chat => openai_chat.buildRequestWith(a, req, .{
+            .limit = if (std.mem.eql(u8, prov.id, "openai"))
+                .max_completion_tokens
+            else if (prov.dialect == .copilot and std.mem.startsWith(u8, req.model, "gpt"))
+                .none
+            else
+                .max_tokens,
+        }),
+        .openai_responses => openai_responses.buildRequest(a, req, .{ .codex = prov.dialect == .codex }),
         .gemini => gemini.buildRequest(a, req),
         .fake => unreachable,
     };
@@ -309,6 +319,7 @@ const Attempt = struct {
     pcfg: ?config.ProviderConfig,
     url: []const u8 = "",
     body: []const u8 = "",
+    last_role: ?shared.chat.Role = null,
     secrets: std.ArrayList([]const u8) = .empty,
 
     sink: event.Sink,
@@ -420,16 +431,17 @@ const Attempt = struct {
         if (att.abort.load(.acquire)) return error.Canceled;
         const a = att.arena.allocator();
         const now_real = std.Io.Timestamp.now(att.io, .real).toMilliseconds();
-        const auth_header = att.creds.header(a, att.prov.id, credStyle(att.prov.header), credAuth(att.prov.auth), now_real) catch |err|
+        const auth_headers = att.creds.headers(a, att.prov.id, credStyle(att.prov.header), credAuth(att.prov.auth), now_real) catch |err|
             return att.credentialFailure(err);
 
         var headers: std.ArrayList(net.Header) = .empty;
-        if (auth_header) |h| {
+        for (auth_headers) |h| {
             try headers.append(a, h);
             try att.addSecret(h.value);
             if (std.mem.startsWith(u8, h.value, "Bearer ")) try att.addSecret(h.value["Bearer ".len..]);
         }
-        if (att.prov.protocol == .anthropic_messages) try headers.append(a, .{ .name = "anthropic-version", .value = "2023-06-01" });
+        var fixed_buf: [6]net.Header = undefined;
+        try headers.appendSlice(a, providers.fixedHeaders(att.prov, att.last_role, &fixed_buf));
         try headers.append(a, .{ .name = "accept", .value = "text/event-stream" });
         if (att.pcfg) |pc| if (pc.headers) |extra| {
             var it = extra.map.iterator();
@@ -498,6 +510,7 @@ const Attempt = struct {
         return switch (att.prov.protocol) {
             .anthropic_messages => att.pump(anthropic.Decoder, source),
             .openai_chat => att.pump(openai_chat.Decoder, source),
+            .openai_responses => att.pump(openai_responses.Decoder, source),
             .gemini => att.pump(gemini.Decoder, source),
             .fake => unreachable,
         };
@@ -507,7 +520,7 @@ const Attempt = struct {
         // A fresh decoder per attempt: decoders keep per-stream state (open tool blocks).
         var dec = Decoder.init(att.gpa);
         defer dec.deinit();
-        var fwd: Fwd = .{ .att = att, .keep_last_usage = Decoder == gemini.Decoder };
+        var fwd: Fwd = .{ .att = att, .keep_last_usage = Decoder != anthropic.Decoder };
         var reader = sse.Reader{
             .max_event_bytes = 4 << 20,
             .max_total_bytes = 256 << 20,
@@ -528,7 +541,8 @@ const Attempt = struct {
             try dec.feed(payload, fwd.sink());
         }
         try dec.finish(fwd.sink());
-        // Gemini usage is cumulative: only the last report counts.
+        // The Anthropic decoder reports only what is new. The others pass on a running
+        // total: only the last report counts.
         if (fwd.last_usage) |u| try att.forward(.{ .usage = u });
         if (fwd.events == 0) return att.failWith(.{ .kind = .empty_stream, .report = .transport, .message = "the provider sent an empty response" });
         if (!fwd.saw_finish) return att.failWith(.{ .kind = .transport, .message = "the provider stream ended before the response finished" });
@@ -544,7 +558,7 @@ const Attempt = struct {
 };
 
 /// The sink decoders write to: tracks progress, counts events, holds back
-/// Gemini usage and decoder failures, and forwards the rest.
+/// cumulative usage and decoder failures, and forwards the rest.
 const Fwd = struct {
     att: *Attempt,
     keep_last_usage: bool,
@@ -579,6 +593,7 @@ fn credStyle(h: providers.HeaderStyle) auth.credentials.HeaderStyle {
         .none => .none,
         .bearer => .bearer,
         .x_api_key => .x_api_key,
+        .x_goog_api_key => .x_goog_api_key,
     };
 }
 
@@ -587,6 +602,8 @@ fn credAuth(k: providers.AuthKind) auth.credentials.AuthKind {
         .none => .none,
         .api_key => .api_key,
         .google_cloud => .google_cloud,
+        .chatgpt => .chatgpt,
+        .oauth_token => .oauth_token,
     };
 }
 
@@ -618,86 +635,13 @@ fn capUtf8(s: []const u8, max: usize) []const u8 {
 const Accumulator = event.Accumulator;
 const Sink = event.Sink;
 const Event = event.Event;
-
-fn writeScript(dir: std.Io.Dir, io: std.Io, lines: []const u8) !void {
-    try dir.writeFile(io, .{ .sub_path = "script.jsonl", .data = lines });
-}
-
-const Harness = struct {
-    tmp: std.testing.TmpDir,
-    home: [:0]u8,
-    env: std.process.Environ.Map,
-    cfg: config.Config,
-    net: shared.net.Client,
-    creds: auth.credentials.Credentials,
-    gw: Gateway,
-    acc: Accumulator,
-
-    /// Heap-allocated so the pointers between fields (gw → creds → net/cfg/env) stay valid.
-    fn init(script: []const u8) !*Harness {
-        const gpa = std.testing.allocator;
-        const io = std.testing.io;
-        const h = try gpa.create(Harness);
-        errdefer gpa.destroy(h);
-        h.tmp = std.testing.tmpDir(.{});
-        errdefer h.tmp.cleanup();
-        try writeScript(h.tmp.dir, io, script);
-        h.home = try h.tmp.dir.realPathFileAlloc(io, ".", gpa);
-        h.env = .init(gpa);
-        const script_path = try std.fs.path.join(gpa, &.{ h.home, "script.jsonl" });
-        defer gpa.free(script_path);
-        const log_path = try std.fs.path.join(gpa, &.{ h.home, "fake.log" });
-        defer gpa.free(log_path);
-        try h.env.put("CX_FAKE_SCRIPT", script_path);
-        try h.env.put("CX_FAKE_LOG", log_path);
-        try h.env.put("CX_HOME", h.home);
-        try h.env.put("CX_NO_KEYCHAIN", "1");
-        h.cfg = .{};
-        h.net = try shared.net.Client.init(gpa, io, &h.env);
-        h.creds = auth.credentials.Credentials.init(gpa, io, &h.env, h.home, &h.cfg, &h.net);
-        h.gw = Gateway.init(gpa, io, &h.env, &h.cfg, &h.net, &h.creds);
-        h.acc = Accumulator.init(gpa);
-        return h;
-    }
-
-    fn deinit(h: *Harness) void {
-        const gpa = std.testing.allocator;
-        h.acc.deinit();
-        h.gw.deinit();
-        h.creds.deinit();
-        h.net.deinit();
-        h.cfg.provider.map.deinit(gpa);
-        h.env.deinit();
-        gpa.free(h.home);
-        h.tmp.cleanup();
-        gpa.destroy(h);
-    }
-
-    /// Points `id` at `base_url` (as the user's global config would).
-    fn provider(h: *Harness, id: []const u8, base_url: []const u8) !void {
-        try h.cfg.provider.map.put(std.testing.allocator, id, .{ .baseURL = base_url });
-    }
-};
-
-/// Counts `.retry` and `.failure` events and forwards everything to an inner sink.
-const Recorder = struct {
-    retries: u32 = 0,
-    failures: u32 = 0,
-    inner: Sink = undefined,
-    fn emit(ctx: *anyopaque, ev: Event) anyerror!void {
-        const self: *Recorder = @ptrCast(@alignCast(ctx));
-        switch (ev) {
-            .retry => self.retries += 1,
-            .failure => self.failures += 1,
-            else => {},
-        }
-        try self.inner.emit(ev);
-    }
-    fn tee(self: *Recorder, inner: Sink) Sink {
-        self.inner = inner;
-        return .{ .ctx = self, .emitFn = emit };
-    }
-};
+const testkit = @import("stream_testkit.zig");
+const Harness = testkit.Harness;
+const Recorder = testkit.Recorder;
+const Server = testkit.Server;
+const watchdog = testkit.watchdog;
+const sseResponse = testkit.sseResponse;
+const plainResponse = testkit.plainResponse;
 
 const empty_req: event.Request = .{ .model = "m", .system = "", .messages = &.{}, .tools = &.{} };
 
@@ -803,55 +747,6 @@ test "toErrorKind" {
 }
 
 // ---- HTTP through loopback servers. No test contacts a real provider.
-
-/// Fails a test that blocks for longer than 10 s instead of hanging the suite.
-fn watchdog(io: std.Io) void {
-    io.sleep(.fromSeconds(10), .awake) catch return;
-    @panic("stream test timed out after 10 s");
-}
-
-const Resp = struct { bytes: []const u8, stall: bool = false };
-
-/// Answers one request per entry of `responses`, in order. A `stall` response is
-/// sent without closing the connection, which then stays silent.
-const Server = struct {
-    lb: shared.net.Loopback,
-    responses: []const Resp,
-    first: ?shared.net.Request = null,
-    served: std.atomic.Value(u32) = .init(0),
-
-    fn start(responses: []const Resp) !Server {
-        return .{ .lb = try shared.net.Loopback.listen(std.testing.io), .responses = responses };
-    }
-
-    fn serve(self: *Server, io: std.Io) void {
-        const gpa = std.testing.allocator;
-        for (self.responses) |r| {
-            var req = self.lb.acceptRequest(gpa, io, 1 << 20) catch return;
-            if (self.first == null) self.first = req else req.deinit(gpa);
-            _ = self.served.fetchAdd(1, .release);
-            if (r.stall) self.lb.send(io, r.bytes) catch return else self.lb.respondRaw(io, r.bytes) catch return;
-        }
-        io.sleep(.fromSeconds(30), .awake) catch {};
-    }
-
-    fn url(self: *const Server, buf: []u8) []const u8 {
-        return std.fmt.bufPrint(buf, "http://127.0.0.1:{d}", .{self.lb.port()}) catch unreachable;
-    }
-
-    fn deinit(self: *Server) void {
-        if (self.first) |*f| f.deinit(std.testing.allocator);
-        self.lb.deinit(std.testing.io);
-    }
-};
-
-fn sseResponse(comptime body: []const u8) []const u8 {
-    return std.fmt.comptimePrint("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n", .{body.len}) ++ body;
-}
-
-fn plainResponse(comptime status: []const u8, comptime extra: []const u8, comptime body: []const u8) []const u8 {
-    return std.fmt.comptimePrint("HTTP/1.1 {s}\r\n{s}Content-Length: {d}\r\nConnection: close\r\n\r\n", .{ status, extra, body.len }) ++ body;
-}
 
 const anthropic_ok = sseResponse(
     "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":3}}}\n\n" ++
@@ -1277,7 +1172,7 @@ test "Gemini usage is cumulative: only the last chunk's usage is forwarded" {
     defer creds.deinit();
     var gw = Gateway.init(gpa, io, &env, &cfg, &nc, &creds);
     defer gw.deinit();
-    const att = try Attempt.create(&gw, try providers.resolve("google-cloud", null), null, acc.sink());
+    const att = try Attempt.create(&gw, try providers.resolve("google-cloud", "m", null), null, acc.sink());
     defer att.destroy();
     // No blank lines between events (Vertex), three cumulative usage reports.
     var src = std.Io.Reader.fixed(
@@ -1315,12 +1210,12 @@ test "mid-stream decoder statuses classify sensibly" {
         .{ .status = 500, .message = "This model's maximum context length is 8192 tokens", .want = .context_overflow }, // openai chat
     };
     for (cases) |c| {
-        const att = try Attempt.create(&gw, try providers.resolve("anthropic", null), null, acc.sink());
+        const att = try Attempt.create(&gw, try providers.resolve("anthropic", "m", null), null, acc.sink());
         defer att.destroy();
         try std.testing.expectError(error.AttemptFailed, att.decoderFailure(.{ .kind = .http_status, .status = c.status, .message = c.message }));
         try std.testing.expectEqual(c.want, att.result.failure.kind);
     }
-    const att = try Attempt.create(&gw, try providers.resolve("anthropic", null), null, acc.sink());
+    const att = try Attempt.create(&gw, try providers.resolve("anthropic", "m", null), null, acc.sink());
     defer att.destroy();
     try std.testing.expectError(error.AttemptFailed, att.decoderFailure(.{ .kind = .stream_malformed, .message = "bad" }));
     try std.testing.expectEqual(recovery.Kind.client_error, att.result.failure.kind);

@@ -6,8 +6,19 @@ const event = @import("../event.zig");
 const sse = @import("../sse.zig");
 const rawjson = @import("rawjson.zig");
 
+pub const Options = struct {
+    /// The field that carries the output limit. OpenAI's reasoning models reject
+    /// `max_tokens`, most compatible servers know nothing else, and Copilot rejects it for
+    /// its `gpt*` models.
+    limit: enum { max_tokens, max_completion_tokens, none } = .max_tokens,
+};
+
 /// Builds the JSON body for POST /chat/completions (streaming). Caller owns the result.
 pub fn buildRequest(gpa: std.mem.Allocator, req: event.Request) ![]u8 {
+    return buildRequestWith(gpa, req, .{});
+}
+
+pub fn buildRequestWith(gpa: std.mem.Allocator, req: event.Request, opts: Options) ![]u8 {
     var out: std.Io.Writer.Allocating = .init(gpa);
     errdefer out.deinit();
     var js: std.json.Stringify = .{ .writer = &out.writer };
@@ -21,8 +32,10 @@ pub fn buildRequest(gpa: std.mem.Allocator, req: event.Request) ![]u8 {
     try js.objectField("include_usage");
     try js.write(true);
     try js.endObject();
-    try js.objectField("max_tokens");
-    try js.write(req.max_output_tokens);
+    if (opts.limit != .none) {
+        try js.objectField(@tagName(opts.limit));
+        try js.write(req.max_output_tokens);
+    }
     try js.objectField("messages");
     try js.beginArray();
     if (req.system.len > 0) try writeTextMessage(&js, "system", req.system);

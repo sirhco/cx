@@ -16,6 +16,9 @@ pub fn build(b: *std.Build) void {
     options.addOption(?[]const u8, "google_cloud_client_id", b.option([]const u8, "google-cloud-client-id", "OAuth client id for cx auth login google-cloud"));
     options.addOption(?[]const u8, "google_cloud_client_secret", b.option([]const u8, "google-cloud-client-secret", "OAuth client secret for cx auth login google-cloud"));
 
+    options.addOption(?[]const u8, "chatgpt_client_id", b.option([]const u8, "chatgpt-client-id", "OAuth client id for cx auth login chatgpt"));
+    options.addOption(?[]const u8, "copilot_client_id", b.option([]const u8, "copilot-client-id", "OAuth client id for cx auth login copilot"));
+
     const exe_mod = b.createModule(.{
         .root_source_file = b.path("src/main.zig"),
         .target = target,

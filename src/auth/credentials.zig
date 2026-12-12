@@ -4,7 +4,8 @@
 //! the store's `api_key`, then `provider.<id>.apiKey` in the merged config,
 //! which the loader strips from project layers, so only the user's global
 //! config or CX_CONFIG_CONTENT can set it. Keys are read on every call, never
-//! cached. Google Cloud tokens come from `google_cloud.Tokens`, which caches.
+//! cached. Google Cloud and ChatGPT tokens come from `google_cloud.Tokens` and
+//! `chatgpt.Tokens`, which cache; a Copilot token is read from the store.
 //!
 //! `HeaderStyle` and `AuthKind` mirror the gateway's enums tag for tag, so
 //! auth does not import the gateway.
@@ -14,11 +15,13 @@ const shared = @import("../shared/shared.zig");
 const config = @import("../config/config.zig");
 const store = @import("store.zig");
 const google_cloud = @import("google_cloud.zig");
+const chatgpt = @import("chatgpt.zig");
+const github_device = @import("github_device.zig");
 const net = shared.net;
 const secret = shared.secret;
 
-pub const HeaderStyle = enum { none, bearer, x_api_key };
-pub const AuthKind = enum { none, api_key, google_cloud };
+pub const HeaderStyle = enum { none, bearer, x_api_key, x_goog_api_key };
+pub const AuthKind = enum { none, api_key, google_cloud, chatgpt, oauth_token };
 
 pub const max_provider_id_len = 64;
 pub const max_api_key_bytes = google_cloud.max_token_bytes;
@@ -60,6 +63,18 @@ pub fn googleOAuthClient(env: *const std.process.Environ.Map) OAuthClient {
     };
 }
 
+/// The public OAuth client for ChatGPT sign-in: env `CX_CHATGPT_CLIENT_ID`, else the
+/// build option, else the Codex CLI's.
+pub fn chatgptClientId(env: *const std.process.Environ.Map) []const u8 {
+    return nonEmpty(env.get("CX_CHATGPT_CLIENT_ID")) orelse nonEmpty(build_options.chatgpt_client_id) orelse chatgpt.default_client_id;
+}
+
+/// The public OAuth client for Copilot sign-in: env `CX_COPILOT_CLIENT_ID`, else the
+/// build option, else otto's app.
+pub fn copilotClientId(env: *const std.process.Environ.Map) []const u8 {
+    return nonEmpty(env.get("CX_COPILOT_CLIENT_ID")) orelse nonEmpty(build_options.copilot_client_id) orelse github_device.default_client_id;
+}
+
 fn nonEmpty(s: ?[]const u8) ?[]const u8 {
     const v = s orelse return null;
     return if (v.len == 0) null else v;
@@ -76,6 +91,11 @@ pub fn describe(buf: []u8, err: anyerror, provider_id: []const u8) ?[]const u8 {
         error.MissingApiKey => std.fmt.bufPrint(buf, "no API key for {s}: set {s}, run `cx auth login {s}`, or set provider.{s}.apiKey in ~/.cx/config.jsonc", .{ id, env_name, id, id }) catch null,
         error.InvalidApiKey => std.fmt.bufPrint(buf, "the API key for {s} is empty, too long, or holds whitespace or control characters", .{id}) catch null,
         error.NoGoogleCredentials => google_cloud.no_credentials_message,
+        error.NotSignedIn, error.ChatgptNotSignedIn => std.fmt.bufPrint(buf, "not signed in to {s}: run `cx auth login {s}`", .{ id, id }) catch null,
+        error.ChatgptSignInExpired => "the ChatGPT sign-in has expired or was revoked: run `cx auth login chatgpt`",
+        error.ChatgptAccountChanged => "OpenAI returned a token for another ChatGPT account: run `cx auth login chatgpt`",
+        error.ChatgptAccountMissing => "the ChatGPT token names no account: run `cx auth login chatgpt`",
+        error.ChatgptRefreshTimedOut => "refreshing the ChatGPT sign-in timed out",
         else => storeErrorMessage(err),
     };
 }
@@ -103,6 +123,12 @@ const Google = struct {
     client_secret: ?[]u8,
 };
 
+const Chatgpt = struct {
+    store: store.Store,
+    real: chatgpt.RealDeps,
+    tokens: chatgpt.Tokens,
+};
+
 pub const Credentials = struct {
     gpa: std.mem.Allocator,
     io: std.Io,
@@ -116,6 +142,7 @@ pub const Credentials = struct {
     google_deps: ?google_cloud.Deps = null,
     mutex: std.Io.Mutex = .init,
     google: ?*Google = null,
+    chatgpt: ?*Chatgpt = null,
     google_ids: [max_google_ids]u64 = undefined,
     google_ids_len: usize = 0,
     google_ids_overflow: bool = false,
@@ -125,6 +152,11 @@ pub const Credentials = struct {
     }
 
     pub fn deinit(self: *Credentials) void {
+        if (self.chatgpt) |c| {
+            c.tokens.wipe();
+            self.gpa.destroy(c);
+            self.chatgpt = null;
+        }
         if (self.google) |g| {
             g.tokens.wipe();
             g.real.deinit();
@@ -135,9 +167,25 @@ pub const Credentials = struct {
         }
     }
 
+    /// Every credential header for `provider_id`, allocated in `arena`: `header`, plus the
+    /// account for ChatGPT. Treat each value as a secret.
+    pub fn headers(self: *Credentials, arena: std.mem.Allocator, provider_id: []const u8, style: HeaderStyle, auth: AuthKind, now_ms: i64) ![]const net.Header {
+        if (auth == .chatgpt) {
+            const tokens = try self.chatgptTokens();
+            const access = try tokens.access(self.io, arena, now_ms);
+            return arena.dupe(net.Header, &.{
+                .{ .name = "authorization", .value = try std.fmt.allocPrint(arena, "Bearer {s}", .{access.token}) },
+                .{ .name = "chatgpt-account-id", .value = access.account_id },
+            });
+        }
+        const h = (try self.header(arena, provider_id, style, auth, now_ms)) orelse return &.{};
+        return arena.dupe(net.Header, &.{h});
+    }
+
     /// The auth header for `provider_id`, allocated in `arena`, or null when
     /// the provider takes none. Errors: `InvalidProviderId`, `MissingApiKey`,
-    /// `InvalidApiKey`, `NoGoogleCredentials`, and store errors (see `describe`).
+    /// `InvalidApiKey`, `NoGoogleCredentials`, `NotSignedIn`, and store errors
+    /// (see `describe`). ChatGPT needs two headers: use `headers`.
     pub fn header(self: *Credentials, arena: std.mem.Allocator, provider_id: []const u8, style: HeaderStyle, auth: AuthKind, now_ms: i64) !?net.Header {
         switch (auth) {
             .none => return null,
@@ -147,10 +195,22 @@ pub const Credentials = struct {
                 const tok = try tokens.bearer(self.io, arena, now_ms);
                 return .{ .name = "authorization", .value = try std.fmt.allocPrint(arena, "Bearer {s}", .{tok}) };
             },
+            .chatgpt => return error.NotSignedIn,
+            .oauth_token => {
+                if (!validProviderId(provider_id)) return error.InvalidProviderId;
+                var wiping: secret.Wiping = .init(self.gpa);
+                var scratch = std.heap.ArenaAllocator.init(wiping.allocator());
+                defer scratch.deinit();
+                var st = store.Store.init(self.gpa, self.io, self.env, self.home);
+                const c = (try st.get(scratch.allocator(), provider_id)) orelse return error.NotSignedIn;
+                if (c != .oauth or !google_cloud.plausibleToken(c.oauth.access_token)) return error.NotSignedIn;
+                return .{ .name = "authorization", .value = try std.fmt.allocPrint(arena, "Bearer {s}", .{c.oauth.access_token}) };
+            },
             .api_key => {
                 const key = try self.apiKey(arena, provider_id);
                 return switch (style) {
                     .none => null,
+                    .x_goog_api_key => .{ .name = "x-goog-api-key", .value = key },
                     .bearer => .{ .name = "authorization", .value = try std.fmt.allocPrint(arena, "Bearer {s}", .{key}) },
                     .x_api_key => .{ .name = "x-api-key", .value = key },
                 };
@@ -178,11 +238,12 @@ pub const Credentials = struct {
     }
 
     /// Forces fresh credentials for `provider_id`, e.g. after a 401. API keys
-    /// are never cached, so only a Google provider's token is dropped.
+    /// and Copilot tokens are never cached, so only Google and ChatGPT tokens are dropped.
     pub fn invalidate(self: *Credentials, provider_id: []const u8) void {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
         self.invalidations += 1;
+        if (self.chatgpt) |c| if (std.mem.eql(u8, provider_id, chatgpt.store_key)) c.tokens.invalidate();
         const g = self.google orelse return;
         if (self.google_ids_overflow or self.isGoogleId(provider_id)) g.tokens.invalidate();
     }
@@ -190,6 +251,19 @@ pub const Credentials = struct {
     fn isGoogleId(self: *const Credentials, provider_id: []const u8) bool {
         const h = std.hash.Wyhash.hash(0, provider_id);
         return std.mem.indexOfScalar(u64, self.google_ids[0..self.google_ids_len], h) != null;
+    }
+
+    /// The ChatGPT token cache, created on first use for the reason below.
+    fn chatgptTokens(self: *Credentials) !*chatgpt.Tokens {
+        try self.mutex.lock(self.io);
+        defer self.mutex.unlock(self.io);
+        if (self.chatgpt) |c| return &c.tokens;
+        const c = try self.gpa.create(Chatgpt);
+        c.store = .init(self.gpa, self.io, self.env, self.home);
+        c.real = .{ .gpa = self.gpa, .io = self.io, .net = self.net, .store = &c.store, .client_id = chatgptClientId(self.env) };
+        c.tokens = .init(c.real.deps());
+        self.chatgpt = c;
+        return &c.tokens;
     }
 
     /// The shared Google token cache, created on first use so that `self` has
