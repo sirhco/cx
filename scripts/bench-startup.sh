@@ -8,8 +8,10 @@ check() {
   python3 - <<'EOF'
 import json,sys
 r=json.load(open("/tmp/cx-bench.json"))["results"]
-bad=[(x["command"],x["median"]*1000) for x in r if x["median"]*1000>5.0]
-for c,m in [(x["command"],x["median"]*1000) for x in r]: print(f"{c}: median {m:.2f} ms")
+# hyperfine 2 (Homebrew) moved the median; hyperfine 1 (Ubuntu) has it on the result.
+ms=lambda x: (x["summary"]["time_wall_clock"] if "summary" in x else x)["median"]*1000
+bad=[x["command"] for x in r if ms(x)>5.0]
+for x in r: print(f"{x['command']}: median {ms(x):.2f} ms")
 sys.exit(1 if bad else 0)
 EOF
 }
