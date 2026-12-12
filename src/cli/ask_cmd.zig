@@ -434,7 +434,7 @@ const Ui = union(enum) {
         }
     }
     /// Headless: nobody can answer. (`--yes` approves before this is asked.)
-    fn askPermission(_: *anyopaque, _: []const u8, _: []const u8) agent.Decision {
+    fn askPermission(_: *anyopaque, _: chat.ToolCall, _: ?tools.Preview) agent.Decision {
         return .deny_noninteractive;
     }
 };

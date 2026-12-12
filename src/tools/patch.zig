@@ -580,7 +580,7 @@ const Args = struct { patch: []const u8 };
 var test_before_remove: ?*const fn (std.Io) void = null;
 
 /// One validated operation, ready to write.
-const Step = struct {
+pub const Step = struct {
     op: Op,
     abs: []const u8,
     /// For a move: the destination.
@@ -588,17 +588,23 @@ const Step = struct {
     /// The new content (add, update, move), owned by `ctx.gpa` for updates.
     content: []const u8 = "",
     owned: bool = false,
+    /// The file before a delete or update, in `ctx.arena`.
+    old: []const u8 = "",
     /// Bytes read from disk to validate the step.
     read_len: usize = 0,
 };
 
-fn runApplyPatch(ctx: *Context, args: std.json.Value) anyerror!Output {
+pub const Plan = union(enum) { failed: Output, ok: []Step };
+
+/// Parses the patch and checks every operation without writing. Also used by `preview`.
+/// Free the steps with `freeSteps`.
+pub fn plan(ctx: *Context, args: std.json.Value) !Plan {
     const a = try tool.decodeArgs(Args, ctx, args);
     if (a.patch.len > max_patch_bytes)
         return tool.invalid(ctx, "invalid arguments: patch is larger than {d} bytes", .{max_patch_bytes});
     var diag: Diag = .{};
     const ops = parseDiag(ctx.arena, a.patch, &diag) catch |e| switch (e) {
-        error.InvalidPatch => return file_tools.failed(ctx, "invalid patch: {s}", .{diag.message()}),
+        error.InvalidPatch => return .{ .failed = try file_tools.failed(ctx, "invalid patch: {s}", .{diag.message()}) },
         else => return e,
     };
 
@@ -608,21 +614,36 @@ fn runApplyPatch(ctx: *Context, args: std.json.Value) anyerror!Output {
     var seen: std.StringHashMapUnmanaged([]const u8) = .empty;
     for (ops, steps) |op, *s| {
         s.* = .{ .op = op, .abs = try file_tools.resolve(ctx, opPath(op)) };
-        if (try claim(ctx, &seen, s.abs, opPath(op))) |o| return o;
+        if (try claim(ctx, &seen, s.abs, opPath(op))) |o| return .{ .failed = o };
         if (op == .update) if (op.update.move_to) |dest| {
             s.abs_dest = try file_tools.resolve(ctx, dest);
-            if (try claim(ctx, &seen, s.abs_dest, dest)) |o| return o;
+            if (try claim(ctx, &seen, s.abs_dest, dest)) |o| return .{ .failed = o };
         };
     }
 
-    defer for (steps) |s| if (s.owned) ctx.gpa.free(s.content);
+    var keep = false;
+    defer if (!keep) freeSteps(ctx, steps);
     var held: usize = 0;
     for (steps) |*s| {
-        if (try validate(ctx, s, &diag)) |o| return o;
+        if (try validate(ctx, s, &diag)) |o| return .{ .failed = o };
         held += s.read_len + s.content.len;
         if (held > max_plan_bytes)
-            return file_tools.failed(ctx, "the patch touches more than {d} MiB of file content; split it into smaller patches", .{max_plan_bytes >> 20});
+            return .{ .failed = try file_tools.failed(ctx, "the patch touches more than {d} MiB of file content; split it into smaller patches", .{max_plan_bytes >> 20}) };
     }
+    keep = true;
+    return .{ .ok = steps };
+}
+
+pub fn freeSteps(ctx: *Context, steps: []const Step) void {
+    for (steps) |s| if (s.owned) ctx.gpa.free(s.content);
+}
+
+fn runApplyPatch(ctx: *Context, args: std.json.Value) anyerror!Output {
+    const steps = switch (try plan(ctx, args)) {
+        .failed => |o| return o,
+        .ok => |x| x,
+    };
+    defer freeSteps(ctx, steps);
 
     var out: std.Io.Writer.Allocating = .init(ctx.arena);
     for (steps, 0..) |*s, i| {
@@ -681,6 +702,7 @@ fn validate(ctx: *Context, s: *Step, diag: *Diag) !?Output {
                 .failed => |o| return o,
             };
             s.read_len = bytes.len;
+            s.old = bytes;
             ctx.reads.checkContent(ctx.io, s.abs, bytes) catch |e| return try file_tools.refusal(ctx, "delete", p, e);
         },
         .update => |x| {
@@ -689,6 +711,7 @@ fn validate(ctx: *Context, s: *Step, diag: *Diag) !?Output {
                 .failed => |o| return o,
             };
             s.read_len = bytes.len;
+            s.old = bytes;
             ctx.reads.checkContent(ctx.io, s.abs, bytes) catch |e| return try file_tools.refusal(ctx, "edit", x.path, e);
             if (x.move_to) |dest| if (try checkTarget(ctx, s.abs_dest, dest)) |o| return o;
             if (x.hunks.len == 0) {

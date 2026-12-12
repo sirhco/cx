@@ -23,8 +23,9 @@ pub const Surface = struct {
     onToolFinishFn: ?*const fn (*anyopaque, call: chat.ToolCall, result: chat.ToolResult, elapsed_ms: u64) void = null,
     /// May wait for the user. When `Turn.cancel` is set, or the wait returns
     /// `error.Canceled` (then it sets `Turn.cancel` itself), it returns `deny`.
-    /// `summary` is the call's raw argument JSON (model-supplied, untrusted).
-    askPermissionFn: *const fn (*anyopaque, tool: []const u8, summary: []const u8) Decision,
+    /// `call` is model-supplied and untrusted. `preview` is the change it would make to files,
+    /// if that could be worked out; both are valid during the call.
+    askPermissionFn: *const fn (*anyopaque, call: chat.ToolCall, preview: ?tools.Preview) Decision,
     /// Passed to tools as `Context.asker` (the `question` tool); null when headless.
     asker: ?tools.Asker,
 
@@ -40,8 +41,8 @@ pub const Surface = struct {
     pub fn onToolFinish(self: Surface, call: chat.ToolCall, result: chat.ToolResult, elapsed_ms: u64) void {
         if (self.onToolFinishFn) |f| f(self.ctx, call, result, elapsed_ms);
     }
-    pub fn askPermission(self: Surface, tool: []const u8, summary: []const u8) Decision {
-        return self.askPermissionFn(self.ctx, tool, summary);
+    pub fn askPermission(self: Surface, call: chat.ToolCall, preview: ?tools.Preview) Decision {
+        return self.askPermissionFn(self.ctx, call, preview);
     }
 };
 

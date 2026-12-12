@@ -104,6 +104,18 @@ fn capOutput(ctx: *Context, text: []const u8) ![]const u8 {
     return std.fmt.allocPrint(ctx.arena, "{s}\n[output truncated: {d} bytes total. Read more with read_tool_result(handle=\"{s}\", offset={d})]", .{ preview.text, text.len, handle, preview.consumed });
 }
 
+/// The blob handle in the truncation notice that ends a tool result, or null.
+pub fn outputHandle(content: []const u8) ?[]const u8 {
+    if (!std.mem.endsWith(u8, content, ")]")) return null;
+    const line = if (std.mem.lastIndexOfScalar(u8, content, '\n')) |i| content[i + 1 ..] else content;
+    if (!std.mem.startsWith(u8, line, "[output truncated: ")) return null;
+    const key = "read_tool_result(handle=\"";
+    const at = (std.mem.indexOf(u8, line, key) orelse return null) + key.len;
+    const len = std.mem.indexOfScalar(u8, line[at..], '"') orelse return null;
+    const handle = line[at..][0..len];
+    return if (session.validBlobHandle(handle)) handle else null;
+}
+
 /// The preview without a handle, for when the blob could not be stored.
 fn unstoredPreview(ctx: *Context, text: []const u8, err: anyerror) []const u8 {
     const max = tool_mod.outputCap(ctx);
@@ -257,6 +269,9 @@ test "oversized output becomes preview + handle; read_tool_result returns the re
     try std.testing.expect(r.content.len <= 1024);
     const h_start = std.mem.indexOf(u8, r.content, "handle=\"").? + 8;
     const handle = r.content[h_start .. h_start + 17];
+    try std.testing.expectEqualStrings(handle, outputHandle(r.content).?);
+    try std.testing.expect(outputHandle("x\n[output truncated: 9 bytes total. Read more with read_tool_result(handle=\"../../etc/passwd\", offset=1)]") == null);
+    try std.testing.expect(outputHandle("plain") == null);
     const args = try std.fmt.allocPrint(t.ctx.arena, "{{\"handle\":\"{s}\",\"offset\":1000,\"limit\":100}}", .{handle});
     const r2 = reg.execute(&t.ctx, .{ .id = "2", .name = "read_tool_result", .args_json = args });
     try std.testing.expectEqual(chat.ToolStatus.ok, r2.status);

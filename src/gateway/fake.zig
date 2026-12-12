@@ -6,6 +6,8 @@ const event = @import("event.zig");
 
 /// The most bytes `play` reads from `CX_FAKE_SCRIPT`.
 pub const max_script_bytes = 8 << 20;
+/// The most bytes of each message's text or result that `CX_FAKE_LOG` records.
+const max_logged_bytes = 200;
 
 pub const Step = struct {
     text: []const u8 = "",
@@ -88,7 +90,15 @@ pub const Script = struct {
         for (req.messages) |m| if (m.role == .user) {
             last_user = m.text;
         };
-        const line = try std.json.Stringify.valueAlloc(a, .{ .model = req.model, .system_len = req.system.len, .messages = req.messages.len, .tools = names.items, .last_user = last_user }, .{});
+        const Brief = struct { role: []const u8, text: []const u8 };
+        const history = try a.alloc(Brief, req.messages.len);
+        for (req.messages, history) |m, *b| {
+            const body = if (m.tool_result) |r| r.content else m.text;
+            var n = @min(body.len, max_logged_bytes);
+            while (n > 0 and n < body.len and body[n] & 0xC0 == 0x80) n -= 1;
+            b.* = .{ .role = @tagName(m.role), .text = body[0..n] };
+        }
+        const line = try std.json.Stringify.valueAlloc(a, .{ .model = req.model, .system_len = req.system.len, .messages = req.messages.len, .tools = names.items, .last_user = last_user, .history = history }, .{});
         var f = try std.Io.Dir.cwd().createFile(io, path, .{ .truncate = false });
         defer f.close(io);
         const end = try f.length(io);

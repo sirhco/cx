@@ -10,6 +10,9 @@ pub const meta_tools = @import("meta_tools.zig");
 pub const file_tools = @import("file_tools.zig");
 pub const edit_apply = @import("edit_apply.zig");
 pub const patch = @import("patch.zig");
+pub const preview_mod = @import("preview.zig");
+pub const preview = preview_mod.preview;
+pub const Preview = preview_mod.Preview;
 pub const search_tools = @import("search_tools.zig");
 pub const shell_tool = @import("shell_tool.zig");
 pub const web_tools = @import("web_tools.zig");
@@ -25,6 +28,7 @@ pub const ShellJobs = tool.ShellJobs;
 pub const FetchJobs = tool.FetchJobs;
 pub const decodeArgs = tool.decodeArgs;
 pub const Registry = registry.Registry;
+pub const outputHandle = registry.outputHandle;
 
 /// Per-session tool state shared by every call: what the model has read, its todo list,
 /// and its background shell jobs.
@@ -41,6 +45,21 @@ pub const State = struct {
             .shells = ShellJobs.init(gpa),
             .fetches = FetchJobs.init(gpa),
         };
+    }
+
+    /// Forgets what belongs to one session: files read, todos, and background jobs, which
+    /// are killed. Returns how many of those were still running.
+    pub fn resetSession(self: *State, io: std.Io) usize {
+        const gpa = self.shells.gpa;
+        var running: usize = 0;
+        for (self.shells.jobs.items) |job| running += @intFromBool(!job.exited.load(.acquire));
+        self.shells.deinit(io);
+        self.shells = ShellJobs.init(gpa);
+        self.reads.deinit();
+        self.reads = ReadTracker.init(gpa);
+        self.todos.items = .empty;
+        _ = self.todos.arena.reset(.free_all);
+        return running;
     }
 
     /// Kills every background job's process group, waits for abandoned fetches, then frees
@@ -61,6 +80,31 @@ const builtin_list = file_tools.list ++ search_tools.list ++ [_]Tool{ shell_tool
 pub fn builtin(cfg: *const config.Config) []const Tool {
     _ = cfg;
     return &builtin_list;
+}
+
+test "R27: resetSession forgets reads and todos and kills background jobs" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(dir);
+    const log = try std.fs.path.join(gpa, &.{ dir, "job.log" });
+    defer gpa.free(log);
+    var env: std.process.Environ.Map = .init(gpa);
+    defer env.deinit();
+    try env.put("PATH", "/usr/bin:/bin");
+    var s = State.init(gpa);
+    defer s.deinit(io);
+    try s.reads.record(io, "/x", "x");
+    try s.todos.items.append(s.todos.arena.allocator(), .{ .content = "c", .status = "pending" });
+    _ = try s.shells.start(io, &env, dir, &.{ "sleep", "30" }, log);
+    const pid = s.shells.jobs.items[0].pid;
+    try std.testing.expectEqual(@as(usize, 1), s.resetSession(io));
+    try std.testing.expectEqual(@as(usize, 0), s.todos.items.items.len);
+    try std.testing.expectError(error.NotRead, s.reads.check(io, "/x"));
+    try std.testing.expectError(error.ProcessNotFound, std.posix.kill(pid, @fromBackingInt(@intCast(0))));
+    try std.testing.expectEqual(@as(usize, 0), s.resetSession(io));
 }
 
 test "builtin list hides web_search and includes core tools" {
@@ -86,6 +130,7 @@ test {
     _ = @import("file_tools.zig");
     _ = @import("state_guard.zig");
     _ = @import("patch.zig");
+    _ = @import("preview.zig");
     _ = @import("shell_jobs.zig");
     _ = @import("shell_tool.zig");
     _ = @import("web_tools.zig");

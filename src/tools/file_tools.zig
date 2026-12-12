@@ -184,24 +184,38 @@ pub fn refusal(ctx: *Context, verb: []const u8, path: []const u8, err: anyerror)
     };
 }
 
-fn runWrite(ctx: *Context, args: std.json.Value) anyerror!Output {
+pub const WritePlan = union(enum) {
+    failed: Output,
+    ok: struct { path: []const u8, abs: []const u8, content: []const u8, exists: bool },
+};
+
+/// Every check of a `write`, without writing. Also used by `preview`.
+pub fn planWrite(ctx: *Context, args: std.json.Value) !WritePlan {
     const a = try tool.decodeArgs(WriteArgs, ctx, args);
     if (a.content.len >= max_file_bytes)
         return tool.invalid(ctx, "invalid arguments: content must be under {d} bytes", .{max_file_bytes});
     const abs = try resolve(ctx, a.path);
-    const cwd = std.Io.Dir.cwd();
-    if (cwd.statFile(ctx.io, abs, .{})) |st| {
-        if (st.kind == .directory) return failed(ctx, "{s} is a directory, not a file", .{a.path});
-        ctx.reads.check(ctx.io, abs) catch |e| return refusal(ctx, "write", a.path, e);
+    const exists = if (std.Io.Dir.cwd().statFile(ctx.io, abs, .{})) |st| exists: {
+        if (st.kind == .directory) return .{ .failed = try failed(ctx, "{s} is a directory, not a file", .{a.path}) };
+        ctx.reads.check(ctx.io, abs) catch |e| return .{ .failed = try refusal(ctx, "write", a.path, e) };
+        break :exists true;
     } else |e| switch (e) {
-        error.FileNotFound => {},
+        error.FileNotFound => false,
         else => return e,
-    }
-    writeFileAtomic(ctx.io, ctx.arena, abs, a.content) catch |e| switch (e) {
+    };
+    return .{ .ok = .{ .path = a.path, .abs = abs, .content = a.content, .exists = exists } };
+}
+
+fn runWrite(ctx: *Context, args: std.json.Value) anyerror!Output {
+    const a = switch (try planWrite(ctx, args)) {
+        .failed => |o| return o,
+        .ok => |p| p,
+    };
+    writeFileAtomic(ctx.io, ctx.arena, a.abs, a.content) catch |e| switch (e) {
         error.DanglingSymlink => return failed(ctx, "refusing to write {s}: it is a symlink to a missing file", .{a.path}),
         else => return e,
     };
-    try ctx.reads.record(ctx.io, abs, a.content);
+    try ctx.reads.record(ctx.io, a.abs, a.content);
     return .{ .text = try std.fmt.allocPrint(ctx.arena, "wrote {d} bytes to {s}", .{ a.content.len, a.path }) };
 }
 
@@ -221,7 +235,14 @@ pub const edit: Tool = .{
 
 const EditArgs = struct { path: []const u8, old_string: []const u8, new_string: []const u8, replace_all: bool = false };
 
-fn runEdit(ctx: *Context, args: std.json.Value) anyerror!Output {
+pub const EditPlan = union(enum) {
+    failed: Output,
+    /// `applied.text` belongs to `ctx.gpa`.
+    ok: struct { path: []const u8, abs: []const u8, old: []const u8, applied: edit_apply.Applied },
+};
+
+/// Every check of an `edit` and its result, without writing. Also used by `preview`.
+pub fn planEdit(ctx: *Context, args: std.json.Value) !EditPlan {
     const a = try tool.decodeArgs(EditArgs, ctx, args);
     if (a.old_string.len == 0)
         return tool.invalid(ctx, "invalid arguments: old_string is empty; use write to create or replace a whole file", .{});
@@ -233,27 +254,36 @@ fn runEdit(ctx: *Context, args: std.json.Value) anyerror!Output {
         return tool.invalid(ctx, "invalid arguments: old_string and new_string are identical", .{});
     const abs = try resolve(ctx, a.path);
     const content = std.Io.Dir.cwd().readFileAlloc(ctx.io, abs, ctx.arena, .limited(max_file_bytes)) catch |e| switch (e) {
-        error.StreamTooLong => return failed(ctx, "file too large to edit (>10 MiB): {s}", .{a.path}),
-        error.FileNotFound => return failed(ctx, "file not found: {s}; use write to create a new file", .{a.path}),
-        error.IsDir => return failed(ctx, "{s} is a directory, not a file", .{a.path}),
+        error.StreamTooLong => return .{ .failed = try failed(ctx, "file too large to edit (>10 MiB): {s}", .{a.path}) },
+        error.FileNotFound => return .{ .failed = try failed(ctx, "file not found: {s}; use write to create a new file", .{a.path}) },
+        error.IsDir => return .{ .failed = try failed(ctx, "{s} is a directory, not a file", .{a.path}) },
         else => return e,
     };
     // Compares the bytes being edited, so nothing can change between check and edit.
-    ctx.reads.checkContent(ctx.io, abs, content) catch |e| return refusal(ctx, "edit", a.path, e);
+    ctx.reads.checkContent(ctx.io, abs, content) catch |e| return .{ .failed = try refusal(ctx, "edit", a.path, e) };
 
     var diag: edit_apply.Diagnostics = .{};
     const applied = edit_apply.applyDiag(ctx.gpa, content, a.old_string, a.new_string, a.replace_all, &diag) catch |e| switch (e) {
-        error.NotFound => return failed(ctx, "old_string not found in {s}; read the file again and copy the text exactly", .{a.path}),
-        error.Ambiguous => return ambiguous(ctx, a.path, &diag),
-        error.ResultTooLarge => return failed(ctx, "the edited {s} would be 10 MiB or larger", .{a.path}),
+        error.NotFound => return .{ .failed = try failed(ctx, "old_string not found in {s}; read the file again and copy the text exactly", .{a.path}) },
+        error.Ambiguous => return .{ .failed = try ambiguous(ctx, a.path, &diag) },
+        error.ResultTooLarge => return .{ .failed = try failed(ctx, "the edited {s} would be 10 MiB or larger", .{a.path}) },
         else => return e,
     };
+    return .{ .ok = .{ .path = a.path, .abs = abs, .old = content, .applied = applied } };
+}
+
+fn runEdit(ctx: *Context, args: std.json.Value) anyerror!Output {
+    const a = switch (try planEdit(ctx, args)) {
+        .failed => |o| return o,
+        .ok => |p| p,
+    };
+    const applied = a.applied;
     defer ctx.gpa.free(applied.text);
-    writeFileAtomic(ctx.io, ctx.arena, abs, applied.text) catch |e| switch (e) {
+    writeFileAtomic(ctx.io, ctx.arena, a.abs, applied.text) catch |e| switch (e) {
         error.DanglingSymlink => return failed(ctx, "refusing to edit {s}: it is a symlink to a missing file", .{a.path}),
         else => return e,
     };
-    try ctx.reads.record(ctx.io, abs, applied.text);
+    try ctx.reads.record(ctx.io, a.abs, applied.text);
     return .{ .text = try std.fmt.allocPrint(ctx.arena, "edited {s} ({t}, {d} replacement(s))", .{ a.path, applied.strategy, applied.count }) };
 }
 
