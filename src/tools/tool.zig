@@ -10,6 +10,7 @@ const chat = shared.chat;
 
 pub const ReadTracker = @import("read_tracker.zig").ReadTracker;
 pub const ShellJobs = @import("shell_jobs.zig").ShellJobs;
+pub const FetchJobs = @import("fetch_jobs.zig").FetchJobs;
 
 /// Asks the interactive user a question. Returns the answer (owned by the asker or
 /// `Context.arena`).
@@ -47,7 +48,11 @@ pub const Context = struct {
     cancel: *const std.atomic.Value(bool),
     net: *shared.net.Client,
     shells: *ShellJobs,
+    fetches: *FetchJobs,
     asker: ?Asker,
+    /// Set by `Registry.execute` when the tool ended with `error.Canceled`: the task that
+    /// ran it was cancelled, and `std.Io` will not report that again.
+    task_canceled: bool = false,
     /// Set by `decodeArgs` (or a tool) before returning `error.InvalidArguments`.
     arg_error: []const u8 = "",
 };

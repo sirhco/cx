@@ -214,7 +214,11 @@ pub fn run(gpa: std.mem.Allocator, io: Io, opts: RunOptions) !RunResult {
         // pipe can act on SIGTERM; stop early once everything is gone.
         const grace_end = nowMs(io) + opts.kill_grace_ms;
         while (!pump.finished() and !pump.overCap() and nowMs(io) < grace_end) {
-            pump.step(io) catch break;
+            pump.step(io) catch |e| {
+                // Reported again by the next wait, after the group is dead.
+                if (e == error.Canceled) io.recancel();
+                break;
+            };
         }
         killGroup(pid, .KILL);
     }

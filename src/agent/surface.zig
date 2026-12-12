@@ -17,6 +17,12 @@ pub const Surface = struct {
     onEventFn: *const fn (*anyopaque, gateway.Event) anyerror!void,
     onToolStartFn: *const fn (*anyopaque, chat.ToolCall) anyerror!void,
     onToolResultFn: *const fn (*anyopaque, chat.ToolResult) anyerror!void,
+    /// Optional. Called once for every call of a step as soon as it has its result, also when
+    /// it did not run (`elapsed_ms` 0). Calls that run together report from their own tasks,
+    /// so unlike the others this one must be thread-safe. `result` is valid during the call.
+    onToolFinishFn: ?*const fn (*anyopaque, call: chat.ToolCall, result: chat.ToolResult, elapsed_ms: u64) void = null,
+    /// May wait for the user. When `Turn.cancel` is set, or the wait returns
+    /// `error.Canceled` (then it sets `Turn.cancel` itself), it returns `deny`.
     /// `summary` is the call's raw argument JSON (model-supplied, untrusted).
     askPermissionFn: *const fn (*anyopaque, tool: []const u8, summary: []const u8) Decision,
     /// Passed to tools as `Context.asker` (the `question` tool); null when headless.
@@ -30,6 +36,9 @@ pub const Surface = struct {
     }
     pub fn onToolResult(self: Surface, result: chat.ToolResult) !void {
         return self.onToolResultFn(self.ctx, result);
+    }
+    pub fn onToolFinish(self: Surface, call: chat.ToolCall, result: chat.ToolResult, elapsed_ms: u64) void {
+        if (self.onToolFinishFn) |f| f(self.ctx, call, result, elapsed_ms);
     }
     pub fn askPermission(self: Surface, tool: []const u8, summary: []const u8) Decision {
         return self.askPermissionFn(self.ctx, tool, summary);

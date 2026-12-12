@@ -22,6 +22,7 @@ pub const Tool = tool.Tool;
 pub const TodoList = tool.TodoList;
 pub const ReadTracker = tool.ReadTracker;
 pub const ShellJobs = tool.ShellJobs;
+pub const FetchJobs = tool.FetchJobs;
 pub const decodeArgs = tool.decodeArgs;
 pub const Registry = registry.Registry;
 
@@ -31,18 +32,22 @@ pub const State = struct {
     reads: ReadTracker,
     todos: TodoList,
     shells: ShellJobs,
+    fetches: FetchJobs,
 
     pub fn init(gpa: std.mem.Allocator) State {
         return .{
             .reads = ReadTracker.init(gpa),
             .todos = .{ .arena = std.heap.ArenaAllocator.init(gpa) },
             .shells = ShellJobs.init(gpa),
+            .fetches = FetchJobs.init(gpa),
         };
     }
 
-    /// Kills every background job's process group, then frees everything.
+    /// Kills every background job's process group, waits for abandoned fetches, then frees
+    /// everything. Fetches use the HTTP client, so call this before freeing it.
     pub fn deinit(self: *State, io: std.Io) void {
         self.shells.deinit(io);
+        self.fetches.deinit(io);
         self.todos.arena.deinit();
         self.reads.deinit();
         self.* = undefined;
@@ -84,6 +89,7 @@ test {
     _ = @import("shell_jobs.zig");
     _ = @import("shell_tool.zig");
     _ = @import("web_tools.zig");
+    _ = @import("fetch_jobs.zig");
     _ = @import("html_md.zig");
     _ = @import("search_tools.zig");
     _ = @import("search/regex.zig");

@@ -74,7 +74,15 @@ pub const TurnResult = struct {
 
 /// Runs one user turn. Writes `turn_start`, the messages, and `turn_end` to the session.
 /// Returns an error only for session I/O, allocation, or a surface callback error.
+///
+/// A cancel of the task that runs the turn (`std.Io` cancellation) ends the turn the way
+/// `Turn.cancel` does. `std.Io` reports such a cancel once, at whatever wait comes next, so
+/// it is blocked here except at the places that turn it into `Turn.cancel`: `unblocked`
+/// calls, `drain`, `pollCancel`, and `Registry.execute` around a tool. Session writes are
+/// never interrupted.
 pub fn runTurn(t: *Turn, user_text: []const u8) !TurnResult {
+    const was = t.io.swapCancelProtection(.blocked);
+    defer _ = t.io.swapCancelProtection(was);
     const ha = t.history_arena;
     const user: chat.Message = .{ .role = .user, .text = try ha.dupe(u8, user_text) };
     try t.history.append(ha, user);
@@ -90,10 +98,20 @@ pub fn runTurn(t: *Turn, user_text: []const u8) !TurnResult {
     while (step <= t.cfg.max_steps) : (step += 1) {
         result.steps = step;
         if (try runStep(t, &result, base_prompt, step == t.cfg.max_steps, &cut_off_replies) == .stop) break;
+        if (pollCancel(t)) break;
     }
+    if (pollCancel(t) and result.status == .done) result.status = .cancelled;
     try t.session.append(.{ .turn_end = .{ .status = @tagName(result.status) } });
     try t.session.sync();
     return result;
+}
+
+/// Turns a pending cancel of this task into `Turn.cancel`. Returns whether the turn is cancelled.
+fn pollCancel(t: *Turn) bool {
+    const was = t.io.swapCancelProtection(.unblocked);
+    defer _ = t.io.swapCancelProtection(was);
+    t.io.checkCancel() catch t.cancel.store(true, .release);
+    return t.cancel.load(.acquire);
 }
 
 const Next = enum { next, stop };
@@ -110,11 +128,19 @@ fn runStep(t: *Turn, result: *TurnResult, base_prompt: []const u8, final: bool, 
     defer acc.deinit();
     var tee: Tee = .{ .acc = &acc, .surface = t.surface };
     const req: gateway.Request = .{ .model = t.model_ref, .system = system, .messages = t.history.items, .tools = specs };
-    const out = t.gw.run(req, t.model_ref, tee.sink(), t.cancel) catch |err| out: {
-        if (tee.surface_err) |e| return e;
+    const ran = ran: {
+        const was = t.io.swapCancelProtection(.unblocked);
+        defer _ = t.io.swapCancelProtection(was);
+        break :ran t.gw.run(req, t.model_ref, tee.sink(), t.cancel);
+    };
+    const out = ran catch |err| out: {
+        if (tee.surface_err) |e| if (e != error.Canceled) return e;
         const kind = runErrorKind(err, t.model_ref) orelse switch (err) {
             // The task itself was cancelled: end the turn like a user's cancel.
-            error.Canceled => break :out .cancelled,
+            error.Canceled => {
+                t.cancel.store(true, .release);
+                break :out .cancelled;
+            },
             else => return err,
         };
         var buf: [512]u8 = undefined;
@@ -122,6 +148,7 @@ fn runStep(t: *Turn, result: *TurnResult, base_prompt: []const u8, final: bool, 
         result.status = .failed;
         return .stop;
     };
+    if (out != .completed) try logUsage(t, result, acc.usage);
     switch (out) {
         .cancelled => {
             // Partial text only: a partial tool call must never reach the log.
@@ -158,8 +185,8 @@ fn runStep(t: *Turn, result: *TurnResult, base_prompt: []const u8, final: bool, 
     }
 
     const results = if (cut_off) |why|
-        try fixedResults(ha, msg.tool_calls, .failed, try ha.print("not run: the reply was cut off before its end ({s}), so this call may be incomplete; call again, with less in one reply", .{why}))
-    else if (final) try fixedResults(ha, msg.tool_calls, .denied, final_step_text) else try runBatch(t, msg.tool_calls, result);
+        try fixedResults(t, msg.tool_calls, .failed, try ha.print("not run: the reply was cut off before its end ({s}), so this call may be incomplete; call again, with less in one reply", .{why}))
+    else if (final) try fixedResults(t, msg.tool_calls, .denied, final_step_text) else try runBatch(t, msg.tool_calls, result);
     // Persist the whole batch before reporting it, so a failing surface cannot leave
     // calls without results.
     for (results) |r| try persist(t, .{ .role = .tool, .tool_result = r });
@@ -175,6 +202,13 @@ fn runStep(t: *Turn, result: *TurnResult, base_prompt: []const u8, final: bool, 
         return .stop;
     };
     return if (final) .stop else .next;
+}
+
+/// Records what a step that did not complete used, if the provider said.
+fn logUsage(t: *Turn, result: *TurnResult, u: chat.Usage) !void {
+    if (std.meta.eql(u, chat.Usage{})) return;
+    try t.session.append(.{ .usage = u });
+    addUsage(&result.usage, u);
 }
 
 /// Ends the turn as failed over a reply that completed but is of no use.
@@ -196,6 +230,9 @@ fn withWholeArgs(a: std.mem.Allocator, calls: []const chat.ToolCall) ![]const ch
 const Slot = struct {
     arena: std.heap.ArenaAllocator,
     result: chat.ToolResult = undefined,
+    /// Set when a call that runs in the group has ended.
+    ended: std.Io.Event = .unset,
+    in_group: bool = false,
 };
 
 /// Decides and runs `calls`, returning one result per call in call order, allocated in
@@ -215,11 +252,11 @@ fn runBatch(t: *Turn, calls: []const chat.ToolCall, result: *TurnResult) ![]chat
 
     for (calls, slots, 0..) |call, *slot, i| {
         if (i >= max_calls_per_step) {
-            slot.result = fixed(call, .failed, too_many_calls_text);
+            settle(t, call, slot, .failed, too_many_calls_text);
             continue;
         }
         if (t.cancel.load(.acquire)) {
-            slot.result = fixed(call, .cancelled, cancelled_text);
+            settle(t, call, slot, .cancelled, cancelled_text);
             continue;
         }
         // Unknown tool: the registry produces the failed result.
@@ -227,28 +264,66 @@ fn runBatch(t: *Turn, calls: []const chat.ToolCall, result: *TurnResult) ![]chat
             runOne(t, call, slot);
             continue;
         };
-        if (decide(t, tool, call, result)) |denied| {
-            slot.result = fixed(call, .denied, denied);
-            continue;
-        }
-        if (concurrentSafe(tool)) {
-            try t.surface.onToolStart(call);
-            group.concurrent(t.io, runOne, .{ t, call, slot }) catch runOne(t, call, slot);
-            continue;
-        }
-        try group.await(t.io);
+        const alone = !concurrentSafe(tool);
+        // Also before the question: what it shows may depend on those reads.
+        if (alone) drain(t, &group, slots[0..i]);
+        const denied = if (t.cancel.load(.acquire)) null else decide(t, tool, call, result);
+        // First, because a cancelled permission prompt answers `deny`.
         if (t.cancel.load(.acquire)) {
-            slot.result = fixed(call, .cancelled, cancelled_text);
+            settle(t, call, slot, .cancelled, cancelled_text);
+            continue;
+        }
+        if (denied) |text| {
+            settle(t, call, slot, .denied, text);
             continue;
         }
         try t.surface.onToolStart(call);
-        runOne(t, call, slot);
+        if (alone) {
+            runOne(t, call, slot);
+            continue;
+        }
+        slot.in_group = true;
+        group.concurrent(t.io, runInGroup, .{ t, call, slot }) catch runInGroup(t, call, slot);
     }
-    try group.await(t.io);
+    drain(t, &group, slots);
 
     const out = try t.history_arena.alloc(chat.ToolResult, calls.len);
     for (slots, out) |s, *r| r.* = try dupeResult(t.history_arena, s.result);
     return out;
+}
+
+/// Waits for the group's calls. A cancel of this task meanwhile first sets `Turn.cancel`,
+/// which the tools poll, and then cancels the group; `Group.await` would cancel it without
+/// setting the flag.
+fn drain(t: *Turn, group: *std.Io.Group, slots: []Slot) void {
+    const was = t.io.swapCancelProtection(.unblocked);
+    defer _ = t.io.swapCancelProtection(was);
+    for (slots) |*s| {
+        if (!s.in_group) continue;
+        s.ended.wait(t.io) catch {
+            t.cancel.store(true, .release);
+            group.cancel(t.io); // returns when every call has ended
+        };
+        s.in_group = false;
+    }
+    _ = t.io.swapCancelProtection(.blocked);
+    group.await(t.io) catch unreachable; // blocked
+}
+
+/// `runOne` for a call in the group. Blocks the cancel of its task except while the tool runs
+/// (`Registry.execute`): any wait uses it up, even the lock that the debug allocator takes to
+/// record a stack trace, and the tool would then not hear of it.
+fn runInGroup(t: *Turn, call: chat.ToolCall, slot: *Slot) void {
+    const was = t.io.swapCancelProtection(.blocked);
+    defer _ = t.io.swapCancelProtection(was);
+    runOne(t, call, slot);
+    slot.ended.set(t.io);
+}
+
+/// Gives a call that does not run its result.
+fn settle(t: *Turn, call: chat.ToolCall, slot: *Slot, status: chat.ToolStatus, text: []const u8) void {
+    slot.result = fixed(call, status, text);
+    t.surface.onToolFinish(call, slot.result, 0);
 }
 
 /// Read and bookkeeping tools may overlap. `question` talks to the user, so it runs alone.
@@ -264,7 +339,12 @@ fn decide(t: *Turn, tool: tools.Tool, call: chat.ToolCall, result: *TurnResult) 
         .ask => {},
     }
     if (t.yes) return null;
-    return switch (t.surface.askPermission(call.name, call.args_json)) {
+    const answer = answer: {
+        const was = t.io.swapCancelProtection(.unblocked);
+        defer _ = t.io.swapCancelProtection(was);
+        break :answer t.surface.askPermission(call.name, call.args_json);
+    };
+    return switch (answer) {
         .allow => null,
         .deny => denied_by_user_text,
         .deny_noninteractive => blk: {
@@ -289,18 +369,29 @@ fn runOne(t: *Turn, call: chat.ToolCall, slot: *Slot) void {
         .cancel = t.cancel,
         .net = t.net,
         .shells = &t.tool_state.shells,
+        .fetches = &t.tool_state.fetches,
         .asker = t.surface.asker,
     };
+    const start = nowMs(t.io);
     slot.result = t.registry.execute(&ctx, call);
+    if (ctx.task_canceled) t.cancel.store(true, .release);
+    t.surface.onToolFinish(call, slot.result, @intCast(@max(0, nowMs(t.io) - start)));
+}
+
+fn nowMs(io: std.Io) i64 {
+    return std.Io.Timestamp.now(io, .awake).toMilliseconds();
 }
 
 fn fixed(call: chat.ToolCall, status: chat.ToolStatus, text: []const u8) chat.ToolResult {
     return .{ .call_id = call.id, .name = call.name, .content = text, .status = status };
 }
 
-fn fixedResults(a: std.mem.Allocator, calls: []const chat.ToolCall, status: chat.ToolStatus, text: []const u8) ![]chat.ToolResult {
-    const out = try a.alloc(chat.ToolResult, calls.len);
-    for (calls, out) |c, *r| r.* = fixed(c, status, text);
+fn fixedResults(t: *Turn, calls: []const chat.ToolCall, status: chat.ToolStatus, text: []const u8) ![]chat.ToolResult {
+    const out = try t.history_arena.alloc(chat.ToolResult, calls.len);
+    for (calls, out) |c, *r| {
+        r.* = fixed(c, status, text);
+        t.surface.onToolFinish(c, r.*, 0);
+    }
     return out;
 }
 
@@ -1009,4 +1100,191 @@ test "a cut-off final step still ends the turn with its summary" {
         try std.testing.expectEqualStrings("did half", h.history.items[3].text);
         try h.expectReplayable();
     }
+}
+
+/// Cancels the task running a turn at a chosen moment and checks what R13 promises.
+const TaskCancel = struct {
+    /// Set by the tool, the surface or the script when the moment has come.
+    var reached: std.Io.Event = .unset;
+
+    fn run(t: *Turn) anyerror!TurnResult {
+        return runTurn(t, "go");
+    }
+    fn block(ctx: *tools.Context, _: std.json.Value) anyerror!tools.Output {
+        reached.set(ctx.io);
+        try ctx.io.sleep(.fromSeconds(20), .awake);
+        return .{ .text = "late" };
+    }
+    /// Ends by itself just after the cancel, without a wait that could notice it.
+    fn spin(ctx: *tools.Context, _: std.json.Value) anyerror!tools.Output {
+        reached.set(ctx.io);
+        const was = ctx.io.swapCancelProtection(.blocked);
+        defer _ = ctx.io.swapCancelProtection(was);
+        ctx.io.sleep(.fromMilliseconds(150), .awake) catch {};
+        return .{ .text = "ok" };
+    }
+    fn fetchBlock(_: *shared.net.Client, _: std.mem.Allocator, _: []const u8, _: shared.net.WebOptions) anyerror!shared.net.WebResponse {
+        reached.set(std.testing.io);
+        try std.testing.io.sleep(.fromSeconds(20), .awake);
+        return error.Late;
+    }
+    /// Waits like the UI does: a cancel of the task sets the flag and denies.
+    fn askBlock(ctx: *anyopaque, _: []const u8, _: []const u8) surface.Decision {
+        const h: *LoopHarness = @ptrCast(@alignCast(ctx));
+        reached.set(h.io);
+        h.io.sleep(.fromSeconds(20), .awake) catch h.cancel.store(true, .release);
+        return .deny;
+    }
+    /// The last event of a reply, on the turn's own task with the fake provider.
+    fn finishSeen(_: *anyopaque, ev: gateway.Event) anyerror!void {
+        if (ev != .finish) return;
+        const io = std.testing.io;
+        reached.set(io);
+        const was = io.swapCancelProtection(.blocked);
+        defer _ = io.swapCancelProtection(was);
+        io.sleep(.fromMilliseconds(150), .awake) catch {};
+    }
+
+    const list = [_]tools.Tool{
+        .{ .name = "block_read", .description = "", .schema_json = "{}", .effect = .read, .run = block },
+        .{ .name = "block_exec", .description = "", .schema_json = "{}", .effect = .exec, .run = block },
+        .{ .name = "spin_exec", .description = "", .schema_json = "{}", .effect = .exec, .run = spin },
+        .{ .name = "spin_read", .description = "", .schema_json = "{}", .effect = .read, .run = spin },
+        tools.web_tools.web_fetch,
+    };
+
+    const Case = struct {
+        script: []const u8,
+        calls: usize = 0,
+        cancelled: usize = 0,
+        hook: enum { none, permission, finish, fetch } = .none,
+    };
+
+    fn check(c: Case) !void {
+        const h = try LoopHarness.init(c.script, 10, &list);
+        defer h.deinit();
+        reached = .unset;
+        h.yes = c.hook != .permission;
+        _ = h.turn();
+        switch (c.hook) {
+            .none => {},
+            .permission => h.t.surface = .{ .ctx = h, .onEventFn = quietEvent, .onToolStartFn = RecordingSurface.onToolStart, .onToolResultFn = quietResult, .askPermissionFn = askBlock, .asker = null },
+            .finish => h.t.surface.onEventFn = finishSeen,
+            .fetch => h.tool_state.fetches.fetchFn = fetchBlock,
+        }
+        var fut = try h.io.concurrent(run, .{&h.t});
+        reached.waitTimeout(h.io, .{ .duration = .{ .raw = .fromSeconds(10), .clock = .awake } }) catch |e| {
+            _ = fut.cancel(h.io) catch {};
+            return e;
+        };
+        const t0 = nowMs(h.io);
+        const r = try fut.cancel(h.io);
+        try std.testing.expect(nowMs(h.io) - t0 < 5_000);
+        try std.testing.expectEqual(TurnResult.Status.cancelled, r.status);
+        var results: usize = 0;
+        var cancelled: usize = 0;
+        for (h.history.items) |m| if (m.tool_result) |res| {
+            results += 1;
+            if (res.status == .cancelled) cancelled += 1;
+            try std.testing.expect(res.status != .denied);
+        };
+        try std.testing.expectEqual(c.calls, results);
+        try std.testing.expectEqual(c.cancelled, cancelled);
+        try std.testing.expect(std.mem.endsWith(u8, try h.sessionLog(), "{\"turn_end\":{\"status\":\"cancelled\"}}\n"));
+        try h.expectReplayable();
+    }
+    fn quietEvent(_: *anyopaque, _: gateway.Event) anyerror!void {}
+    fn quietResult(_: *anyopaque, _: chat.ToolResult) anyerror!void {}
+};
+
+fn callsScript(names: []const []const u8) []const u8 {
+    {
+        var s: []const u8 = "{\"tool_calls\":[";
+        for (names, 0..) |n, i| s = s ++ (if (i == 0) "" else ",") ++ "{\"name\":\"" ++ n ++ "\"}";
+        return s ++ "]}\n{\"text\":\"must not be asked for\"}\n";
+    }
+}
+
+test "R13: a task cancelled during a concurrent batch" {
+    try TaskCancel.check(.{ .script = comptime callsScript(&.{ "block_read", "block_read", "block_exec" }), .calls = 3, .cancelled = 3 });
+}
+test "R13: a task cancelled during a tool that runs alone" {
+    try TaskCancel.check(.{ .script = comptime callsScript(&.{ "block_exec", "block_exec" }), .calls = 2, .cancelled = 2 });
+}
+test "R13: a task cancelled during web_fetch" {
+    try TaskCancel.check(.{ .script = "{\"tool_calls\":[{\"name\":\"web_fetch\",\"args\":{\"url\":\"http://x.invalid/\"}}]}\n{\"text\":\"no\"}\n", .calls = 1, .cancelled = 1, .hook = .fetch });
+}
+test "R13: a task cancelled at a permission prompt" {
+    try TaskCancel.check(.{ .script = comptime callsScript(&.{ "block_exec", "block_read" }), .calls = 2, .cancelled = 2, .hook = .permission });
+}
+test "R13: a task cancelled where no wait notices it, between steps" {
+    try TaskCancel.check(.{ .script = comptime callsScript(&.{"spin_exec"}), .calls = 1, .cancelled = 0 });
+    try TaskCancel.check(.{ .script = comptime callsScript(&.{"spin_read"}), .calls = 1, .cancelled = 0 });
+}
+test "R13: a task cancelled after the last step" {
+    try TaskCancel.check(.{ .script = "{\"text\":\"all\"}\n", .hook = .finish });
+}
+
+test "R20: a call reports its end while a slower one of the same step still runs" {
+    const Seen = struct {
+        var order: [4][]const u8 = undefined;
+        var n: std.atomic.Value(u32) = .init(0);
+        fn finish(_: *anyopaque, call: chat.ToolCall, r: chat.ToolResult, _: u64) void {
+            std.debug.assert(std.mem.eql(u8, call.id, r.call_id));
+            order[n.fetchAdd(1, .acq_rel)] = switch (r.status) {
+                .ok => if (std.mem.eql(u8, r.name, "slow")) "slow" else "fast",
+                .failed => "unknown",
+                else => "other",
+            };
+        }
+        fn slow(ctx: *tools.Context, _: std.json.Value) anyerror!tools.Output {
+            for (0..1000) |_| {
+                if (n.load(.acquire) >= 2) return .{ .text = "s" };
+                try ctx.io.sleep(.fromMilliseconds(10), .awake);
+            }
+            return error.FastNeverReported;
+        }
+        fn fast(_: *tools.Context, _: std.json.Value) anyerror!tools.Output {
+            return .{ .text = "f" };
+        }
+        const list = [_]tools.Tool{
+            .{ .name = "slow", .description = "", .schema_json = "{}", .effect = .read, .run = slow },
+            .{ .name = "fast", .description = "", .schema_json = "{}", .effect = .read, .run = fast },
+        };
+    };
+    const h = try LoopHarness.init(comptime callsScript(&.{ "slow", "fast", "nope" }), 10, &Seen.list);
+    defer h.deinit();
+    Seen.n.store(0, .release);
+    _ = h.turn();
+    h.t.surface.onToolFinishFn = Seen.finish;
+    _ = try runTurn(&h.t, "go");
+    try std.testing.expectEqual(@as(u32, 3), Seen.n.load(.acquire));
+    try std.testing.expectEqualStrings("slow", Seen.order[2]);
+}
+
+test "R20: calls of a reply that was cut off report their end" {
+    const Seen = struct {
+        var n: usize = 0;
+        fn finish(_: *anyopaque, _: chat.ToolCall, r: chat.ToolResult, _: u64) void {
+            if (r.status == .failed) n += 1;
+        }
+    };
+    const h = try LoopHarness.init("{\"tool_calls\":[{\"name\":\"a\"},{\"name\":\"b\"}],\"finish\":\"length\"}\n{\"text\":\"ok\"}\n", 10, &test_tools);
+    defer h.deinit();
+    Seen.n = 0;
+    _ = h.turn();
+    h.t.surface.onToolFinishFn = Seen.finish;
+    _ = try runTurn(&h.t, "go");
+    try std.testing.expectEqual(@as(usize, 2), Seen.n);
+}
+
+test "a failed step logs the usage it reported" {
+    const h = try LoopHarness.init("{\"text\":\"x\",\"usage\":{\"input_tokens\":7},\"finish\":\"stop\"}\n", 10, &test_tools);
+    defer h.deinit();
+    var r: TurnResult = .{ .status = .failed, .steps = 1, .usage = .{} };
+    _ = h.turn();
+    try logUsage(&h.t, &r, .{});
+    try logUsage(&h.t, &r, .{ .input_tokens = 7 });
+    try std.testing.expectEqual(@as(u64, 7), r.usage.input_tokens);
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, try h.sessionLog(), "\"usage\""));
 }

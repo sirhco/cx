@@ -16,6 +16,7 @@ const Output = tool_mod.Output;
 const TodoList = tool_mod.TodoList;
 const ReadTracker = tool_mod.ReadTracker;
 const ShellJobs = tool_mod.ShellJobs;
+const FetchJobs = tool_mod.FetchJobs;
 
 pub const Registry = struct {
     list: []const Tool,
@@ -40,6 +41,9 @@ pub const Registry = struct {
     /// error each become a `.failed` result with a message. Content is always valid UTF-8
     /// (invalid bytes become U+FFFD) and at most the output cap; longer output is stored as a session blob behind a preview and handle.
     /// Content may point into `ctx.arena`.
+    ///
+    /// The tool runs with task cancellation unblocked whatever the caller's setting; a tool
+    /// that ends with `error.Canceled` gives a `.cancelled` result and `ctx.task_canceled`.
     pub fn execute(self: *const Registry, ctx: *Context, call: chat.ToolCall) chat.ToolResult {
         const tool = self.find(call.name) orelse {
             const name = tool_mod.sanitized(ctx.arena, call.name, max_name_in_message);
@@ -51,7 +55,16 @@ pub const Registry = struct {
             return fail(ctx, call, "invalid arguments: not valid JSON");
         if (args != .object) return fail(ctx, call, "invalid arguments: expected a JSON object");
         ctx.arg_error = "";
-        const out = tool.run(ctx, args) catch |e| {
+        const was = ctx.io.swapCancelProtection(.unblocked);
+        const ran = tool.run(ctx, args);
+        // Storing the output must not be what notices a cancel: it would hide it.
+        _ = ctx.io.swapCancelProtection(.blocked);
+        defer _ = ctx.io.swapCancelProtection(was);
+        const out = ran catch |e| {
+            if (e == error.Canceled or e == error.Cancelled) {
+                if (e == error.Canceled) ctx.task_canceled = true;
+                return .{ .call_id = call.id, .name = call.name, .content = cancelled_text, .status = .cancelled };
+            }
             if (e == error.InvalidArguments) return fail(ctx, call, if (ctx.arg_error.len > 0) ctx.arg_error else "invalid arguments");
             if (e == error.PathDenied) {
                 const r = fail(ctx, call, if (ctx.arg_error.len > 0) ctx.arg_error else "denied");
@@ -66,6 +79,9 @@ pub const Registry = struct {
 
 /// Largest argument object accepted, in bytes (room for a whole file in a write call).
 pub const max_args_bytes = 8 << 20;
+
+/// The result of a call that was cancelled while it ran.
+pub const cancelled_text = "[cancelled]";
 
 /// Longest tool name echoed back in an "unknown tool" message.
 const max_name_in_message = 128;
@@ -109,6 +125,7 @@ pub const TestEnv = struct {
     reads: ReadTracker,
     todos: TodoList,
     shells: ShellJobs,
+    fetches: FetchJobs,
     net: shared.net.Client,
     cancel: std.atomic.Value(bool),
     ctx: Context,
@@ -144,6 +161,7 @@ pub const TestEnv = struct {
         t.reads = ReadTracker.init(gpa);
         t.todos = .{ .arena = std.heap.ArenaAllocator.init(gpa) };
         t.shells = ShellJobs.init(gpa);
+        t.fetches = FetchJobs.init(gpa);
         t.net = try shared.net.Client.init(gpa, io, &t.env);
         t.cancel = std.atomic.Value(bool).init(false);
         t.ctx = .{
@@ -159,6 +177,7 @@ pub const TestEnv = struct {
             .cancel = &t.cancel,
             .net = &t.net,
             .shells = &t.shells,
+            .fetches = &t.fetches,
             .asker = null,
         };
         return t;
@@ -167,6 +186,7 @@ pub const TestEnv = struct {
     pub fn deinit(t: *TestEnv) void {
         const gpa = t.gpa;
         const io = std.testing.io;
+        t.fetches.deinit(io);
         t.net.deinit();
         t.shells.deinit(io);
         t.todos.arena.deinit();

@@ -87,7 +87,7 @@ pub const Gateway = struct {
     retry_scale: f64 = 1.0,
     /// How long a stopped attempt may take to honour cancellation before it is
     /// left behind as an orphan. Below the 500 ms a cancelled turn has to stop in (R15).
-    abandon_grace_ms: u64 = 400,
+    abandon_grace_ms: u64 = 250,
     before_request: ?Hook = null,
     orphans: std.ArrayList(*Attempt) = .empty,
 

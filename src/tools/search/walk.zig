@@ -213,11 +213,17 @@ pub const Walker = struct {
             // The starting directory was named by the caller and may be a symlink; below it
             // nothing is followed.
             const is_start = std.mem.eql(u8, dir_rel, self.sub);
-            var dir = std.Io.Dir.cwd().openDir(self.io, abs, .{ .iterate = true, .follow_symlinks = is_start }) catch break :list;
+            var dir = std.Io.Dir.cwd().openDir(self.io, abs, .{ .iterate = true, .follow_symlinks = is_start }) catch |e| switch (e) {
+                error.Canceled => return error.Canceled,
+                else => break :list,
+            };
             defer dir.close(self.io);
             var it = dir.iterate();
             while (true) {
-                const e = (it.next(self.io) catch break) orelse break;
+                const e = (it.next(self.io) catch |err| switch (err) {
+                    error.Canceled => return error.Canceled,
+                    else => break,
+                }) orelse break;
                 if (std.mem.eql(u8, e.name, ".git")) continue;
                 if (self.listed >= self.max_entries) {
                     self.truncated = true;
