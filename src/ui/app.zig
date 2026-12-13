@@ -103,6 +103,8 @@ pub const App = struct {
     says_leave: bool = false,
     saw_leave: bool = false,
     notice: ?Notice = null,
+    /// When the last printable key or a piece of a paste was read, wherever it went.
+    text_at: i64 = std.math.minInt(i64) / 2,
     /// Takes the composer's place while the turn waits.
     prompt: ?prompt_mod.Prompt = null,
     /// The question that was open, and could be answered, when the paste that is coming in began.
@@ -127,7 +129,12 @@ pub const App = struct {
 
     const Kind = enum { none, user, reply, card, note };
     const Running = struct { id: []u8, label: []u8, since: i64 };
-    const Notice = struct { text: []const u8, until: i64 };
+    const Notice = struct {
+        text: []const u8,
+        until: i64,
+        /// About a key that did not answer the prompt: goes when one does.
+        early: bool = false,
+    };
     const LastCall = struct {
         arena: std.heap.ArenaAllocator,
         title: []const u8,
@@ -167,6 +174,7 @@ pub const App = struct {
                 app.paste_to = if (app.prompt) |*p| (if (p.ask == .question and p.armed(@min(now, app.typed_from))) p.seq else null) else null;
             },
             .paste => |bytes| {
+                app.text_at = now;
                 if (app.paste.items.len + bytes.len > max_paste_bytes) app.paste_too_long = true;
                 if (!app.paste_too_long) try app.paste.appendSlice(app.gpa, bytes);
             },
@@ -188,7 +196,13 @@ pub const App = struct {
     }
 
     fn key(app: *App, k: keys.Key, now: i64) !void {
-        if (app.prompt != null) return app.promptKey(k, now);
+        // Judged by the key before this one, and as if this one was typed as early as it can be.
+        const t = @min(now, app.typed_from);
+        const quiet = t - app.text_at >= prompt_mod.quiet_ms;
+        if (prompt_mod.isPrintable(k)) app.text_at = now;
+        if (app.prompt != null) return app.promptKey(k, t, quiet, now);
+        // It takes back an answer that is not given yet, whatever the composer shows by now.
+        if (k.code == .esc and app.hasAnswer()) return app.stop(now);
         if (try app.complete.key(&app.editor, k)) return;
         if (k.code == .esc) return app.stop(now);
         if (k.isCtrl('c')) return app.interrupt(now);
@@ -201,14 +215,24 @@ pub const App = struct {
         try app.edited(try app.editor.key(k), now);
     }
 
-    /// Input that comes too early is taken for part of the draft.
-    fn promptKey(app: *App, k: keys.Key, now: i64) !void {
+    fn hasAnswer(app: *const App) bool {
+        for (app.actions.items) |a| if (a == .answer) return true;
+        return false;
+    }
+
+    /// What does not answer is part of the draft. The key was typed at `t`; `quiet`: some time
+    /// after any other.
+    fn promptKey(app: *App, k: keys.Key, t: i64, quiet: bool, now: i64) !void {
         const p = &app.prompt.?;
         if (k.code == .esc or k.isCtrl('c')) return app.stop(now);
-        if (!p.takes(k, @min(now, app.typed_from))) {
+        if (!p.takes(k, t, quiet)) {
             p.early_at = now;
-            if (k.code == .char and !k.ctrl and !k.alt) try app.edited(try app.editor.key(k), now);
-            return;
+            if (!prompt_mod.isPrintable(k)) return;
+            if (p.meant(k)) |answer| {
+                const text = if (answer == .allow) "y went to the draft · wait a second, press it again" else "n went to the draft · wait a second, press it again";
+                app.notice = .{ .text = text, .until = now + notice_ms, .early = true };
+            }
+            return app.edited(try app.editor.key(k), now); // that it does not fit matters more
         }
         const answer: bridge.Answer = switch (try p.key(k)) {
             .nothing => return,
@@ -221,12 +245,15 @@ pub const App = struct {
             },
             .allow => .allow,
             .deny => .deny,
-            .text => |t| .{ .text = try shared.sanitize.strip(app.gpa, t) },
+            .text => |text| .{ .text = try shared.sanitize.strip(app.gpa, text) },
         };
         errdefer if (answer == .text) app.gpa.free(answer.text);
         if (answer == .text) try app.user(answer.text);
         try app.actions.append(app.gpa, .{ .answer = .{ .seq = p.seq, .answer = answer } });
         app.closePrompt();
+        if (app.notice) |n| if (n.early) {
+            app.notice = null;
+        };
     }
 
     fn closePrompt(app: *App) void {
@@ -613,9 +640,9 @@ pub const App = struct {
             .tools = if (open) 0 else tools.len, // the question itself
             .status = @intFromBool(!open and app.phase == .running and (tools.len == 0 or (app.retry != null and !crowded))),
             .queued = @intFromBool(!open and app.queued != null and !crowded),
-            .notice = @intFromBool(notice != null),
+            .notice = @intFromBool(!open and notice != null),
             .prompt = if (app.prompt) |*p| (try p.rowsFor(w)).len else 0,
-            .answer = if (app.prompt) |*p| try p.answerHeight(arena, w) else 0,
+            .answer = if (app.prompt) |*p| @min(try p.answerHeight(arena, w), max_rows - 2) else 0,
             .composer = if (open) 0 else composer.rows.len,
             .list = if (open) 0 else app.complete.len,
             .footer = 1,
@@ -637,7 +664,11 @@ pub const App = struct {
             const answer = try p.answer(arena, w, h.answer);
             const at: ?Cursor = if (answer.cursor) |c| .{ .row = rows.items.len + c.row, .col = c.col } else null;
             try rows.appendSlice(arena, answer.rows);
-            if (h.footer > 0) try rows.append(arena, try footer.row(arena, app.model, app.ledger, w));
+            // In the last row, so that a notice that comes or goes changes nothing for the prompt.
+            try rows.append(arena, if (notice) |text|
+                try picker.cut(arena, &.{.{ .text = text, .style = .{ .fg = .yellow } }}, w)
+            else
+                try footer.row(arena, app.model, app.ledger, w));
             return .{ .finished = app.finished.items, .rows = rows.items, .cursor = at, .prompt = true };
         }
         const shown = if (h.composer < composer.rows.len) try app.editor.view(arena, w, h.composer) else composer;
@@ -1013,6 +1044,7 @@ test "R14, R15, R25: early input goes to the draft, and the answer comes later" 
     try std.testing.expectEqual(null, h.action());
     try h.typed("\r\x1b[200~y\x1b[201~");
     try std.testing.expectEqual(null, h.action());
+    h.now += 1000;
     try h.typed("y");
     const a = h.action().?.answer;
     try std.testing.expectEqual(@as(u64, 9), a.seq);
@@ -1084,7 +1116,7 @@ test "R14, R15: a prompt that went off the screen cannot be answered" {
     h.now += 299;
     try h.typed("y");
     try std.testing.expectEqual(null, h.action());
-    h.now += 300;
+    h.now += 1000;
     h.app.size = .{ .cols = 20, .rows = 6 };
     _ = try h.screen();
     try h.typed("n");

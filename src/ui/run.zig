@@ -606,6 +606,7 @@ fn message(gpa: std.mem.Allocator, err: *std.Io.Writer, text: []const u8) !void 
 const pty_mod = @import("pty");
 const Pty = pty_mod.Pty;
 const guard_ms = @import("prompt.zig").guard_ms;
+const quiet_ms = @import("prompt.zig").quiet_ms;
 
 test "R8: a message about the config has no control or direction characters" {
     var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
@@ -1185,7 +1186,7 @@ test "R15: a key that waited while the loop was busy does not answer; one that c
     try std.testing.expectEqual(@as(usize, 0), ui.app.actions.items.len);
     try std.testing.expectEqualStrings("y", ui.app.editor.text.items);
 
-    try std.testing.expect(!(try ui.wait(guard_ms + 50)).input);
+    try std.testing.expect(!(try ui.wait(quiet_ms + 50)).input);
     try t.pty.write("y");
     try untilInput(ui);
     try std.testing.expect((try ui.wait(0)).input);
@@ -1202,10 +1203,11 @@ test "R11, R15: an Esc right behind the answer takes it back, any other sequence
         ui.app.stopping = null;
         try ask(ui, may_run);
         try ui.paint();
-        try t.typed("y\x1b", ui.now() + guard_ms);
+        const at = ui.now() + @as(i64, if (esc) guard_ms else guard_ms + 2 * quiet_ms);
+        try t.typed("y\x1b", at);
         try ui.act(); // the loop goes on before it is clear what the `ESC` is
         try std.testing.expectEqual(@as(usize, 1), ui.app.actions.items.len);
-        if (esc) try ui.flushKeys() else try t.typed("[C", ui.now() + guard_ms);
+        if (esc) try ui.flushKeys() else try t.typed("[C", at);
         try std.testing.expectEqual(@as(usize, 1), ui.app.actions.items.len);
         try std.testing.expect(ui.app.actions.items[0] == @as(std.meta.Tag(app_mod.Action), if (esc) .cancel else .answer));
         try ui.act();

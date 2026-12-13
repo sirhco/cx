@@ -21,6 +21,9 @@ const Span = style.Span;
 /// From the first frame that shows the prompt, and from the last key that came too early, until
 /// a key can answer it.
 pub const guard_ms = 300;
+/// A permission is also not answered within this time after any other text was typed or pasted:
+/// that is a key held down, or a message that goes on.
+pub const quiet_ms = 1000;
 pub const max_answer_rows = 5;
 /// Rows of a call's effect without which it cannot be allowed, if it has that many.
 const min_effect_rows = 2;
@@ -53,8 +56,7 @@ pub const Prompt = struct {
     /// The last frame has enough of the call to allow it, and since when the terminal shows that.
     legible: bool = false,
     legible_at: ?i64 = null,
-    /// The last key that came too early. A key held down, or a sentence that is being typed,
-    /// goes on after the prompt has been there for a while.
+    /// The last key that came too early.
     early_at: i64 = std.math.minInt(i64) / 2,
     selected: ?usize = null,
     /// The free answer to a question.
@@ -113,11 +115,21 @@ pub const Prompt = struct {
         return t - @max(since, p.early_at) >= guard_ms;
     }
 
-    /// Whether `k`, typed at `t`, is for the prompt. To allow a call takes more than to deny it.
-    pub fn takes(p: *const Prompt, k: keys.Key, t: i64) bool {
+    /// Whether `k`, typed at `t`, is for the prompt. `quiet`: nothing was typed or pasted in the
+    /// `quiet_ms` before. To allow a call takes more than to deny it.
+    pub fn takes(p: *const Prompt, k: keys.Key, t: i64, quiet: bool) bool {
         if (!p.armed(t)) return false;
-        if (p.ask == .question or !isChar(k, 'y')) return true;
-        return if (p.legible_at) |since| t - since >= guard_ms else false;
+        if (p.ask == .question or !isPrintable(k)) return true;
+        if (!quiet) return false;
+        if (isChar(k, 'n')) return true;
+        return isChar(k, 'y') and if (p.legible_at) |since| t - since >= guard_ms else false;
+    }
+
+    /// What `k` would answer to the permission on the screen, if it came at a better time.
+    pub fn meant(p: *const Prompt, k: keys.Key) ?enum { allow, deny } {
+        if (p.ask != .permission or p.shown_at == null) return null;
+        if (isChar(k, 'n')) return .deny;
+        return if (isChar(k, 'y') and p.legible) .allow else null;
     }
 
     /// A key that may answer, see `takes`. Esc and Ctrl-C are the caller's.
@@ -251,8 +263,13 @@ pub const Prompt = struct {
     }
 };
 
+/// A key that types text.
+pub fn isPrintable(k: keys.Key) bool {
+    return k.code == .char and !k.ctrl and !k.alt;
+}
+
 fn isChar(k: keys.Key, c: u21) bool {
-    return !k.ctrl and !k.alt and k.code == .char and k.code.char == c;
+    return isPrintable(k) and k.code.char == c;
 }
 
 // ---------------------------------------------------------------- tests
@@ -303,23 +320,23 @@ test "R14: allowing takes the title, two rows of the effect and the count of the
     for (1..4) |height| {
         _ = try p.shown(a, 40, height);
         _ = p.seen(0);
-        try std.testing.expect(!p.takes(y, 10_000) and p.takes(n, 10_000));
+        try std.testing.expect(!p.takes(y, 10_000, true) and p.takes(n, 10_000, true));
         try std.testing.expect(std.mem.startsWith(u8, try lines(a, (try p.answer(a, 40, 1)).rows), "window too small · n deny"));
     }
     try std.testing.expectEqualStrings("Allow shell?\n  a\n  b\n2 more lines, Ctrl-O shows all\n", try lines(a, try p.shown(a, 40, 4)));
     try std.testing.expect(p.seen(20_000) and !p.seen(20_100));
-    try std.testing.expect(!p.takes(y, 20_299) and p.takes(n, 20_299) and p.takes(y, 20_300));
+    try std.testing.expect(!p.takes(y, 20_299, true) and p.takes(n, 20_299, true) and p.takes(y, 20_300, true));
     _ = try p.shown(a, 40, 3);
     _ = try p.shown(a, 40, 5);
-    try std.testing.expect(!p.takes(y, 30_000)); // not on the terminal yet
-    try std.testing.expect(p.seen(30_000) and !p.takes(y, 30_299) and p.takes(y, 30_300));
+    try std.testing.expect(!p.takes(y, 30_000, true)); // not on the terminal yet
+    try std.testing.expect(p.seen(30_000) and !p.takes(y, 30_299, true) and p.takes(y, 30_300, true));
 
     // Little of a short one is enough when it is all there is.
     var short = madeCall("shell", "{\"command\":\"a\"}");
     defer short.deinit();
     _ = try short.shown(a, 40, 2);
     _ = short.seen(0);
-    try std.testing.expect(short.takes(y, 300));
+    try std.testing.expect(short.takes(y, 300, true));
 }
 
 test "R14: what could not be laid out is said first, and needed to allow the call" {
@@ -419,13 +436,14 @@ fn permission(seq: u64, command: []const u8, arena: std.mem.Allocator) !bridge.W
     return .{ .permission = .{ .seq = seq, .call = .{ .id = "1", .name = "shell", .args_json = try std.fmt.allocPrint(arena, "{{\"command\":\"{s}\"}}", .{command}) }, .preview = null } };
 }
 
-/// A turn that runs, and a draft.
+/// A turn that runs, and a draft that was typed some time ago.
 fn running() !Harness {
     var h = Harness.init();
     errdefer h.deinit();
     try h.app.loaded("fake/m", h.now);
     try h.typed("go\rdraft");
     try h.sent("go");
+    h.now += quiet_ms;
     return h;
 }
 
@@ -447,7 +465,7 @@ test "R15: a prompt right after another one waits anew, also for a key that is h
         try h.typed("y");
         try std.testing.expectEqual(null, h.action());
     }
-    h.now += 299;
+    h.now += 700;
     try h.typed("\r");
     h.now += 300;
     try h.typed("y");
@@ -505,7 +523,12 @@ test "R15: input that waited while cx was busy counts from when it may have been
     h.now += 5000;
     try h.typed("y");
     try std.testing.expectEqual(null, h.action());
-    h.now += 300;
+    // The same for the time since the last key.
+    h.app.typed_from = h.now + 999;
+    h.now += 5000;
+    try h.typed("y");
+    try std.testing.expectEqual(null, h.action());
+    h.now += 1000;
     h.app.typed_from = h.now;
     try h.typed("y");
     try std.testing.expect(h.action().?.answer.answer == .allow);
@@ -519,11 +542,13 @@ test "R15: after a resize a prompt has to be painted again before it takes an an
     h.now += 1000;
     h.app.resized(h.app.size);
     try h.typed("y");
+    try std.testing.expectEqual(null, h.action());
+    h.now += 1000;
     _ = try h.screen();
     h.now += 299;
     try h.typed("y");
     try std.testing.expectEqual(null, h.action());
-    h.now += 300;
+    h.now += 1000;
     try h.typed("y");
     try std.testing.expect(h.action().?.answer.answer == .allow);
 }
@@ -600,4 +625,107 @@ test "R25: a paste that misses its question is in the draft, and cx says so" {
     try input(&h, .paste_end);
     try h.has("> draft two three\n");
     try std.testing.expectEqual(null, h.action());
+}
+
+/// Types each part, `ms` after the one before, and expects that none of them answers.
+fn types(h: *Harness, parts: []const []const u8, ms: i64) !void {
+    for (parts) |part| {
+        h.now += ms;
+        try h.typed(part);
+        try std.testing.expectEqual(null, h.action());
+        _ = try h.screen();
+    }
+}
+
+test "R15: the key that answered one prompt does not answer the next while it is held down" {
+    for ([_][]const u8{ "y", "n" }) |k| {
+        var h = try running();
+        defer h.deinit();
+        const a = h.arena.allocator();
+        try h.event(try permission(1, "one", a));
+        _ = try h.screen();
+        h.now += 1000;
+        try h.typed(k);
+        try std.testing.expectEqual(@as(u64, 1), h.action().?.answer.seq);
+        try h.event(try permission(2, "two", a));
+        _ = try h.screen();
+        try types(&h, &.{k}, 500); // the keyboard's delay before it repeats
+        try types(&h, &(@as([100][]const u8, @splat(k))), 30);
+        try types(&h, &.{k}, 999);
+        // What to do is said, also in a small window, where it takes nothing from the prompt.
+        try h.has(if (k[0] == 'y') "y went to the draft · wait a second, press it again" else "n went to the draft · wait a second, press it again");
+        for ([_]u16{ 6, 20 }) |rows| {
+            h.app.size = .{ .cols = 40, .rows = rows };
+            try h.has("Allow shell?\n  two\ny allow");
+        }
+        h.now += 1000;
+        try h.typed(k);
+        try std.testing.expectEqual(@as(u64, 2), h.action().?.answer.seq);
+        try std.testing.expectEqual(@as(usize, 5 + 102), h.app.editor.text.items.len);
+        try std.testing.expect(std.mem.indexOf(u8, try h.screen(), "went to the draft") == null);
+    }
+}
+
+test "R15: the notice about an early y does not make a small window take no answer" {
+    var h = try running();
+    defer h.deinit();
+    h.app.size = .{ .cols = 40, .rows = 7 };
+    try h.event(try permission(1, "a\\nb\\nc\\nd", h.arena.allocator()));
+    try h.has("Allow shell?\n  a\n  b\n2 more lines, Ctrl-O shows all\ny allow");
+    h.now += 299;
+    try h.typed("y");
+    try h.has("2 more lines, Ctrl-O shows all\ny allow · n deny · Esc stop the turn\ny went to the draft");
+    h.now += 1000;
+    _ = try h.screen();
+    try h.typed("y");
+    try std.testing.expect(h.action().?.answer.answer == .allow);
+}
+
+test "R15: going on with a message while a prompt opens answers nothing and loses no letter" {
+    const Case = struct { before: []const u8, wait: i64, parts: []const []const u8 };
+    for ([_]Case{
+        .{ .before = " use the ", .wait = 1500, .parts = &.{ "k", "e", "y", " ", "n", "o", "w" } },
+        .{ .before = " ke", .wait = 400, .parts = &.{"y"} },
+        .{ .before = " ma", .wait = 400, .parts = &.{"n"} },
+        .{ .before = " ", .wait = 1500, .parts = &.{"hey"} }, // in one read
+        .{ .before = " ", .wait = 1500, .parts = &.{"ten"} },
+        .{ .before = "", .wait = 1500, .parts = &.{ "\x1b[200~ a\x1b[201~", "y" } },
+    }) |c| {
+        var h = try running();
+        defer h.deinit();
+        try h.typed(c.before);
+        try h.event(try permission(1, "one", h.arena.allocator()));
+        _ = try h.screen();
+        h.now += c.wait - 120;
+        try types(&h, c.parts, 120);
+        const a = h.arena.allocator();
+        const all = try std.mem.concat(a, u8, &.{ "draft", c.before, try std.mem.concat(a, u8, c.parts) });
+        const want = try std.mem.replaceOwned(u8, a, try std.mem.replaceOwned(u8, a, all, "\x1b[200~", ""), "\x1b[201~", "");
+        try std.testing.expectEqualStrings(want, h.app.editor.text.items);
+        h.now += 1000;
+        try h.typed("y");
+        try std.testing.expect(h.action().?.answer.answer == .allow);
+    }
+}
+
+test "R11, R15: Esc right behind an answer stops the turn also when the draft has an open list" {
+    var h = try running();
+    defer h.deinit();
+    h.app.complete.files = &.{"src/main.zig"};
+    try h.typed(" @src");
+    try std.testing.expect(h.app.complete.isOpen());
+    for ([_][]const u8{ "y\x1b", "n\x1b" }) |keys_| {
+        h.app.stopping = null;
+        try h.event(try permission(1, "one", h.arena.allocator()));
+        _ = try h.screen();
+        h.now += 2000;
+        try h.typed(keys_);
+        try std.testing.expect(h.action().? == .cancel);
+        try std.testing.expectEqual(null, h.action());
+        try std.testing.expect(h.app.complete.isOpen());
+    }
+    // Without an answer it closes the list first.
+    try h.typed("\x1b");
+    try std.testing.expectEqual(null, h.action());
+    try std.testing.expect(!h.app.complete.isOpen());
 }

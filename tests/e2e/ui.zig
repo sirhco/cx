@@ -341,7 +341,7 @@ test "a named pipe in the project is refused and holds up no turn" {
     defer t.deinit();
     try t.send("go\r");
     try t.see("Allow edit?");
-    try settle();
+    try quiet();
     try t.send("y");
     try t.see("After all.");
     const log = try p.sessionLog();
@@ -367,7 +367,7 @@ test "R4, R11, R16: a tool that never ends keeps nobody in cx, and the session g
             try t.send("go\r");
             try t.see("Allow shell?");
             try t.see("background: true");
-            try settle();
+            try quiet();
             try t.send("y");
             try t.see("• read  a.txt");
             try p.waitForFile("pid", term.wait_ms);
@@ -442,6 +442,11 @@ test "R28: going on with a session shows its last exchange" {
     try quit(t);
 }
 
+/// Waits until `y` and `n` answer again: long enough after the last key for a new one.
+fn quiet() !void {
+    try io.sleep(.fromMilliseconds(1100), .awake);
+}
+
 /// Waits out the time in which a new prompt takes no answer.
 fn settle() !void {
     try io.sleep(.fromMilliseconds(350), .awake);
@@ -458,12 +463,12 @@ test "R14, R19: y writes the file, n does not, Enter does nothing; the diff is o
     try t.see("Allow write?");
     try t.see("- two");
     try t.see("+ 2");
-    try settle();
+    try quiet();
     try t.send("\r\rn");
     try t.see("denied, ");
     try std.testing.expectEqualStrings("one\ntwo\nthree\n", try p.readFile("a.txt"));
     try t.see("Allow write?");
-    try settle();
+    try quiet();
     try t.send("y");
     try t.see("Finished.");
     try std.testing.expectEqualStrings("one\n2\nthree\n", try p.readFile("a.txt"));
@@ -485,9 +490,9 @@ test "R14, R15, R25: what is typed early, and pastes, approve nothing" {
     try t.see("> yyyy");
     try t.see("Allow shell?");
     try t.see("echo \\x1b[8m ran > ran.txt");
-    try settle();
+    try quiet();
     try t.send("\x1b[200~y\ry\r\x1b[201~");
-    try io.sleep(.fromMilliseconds(300), .awake);
+    try quiet();
     try expect(!try p.fileExists("ran.txt"));
     try t.send("n");
     try t.see("Finished.");
@@ -511,7 +516,7 @@ test "R14, R20: a long command, Ctrl-O, and the output of a call that fails" {
     try t.send("go\r");
     try t.see("more lines, Ctrl-O shows all");
     try t.count("exit 3", 0);
-    try settle();
+    try quiet();
     try t.send("\x0f");
     try t.see("exit 3");
     try t.count("echo out30", 1);
@@ -533,7 +538,7 @@ test "R8: what a tool prints steers no terminal, on its card or with Ctrl-O" {
     defer t.deinit();
     try t.send("go\r");
     try t.see("Allow shell?");
-    try settle();
+    try quiet();
     try t.send("y");
     try t.see("Finished.");
     try t.see("    abc");
@@ -550,7 +555,7 @@ test "R20: Ctrl-O reads output that only the session has" {
     defer t.deinit();
     try t.send("go\r");
     try t.see("Allow shell?");
-    try settle();
+    try quiet();
     try t.send("y");
     try t.see("Finished.");
     try t.count("\n  10000\n", 0);
@@ -569,7 +574,7 @@ test "R11: Esc stops a running command and a permission prompt in time" {
     defer t.deinit();
     try t.send("go\r");
     try t.see("Allow shell?");
-    try settle();
+    try quiet();
     try t.send("y");
     try p.waitForFile("pid", term.wait_ms);
     try t.see("• shell");
@@ -601,7 +606,7 @@ test "R11, R15: a y right before Esc or Ctrl-C, or after a signal, allows nothin
         defer t.deinit();
         try t.send("go\rdraft");
         try t.see("Allow shell?");
-        try settle();
+        try quiet();
         if (keys.len > 0) {
             try t.send(keys);
             try t.see("\ncancelled\n");
@@ -620,6 +625,68 @@ test "R11, R15: a y right before Esc or Ctrl-C, or after a signal, allows nothin
         try expect(contains(log, cancelled_turn) and !contains(log, "\"denied\""));
         try expect(!try p.fileExists("made"));
     }
+}
+
+/// Sends `text` after `ms`. Fails when the machine took so long that it would count as a new key.
+fn sendAfter(t: *Term, last: *i64, ms: i64, text: []const u8) !void {
+    try io.sleep(.fromMilliseconds(ms), .awake);
+    try t.send(text);
+    const now = term.nowMs();
+    if (now - last.* > 900) return error.MachineTooSlow;
+    last.* = now;
+}
+
+test "R15: a key that is held down allows only the first of two calls" {
+    const p = try H.Project.init("{\"tool_calls\":[{\"name\":\"shell\",\"args\":{\"command\":\"touch one\"}},{\"name\":\"shell\",\"args\":{\"command\":\"touch two\"}}]}\n{\"text\":\"Finished.\"}\n");
+    defer p.deinit();
+    const t = try open(p, &.{});
+    defer t.deinit();
+    try t.send("go\r");
+    try t.see("touch one");
+    try quiet();
+    try t.send("y");
+    var last = term.nowMs();
+    try sendAfter(t, &last, 500, "y");
+    for (0..100) |_| try sendAfter(t, &last, 30, "y");
+    try t.see("Allow shell?\n  touch two\n");
+    try t.see("y went to the draft");
+    try expect(try p.fileExists("one") and !try p.fileExists("two"));
+    try quiet();
+    try expect(!try p.fileExists("two"));
+    try t.send("y");
+    try t.see("Finished.");
+    try expect(try p.fileExists("two"));
+    try idle(t);
+    try t.send("\x03");
+    try t.gone("yyy");
+    try quit(t);
+}
+
+test "R15: going on with a message when a prompt has come allows nothing and loses nothing" {
+    const p = try H.Project.init("{\"wait_for\":\"release\",\"tool_calls\":[{\"name\":\"shell\",\"args\":{\"command\":\"touch one\"}}]}\n{\"text\":\"Finished.\"}\n");
+    defer p.deinit();
+    const t = try open(p, &.{});
+    defer t.deinit();
+    try t.send("go\ruse the ");
+    try t.see("> use the");
+    try quiet(); // a pause in the middle of the message
+    try p.writeFile("release", "");
+    try t.see("Allow shell?");
+    var last = term.nowMs();
+    try sendAfter(t, &last, 400, "k");
+    try sendAfter(t, &last, 120, "e");
+    try sendAfter(t, &last, 120, "y");
+    try t.see("y went to the draft");
+    try quiet();
+    try expect(!try p.fileExists("one"));
+    try t.send("n");
+    try t.see("Finished.");
+    try t.see("> use the key\n");
+    try expect(!try p.fileExists("one"));
+    try idle(t);
+    try t.send("\x03");
+    try t.gone("use the");
+    try quit(t);
 }
 
 test "R16: questions are answered by number, with the arrow keys and in words" {
@@ -663,7 +730,7 @@ test "R14, R19: a patch that moves over a file and removes a link says so, in th
     try t.send("go\r");
     try t.see("Allow apply_patch?");
     for ([_][]const u8{ "move a.txt to b.txt (replaces the file that is there)", "delete link (only the link; ", "real.txt stays)" }) |text| try t.see(text);
-    try settle();
+    try quiet();
     try t.send("y");
     try t.see("Finished.");
     try idle(t);
@@ -682,13 +749,13 @@ test "R14, R15: a window that is too small for the call takes no y until it has 
     try t.see(ready);
     try t.send("go\r");
     try t.see("window too small · n deny");
-    try settle();
+    try quiet();
     try t.send("y");
-    try settle();
+    try quiet();
     try expect(!try p.fileExists("made"));
     try t.resize(60, 24);
     try t.see("y allow · n deny");
-    try settle();
+    try quiet();
     try t.send("y");
     try t.see("Finished.");
     try expect(try p.fileExists("made"));
