@@ -7,7 +7,8 @@ const width = @import("width.zig");
 /// `bytes` as `shared.sanitize.visible` gives them, and with every character written out that
 /// shows as nothing or as a blank but is not U+0020: format characters, fillers, blanks, and
 /// marks with no character before them. Joiners and variation selectors stay where they make an
-/// emoji. Line breaks and tabs stay. May be `bytes` itself.
+/// emoji. Line breaks and tabs stay.
+/// The result is `bytes` itself when nothing is written out: copy it to keep it longer.
 pub fn text(arena: std.mem.Allocator, bytes: []const u8) ![]const u8 {
     if (isPlain(bytes)) return bytes;
     const v = if (shared.sanitize.visibleLen(bytes) == bytes.len) bytes else try shared.sanitize.visible(arena, bytes);
@@ -58,6 +59,7 @@ fn write(v: []const u8, out: ?[]u8) usize {
 
 /// A path or key on one line: as it is when it has only letters, digits and marks of any script
 /// and `/._-+@~%=,:#`; else quoted, with quotes, backslashes, line breaks and tabs escaped.
+/// The result is `bytes` itself when it needs no quotes: copy it to keep it longer.
 pub fn name(arena: std.mem.Allocator, bytes: []const u8) ![]const u8 {
     const shown = try text(arena, bytes);
     var i: usize = 0;

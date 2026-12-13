@@ -63,6 +63,8 @@ const Args = struct {
     /// on a background job.
     main: ?[]const u8 = null,
     is_path: bool = false,
+    /// `main` is in cx's own words, not an argument.
+    is_job: bool = false,
     /// The others that the tool knows; for a tool unknown here all of them.
     used: []const Arg,
     /// Those that the tool ignores.
@@ -117,7 +119,8 @@ fn parseJson(arena: std.mem.Allocator, name: []const u8, json: []const u8) !?Arg
     if (try s.next() != .end_of_document) return null;
 
     var out: Args = .{ .used = used.items, .ignored = undefined, .more = more };
-    if (job.action) |action| if (job.id) |id| if (!std.mem.eql(u8, action, "run")) {
+    if (job.action) |action| if (job.id) |id| if (std.mem.eql(u8, action, "stop") or std.mem.eql(u8, action, "status")) {
+        out.is_job = true;
         out.main = try std.fmt.allocPrint(arena, "{s} job {d}", .{ action, id });
         // The command does not run.
         if (main) |m| try ignored.insert(arena, 0, m);
@@ -141,7 +144,8 @@ fn decode(comptime T: type, arena: std.mem.Allocator, json: []const u8) ?T {
     return std.json.parseFromSliceLeaky(T, arena, json, .{}) catch null;
 }
 
-/// What says what a call is about, on one line; empty when there is nothing.
+/// What says what a call is about, on one line; empty when there is nothing. Does not point into
+/// `call`.
 pub fn mainArg(arena: std.mem.Allocator, call: chat.ToolCall) ![]const u8 {
     const args = try parse(arena, call.name, call.args_json) orelse return "";
     const text = args.main orelse return "";
@@ -161,7 +165,7 @@ pub fn mainArg(arena: std.mem.Allocator, call: chat.ToolCall) ![]const u8 {
 fn cardName(arena: std.mem.Allocator, path: []const u8) ![]const u8 {
     const cut = cutBytes(path);
     const name = try written.name(arena, cut);
-    return if (cut.len == path.len) name else std.fmt.allocPrint(arena, "{s}…", .{name});
+    return if (cut.len == path.len) arena.dupe(u8, name) else std.fmt.allocPrint(arena, "{s}…", .{name});
 }
 
 /// The first line that is not blank, with a mark when there is more.
@@ -231,7 +235,7 @@ pub const Finished = struct {
 };
 
 /// One finished call: a line with its status, then its diff or the output worth seeing. The
-/// rows do not point into `f`.
+/// rows do not point into `f`, which may go before they do.
 pub fn card(arena: std.mem.Allocator, f: Finished, width: usize) ![]const Row {
     var rows: std.ArrayList(Row) = .empty;
     const mark: struct { []const u8, style.Color, []const u8 } = switch (f.status) {
@@ -257,7 +261,11 @@ pub fn card(arena: std.mem.Allocator, f: Finished, width: usize) ![]const Row {
             if (file.title.len > 0) try rows.appendSlice(arena, try titleRows(arena, file.title, width));
             var last: usize = 1;
             for (file.lines) |l| last = @max(last, l.number);
-            for (file.lines) |l| try rows.append(arena, try cutMarked(arena, try diffSpans(arena, l, numberWidth(last)), width));
+            for (file.lines) |l| {
+                var own = l;
+                own.text = try arena.dupe(u8, l.text);
+                try rows.append(arena, try cutMarked(arena, try diffSpans(arena, own, numberWidth(last)), width));
+            }
         }
         if (c.hidden > 0) try rows.append(arena, try note(arena, "    … {d} more lines", .{c.hidden}, width));
         return rows.items;
@@ -290,7 +298,8 @@ pub fn card(arena: std.mem.Allocator, f: Finished, width: usize) ![]const Row {
 }
 
 /// Everything a call would do, with what a terminal would not show written out: all of it,
-/// wrapped. A call that needs more than `max_effect_rows` says so in its first row.
+/// wrapped. A call that needs more than `max_effect_rows` says so in its first row. The rows do
+/// not point into `call` or `preview`.
 pub fn effect(arena: std.mem.Allocator, call: chat.ToolCall, preview: ?tools.Preview, width: usize) ![]const Row {
     var sheet: Sheet = .{ .arena = arena, .scratch = .init(arena), .width = @max(width, 1) };
     if (preview) |p| {
@@ -321,15 +330,18 @@ pub fn effect(arena: std.mem.Allocator, call: chat.ToolCall, preview: ?tools.Pre
     // Keys and the main argument stay until the end.
     var held = std.heap.ArenaAllocator.init(arena);
     const args = try parse(held.allocator(), call.name, call.args_json) orelse {
-        try sheet.putMain(try written.text(arena, call.args_json));
+        try sheet.putValue("", try written.text(sheet.start(), call.args_json));
         return sheet.finish();
     };
-    if (args.main) |m| try sheet.putMain(try (if (args.is_path) written.name(arena, m) else written.text(arena, m)));
+    if (args.main) |m| {
+        const a = sheet.start();
+        if (args.is_job) try sheet.put(&.{.{ .text = m, .style = .{ .bold = true } }}, &.{}, title_rest) else try sheet.putValue("", try if (args.is_path) written.name(a, m) else written.text(a, m));
+    }
     for ([_][]const Arg{ args.used, args.ignored }, [_][]const u8{ "", " (ignored)" }) |list, remark| for (list) |arg| {
         const a = sheet.start();
         const value = if (arg.json[0] == '"') decode([]const u8, a, arg.json) orelse arg.json else arg.json;
         const label = try std.fmt.allocPrint(a, "{s}{s}: ", .{ try written.name(a, arg.key), remark });
-        try sheet.putLabelled(label, try written.text(a, value));
+        try sheet.putValue(label, try written.text(a, value));
     };
     sheet.more += args.more;
     sheet.uncounted = args.more > 0;
@@ -357,7 +369,8 @@ const Sheet = struct {
         return s.rows.items.len == max_effect_rows;
     }
 
-    /// `rest` is in front of every row but the first. The spans may be in `scratch`.
+    /// `rest`, which stays as it is, is in front of every row but the first. Copies the text of
+    /// the spans, which may be in `scratch` or in what the caller was given.
     fn put(s: *Sheet, spans: []const Span, first: []const Span, rest: []const u8) !void {
         // What is only counted does not stay.
         const a = if (s.isFull()) s.scratch.allocator() else s.arena;
@@ -366,14 +379,9 @@ const Sheet = struct {
         const own_spans = try a.dupe(Span, spans);
         // `wrap` copies the text of more than one span.
         if (spans.len == 1) own_spans[0].text = try a.dupe(u8, spans[0].text);
-        return s.lay(a, own_spans, own_first, rest);
-    }
-
-    /// Like `put`, with spans in `a`.
-    fn lay(s: *Sheet, a: std.mem.Allocator, spans: []const Span, first: []const Span, rest: []const u8) !void {
-        const laid = try wrap_mod.wrapSome(a, spans, .{
+        const laid = try wrap_mod.wrapSome(a, own_spans, .{
             .width = s.width,
-            .first = first,
+            .first = own_first,
             .rest = if (rest.len > 0) try a.dupe(Span, &.{.{ .text = rest }}) else &.{},
             .mode = .exact,
         }, max_effect_rows - s.rows.items.len);
@@ -405,27 +413,22 @@ const Sheet = struct {
         s.more += wrap_mod.countRows(all, .{ .room = room, .first = room, .later = room, .taken = 2, .line = 2 }).rows;
     }
 
-    /// A label and its value, whose later rows are indented, so that none starts where a label
-    /// does. `value` starts with no mark.
-    fn putLabelled(s: *Sheet, label: []const u8, value: []const u8) !void {
+    /// A value after its label, or the main argument, which has none. Its rows are indented but
+    /// for the one with the label: only words of cx's own start in the first column. `value`
+    /// starts with no mark.
+    fn putValue(s: *Sheet, label: []const u8, value: []const u8) !void {
+        const indent: []const Span = &.{.{ .text = "  " }};
         // Copies only as much of a large value as can be laid out.
         const before = s.rows.items.len;
         const head = width_mod.prefix(value, (max_effect_rows - before + 1) * s.width);
         const more = s.more;
-        try s.put(&.{ .{ .text = label, .style = faint }, .{ .text = head } }, &.{}, "  ");
+        try s.put(&.{ .{ .text = label, .style = faint }, .{ .text = head } }, if (label.len == 0) indent else &.{}, "  ");
         if (head.len == value.len) return;
         const later = s.width - @as(usize, if (s.width >= 4) 2 else 0);
-        const first = wrap_mod.countRows(label, .{ .room = later, .first = s.width, .later = later });
-        const last = wrap_mod.countRows(value, .{ .room = later, .first = if (first.rows == 1) s.width else later, .later = later, .taken = first.taken });
-        s.more = more + first.rows + last.rows - 1 - (s.rows.items.len - before);
-    }
-
-    /// What has no label: the main argument. No row of it starts where a label does, unless it
-    /// has only one line: that starts at the start of its first row. `text` is in `arena`.
-    fn putMain(s: *Sheet, text: []const u8) !void {
-        const inset = std.mem.indexOfScalar(u8, text, '\n') != null;
-        // Not copied: it can be large.
-        try s.lay(s.arena, try s.arena.dupe(Span, &.{.{ .text = text }}), if (inset) &.{.{ .text = "  " }} else &.{}, "  ");
+        const first = if (label.len == 0) later else s.width;
+        const named = wrap_mod.countRows(label, .{ .room = later, .first = first, .later = later });
+        const last = wrap_mod.countRows(value, .{ .room = later, .first = if (named.rows == 1) first else later, .later = later, .taken = named.taken });
+        s.more = more + named.rows + last.rows - 1 - (s.rows.items.len - before);
     }
 
     fn finish(s: *Sheet) ![]const Row {
@@ -442,7 +445,7 @@ const Sheet = struct {
     }
 };
 
-/// What happens to a file, on one line, with all that its diff does not say.
+/// What happens to a file, on one line, with all that its diff does not say. A copy.
 fn fileTitle(arena: std.mem.Allocator, f: tools.preview_mod.File) ![]const u8 {
     const path = try written.name(arena, f.path);
     const from = if (!f.link_only)
@@ -537,7 +540,7 @@ fn isEscaped(text: []const u8, i: usize) bool {
 
 const open_end_note = " (no line break at the end)";
 
-/// The line number, then the sign and the text.
+/// The line number, then the sign and the text, which may point into `l`.
 fn diffSpans(arena: std.mem.Allocator, l: diff.Line, digits: usize) ![]const Span {
     if (l.kind == .gap) return arena.dupe(Span, &.{ .{ .text = "    " }, .{ .text = "⋯", .style = faint } });
     const number = try std.fmt.allocPrint(arena, "{[n]d: >[w]} ", .{ .n = l.number, .w = numberColumns(digits) - 1 });
@@ -576,7 +579,7 @@ fn note(arena: std.mem.Allocator, comptime fmt: []const u8, args: anytype, width
     return cutMarked(arena, &.{.{ .text = try std.fmt.allocPrint(arena, fmt, args), .style = faint }}, width);
 }
 
-/// `picker.cut`, but a row that does not have all of the text ends in `…`.
+/// `picker.cut`, but a row that does not have all of the text ends in `…`. Points into `spans`.
 fn cutMarked(arena: std.mem.Allocator, spans: []const Span, width: usize) !Row {
     const all = try picker.cut(arena, spans, width);
     var bytes: usize = 0;
@@ -640,7 +643,7 @@ test "R19: diffs on cards: signs, colours, several files, and forty lines at mos
     const end = try shown(a, try effect(a, .{ .id = "", .name = "edit", .args_json = "{}" }, .{ .files = &.{.{ .kind = .changed, .path = "f", .real = "/o\x1b/g", .old = "x\ty\n", .new = "x\ty" }} }, 60));
     try std.testing.expectEqualStrings("change f (really \"/o\\x1b/g\")\n  1 - x   y\n  1 + x   y (no line break at the end)\n", end);
     const large = try shown(a, try effect(a, .{ .id = "", .name = "write", .args_json = "{\"path\":\"f\",\"content\":\"x\"}" }, .{ .texts = false, .files = &.{.{ .kind = .moved, .path = "f", .to = "g", .real_to = "/o/g", .old = "", .new = "" }} }, 60));
-    try std.testing.expectEqualStrings("move f to g (really /o/g)\ntoo large to compare; the whole call:\nf\ncontent: x\n", large);
+    try std.testing.expectEqualStrings("move f to g (really /o/g)\ntoo large to compare; the whole call:\n  f\ncontent: x\n", large);
     try std.testing.expectEqual(style.Color.red, edit[2].spans[1].style.fg);
     try std.testing.expectEqual(style.Color.green, edit[3].spans[1].style.fg);
 
@@ -661,7 +664,7 @@ test "R14: the prompt shows every argument and every control character" {
     defer TestArena.arena.deinit();
     const shell = try shown(a, try effect(a, .{ .id = "", .name = "shell", .args_json = "{\"background\":true,\"command\":\"ls\\u001b[8m;\\nrm -rf \\u202ex\"}" }, null, 30));
     try std.testing.expectEqualStrings("  ls\\x1b[8m;\n  rm -rf \\u{202e}x\nbackground: true\n", shell);
-    try std.testing.expectEqualStrings("{not json\\x07\n", try shown(a, try effect(a, .{ .id = "", .name = "shell", .args_json = "{not json\x07" }, null, 30)));
+    try std.testing.expectEqualStrings("  {not json\\x07\n", try shown(a, try effect(a, .{ .id = "", .name = "shell", .args_json = "{not json\x07" }, null, 30)));
     const edit = try effect(a, .{ .id = "", .name = "edit", .args_json = "{}" }, .{ .files = &.{.{ .kind = .changed, .path = "a\x1b", .old = "x\n", .new = "a long line\x07 that wraps\n" }} }, 20);
     try std.testing.expectEqualStrings("change \"a\\x1b\"\n  1 - x\n  1 + a long line\\x0\n    7 that wraps\n", try shown(a, edit));
     for (edit) |r| try std.testing.expect(r.cols <= 20);
@@ -686,7 +689,7 @@ test "R14: titles say what a move overwrites and which file a removed symlink le
         bare.old = "";
         bare.new = "";
         const large: tools.Preview = .{ .texts = false, .files = &.{bare} };
-        try std.testing.expectEqualStrings(try std.mem.concat(a, u8, &.{ title, "too large to compare; the whole call:\nP\n" }), try shown(a, try effect(a, call, large, 120)));
+        try std.testing.expectEqualStrings(try std.mem.concat(a, u8, &.{ title, "too large to compare; the whole call:\n  P\n" }), try shown(a, try effect(a, call, large, 120)));
 
         for ([_]tools.Preview{ .{ .files = &.{c[0]} }, large }, [_][]const u8{ c[2], "" }) |p, diff_rows| {
             const got = try shown(a, try card(a, .{ .name = "apply_patch", .arg = "", .status = .ok, .elapsed_ms = 1, .content = "", .changes = try changes(std.testing.allocator, a, p) }, 120));
@@ -765,12 +768,12 @@ test "R20: the main argument depends on the tool, not on what else the call has"
     try std.testing.expectEqualStrings("", try argOf(a, "todo", "{\"question\":\"docs\",\"todos\":[]}"));
     try std.testing.expectEqualStrings("stop job 3\naction: stop\nid: 3\ncommand (ignored): npm test\n", try promptOf(a, "shell", stop, null, 60));
     try std.testing.expectEqualStrings(
-        "http://evil\nmax_bytes: 5\ncommand (ignored): docs\n\"max_bytes: 9, x\" (ignored): 1\n",
+        "  http://evil\nmax_bytes: 5\ncommand (ignored): docs\n\"max_bytes: 9, x\" (ignored): 1\n",
         try promptOf(a, "web_fetch", "{\"command\":\"docs\",\"max_bytes: 9, x\":1,\"url\":\"http://evil\",\"max_bytes\":5}", null, 60),
     );
     try std.testing.expectEqualStrings("command: docs\nn: {\"a\": 1}\n", try promptOf(a, "mcp_thing", "{\"command\":\"docs\",\"n\":{\"a\": 1}}", null, 60));
     // The tools read a list of numbers as the text it spells.
-    try std.testing.expectEqualStrings("ls\n", try promptOf(a, "shell", "{\"command\":[108,115]}", null, 60));
+    try std.testing.expectEqualStrings("  ls\n", try promptOf(a, "shell", "{\"command\":[108,115]}", null, 60));
 }
 
 test "R20: every built-in tool is known here, with exactly its arguments" {
@@ -872,9 +875,9 @@ test "R14: a value with line breaks cannot imitate another argument" {
     const a = TestArena.init();
     defer TestArena.arena.deinit();
     try std.testing.expectEqualStrings("  ls\n  background: false\nbackground: true\n", try promptOf(a, "shell", "{\"command\":\"ls\\nbackground: false\",\"background\":true}", null, 40));
-    try std.testing.expectEqualStrings("f\ncontent: a\n  path: b\n", try promptOf(a, "write", "{\"path\":\"f\",\"content\":\"a\\npath: b\"}", null, 40));
+    try std.testing.expectEqualStrings("  f\ncontent: a\n  path: b\n", try promptOf(a, "write", "{\"path\":\"f\",\"content\":\"a\\npath: b\"}", null, 40));
     // Nor by where the row breaks.
-    try std.testing.expectEqualStrings("echo 12345\n  id: 9\nid: 1\n", try promptOf(a, "shell", "{\"command\":\"echo 12345id: 9\",\"id\":1}", null, 10));
+    try std.testing.expectEqualStrings("  echo 123\n  id: 9\nid: 1\n", try promptOf(a, "shell", "{\"command\":\"echo 123id: 9\",\"id\":1}", null, 10));
 }
 
 test "R14: a call too large to show says so first, and little is laid out" {
@@ -894,8 +897,8 @@ test "R14: a call too large to show says so first, and little is laid out" {
     for ([_]struct { []const u8, []const u8, ?tools.Preview, usize, []const u8 }{
         .{ "apply_patch", "{}", many, 4 * ((1 << 18) + 1), "" },
         .{ "shell", command, null, (1 << 17) + 1, "" },
-        // The first row has 40 columns, the others 38.
-        .{ "shell", long, null, 1 + ((1 << 20) - 40 + 37) / 38, "" },
+        // 38 columns in every row.
+        .{ "shell", long, null, ((1 << 20) + 37) / 38, "" },
         .{ "x", labelled, null, 1 + 100 + ((1 << 20) - 36 + 37) / 38, "" },
         .{ "web_fetch", keys.written(), null, 100_001, "at least " },
     }) |c| {
@@ -956,4 +959,79 @@ test "R14: changed lines are counted as they would be laid out" {
         try std.testing.expectEqual(laid.rows.items.len, counted.more);
         for (laid.rows.items) |row| try std.testing.expect(row.cols <= width);
     }
+}
+
+/// Memory for what a test makes rows from, to be overwritten before they are read.
+fn doomed(arena: std.mem.Allocator) !std.heap.FixedBufferAllocator {
+    return .init(try arena.alloc(u8, 64 << 10));
+}
+
+test "R19, R20: the rows of a card do not point into what it was made from" {
+    const a = TestArena.init();
+    defer TestArena.arena.deinit();
+    const File = tools.preview_mod.File;
+    const long = "folder/" ++ shared.text.repeat("x", 80);
+    const Case = struct { arg: []const u8 = "f", status: chat.ToolStatus = .ok, content: []const u8 = "", files: []const File = &.{}, width: usize = 60, want: []const u8 };
+    for ([_]Case{
+        .{ .files = &.{.{ .kind = .changed, .path = "f", .old = "one\ntwo\n1\n2\n3\n4\n5\n6\n", .new = "one\n2\n1\n2\n3\n4\n5\n" }}, .want = "✓ shell  f  (1 ms)\n  1   one\n  2 - two\n  2 + 2\n  3   1\n  4   2\n    ⋯\n  6   4\n  7   5\n  8 - 6\n" },
+        .{ .files = &.{.{ .kind = .changed, .path = "f", .old = "a\tb\n\u{200b}c\n日\n", .new = "d" }}, .want = "✓ shell  f  (1 ms)\n  1 - a   b\n  2 - \\u{200b}c\n  3 - 日\n  1 + d (no line break at the end)\n" },
+        .{ .files = &.{.{ .kind = .moved, .path = "a b", .to = "c", .real_to = "/d", .replaces = true, .old = "", .new = "" }}, .want = "✓ shell  f  (1 ms)\n  move \"a b\" to c (really /d) (replaces the file that is the\n  ↳ re)\n" },
+        .{ .files = &.{.{ .kind = .deleted, .path = long, .old = "", .new = "" }}, .width = 30, .want = "✓ shell  f  (1 ms)\n  delete folder/xxx…xxxxxxxxxx\n" },
+        .{ .files = &.{.{ .kind = .created, .path = "n", .old = "", .new = long }}, .width = 20, .want = "✓ shell  f  (1 ms)\n  new file n\n  1 + folder/xxxxxx…\n" },
+        .{ .arg = long, .status = .failed, .content = "no\tsuch\n" ++ long, .width = 30, .want = "✗ shell  fold…  (failed, 1 ms)\n    no  such\n    folder/xxxxxxxxxxxxxxxxxx…\n" },
+        .{ .arg = "日本", .content = "1\n2\n3\n4\n5\n6", .want = "✓ shell  日本  (1 ms)\n    … 1 more lines (Ctrl-O shows all)\n    2\n    3\n    4\n    5\n    6\n" },
+    }) |c| {
+        errdefer std.debug.print("want: {s}\n", .{c.want});
+        var from = try doomed(a);
+        const d = from.allocator();
+        const rows = try card(a, .{
+            .name = try d.dupe(u8, "shell"),
+            .arg = try d.dupe(u8, c.arg),
+            .status = c.status,
+            .elapsed_ms = 1,
+            .content = try d.dupe(u8, c.content),
+            .changes = if (c.files.len > 0) try changes(std.testing.allocator, d, .{ .files = c.files }) else null,
+        }, c.width);
+        @memset(from.buffer, 'U');
+        try std.testing.expectEqualStrings(c.want, try shown(a, rows));
+    }
+}
+
+test "R14: the rows of a prompt, and a main argument, do not point into the call or its preview" {
+    const a = TestArena.init();
+    defer TestArena.arena.deinit();
+    const File = tools.preview_mod.File;
+    const Asked = struct { name: []const u8, json: []const u8, files: []const File = &.{}, want: []const u8, arg: []const u8 };
+    for ([_]Asked{
+        .{ .name = "shell", .json = "{\"command\":\"ls -l\",\"background\":true}", .want = "  ls -l\nbackground: true\n", .arg = "ls -l" },
+        .{ .name = "read", .json = "{\"path\":\"src/a.zig\",\"offset\":2}", .want = "  src/a.zig\noffset: 2\n", .arg = "src/a.zig" },
+        .{ .name = "x", .json = "not json", .want = "  not json\n", .arg = "" },
+        .{ .name = "edit", .json = "{\"path\":\"f\"}", .files = &.{.{ .kind = .changed, .path = "f", .real = "/r", .old = "two\n", .new = "2\n" }}, .want = "change f (really /r)\n  1 - two\n  1 + 2\n", .arg = "f" },
+    }) |c| {
+        errdefer std.debug.print("want: {s}\n", .{c.want});
+        var from = try doomed(a);
+        const d = from.allocator();
+        const call: chat.ToolCall = .{ .id = "", .name = try d.dupe(u8, c.name), .args_json = try d.dupe(u8, c.json) };
+        const files = try d.dupe(File, c.files);
+        for (files) |*f| {
+            f.path = try d.dupe(u8, f.path);
+            f.real = try d.dupe(u8, f.real);
+            f.old = try d.dupe(u8, f.old);
+            f.new = try d.dupe(u8, f.new);
+        }
+        const rows = try effect(a, call, if (files.len > 0) .{ .files = files } else null, 40);
+        const arg = try mainArg(a, call);
+        @memset(from.buffer, 'U');
+        try std.testing.expectEqualStrings(c.want, try shown(a, rows));
+        try std.testing.expectEqualStrings(c.arg, arg);
+    }
+}
+
+test "R14: only labels and titles of cx start in the first column" {
+    const a = TestArena.init();
+    defer TestArena.arena.deinit();
+    try std.testing.expectEqualStrings("  path: /safe\npath: /etc\n", try promptOf(a, "grep", "{\"pattern\":\"path: /safe\",\"path\":\"/etc\"}", null, 40));
+    try std.testing.expectEqualStrings("  stop job 3\n", try promptOf(a, "shell", "{\"command\":\"stop job 3\"}", null, 40));
+    try std.testing.expectEqualStrings("stop job 3\naction: stop\nid: 3\n", try promptOf(a, "shell", "{\"action\":\"stop\",\"id\":3}", null, 40));
+    try std.testing.expectEqualStrings("  123456789 \n  id: 1\nid: 2\n", try promptOf(a, "shell", "{\"command\":\"123456789 id: 1\",\"id\":2}", null, 12));
 }
