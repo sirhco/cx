@@ -82,7 +82,13 @@ pub fn writeFileAtomic(io: std.Io, arena: std.mem.Allocator, abs_path: []const u
         else => return e,
     }
     const dir = std.fs.path.dirnamePosix(target) orelse "/";
-    if (keep_mode == null) try cwd.createDirPath(io, dir);
+    if (keep_mode == null) make: {
+        // `createDirPath` fails on a path that ends in a symlink to a folder.
+        if (cwd.statFile(io, dir, .{})) |st| {
+            if (st.kind == .directory) break :make;
+        } else |e| if (e == error.Canceled) return e;
+        try cwd.createDirPath(io, dir);
+    }
 
     const base = std.fs.path.basenamePosix(target);
     var rnd: [8]u8 = undefined;
@@ -462,6 +468,27 @@ test "write and edit keep the file's permission mode" {
     defer dir.close(io);
     var it = dir.iterate();
     while (try it.next(io)) |e| try std.testing.expect(!std.mem.endsWith(u8, e.name, ".cx-tmp"));
+}
+
+test "write and apply_patch make new files in a folder that is a symlink" {
+    const t = try TestEnv.init(32768);
+    defer t.deinit();
+    const io = std.testing.io;
+    const reg = Registry.init(&list);
+    try t.tmp.dir.createDirPath(io, "repo/real");
+    try t.tmp.dir.symLink(io, "real", "repo/ln", .{ .is_directory = true });
+    try t.tmp.dir.symLink(io, "ln", "repo/ln2", .{ .is_directory = true });
+    for ([_][]const u8{ "ln/w", "ln2/w2", "ln/sub/w" }) |path| {
+        const r = reg.execute(&t.ctx, .{ .id = "1", .name = "write", .args_json = try std.fmt.allocPrint(t.ctx.arena, "{{\"path\":\"{s}\",\"content\":\"x\"}}", .{path}) });
+        try std.testing.expectEqualStrings(try std.fmt.allocPrint(t.ctx.arena, "wrote 1 bytes to {s}", .{path}), r.content);
+    }
+    for ([_][]const u8{ "ln/p", "ln2/p2", "ln/sub2/p" }) |path| {
+        const r = reg.execute(&t.ctx, .{ .id = "2", .name = "apply_patch", .args_json = try std.fmt.allocPrint(t.ctx.arena, "{{\"patch\":\"*** Begin Patch\\n*** Add File: {s}\\n+x\\n*** End Patch\"}}", .{path}) });
+        errdefer std.debug.print("{s}\n", .{r.content});
+        try std.testing.expectEqual(chat.ToolStatus.ok, r.status);
+    }
+    for ([_][]const u8{ "w", "w2", "sub/w", "p", "p2", "sub2/p" }) |f| _ = try t.readProjectFile(try std.fs.path.join(t.ctx.arena, &.{ "real", f }));
+    try std.testing.expectEqual(std.Io.File.Kind.sym_link, (try t.tmp.dir.statFile(io, "repo/ln", .{ .follow_symlinks = false })).kind);
 }
 
 test "write and edit go through a symlink and keep it a symlink" {
