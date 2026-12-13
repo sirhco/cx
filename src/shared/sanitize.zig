@@ -155,22 +155,46 @@ pub fn strip(gpa: std.mem.Allocator, bytes: []const u8) ![]u8 {
 /// that are not UTF-8 as `\xff`. Line breaks and tabs stay: cx lays them out itself, and code
 /// is full of them. Nothing is left out. Caller owns it.
 pub fn visible(gpa: std.mem.Allocator, bytes: []const u8) ![]u8 {
-    var out: std.Io.Writer.Allocating = .init(gpa);
-    errdefer out.deinit();
-    const w = &out.writer;
+    // Measured first: the text can be large, and grow a lot.
+    const out = try gpa.alloc(u8, visibleLen(bytes));
+    var n: usize = 0;
     var i: usize = 0;
     while (i < bytes.len) {
-        const n = std.unicode.utf8ByteSequenceLength(bytes[i]) catch 0;
-        const cp: ?u21 = if (n == 0 or i + n > bytes.len) null else std.unicode.utf8Decode(bytes[i..][0..n]) catch null;
-        if (cp) |c| {
-            if (!isRemoved(c)) w.writeAll(bytes[i..][0..n]) catch return error.OutOfMemory else if (c < 0x80) w.print("\\x{x:0>2}", .{c}) catch return error.OutOfMemory else w.print("\\u{{{x}}}", .{c}) catch return error.OutOfMemory;
-            i += n;
-        } else {
-            w.print("\\x{x:0>2}", .{bytes[i]}) catch return error.OutOfMemory;
-            i += 1;
-        }
+        var buf: [10]u8 = undefined;
+        const p = piece(bytes, i, &buf);
+        @memcpy(out[n..][0..p.shown.len], p.shown);
+        n += p.shown.len;
+        i += p.len;
     }
-    return out.toOwnedSlice();
+    return out;
+}
+
+/// The length of `visible(bytes)`. When it is `bytes.len`, nothing is written out.
+pub fn visibleLen(bytes: []const u8) usize {
+    var n: usize = 0;
+    var i: usize = 0;
+    while (i < bytes.len) {
+        var buf: [10]u8 = undefined;
+        const p = piece(bytes, i, &buf);
+        n += p.shown.len;
+        i += p.len;
+    }
+    return n;
+}
+
+/// The character at `i`, or a byte that does not start one, as `visible` shows it.
+fn piece(bytes: []const u8, i: usize, buf: *[10]u8) struct { len: usize, shown: []const u8 } {
+    const b = bytes[i];
+    if (b >= 0x20 and b < 0x7f) return .{ .len = 1, .shown = bytes[i..][0..1] };
+    const n = std.unicode.utf8ByteSequenceLength(b) catch 0;
+    const cp: ?u21 = if (n == 0 or i + n > bytes.len) null else std.unicode.utf8Decode(bytes[i..][0..n]) catch null;
+    if (cp) |c| if (!isRemoved(c)) return .{ .len = n, .shown = bytes[i..][0..n] };
+    const hex = "0123456789abcdef";
+    if (cp == null or cp.? < 0x80) {
+        buf[0..4].* = .{ '\\', 'x', hex[b >> 4], hex[b & 15] };
+        return .{ .len = 1, .shown = buf[0..4] };
+    }
+    return .{ .len = n, .shown = std.fmt.bufPrint(buf, "\\u{{{x}}}", .{cp.?}) catch unreachable };
 }
 
 // ---------------------------------------------------------------- tests

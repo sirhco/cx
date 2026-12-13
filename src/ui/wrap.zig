@@ -25,6 +25,19 @@ pub const tab_columns = 4;
 
 /// Always at least one row. Rows point into `opts`, `spans` and `arena`.
 pub fn wrap(arena: std.mem.Allocator, spans: []const Span, opts: Options) ![]const Row {
+    return (try wrapSome(arena, spans, opts, std.math.maxInt(usize))).rows;
+}
+
+pub const Some = struct {
+    rows: []const Row,
+    /// Rows that were only counted.
+    more: usize,
+};
+
+/// The first `max` rows. `max` is for the mode `exact`, where rows can be counted without
+/// laying them out.
+pub fn wrapSome(arena: std.mem.Allocator, spans: []const Span, opts: Options, max: usize) !Some {
+    std.debug.assert(opts.mode == .exact or max == std.math.maxInt(usize));
     const width = @max(opts.width, 1);
     var b: Builder = .{
         .arena = arena,
@@ -33,8 +46,9 @@ pub fn wrap(arena: std.mem.Allocator, spans: []const Span, opts: Options) ![]con
         .first_cols = try prefixColumns(arena, opts.first, width),
         .rest_cols = try prefixColumns(arena, opts.rest, width),
     };
-    try b.startRow(true);
     const text = try joined(arena, spans);
+    if (max == 0) return .{ .rows = &.{}, .more = b.count(text, b.first_cols, b.first_cols) };
+    try b.startRow(true);
     var i: usize = 0;
     // The span that `i` is in, and where it ends in `text`.
     var span: usize = 0;
@@ -47,24 +61,90 @@ pub fn wrap(arena: std.mem.Allocator, spans: []const Span, opts: Options) ![]con
         const s = spans[span].style;
         if (text[i] == '\n') {
             try b.endRow();
-            try b.startRow(false);
             i += 1;
+            if (b.rows.items.len == max) return .{ .rows = b.rows.items, .more = b.count(text[i..], b.rest_cols, b.rest_cols) };
+            try b.startRow(false);
             continue;
         }
         if (text[i] == '\t') {
             const n = @min(tab_columns - (b.cols - b.prefix_cols) % tab_columns, b.room());
+            if (b.cols + n > width and b.rows.items.len + 1 == max) break;
             try b.put("    "[0..n], s, n, true);
             i += 1;
             continue;
         }
         const unit = width_mod.unitAt(text, i);
         const shown = text[i..][0..unit.len];
+        if (b.cols + @min(unit.cols, b.room()) > width and unit.cols > 0 and b.rows.items.len + 1 == max) break;
         i += unit.len;
         if (unit.cols == 0) continue;
         if (unit.cols > b.room()) try b.put("?", s, 1, false) else try b.put(shown, s, unit.cols, shown[0] == ' ');
     }
     try b.endRow();
-    return b.rows.items;
+    return .{ .rows = b.rows.items, .more = b.count(text[i..], b.prefix_cols, b.cols) - 1 };
+}
+
+pub const Columns = struct {
+    /// What every row has for text, at least.
+    room: usize,
+    /// What the first row and every other one have.
+    first: usize,
+    later: usize,
+    /// Already used in the first row, and in the row after each line break.
+    taken: usize = 0,
+    line: usize = 0,
+};
+
+/// How many rows `text` has in the mode `exact`, without laying it out, and how many columns of
+/// the last one it takes.
+pub fn countRows(text: []const u8, c: Columns) struct { rows: usize, taken: usize } {
+    var rows: usize = 1;
+    // The columns of this row for text, and how many are taken.
+    var all = c.first;
+    var taken = c.taken;
+    var i: usize = 0;
+    while (i < text.len) {
+        // Plain text in one go; its last character may have marks after it.
+        var end = i;
+        while (end < text.len and text[end] >= 0x20 and text[end] < 0x7f) end += 1;
+        if (end < text.len and text[end] >= 0x80 and end > i) end -= 1;
+        if (end > i) {
+            const n = end - i;
+            i = end;
+            if (n <= all - taken) {
+                taken += n;
+                continue;
+            }
+            const left = n - (all - taken);
+            all = c.later;
+            const full = (left - 1) / all;
+            rows += 1 + full;
+            taken = left - full * all;
+            continue;
+        }
+        var cols: usize = undefined;
+        if (text[i] == '\n') {
+            rows += 1;
+            all = c.later;
+            taken = c.line;
+            i += 1;
+            continue;
+        } else if (text[i] == '\t') {
+            cols = @min(tab_columns - taken % tab_columns, c.room);
+            i += 1;
+        } else {
+            const unit = width_mod.unitAt(text, i);
+            cols = if (unit.cols > c.room) 1 else unit.cols;
+            i += unit.len;
+        }
+        if (taken + cols > all) {
+            rows += 1;
+            all = c.later;
+            taken = 0;
+        }
+        taken += cols;
+    }
+    return .{ .rows = rows, .taken = taken };
 }
 
 /// The text of all spans in one piece, so that units are found across their borders.
@@ -77,7 +157,7 @@ fn joined(arena: std.mem.Allocator, spans: []const Span) ![]const u8 {
     return all.items;
 }
 
-/// `text`, one line, with its tabs as spaces, as `wrap` would show them.
+/// `text` with its tabs as spaces, as `wrap` would show them.
 pub fn expandTabs(arena: std.mem.Allocator, text: []const u8) ![]const u8 {
     var out: std.ArrayList(u8) = .empty;
     var cols: usize = 0;
@@ -87,6 +167,12 @@ pub fn expandTabs(arena: std.mem.Allocator, text: []const u8) ![]const u8 {
             const n = tab_columns - cols % tab_columns;
             try out.appendSlice(arena, "    "[0..n]);
             cols += n;
+            i += 1;
+            continue;
+        }
+        if (text[i] == '\n') {
+            try out.append(arena, '\n');
+            cols = 0;
             i += 1;
             continue;
         }
@@ -124,6 +210,11 @@ const Builder = struct {
     /// Columns that every row has for text.
     fn room(b: *const Builder) usize {
         return b.width - @max(b.first_cols, b.rest_cols);
+    }
+
+    /// The rows of `text` when it goes on at `cols` in a row with `prefix` columns in front.
+    fn count(b: *const Builder, text: []const u8, prefix: usize, cols: usize) usize {
+        return countRows(text, .{ .room = b.room(), .first = b.width - prefix, .later = b.width - b.rest_cols, .taken = cols - prefix }).rows;
     }
 
     fn startRow(b: *Builder, first: bool) !void {
@@ -347,5 +438,34 @@ test "R6: rows of hostile text are as wide as they say" {
             try std.testing.expect(row.cols <= w);
         }
         _ = arena.reset(.retain_capacity);
+    }
+}
+
+test "rows after the limit are counted as they would be laid out" {
+    const parts = [_][]const u8{ "a", "bcd efg", " ", "\n", "\t", "日", "👩", "\u{200d}", "\u{301}", "1\u{fe0f}\u{20e3}", "1", "\xff" };
+    var prng: std.Random.DefaultPrng = .init(9);
+    const r = prng.random();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    for (0..20_000) |_| {
+        _ = arena.reset(.retain_capacity);
+        const a = arena.allocator();
+        var text: std.ArrayList(u8) = .empty;
+        for (0..r.uintLessThan(usize, 30)) |_| try text.appendSlice(a, parts[r.uintLessThan(usize, parts.len)]);
+        const prefixes = [_][]const Span{ &.{}, &.{.{ .text = "> " }}, &.{.{ .text = "12345" }} };
+        const opts: Options = .{
+            .width = r.intRangeAtMost(usize, 1, 14),
+            .first = prefixes[r.uintLessThan(usize, 3)],
+            .rest = prefixes[r.uintLessThan(usize, 3)],
+            .mode = .exact,
+        };
+        errdefer std.debug.print("text: {x}\nwidth: {d}\n", .{ text.items, opts.width });
+        const all = try wrap(a, &.{.{ .text = text.items }}, opts);
+        for (0..4) |max| {
+            const some = try wrapSome(a, &.{.{ .text = text.items }}, opts, max);
+            try std.testing.expectEqual(@min(max, all.len), some.rows.len);
+            try std.testing.expectEqual(all.len - some.rows.len, some.more);
+            for (all[0..some.rows.len], some.rows) |x, y| try std.testing.expectEqual(x.cols, y.cols);
+        }
     }
 }

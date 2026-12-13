@@ -92,9 +92,10 @@ pub fn prefix(text: []const u8, max: usize) []const u8 {
     return text[0..i];
 }
 
-const Decoded = struct { cp: u21, len: usize };
+/// A character, or U+FFFD for a byte that does not start one.
+pub const Decoded = struct { cp: u21, len: usize };
 
-fn decode(text: []const u8, index: usize) Decoded {
+pub fn decode(text: []const u8, index: usize) Decoded {
     if (index >= text.len) return .{ .cp = 0, .len = 0 };
     const n = std.unicode.utf8ByteSequenceLength(text[index]) catch return .{ .cp = 0xfffd, .len = 1 };
     if (index + n > text.len) return .{ .cp = 0xfffd, .len = 1 };
@@ -124,8 +125,18 @@ fn isSkinTone(cp: u21) bool {
     return cp >= 0x1f3fb and cp <= 0x1f3ff;
 }
 
-fn isPictographic(cp: u21) bool {
+pub fn isPictographic(cp: u21) bool {
     return cp >= 0xa9 and inRanges(cp, &data.pictographic);
+}
+
+/// No column of its own: it goes on the character before it.
+pub fn isZero(cp: u21) bool {
+    return cp >= 0x300 and inRanges(cp, &data.zero);
+}
+
+/// A letter, a digit or a mark, of any script.
+pub fn isName(cp: u21) bool {
+    return if (cp < 0x80) std.ascii.isAlphanumeric(@intCast(cp)) else inRanges(cp, &data.names);
 }
 
 fn inRanges(cp: u21, ranges: []const data.Range) bool {

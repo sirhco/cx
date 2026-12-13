@@ -129,6 +129,29 @@ pub fn parseDiag(arena: Allocator, text: []const u8, diag: *Diag) ParseError![]c
     return p.finish(n + 1);
 }
 
+/// A line that names a file.
+pub const Header = struct {
+    kind: enum { add, delete, update, move_to },
+    /// The line's fixed part.
+    prefix: []const u8,
+    /// Empty when it is missing.
+    path: []const u8,
+};
+
+/// Null for every other line. A blank after the colon is not needed.
+pub fn header(line: []const u8) ?Header {
+    if (!std.mem.startsWith(u8, line, "***")) return null;
+    for ([_]Header{
+        .{ .kind = .add, .prefix = "*** Add File:", .path = "" },
+        .{ .kind = .delete, .prefix = "*** Delete File:", .path = "" },
+        .{ .kind = .update, .prefix = "*** Update File:", .path = "" },
+        .{ .kind = .move_to, .prefix = "*** Move to:", .path = "" },
+    }) |h| if (std.mem.startsWith(u8, line, h.prefix)) {
+        return .{ .kind = h.kind, .prefix = h.prefix, .path = std.mem.trim(u8, std.mem.trimEnd(u8, line[h.prefix.len..], " \t\r"), " \t") };
+    };
+    return null;
+}
+
 fn isHunkPrefix(c: u8) bool {
     return c == ' ' or c == '-' or c == '+';
 }
@@ -188,11 +211,11 @@ const Parser = struct {
                 return p.top(n, m);
             },
             .update_start => {
-                if (std.mem.startsWith(u8, m, "*** Move to:")) {
+                if (header(m)) |h| if (h.kind == .move_to) {
                     if (p.move_to != null) return p.diag.fail("line {d}: a second *** Move to", .{n});
-                    p.move_to = try p.pathAfter(n, m, "*** Move to:");
+                    p.move_to = try p.pathOf(n, h);
                     return;
-                }
+                };
                 if (std.mem.startsWith(u8, raw, "@@")) return p.startHunk(n, contextOf(raw[2..]));
                 if (raw.len > 0 and isHunkPrefix(raw[0])) {
                     // Codex accepts a first hunk without its `@@` line.
@@ -239,27 +262,29 @@ const Parser = struct {
             p.state = .done;
             return;
         }
-        if (std.mem.startsWith(u8, m, "*** Add File:")) {
-            try p.startOp(n, try p.pathAfter(n, m, "*** Add File:"));
-            p.add_buf = .empty;
-            p.state = .add;
-        } else if (std.mem.startsWith(u8, m, "*** Delete File:")) {
-            try p.startOp(n, try p.pathAfter(n, m, "*** Delete File:"));
-            try p.ops.append(p.arena, .{ .delete = p.path });
-        } else if (std.mem.startsWith(u8, m, "*** Update File:")) {
-            try p.startOp(n, try p.pathAfter(n, m, "*** Update File:"));
-            p.move_to = null;
-            p.hunks = .empty;
-            p.state = .update_start;
-        } else if (m.len != 0) {
+        if (m.len == 0) return;
+        const h = header(m);
+        if (h == null or h.?.kind == .move_to)
             return p.diag.fail("line {d}: expected *** Add File:, *** Delete File:, *** Update File:, or *** End Patch", .{n});
+        try p.startOp(n, try p.pathOf(n, h.?));
+        switch (h.?.kind) {
+            .add => {
+                p.add_buf = .empty;
+                p.state = .add;
+            },
+            .delete => try p.ops.append(p.arena, .{ .delete = p.path }),
+            .update => {
+                p.move_to = null;
+                p.hunks = .empty;
+                p.state = .update_start;
+            },
+            .move_to => unreachable,
         }
     }
 
-    fn pathAfter(p: *Parser, n: usize, m: []const u8, prefix: []const u8) ParseError![]const u8 {
-        const path = std.mem.trim(u8, m[prefix.len..], " \t");
-        if (path.len == 0) return p.diag.fail("line {d}: missing path after {s}", .{ n, prefix });
-        return path;
+    fn pathOf(p: *Parser, n: usize, h: Header) ParseError![]const u8 {
+        if (h.path.len == 0) return p.diag.fail("line {d}: missing path after {s}", .{ n, h.prefix });
+        return h.path;
     }
 
     fn startOp(p: *Parser, n: usize, path: []const u8) ParseError!void {
