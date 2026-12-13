@@ -75,23 +75,37 @@ pub const Complete = struct {
                 c.update(e);
             },
             .enter, .tab => {
-                const m = mention(e.text.items, e.cursor).?;
-                const path = c.files.?[c.matches[c.selected]];
-                // All of the word, also what is behind the cursor.
-                const cursor = e.cursor;
-                const t = e.text.items;
-                while (e.cursor < t.len and !std.ascii.isWhitespace(t[e.cursor])) e.cursor += 1;
-                const result = e.replace(m.at, path) catch |err| {
-                    e.cursor = cursor;
-                    return err;
-                };
-                // Too long for the composer: nothing is put in.
-                if (result == .handled) _ = try e.insert(" ") else e.cursor = cursor;
+                try put(e, c.files.?[c.matches[c.selected]]);
                 c.update(e);
             },
             else => return false,
         }
         return true;
+    }
+
+    /// Puts `path` in place of the mention, in one step. The rest of the word behind the cursor
+    /// goes too when the path has the whole word in one piece; anything else stays.
+    fn put(e: *Editor, path: []const u8) !void {
+        const t = e.text.items;
+        const cursor = e.cursor;
+        const m = mention(t, cursor).?;
+        var end = cursor;
+        while (end < t.len and !std.ascii.isWhitespace(t[end])) end += 1;
+        while (end > cursor and isClosing(t[end - 1])) end -= 1;
+        if (std.ascii.findIgnoreCase(path, t[m.at + 1 .. end]) == null) end = cursor;
+
+        const apart = end < t.len and (std.ascii.isWhitespace(t[end]) or isClosing(t[end]));
+        const text = try std.mem.concat(e.gpa, u8, &.{ path, if (apart) "" else " " });
+        defer e.gpa.free(text);
+        e.cursor = end;
+        errdefer e.cursor = cursor;
+        // Too long for the composer: nothing is put in.
+        if (try e.replace(m.at, text) == .too_long) e.cursor = cursor;
+    }
+
+    /// Punctuation that can end a word without being part of it.
+    fn isClosing(b: u8) bool {
+        return std.mem.indexOfScalar(u8, ")]}>,.;:!?'\"`", b) != null;
     }
 
     pub fn rows(c: *const Complete, arena: std.mem.Allocator, width: usize, limit: usize) ![]const Row {
@@ -160,7 +174,7 @@ test "R26: new files do not move the selection" {
     try std.testing.expectEqualStrings("main.zig ", e.text.items);
 }
 
-test "R26: a file replaces the whole word" {
+test "R26: a file replaces the whole word, or nothing when it is too long" {
     var e = Editor.init(std.testing.allocator);
     defer e.deinit();
     var c: Complete = .{ .files = &.{"src/main.zig"} };
@@ -168,8 +182,8 @@ test "R26: a file replaces the whole word" {
     e.cursor = "see @mai".len;
     c.update(&e);
     try std.testing.expect(try c.key(&e, .{ .code = .tab }));
-    try std.testing.expectEqualStrings("see src/main.zig \nand", e.text.items);
-    try std.testing.expectEqual("see src/main.zig ".len, e.cursor);
+    try std.testing.expectEqualStrings("see src/main.zig\nand", e.text.items);
+    try std.testing.expectEqual("see src/main.zig".len, e.cursor);
 
     // No room: the text and the cursor stay.
     const filler = try std.testing.allocator.alloc(u8, @import("editor.zig").max_bytes - "@mai ".len);
@@ -182,4 +196,66 @@ test "R26: a file replaces the whole word" {
     try std.testing.expect(try c.key(&e, .{ .code = .tab }));
     try std.testing.expect(std.mem.startsWith(u8, e.text.items, "@mai x"));
     try std.testing.expectEqual("@ma".len, e.cursor);
+}
+
+test "R26: text behind the cursor goes only when the path has it" {
+    const cases = [_]struct { in: []const u8, want: []const u8 }{
+        .{ .in = "see @mai|foo bar", .want = "see src/main.zig |foo bar" },
+        .{ .in = "(see @mai|) ok", .want = "(see src/main.zig|) ok" },
+        .{ .in = "see @mai|, then", .want = "see src/main.zig|, then" },
+        .{ .in = "a @mai|https://x.y/very/long", .want = "a src/main.zig |https://x.y/very/long" },
+        .{ .in = "@mai|n.zig", .want = "src/main.zig |" },
+        .{ .in = "(see @mai|n.zig), then", .want = "(see src/main.zig|), then" },
+        .{ .in = "@mai|nice", .want = "src/main.zig |nice" },
+        .{ .in = "@MAI|N.zig\tx", .want = "src/main.zig|\tx" },
+        .{ .in = "@mai| bar", .want = "src/main.zig| bar" },
+        .{ .in = "@mai|\nbar", .want = "src/main.zig|\nbar" },
+        .{ .in = "`@mai`|", .want = "`@mai`|" },
+        .{ .in = "@mai|\"}]>`'!?;:.", .want = "src/main.zig|\"}]>`'!?;:." },
+        .{ .in = "@srcma|in.zig", .want = "src/main.zig |in.zig" },
+        .{ .in = "@|main", .want = "src/main.zig |" },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("text: {s}\n", .{case.in});
+        var e = Editor.init(std.testing.allocator);
+        defer e.deinit();
+        var c: Complete = .{ .files = &.{"src/main.zig"} };
+        const bar = std.mem.indexOfScalar(u8, case.in, '|').?;
+        _ = try e.insert(case.in[0..bar]);
+        _ = try e.insert(case.in[bar + 1 ..]);
+        e.cursor = bar;
+        c.update(&e);
+        _ = try c.key(&e, .{ .code = .tab });
+        var buf: [128]u8 = undefined;
+        const got = try std.fmt.bufPrint(&buf, "{s}|{s}", .{ e.text.items[0..e.cursor], e.text.items[e.cursor..] });
+        try std.testing.expectEqualStrings(case.want, got);
+    }
+}
+
+test "R26: without memory nothing changes, and the list still takes keys" {
+    const gpa = std.testing.allocator;
+    var failed: usize = 0;
+    // However much room the text has, and whichever allocation fails.
+    for (0..40) |room| for (0..4) |fail_index| for ([_]keys.Code{ .tab, .esc, .down }) |next| {
+        var e = Editor.init(gpa);
+        defer e.deinit();
+        try e.text.ensureTotalCapacityPrecise(gpa, "a @mai, b".len + room);
+        _ = try e.insert("a @mai, b");
+        e.cursor = "a @mai".len;
+        var c: Complete = .{ .files = &.{ "src/main.zig", "src/mainly.zig" } };
+        c.update(&e);
+        var failing = std.testing.FailingAllocator.init(gpa, .{ .fail_index = fail_index, .resize_fail_index = 0 });
+        e.gpa = failing.allocator();
+        defer e.gpa = gpa;
+        if (c.key(&e, .{ .code = .tab })) |_| {
+            try std.testing.expectEqualStrings("a src/main.zig, b", e.text.items);
+            continue;
+        } else |err| try std.testing.expectEqual(error.OutOfMemory, err);
+        failed += 1;
+        try std.testing.expectEqualStrings("a @mai, b", e.text.items);
+        try std.testing.expectEqual("a @mai".len, e.cursor);
+        e.gpa = gpa;
+        try std.testing.expect(try c.key(&e, .{ .code = next }));
+    };
+    try std.testing.expect(failed > 0);
 }
