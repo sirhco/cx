@@ -244,19 +244,6 @@ test "R25: Ctrl-C gets out of a paste that never ends" {
     try quit(t);
 }
 
-test "until there are prompts, a call is denied, a question gets an empty answer, and the turn goes on" {
-    const p = try H.Project.init("{\"tool_calls\":[{\"name\":\"shell\",\"args\":{\"command\":\"touch made\"}},{\"name\":\"question\",\"args\":{\"question\":\"Which?\"}}]}\n{\"text\":\"After both.\"}\n");
-    defer p.deinit();
-    const t = try open(p, &.{});
-    defer t.deinit();
-    try t.send("go\r");
-    try t.see("After both.");
-    try t.see("permission denied by user");
-    try t.see("✓ question  Which?");
-    try expect(!try p.fileExists("made"));
-    try quit(t);
-}
-
 /// 60 numbered paragraphs.
 const long_reply = blk: {
     @setEvalBranchQuota(10_000);
@@ -353,25 +340,39 @@ test "a named pipe in the project is refused and holds up no turn" {
     const t = try open(p, &.{});
     defer t.deinit();
     try t.send("go\r");
+    try t.see("Allow edit?");
+    try settle();
+    try t.send("y");
     try t.see("After all.");
     const log = try p.sessionLog();
-    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, log, "ff is not a regular file"));
+    try std.testing.expectEqual(@as(usize, 3), std.mem.count(u8, log, "ff is not a regular file"));
     try expect(contains(log, "a.txt:1:needle"));
     try quit(t);
 }
+
+/// A step that leaves a job behind, with the number of its process group in `pid`.
+const job = "{\"tool_calls\":[{\"name\":\"shell\",\"args\":{\"command\":\"echo $$ > pid; exec sleep 60\",\"background\":true}}]}\n";
 
 const stuck_notice = "still stopping · press Ctrl-C to quit";
 
 test "R4, R11, R16: a tool that never ends keeps nobody in cx, and the session goes on" {
     for ([_]enum { key, signal }{ .key, .signal }) |way| {
-        const p = try H.Project.init("{\"text\":\"Looking.\",\"tool_calls\":[{\"name\":\"read\",\"args\":{\"path\":\"a.txt\"}}]}\n{\"text\":\"Going on.\"}\n");
+        const p = try H.Project.init(job ++ "{\"text\":\"Looking.\",\"tool_calls\":[{\"name\":\"read\",\"args\":{\"path\":\"a.txt\"}}]}\n{\"text\":\"Going on.\"}\n");
         defer p.deinit();
+        defer p.killGroupFromPidFile("pid");
         try p.env.put("CX_TEST_HANG", "read");
         {
             const t = try open(p, &.{});
             defer t.deinit();
             try t.send("go\r");
+            try t.see("Allow shell?");
+            try t.see("background: true");
+            try settle();
+            try t.send("y");
             try t.see("• read  a.txt");
+            try p.waitForFile("pid", term.wait_ms);
+            const group = try p.readPidFile("pid");
+            try expect(!H.groupGoneWithin(group, 0));
             const began = term.nowMs();
             switch (way) {
                 .key => {
@@ -384,6 +385,8 @@ test "R4, R11, R16: a tool that never ends keeps nobody in cx, and the session g
             }
             try std.testing.expectEqual(@as(u8, if (way == .key) 0 else 1), try t.exit());
             try expect(term.nowMs() - began < 5000);
+            // The job has a group of its own, which nothing but cx ends.
+            try expect(H.groupGoneWithin(group, 1000));
             try restored(t);
             try t.see("session: ");
             try t.see("Looking.");
@@ -436,5 +439,262 @@ test "R28: going on with a session shows its last exchange" {
     var lines = std.mem.splitBackwardsScalar(u8, std.mem.trim(u8, try p.fakeLog(), "\n"), '\n');
     const last = lines.next().?;
     for ([_][]const u8{ "old", "Old reply.", "newest", "Newest reply.", "go" }) |text| try expect(contains(last, text));
+    try quit(t);
+}
+
+/// Waits out the time in which a new prompt takes no answer.
+fn settle() !void {
+    try io.sleep(.fromMilliseconds(350), .awake);
+}
+
+test "R14, R19: y writes the file, n does not, Enter does nothing; the diff is on the card" {
+    const write = "{\"tool_calls\":[{\"name\":\"write\",\"args\":{\"path\":\"a.txt\",\"content\":\"one\\n2\\nthree\\n\"}}]}\n";
+    const p = try H.Project.init("{\"tool_calls\":[{\"name\":\"read\",\"args\":{\"path\":\"a.txt\"}}]}\n" ++ write ++ write ++ "{\"text\":\"Finished.\"}\n");
+    defer p.deinit();
+    try p.writeFile("a.txt", "one\ntwo\nthree\n");
+    const t = try open(p, &.{});
+    defer t.deinit();
+    try t.send("go\r");
+    try t.see("Allow write?");
+    try t.see("- two");
+    try t.see("+ 2");
+    try settle();
+    try t.send("\r\rn");
+    try t.see("denied, ");
+    try std.testing.expectEqualStrings("one\ntwo\nthree\n", try p.readFile("a.txt"));
+    try t.see("Allow write?");
+    try settle();
+    try t.send("y");
+    try t.see("Finished.");
+    try std.testing.expectEqualStrings("one\n2\nthree\n", try p.readFile("a.txt"));
+    // Once, on the card of the call that ran.
+    try t.count("- two", 1);
+    try t.count("+ 2", 1);
+    try expect(try p.sessionLogHasLine(&.{ "\"denied\"", "write" }));
+    try quit(t);
+}
+
+test "R14, R15, R25: what is typed early, and pastes, approve nothing" {
+    const p = try H.Project.init("{\"sleep_ms\":500,\"tool_calls\":[{\"name\":\"shell\",\"args\":{\"command\":\"echo \\u001b[8m ran > ran.txt\"}}]}\n{\"text\":\"Finished.\"}\n");
+    defer p.deinit();
+    const t = try open(p, &.{});
+    defer t.deinit();
+    try t.send("go\r");
+    try t.see("waiting");
+    try t.send("yyyy");
+    try t.see("> yyyy");
+    try t.see("Allow shell?");
+    try t.see("echo \\x1b[8m ran > ran.txt");
+    try settle();
+    try t.send("\x1b[200~y\ry\r\x1b[201~");
+    try io.sleep(.fromMilliseconds(300), .awake);
+    try expect(!try p.fileExists("ran.txt"));
+    try t.send("n");
+    try t.see("Finished.");
+    try t.see("> yyyyy\n  y\n");
+    try expect(!try p.fileExists("ran.txt"));
+    try idle(t);
+    try t.send("\x03");
+    try t.gone("yyyyy");
+    try quit(t);
+}
+
+test "R14, R20: a long command, Ctrl-O, and the output of a call that fails" {
+    comptime var command: []const u8 = "";
+    comptime for (1..60) |i| {
+        command = command ++ std.fmt.comptimePrint("echo out{d:0>2}\\n", .{i});
+    };
+    const p = try H.Project.init("{\"tool_calls\":[{\"name\":\"shell\",\"args\":{\"command\":\"" ++ command ++ "exit 3\"}}]}\n{\"text\":\"Finished.\"}\n");
+    defer p.deinit();
+    const t = try open(p, &.{});
+    defer t.deinit();
+    try t.send("go\r");
+    try t.see("more lines, Ctrl-O shows all");
+    try t.count("exit 3", 0);
+    try settle();
+    try t.send("\x0f");
+    try t.see("exit 3");
+    try t.count("echo out30", 1);
+    try t.send("y");
+    try t.see("Finished.");
+    try t.see("more lines (Ctrl-O shows all)");
+    try t.count("out30", 1);
+    try t.send("\x0f");
+    try t.see("\n  [exit code 3]");
+    try t.count("output of shell", 1);
+    try t.count("\n  out30", 1);
+    try quit(t);
+}
+
+test "R8: what a tool prints steers no terminal, on its card or with Ctrl-O" {
+    const p = try H.Project.init("{\"tool_calls\":[{\"name\":\"shell\",\"args\":{\"command\":\"printf 'a\\\\033]52;c;AAAA\\\\007b\\\\033[2Jc\\\\n'\"}}]}\n{\"text\":\"Finished.\"}\n");
+    defer p.deinit();
+    const t = try open(p, &.{});
+    defer t.deinit();
+    try t.send("go\r");
+    try t.see("Allow shell?");
+    try settle();
+    try t.send("y");
+    try t.see("Finished.");
+    try t.see("    abc");
+    try t.send("\x0f");
+    try t.see("output of shell");
+    for ([_][]const u8{ "\x1b]", "\x1b[2J" }) |bad| try expect(!contains(t.vt.raw.items, bad));
+    try quit(t);
+}
+
+test "R20: Ctrl-O reads output that only the session has" {
+    const p = try H.Project.init("{\"tool_calls\":[{\"name\":\"shell\",\"args\":{\"command\":\"seq 1 20000\"}}]}\n{\"text\":\"Finished.\"}\n");
+    defer p.deinit();
+    const t = try open(p, &.{});
+    defer t.deinit();
+    try t.send("go\r");
+    try t.see("Allow shell?");
+    try settle();
+    try t.send("y");
+    try t.see("Finished.");
+    try t.count("\n  10000\n", 0);
+    try t.send("\x0f");
+    try t.see("  20000");
+    try t.count("\n  10000\n", 1);
+    try quit(t);
+}
+
+test "R11: Esc stops a running command and a permission prompt in time" {
+    const p = try H.Project.init("{\"tool_calls\":[{\"name\":\"shell\",\"args\":{\"command\":\"echo $$ > pid; sleep 30\"}}]}\n" ++
+        "{\"tool_calls\":[{\"name\":\"shell\",\"args\":{\"command\":\"true\"}},{\"name\":\"read\",\"args\":{\"path\":\"x\"}}]}\n");
+    defer p.deinit();
+    defer p.killGroupFromPidFile("pid");
+    const t = try open(p, &.{});
+    defer t.deinit();
+    try t.send("go\r");
+    try t.see("Allow shell?");
+    try settle();
+    try t.send("y");
+    try p.waitForFile("pid", term.wait_ms);
+    try t.see("• shell");
+    const first = term.nowMs();
+    try t.send("\x1b");
+    try t.see("– shell  echo $$");
+    try expect(term.nowMs() - first < 500);
+    try expect(H.groupGoneWithin(try p.readPidFile("pid"), 2000));
+    try t.see("\ncancelled\n"); // the turn has ended
+    try t.send("again\r");
+    try t.see("Allow shell?");
+    const second = term.nowMs();
+    try t.send("\x1b");
+    try t.gone("Allow shell?");
+    try t.see("– read");
+    try t.count("(cancelled, ", 3);
+    try expect(term.nowMs() - second < 500);
+    const log = try p.sessionLog();
+    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, log, "{\"turn_end\":{\"status\":\"cancelled\"}}"));
+    try expect(!contains(log, "\"denied\""));
+    try quit(t);
+}
+
+test "R11, R15: a y right before Esc or Ctrl-C, or after a signal, allows nothing" {
+    for ([_][]const u8{ "y\x1b", "y\x03", "\x03y", "" }) |keys| {
+        const p = try H.Project.init("{\"tool_calls\":[{\"name\":\"shell\",\"args\":{\"command\":\"touch made\"}}]}\n");
+        defer p.deinit();
+        const t = try open(p, &.{});
+        defer t.deinit();
+        try t.send("go\rdraft");
+        try t.see("Allow shell?");
+        try settle();
+        if (keys.len > 0) {
+            try t.send(keys);
+            try t.see("\ncancelled\n");
+            try t.see("> draft");
+            try t.send("\x03"); // the draft, which can have the `y` as well
+            try t.gone("> draft");
+            try quit(t);
+        } else {
+            try t.signal(.TERM);
+            try t.send("y");
+            try std.testing.expectEqual(@as(u8, 1), try t.exit());
+            try restored(t);
+        }
+        try t.count("Allow shell?", 0);
+        const log = try p.sessionLog();
+        try expect(contains(log, cancelled_turn) and !contains(log, "\"denied\""));
+        try expect(!try p.fileExists("made"));
+    }
+}
+
+test "R16: questions are answered by number, with the arrow keys and in words" {
+    const ask = "{\"tool_calls\":[{\"name\":\"question\",\"args\":{\"question\":\"Which colour?\",\"options\":[\"red\",\"blue\",\"green\"]}}]}\n";
+    const p = try H.Project.init(ask ++ ask ++ ask ++ "{\"text\":\"Finished.\"}\n");
+    defer p.deinit();
+    const t = try open(p, &.{});
+    defer t.deinit();
+    try t.send("go\rmy draft");
+    for ([_][]const u8{ "2", "\x1b[B", "dark red" }, [_][]const u8{ "> blue", "> red", "> dark red" }) |keys, shown| {
+        try t.see("2. blue");
+        try settle();
+        try t.send(keys);
+        try settle();
+        try t.send("\r");
+        try t.see(shown);
+    }
+    try t.see("Finished.");
+    try t.see("> my draft");
+    var lines = std.mem.splitBackwardsScalar(u8, std.mem.trim(u8, try p.fakeLog(), "\n"), '\n');
+    const last = lines.next().?;
+    for ([_][]const u8{ "\"text\":\"blue\"", "\"text\":\"red\"", "\"text\":\"dark red\"" }) |a| try expect(contains(last, a));
+    try idle(t);
+    try t.send("\x03");
+    try t.gone("my draft");
+    try quit(t);
+}
+
+test "R14, R19: a patch that moves over a file and removes a link says so, in the prompt and on the card" {
+    const patch = "*** Begin Patch\\n*** Update File: a.txt\\n*** Move to: b.txt\\n@@\\n-one\\n+two\\n*** Delete File: link\\n*** End Patch";
+    const p = try H.Project.init("{\"tool_calls\":[{\"name\":\"read\",\"args\":{\"path\":\"a.txt\"}},{\"name\":\"read\",\"args\":{\"path\":\"b.txt\"}},{\"name\":\"read\",\"args\":{\"path\":\"link\"}}]}\n" ++
+        "{\"tool_calls\":[{\"name\":\"apply_patch\",\"args\":{\"patch\":\"" ++ patch ++ "\"}}]}\n{\"text\":\"Finished.\"}\n");
+    defer p.deinit();
+    try p.writeFile("a.txt", "one\n");
+    try p.writeFile("b.txt", "other\n");
+    try p.writeFile("real.txt", "stays\n");
+    try std.testing.expectEqual(@as(u8, 0), (try p.runRaw(&.{ "ln", "-s", "real.txt", try std.fs.path.join(p.arena.allocator(), &.{ p.repo, "link" }) })).code);
+    const t = try Term.startSized(p, &.{}, 200, 24);
+    defer t.deinit();
+    try t.see(ready);
+    try t.send("go\r");
+    try t.see("Allow apply_patch?");
+    for ([_][]const u8{ "move a.txt to b.txt (replaces the file that is there)", "delete link (only the link; ", "real.txt stays)" }) |text| try t.see(text);
+    try settle();
+    try t.send("y");
+    try t.see("Finished.");
+    try idle(t);
+    for ([_][]const u8{ "move a.txt to b.txt (replaces the file that is there)", "delete link (only the link; ", "real.txt stays)" }) |text| try t.count(text, 1);
+    try std.testing.expectEqualStrings("two\n", try p.readFile("b.txt"));
+    try std.testing.expectEqualStrings("stays\n", try p.readFile("real.txt"));
+    try expect(!try p.fileExists("link"));
+    try quit(t);
+}
+
+test "R14, R15: a window that is too small for the call takes no y until it has grown" {
+    const p = try H.Project.init("{\"tool_calls\":[{\"name\":\"shell\",\"args\":{\"command\":\"touch made\\n:\\n:\\n:\"}}]}\n{\"text\":\"Finished.\"}\n");
+    defer p.deinit();
+    const t = try Term.startSized(p, &.{}, 60, 6);
+    defer t.deinit();
+    try t.see(ready);
+    try t.send("go\r");
+    try t.see("window too small · n deny");
+    try settle();
+    try t.send("y");
+    try settle();
+    try expect(!try p.fileExists("made"));
+    try t.resize(60, 24);
+    try t.see("y allow · n deny");
+    try settle();
+    try t.send("y");
+    try t.see("Finished.");
+    try expect(try p.fileExists("made"));
+    try idle(t);
+    try t.see("> y\n"); // the first one
+    try t.send("\x03");
+    try t.gone("> y\n");
     try quit(t);
 }

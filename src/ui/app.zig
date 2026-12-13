@@ -11,6 +11,7 @@ const footer = @import("footer.zig");
 const keys = @import("keys.zig");
 const markdown = @import("markdown.zig");
 const picker = @import("picker.zig");
+const prompt_mod = @import("prompt.zig");
 const style = @import("style.zig");
 const view = @import("view.zig");
 const wrap_mod = @import("wrap.zig");
@@ -42,10 +43,27 @@ pub const Action = union(enum) {
     quit,
     /// Quit without waiting for the turn, which does not end.
     abandon,
+    /// Text belongs to whoever takes the action.
     answer: struct { seq: u64, answer: bridge.Answer },
+    /// Read this output from the session and pass it to `App.output`. Owned as well.
+    read_output: []u8,
+
+    fn deinit(a: Action, gpa: std.mem.Allocator) void {
+        switch (a) {
+            .send, .read_output => |t| gpa.free(t),
+            .answer => |x| if (x.answer == .text) gpa.free(x.answer.text),
+            .cancel, .quit, .abandon => {},
+        }
+    }
 };
 
-pub const Frame = struct { finished: []const Row, rows: []const Row, cursor: ?Cursor };
+pub const Frame = struct {
+    finished: []const Row,
+    rows: []const Row,
+    cursor: ?Cursor,
+    /// The prompt is on it.
+    prompt: bool = false,
+};
 
 pub const App = struct {
     gpa: std.mem.Allocator,
@@ -85,6 +103,18 @@ pub const App = struct {
     says_leave: bool = false,
     saw_leave: bool = false,
     notice: ?Notice = null,
+    /// Takes the composer's place while the turn waits.
+    prompt: ?prompt_mod.Prompt = null,
+    /// The question that was open, and could be answered, when the paste that is coming in began.
+    /// Null: the paste goes to the composer, whatever is open when it ends.
+    paste_to: ?u64 = null,
+    /// Set by the loop: the input may have been typed as early as this, though it is read later.
+    typed_from: i64 = std.math.maxInt(i64),
+    /// The call that ended last, for Ctrl-O.
+    last_call: ?LastCall = null,
+    /// What Ctrl-O asked for is not on the terminal yet. Until then it does nothing, so that a
+    /// key held down does not pile up output.
+    printing: bool = false,
     /// Set by the loop: a paste has begun, and nothing of it came for a while.
     paste_stalled: bool = false,
     /// Until then a second Ctrl-C quits.
@@ -98,13 +128,19 @@ pub const App = struct {
     const Kind = enum { none, user, reply, card, note };
     const Running = struct { id: []u8, label: []u8, since: i64 };
     const Notice = struct { text: []const u8, until: i64 };
+    const LastCall = struct {
+        arena: std.heap.ArenaAllocator,
+        title: []const u8,
+        content: []const u8,
+        handle: ?[]const u8,
+    };
 
     pub fn init(gpa: std.mem.Allocator, size: Size) App {
         return .{ .gpa = gpa, .size = size, .out = .init(gpa), .md = .init(gpa), .editor = .init(gpa) };
     }
 
     pub fn deinit(app: *App) void {
-        for (app.actions.items) |a| if (a == .send) app.gpa.free(a.send);
+        for (app.actions.items) |a| a.deinit(app.gpa);
         app.actions.deinit(app.gpa);
         app.out.deinit();
         app.md.deinit();
@@ -112,6 +148,8 @@ pub const App = struct {
         app.tools.deinit(app.gpa);
         app.setRetry(null);
         app.editor.deinit();
+        app.closePrompt();
+        if (app.last_call) |*l| l.arena.deinit();
         app.paste.deinit(app.gpa);
         if (app.queued) |q| app.gpa.free(q);
         if (app.model) |m| app.gpa.free(m);
@@ -126,6 +164,7 @@ pub const App = struct {
             .paste_start => {
                 app.paste.clearRetainingCapacity();
                 app.paste_too_long = false;
+                app.paste_to = if (app.prompt) |*p| (if (p.ask == .question and p.armed(@min(now, app.typed_from))) p.seq else null) else null;
             },
             .paste => |bytes| {
                 if (app.paste.items.len + bytes.len > max_paste_bytes) app.paste_too_long = true;
@@ -136,21 +175,104 @@ pub const App = struct {
                 if (app.paste_too_long) return app.say(too_long_text, now);
                 const text = try editor_mod.cleanPaste(app.gpa, app.paste.items);
                 defer app.gpa.free(text);
+                if (app.prompt) |*p| {
+                    if (app.paste_to == p.seq) {
+                        if (try p.paste(text) == .too_long) app.say(too_long_text, now);
+                        return;
+                    }
+                    app.say("the paste went to your draft, which comes back after this", now);
+                }
                 try app.edited(try app.editor.insert(text), now);
             },
         }
     }
 
     fn key(app: *App, k: keys.Key, now: i64) !void {
+        if (app.prompt != null) return app.promptKey(k, now);
         if (try app.complete.key(&app.editor, k)) return;
         if (k.code == .esc) return app.stop(now);
         if (k.isCtrl('c')) return app.interrupt(now);
+        if (k.isCtrl('o')) return app.showOutput(now);
         if (k.isCtrl('d') and app.editor.text.items.len == 0) {
             if (app.phase != .running) try app.actions.append(app.gpa, .quit);
             return;
         }
         if (k.code == .enter and k.plain()) return app.submit(now);
         try app.edited(try app.editor.key(k), now);
+    }
+
+    /// Input that comes too early is taken for part of the draft.
+    fn promptKey(app: *App, k: keys.Key, now: i64) !void {
+        const p = &app.prompt.?;
+        if (k.code == .esc or k.isCtrl('c')) return app.stop(now);
+        if (!p.takes(k, @min(now, app.typed_from))) {
+            p.early_at = now;
+            if (k.code == .char and !k.ctrl and !k.alt) try app.edited(try app.editor.key(k), now);
+            return;
+        }
+        const answer: bridge.Answer = switch (try p.key(k)) {
+            .nothing => return,
+            .too_long => return app.say(too_long_text, now),
+            .show_all => {
+                if (app.printing) return;
+                try app.add(.note, try p.body(app.out.allocator(), app.width()));
+                app.printing = true;
+                return;
+            },
+            .allow => .allow,
+            .deny => .deny,
+            .text => |t| .{ .text = try shared.sanitize.strip(app.gpa, t) },
+        };
+        errdefer if (answer == .text) app.gpa.free(answer.text);
+        if (answer == .text) try app.user(answer.text);
+        try app.actions.append(app.gpa, .{ .answer = .{ .seq = p.seq, .answer = answer } });
+        app.closePrompt();
+    }
+
+    fn closePrompt(app: *App) void {
+        if (app.prompt) |*p| p.deinit();
+        app.prompt = null;
+    }
+
+    /// Ctrl-O: all of the last call's output. What the card has is not all when it is stored.
+    fn showOutput(app: *App, now: i64) !void {
+        const l = if (app.last_call) |*l| l else return app.say("no tool has run yet", now);
+        if (app.printing) return;
+        if (l.handle) |h| {
+            const own = try app.gpa.dupe(u8, h);
+            errdefer app.gpa.free(own);
+            try app.actions.append(app.gpa, .{ .read_output = own });
+        } else try app.output(l.content, l.content.len);
+        app.printing = true;
+    }
+
+    /// Prints the output of the last call; `size` is what the session has of it.
+    pub fn output(app: *App, bytes: []const u8, size: u64) !void {
+        const l = if (app.last_call) |*l| l else return;
+        const a = app.out.allocator();
+        try app.noteFmt("output of {s}:", .{l.title}, .{ .bold = true });
+        const text = std.mem.trimEnd(u8, try shared.sanitize.strip(a, bytes), "\n");
+        try app.add(.note, try wrap_mod.wrap(a, &.{.{ .text = if (text.len > 0) text else "(none)" }}, .{
+            .width = app.width(),
+            .first = &.{.{ .text = "  " }},
+            .rest = &.{.{ .text = "  " }},
+            .mode = .exact,
+        }));
+        if (size > bytes.len) try app.noteFmt("only the first {d} of {d} bytes are shown", .{ bytes.len, size }, .{ .fg = .yellow });
+    }
+
+    fn rememberCall(app: *App, t: bridge.ToolEnd) !void {
+        var arena = std.heap.ArenaAllocator.init(app.gpa);
+        errdefer arena.deinit();
+        const a = arena.allocator();
+        const call: LastCall = .{
+            .title = try std.fmt.allocPrint(a, "{s}  {s}", .{ try picker.oneLine(a, t.card.name), t.card.arg }),
+            .content = if (t.handle == null) try a.dupe(u8, t.card.content) else "",
+            .handle = if (t.handle) |h| try a.dupe(u8, h) else null,
+            .arena = arena, // last: with all that it has allocated
+        };
+        if (app.last_call) |*l| l.arena.deinit();
+        app.last_call = call;
     }
 
     const too_long_text = "that does not fit: the composer holds 256 KiB";
@@ -160,11 +282,18 @@ pub const App = struct {
         app.complete.update(&app.editor);
     }
 
-    /// Esc: ends the turn. Before cx has loaded, takes the waiting message back.
+    /// Esc: ends the turn. Before cx has loaded, takes the waiting message back. From here on
+    /// nothing is allowed: the turn stops waiting by itself, and an answer that was not given
+    /// yet is not given any more.
     fn stop(app: *App, now: i64) !void {
         switch (app.phase) {
             .running => {
                 app.stopping = app.stopping orelse now;
+                app.closePrompt();
+                var i: usize = 0;
+                while (i < app.actions.items.len) {
+                    if (app.actions.items[i] == .answer) app.actions.orderedRemove(i).deinit(app.gpa) else i += 1;
+                }
                 try app.actions.append(app.gpa, .cancel);
             },
             .loading => try app.takeBack(),
@@ -296,8 +425,8 @@ pub const App = struct {
         try app.start(q, now);
     }
 
-    /// Something the turn reported. The caller frees `item` afterwards.
-    pub fn report(app: *App, item: *const bridge.Item, now: i64) !void {
+    /// Something the turn reported. Takes what it keeps of `item`; the caller frees it afterwards.
+    pub fn report(app: *App, item: *bridge.Item, now: i64) !void {
         switch (item.what) {
             .thinking => app.working(.thinking, now),
             .text => |t| {
@@ -348,10 +477,14 @@ pub const App = struct {
                 };
                 if (app.tools.items.len == 0) app.working(.waiting, now);
                 try app.add(.card, try cards.card(app.out.allocator(), t.card, app.width()));
+                try app.rememberCall(t);
             },
             .usage => |u| if (app.ledger) |l| try l.add(app.model.?, u.record, u.context_tokens),
-            .permission => |p| try app.actions.append(app.gpa, .{ .answer = .{ .seq = p.seq, .answer = .deny } }),
-            .question => |q| try app.actions.append(app.gpa, .{ .answer = .{ .seq = q.seq, .answer = .{ .text = "" } } }),
+            .permission, .question => {
+                app.closePrompt();
+                // A turn that was stopped does not wait for an answer.
+                if (app.stopping == null) app.prompt = .init(app.gpa, item);
+            },
         }
     }
 
@@ -359,6 +492,7 @@ pub const App = struct {
         try app.endReply();
         app.clearTools();
         app.setRetry(null);
+        app.closePrompt();
         app.phase = .idle;
         switch (o) {
             .status => |s| switch (s) {
@@ -453,6 +587,8 @@ pub const App = struct {
         const stuck_now = app.stuck(now);
         app.says_leave = stuck_now and !app.paste_stalled;
         if (app.size.cols < min_size.cols or app.size.rows < min_size.rows) {
+            // Nobody can answer what is not there.
+            if (app.prompt) |*p| p.hidden();
             const rows = try wrap_mod.wrap(arena, &.{.{ .text = if (app.says_leave) stuck_text else "cx: terminal too small" }}, .{ .width = app.size.cols -| 1 });
             return .{ .finished = if (app.finished.items.len > max_held_rows) app.finished.items else &.{}, .rows = rows[0..@min(rows.len, @max(app.size.rows, 2) - 1)], .cursor = null };
         }
@@ -467,18 +603,21 @@ pub const App = struct {
         for (tools, app.tools.items) |*r, t| r.* = try progress(arena, t.label, t.since, now, w);
         const composer = try app.editor.view(arena, w, max_composer_rows);
         const notice = app.noticeText(now);
+        const open = app.prompt != null;
 
         // Few rows have no room for both, and the notice is the way out.
         const crowded = stuck_now and max_rows < 10;
         const h = view.fit(.{
             .reply = @min(reply.len, app.size.rows / 2),
             .space = @intFromBool(app.last != .none or reply.len > 0),
-            .tools = tools.len,
-            .status = @intFromBool(app.phase == .running and (tools.len == 0 or (app.retry != null and !crowded))),
-            .queued = @intFromBool(app.queued != null and !crowded),
+            .tools = if (open) 0 else tools.len, // the question itself
+            .status = @intFromBool(!open and app.phase == .running and (tools.len == 0 or (app.retry != null and !crowded))),
+            .queued = @intFromBool(!open and app.queued != null and !crowded),
             .notice = @intFromBool(notice != null),
-            .composer = composer.rows.len,
-            .list = app.complete.len,
+            .prompt = if (app.prompt) |*p| (try p.rowsFor(w)).len else 0,
+            .answer = if (app.prompt) |*p| try p.answerHeight(arena, w) else 0,
+            .composer = if (open) 0 else composer.rows.len,
+            .list = if (open) 0 else app.complete.len,
             .footer = 1,
         }, max_rows);
 
@@ -493,6 +632,14 @@ pub const App = struct {
         }, app.since, now, w));
         if (h.queued > 0) try rows.append(arena, try picker.cut(arena, &.{ .{ .text = "queued: ", .style = .{ .fg = .yellow } }, .{ .text = try picker.oneLine(arena, app.queued.?), .style = faint } }, w));
         if (h.notice > 0) try rows.append(arena, try picker.cut(arena, &.{.{ .text = notice.?, .style = .{ .fg = .yellow } }}, w));
+        if (app.prompt) |*p| {
+            try rows.appendSlice(arena, try p.shown(arena, w, h.prompt));
+            const answer = try p.answer(arena, w, h.answer);
+            const at: ?Cursor = if (answer.cursor) |c| .{ .row = rows.items.len + c.row, .col = c.col } else null;
+            try rows.appendSlice(arena, answer.rows);
+            if (h.footer > 0) try rows.append(arena, try footer.row(arena, app.model, app.ledger, w));
+            return .{ .finished = app.finished.items, .rows = rows.items, .cursor = at, .prompt = true };
+        }
         const shown = if (h.composer < composer.rows.len) try app.editor.view(arena, w, h.composer) else composer;
         const cursor: Cursor = .{ .row = rows.items.len + shown.cursor.row, .col = shown.cursor.col };
         try rows.appendSlice(arena, shown.rows);
@@ -511,9 +658,22 @@ pub const App = struct {
         return if (n.until > now) n.text else null;
     }
 
+    /// The terminal has changed its rows, so the next frame has to show the prompt again.
+    pub fn resized(app: *App, size: Size) void {
+        app.size = size;
+        if (app.prompt) |*p| p.hidden();
+    }
+
+    /// The last frame, with the prompt, is on the terminal. True when the prompt begins to wait:
+    /// what was typed until now does not answer it.
+    pub fn promptShown(app: *App, now: i64) bool {
+        return if (app.prompt) |*p| p.seen(now) else false;
+    }
+
     /// The `finished` rows of the last frame are on the terminal.
     pub fn wroteFinished(app: *App) void {
         app.finished = .empty;
+        app.printing = false;
         _ = app.out.reset(.{ .retain_with_limit = 1 << 20 });
     }
 
@@ -595,6 +755,7 @@ pub const Harness = struct {
         for (f.finished) |r| try line(a, &h.transcript, r);
         if (f.finished.len > 0) h.app.wroteFinished();
         h.app.frameSeen();
+        if (f.prompt) _ = h.app.promptShown(h.now);
         var out: std.ArrayList(u8) = .empty;
         for (f.rows) |r| try line(a, &out, r);
         for (f.rows) |r| try std.testing.expect(r.cols < h.app.size.cols);
@@ -829,17 +990,136 @@ test "R28: prompts of an earlier run come back without what could steer the term
     try std.testing.expectEqualStrings("first", h.app.editor.text.items);
 }
 
-test "R16: until there are prompts, calls are denied and questions get an empty answer" {
+test "R14, R15, R25: early input goes to the draft, and the answer comes later" {
     var h = Harness.init();
     defer h.deinit();
     try h.app.loaded("fake/m", h.now);
-    try h.event(.{ .permission = .{ .seq = 3, .call = .{ .id = "1", .name = "shell", .args_json = "{}" }, .preview = null } });
-    const denied = h.action().?.answer;
-    try std.testing.expect(denied.seq == 3 and denied.answer == .deny); // a `.text` would leave the turn waiting
-    try h.event(.{ .question = .{ .seq = 4, .text = "Which?", .options = &.{} } });
-    const answered = h.action().?.answer;
-    try std.testing.expectEqual(@as(u64, 4), answered.seq);
-    try std.testing.expectEqualStrings("", answered.answer.text);
+    try h.typed("go\r");
+    try h.sent("go");
+    const call: shared.chat.ToolCall = .{ .id = "1", .name = "shell", .args_json = "{\"command\":\"rm \\u001b[8mx\"}" };
+    try h.event(.{ .permission = .{ .seq = 9, .call = call, .preview = null } });
+    try h.typed("y\r"); // before it is painted
+    try h.has("Allow shell?\n  rm \\x1b[8mx\ny allow");
+    h.now += 299;
+    try h.typed("y\r");
+    try std.testing.expectEqual(null, h.action());
+    // A paste that began in time to be early, cut everywhere.
+    var d: keys.Decoder = .{};
+    for ("\x1b[200~y\ry\x1b[201~", 0..) |b, i| {
+        if (i == 8) h.now += 400;
+        var one: []const u8 = &.{b};
+        while (d.next(&one)) |ev| try h.app.input(ev, h.now);
+    }
+    try std.testing.expectEqual(null, h.action());
+    try h.typed("\r\x1b[200~y\x1b[201~");
+    try std.testing.expectEqual(null, h.action());
+    try h.typed("y");
+    const a = h.action().?.answer;
+    try std.testing.expectEqual(@as(u64, 9), a.seq);
+    try std.testing.expect(a.answer == .allow);
+    try h.has("> yyy\n  yy\n");
+
+    // Esc stops the turn at any time.
+    try h.event(.{ .permission = .{ .seq = 10, .call = call, .preview = null } });
+    try h.typed("\x1b");
+    try std.testing.expect(h.action().? == .cancel);
+    try h.has("> yyy\n");
+}
+
+test "R15: a paste belongs to the question that was open when it began" {
+    var h = Harness.init();
+    defer h.deinit();
+    try h.app.loaded("fake/m", h.now);
+    try h.typed("go\r");
+    try h.sent("go");
+    const options = [_][]const u8{ "red", "blue" };
+    var d: keys.Decoder = .{};
+    const feed = struct {
+        fn f(x: *Harness, dec: *keys.Decoder, bytes: []const u8) !void {
+            var left = bytes;
+            while (dec.next(&left)) |ev| try x.app.input(ev, x.now);
+        }
+    }.f;
+    try feed(&h, &d, "\x1b[200~1"); // before there is a question
+    for ([_]u64{ 1, 2 }) |seq| {
+        try h.event(.{ .question = .{ .seq = seq, .text = "Which?", .options = &options } });
+        _ = try h.screen();
+        h.now += 1000;
+        try feed(&h, &d, "\x1b[201~\r");
+        try std.testing.expectEqual(null, h.action());
+        try std.testing.expectEqual(null, h.app.prompt.?.selected);
+        if (seq == 1) try feed(&h, &d, "\x1b[200~1"); // for the first question, ends in the second
+    }
+    try std.testing.expectEqualStrings("11", h.app.editor.text.items);
+    try feed(&h, &d, "\x1b[200~2\x1b[201~\r");
+    const a = h.action().?.answer;
+    defer std.testing.allocator.free(a.answer.text);
+    try std.testing.expectEqualStrings("blue", a.answer.text);
+}
+
+test "R14, R15: a prompt that went off the screen cannot be answered" {
+    var h = Harness.init();
+    defer h.deinit();
+    try h.app.loaded("fake/m", h.now);
+    try h.typed("go\r");
+    try h.sent("go");
+    try h.event(.{ .permission = .{ .seq = 1, .call = .{ .id = "1", .name = "shell", .args_json = "{\"command\":\"" ++ shared.text.repeat("l\\n", 60) ++ "\"}" }, .preview = null } });
+    _ = try h.screen();
+    h.now += 1000;
+    h.app.size = .{ .cols = 10, .rows = 20 };
+    _ = try h.screen();
+    try h.typed("y");
+    try std.testing.expectEqual(null, h.action());
+    h.app.size = .{ .cols = 20, .rows = 6 };
+    try h.has("Allow shell?\n  l\n60 more lines, Ctrl\nwindow too small · ");
+    h.now += 1000;
+    try h.typed("\x0f"); // Ctrl-O
+    _ = try h.screen();
+    try std.testing.expectEqual(@as(usize, 60), std.mem.count(u8, h.transcript.items, "\n  l"));
+    // It is there, but with too little of the command.
+    try h.typed("y");
+    try std.testing.expectEqual(null, h.action());
+    h.app.size = .{ .cols = 20, .rows = 7 };
+    try h.has("Allow shell?\n  l\n  l\n59 more lines, Ctrl\ny allow");
+    h.now += 299;
+    try h.typed("y");
+    try std.testing.expectEqual(null, h.action());
+    h.now += 300;
+    h.app.size = .{ .cols = 20, .rows = 6 };
+    _ = try h.screen();
+    try h.typed("n");
+    try std.testing.expect(h.action().?.answer.answer == .deny);
+    try std.testing.expectEqualStrings("yyy", h.app.editor.text.items);
+}
+
+test "R16, R20: a question keeps the draft, and Ctrl-O prints a call's output" {
+    var h = Harness.init();
+    defer h.deinit();
+    try h.app.loaded("fake/m", h.now);
+    try h.typed("\x0f");
+    try h.has("no tool has run yet");
+    try h.typed("go\rdraft");
+    try h.sent("go");
+    const options = [_][]const u8{ "red", "blue" };
+    try h.event(.{ .question = .{ .seq = 4, .text = "Which?", .options = &options } });
+    try h.has("Which?\n  1. red\n  2. blue\n> \n");
+    h.now += 300;
+    try h.typed("2");
+    try h.has("❯ 2. blue\n> 2\n");
+    try h.typed("\r");
+    const a = h.action().?.answer;
+    defer std.testing.allocator.free(a.answer.text);
+    try std.testing.expectEqualStrings("blue", a.answer.text);
+    try h.has("> draft");
+    try h.event(.{ .tool_end = .{ .id = "1", .handle = null, .card = .{ .name = "shell", .arg = "ls", .status = .ok, .elapsed_ms = 1, .content = "1\n2\n3\n4\n5\n6\n7" } } });
+    try h.typed("\x0f");
+    _ = try h.screen();
+    try std.testing.expect(std.mem.endsWith(u8, h.transcript.items, "output of shell  ls:\n  1\n  2\n  3\n  4\n  5\n  6\n  7\n"));
+    try h.event(.{ .tool_end = .{ .id = "1", .handle = "b0123456789abcdef", .card = .{ .name = "shell", .arg = "ls", .status = .ok, .elapsed_ms = 1, .content = "cut" } } });
+    try h.typed("\x0f");
+    const r = h.action().?.read_output;
+    defer std.testing.allocator.free(r);
+    try std.testing.expectEqualStrings("b0123456789abcdef", r);
 }
 
 test "the cursor is never past the end of its row's text" {
@@ -901,7 +1181,29 @@ test "out of memory at any point of input and turns frees everything once" {
             try app.report(&item, 3);
             item.what = .{ .tool_end = .{ .id = "1", .handle = null, .card = .{ .name = "read", .arg = "a", .status = .ok, .elapsed_ms = 1, .content = "x" } } };
             try app.report(&item, 4);
-            try app.turnEnded(.{ .status = .done }, 5); // sends the queued one
+            // One answer of each kind, and all that Ctrl-O prints.
+            var asked: bridge.Item = .{ .arena = .init(std.testing.allocator), .what = .{ .permission = .{ .seq = 1, .call = .{ .id = "2", .name = "shell", .args_json = "{\"command\":\"a\"}" }, .preview = null } } };
+            defer asked.deinit();
+            try app.report(&asked, 5);
+            asked.what = .{ .question = .{ .seq = 2, .text = "Which?", .options = &.{ "red", "blue" } } };
+            var frames = std.heap.ArenaAllocator.init(gpa);
+            defer frames.deinit();
+            _ = try app.frame(frames.allocator(), 5);
+            _ = app.promptShown(5);
+            try type_(&app, "e\x1b[200~arly\x1b[201~", 5);
+            try type_(&app, "\x0fy", 400);
+            try app.report(&asked, 400);
+            _ = try app.frame(frames.allocator(), 400);
+            _ = app.promptShown(400);
+            try type_(&app, "\x1b[200~2\x1b[201~\r", 800);
+            app.wroteFinished();
+            try type_(&app, "\x0f", 800);
+            item.what = .{ .tool_end = .{ .id = "1", .handle = "b0123456789abcdef", .card = .{ .name = "read", .arg = "a", .status = .ok, .elapsed_ms = 1, .content = "x" } } };
+            try app.report(&item, 800);
+            app.wroteFinished();
+            try type_(&app, "\x0f", 800);
+            try std.testing.expect(app.actions.getLast() == .read_output);
+            try app.turnEnded(.{ .status = .done }, 800); // sends the queued one
             try type_(&app, "three\rdraft\x1b", 6);
             try app.turnEnded(.{ .status = .cancelled }, 7); // takes it back
             try type_(&app, "\x03\x1b[A\x03\x03\x03", 8);

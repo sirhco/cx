@@ -13,7 +13,8 @@ const picker = @import("picker.zig");
 const App = app_mod.App;
 const Bridge = bridge.Bridge;
 const Live = @import("live.zig").Live;
-const Tty = @import("tty.zig").Tty;
+const tty_mod = @import("tty.zig");
+const Tty = tty_mod.Tty;
 
 /// At most 60 frames a second; what the user types is shown at once.
 const frame_ms = 16;
@@ -121,6 +122,12 @@ const Ui = struct {
     decoder: keys.Decoder = .{},
     /// When the last byte of input came.
     input_at: i64 = 0,
+    /// When no input waited for the last time, and since when the input that `wait` reports may
+    /// have been waiting.
+    clear_at: i64 = std.math.minInt(i64) / 2,
+    typed_from: i64 = 0,
+    /// Input was read outside of the loop: do not wait for more before acting on it.
+    recheck: bool = false,
     painted_at: i64 = std.math.minInt(i64) / 2,
     quitting: bool = false,
     /// Leave without waiting for the turn.
@@ -172,23 +179,26 @@ const Ui = struct {
         var typed = false;
         var dirty = false;
         while (true) {
-            const ready = try ui.tty.poll(ui.timeout(dirty));
+            const ready = try ui.wait(if (ui.recheck) 0 else ui.timeout(dirty));
+            if (ui.recheck) typed = true;
+            ui.recheck = false;
             if (ui.tty.stopRequested()) {
                 ui.code = 1;
                 return;
             }
             if (ready.closed) return error.TerminalGone;
+            // First, because the screen no longer has what was painted.
+            if (ui.tty.takeResized()) {
+                ui.app.resized(ui.tty.size());
+                ui.live.invalidate();
+                typed = true;
+            }
             if (ready.input) {
-                try ui.readInput(ui.now());
+                try ui.readInput(ui.now(), ui.typed_from);
                 typed = true;
             }
             if (ui.decoder.escPending() and ui.now() - ui.input_at >= keys.esc_wait_ms) {
                 try ui.flushKeys();
-                typed = true;
-            }
-            if (ui.tty.takeResized()) {
-                ui.app.size = ui.tty.size();
-                ui.live.invalidate();
                 typed = true;
             }
             if (!ui.loaded and ui.load.done.load(.acquire)) try ui.finishLoading();
@@ -224,8 +234,26 @@ const Ui = struct {
         return ms;
     }
 
-    /// `t` is when the input counts as typed.
-    fn readInput(ui: *Ui, t: i64) !void {
+    /// `Tty.poll`, and finds out since when the input may have been waiting: the loop can have
+    /// been busy, or the machine.
+    fn wait(ui: *Ui, timeout_ms: ?u32) !tty_mod.Ready {
+        const waits = ui.inputWaits();
+        const ready = try ui.tty.poll(timeout_ms);
+        ui.typed_from = if (waits) ui.clear_at else ui.now();
+        if (!ready.input) _ = ui.inputWaits();
+        return ready;
+    }
+
+    fn inputWaits(ui: *Ui) bool {
+        const t = ui.now();
+        if (ui.tty.hasInput()) return true;
+        ui.clear_at = t;
+        return false;
+    }
+
+    /// `t` is when the input came, and it counts as typed at `from` for a prompt, see
+    /// `App.typed_from`.
+    fn readInput(ui: *Ui, t: i64, from: i64) !void {
         var buf: [16 << 10]u8 = undefined;
         const n = ui.tty.read(&buf) catch |e| switch (e) {
             error.WouldBlock => return,
@@ -233,6 +261,7 @@ const Ui = struct {
         if (n == 0) return error.TerminalGone;
         const pause = t - ui.input_at;
         ui.input_at = t;
+        ui.app.typed_from = from;
         // Ctrl-C ends a paste whose end got lost. What came of it stays.
         if (ui.decoder.pasting() and pause >= paste_stall_ms and n == 1 and buf[0] == 0x03) {
             if (ui.decoder.abandonPaste()) |ev| try ui.app.input(ev, t);
@@ -242,7 +271,7 @@ const Ui = struct {
         while (ui.decoder.next(&left)) |ev| try ui.app.input(ev, t);
     }
 
-    /// Nothing came after an `ESC`: all that waits for more was typed.
+    /// Nothing came after an `ESC`: all that waits for more was typed, and not only now.
     fn flushKeys(ui: *Ui) !void {
         while (ui.decoder.escPending()) if (ui.decoder.flush()) |ev| try ui.app.input(ev, ui.now());
     }
@@ -256,6 +285,13 @@ const Ui = struct {
         if (f.finished.len > 0) ui.app.wroteFinished();
         // What was typed by now was typed before the user could see this frame.
         if (!ui.tty.hasInput()) ui.app.frameSeen();
+        if (!f.prompt) return;
+        // Nor was it meant for the prompt, so read it before time goes on.
+        const t = ui.now();
+        if (ui.app.promptShown(t)) while (ui.inputWaits() and !ui.tty.stopRequested()) {
+            ui.recheck = true;
+            try ui.readInput(t, t);
+        };
     }
 
     fn finishLoading(ui: *Ui) !void {
@@ -303,7 +339,15 @@ const Ui = struct {
     }
 
     fn act(ui: *Ui) !void {
-        while (ui.app.actions.items.len > 0) switch (ui.app.actions.orderedRemove(0)) {
+        while (ui.app.actions.items.len > 0) {
+            // The `ESC` behind it can be the Esc key, which takes the answer back.
+            if (ui.app.actions.items[0] == .answer and ui.decoder.escPending()) return;
+            try ui.perform(ui.app.actions.orderedRemove(0));
+        }
+    }
+
+    fn perform(ui: *Ui, action: app_mod.Action) !void {
+        switch (action) {
             .send => |prompt| try ui.startTurn(prompt),
             .cancel => ui.cancelTurn(),
             .quit => ui.quitting = true,
@@ -311,8 +355,34 @@ const Ui = struct {
                 ui.quitting = true;
                 ui.abandoned = true;
             },
-            .answer => |a| _ = try ui.bridge.?.answer(a.seq, a.answer),
-        };
+            .answer => |a| {
+                defer if (a.answer == .text) ui.o.gpa.free(a.answer.text);
+                _ = try ui.bridge.?.answer(a.seq, a.answer);
+            },
+            .read_output => |handle| {
+                defer ui.o.gpa.free(handle);
+                try ui.readOutput(handle);
+            },
+        }
+    }
+
+    fn readOutput(ui: *Ui, handle: []const u8) !void {
+        const sess = (ui.conv orelse return ui.unreadable(error.NoSession)).sess;
+        var all: std.ArrayList(u8) = .empty;
+        defer all.deinit(ui.o.gpa);
+        const size = sess.blobSize(handle) catch |e| return ui.unreadable(e);
+        while (all.items.len < @min(size, bridge.max_output_bytes)) {
+            const part = sess.readBlob(ui.o.gpa, handle, all.items.len, bridge.max_output_bytes - all.items.len) catch |e| return ui.unreadable(e);
+            defer ui.o.gpa.free(part);
+            if (part.len == 0) break;
+            try all.appendSlice(ui.o.gpa, part);
+        }
+        try ui.app.output(all.items, size);
+    }
+
+    fn unreadable(ui: *Ui, e: anyerror) !void {
+        var buf: [160]u8 = undefined;
+        try ui.app.note(std.fmt.bufPrint(&buf, "could not read the stored output: {t}", .{e}) catch "could not read the stored output", .{ .fg = .red });
     }
 
     fn cancelTurn(ui: *Ui) void {
@@ -535,6 +605,7 @@ fn message(gpa: std.mem.Allocator, err: *std.Io.Writer, text: []const u8) !void 
 
 const pty_mod = @import("pty");
 const Pty = pty_mod.Pty;
+const guard_ms = @import("prompt.zig").guard_ms;
 
 test "R8: a message about the config has no control or direction characters" {
     var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
@@ -633,7 +704,7 @@ const TestUi = struct {
 
     fn typed(t: *TestUi, bytes: []const u8, at: i64) !void {
         try t.pty.write(bytes);
-        while ((try t.ui.tty.poll(0)).input) try t.ui.readInput(at);
+        while ((try t.ui.tty.poll(0)).input) try t.ui.readInput(at, at);
     }
 
     /// Drains until the turn has ended, and returns how.
@@ -661,7 +732,7 @@ test "input that another program took is not the end of the terminal" {
     const posix = std.posix;
     const flags = posix.system.fcntl(t.pty.slave, posix.F.GETFL, @as(usize, 0));
     _ = posix.system.fcntl(t.pty.slave, posix.F.SETFL, @as(usize, @intCast(flags)) | @as(u32, @bitCast(posix.O{ .NONBLOCK = true })));
-    try t.ui.readInput(0);
+    try t.ui.readInput(0, 0);
     try t.typed("x", 1);
     try std.testing.expectEqualStrings("x", t.ui.app.editor.text.items);
 }
@@ -1050,13 +1121,130 @@ test "R11: Ctrl-C that was pressed before the notice was on screen does not leav
     }
     try ui.paint();
     try std.testing.expect(std.mem.indexOf(u8, try t.written(), "press Ctrl-C to quit") != null);
-    try ui.readInput(ui.now());
+    try ui.readInput(ui.now(), ui.now());
     try ui.act();
     try std.testing.expect(!ui.quitting);
     try ui.paint(); // nothing new to write, but now the user could see it
     try t.typed("\x03", ui.now());
     try ui.act();
     try std.testing.expect(ui.quitting and ui.abandoned);
+}
+
+/// What the bridge would bring.
+fn ask(ui: *Ui, what: bridge.What) !void {
+    var item: bridge.Item = .{ .arena = .init(std.testing.allocator), .what = what };
+    defer item.deinit();
+    ui.app.phase = .running;
+    try ui.app.report(&item, ui.now());
+}
+
+const may_run: bridge.What = .{ .permission = .{ .seq = 1, .call = .{ .id = "1", .name = "shell", .args_json = "{\"command\":\"ls\"}" }, .preview = null } };
+
+/// Until the terminal has passed on what was typed.
+fn untilInput(ui: *Ui) !void {
+    for (0..2000) |_| {
+        if (ui.tty.hasInput()) return;
+        try std.testing.io.sleep(.fromMilliseconds(5), .awake);
+    }
+    return error.NoInput;
+}
+
+test "R15: what was typed by the time the prompt is on the terminal is read at once, for the draft" {
+    const t = try TestUi.init("");
+    defer t.deinit();
+    const ui = &t.ui;
+    try ask(ui, may_run);
+    try t.pty.write("y\x1b]y"); // the second one waits for more
+    try untilInput(ui);
+    try ui.paint();
+    try std.testing.expect(ui.recheck); // or an Esc in it would wait for the next input
+    try std.testing.expectEqualStrings("y", ui.app.editor.text.items);
+    // However long it takes until the loop goes on.
+    const back = guard_ms + 100;
+    ui.app.prompt.?.shown_at.? -= back;
+    ui.app.prompt.?.legible_at.? -= back;
+    ui.app.prompt.?.early_at -= back;
+    ui.app.typed_from -= back;
+    try ui.flushKeys();
+    try std.testing.expectEqualStrings("yy", ui.app.editor.text.items);
+    try std.testing.expectEqual(@as(usize, 0), ui.app.actions.items.len);
+    ui.app.phase = .idle;
+}
+
+test "R15: a key that waited while the loop was busy does not answer; one that came while it waited does" {
+    const t = try TestUi.init("");
+    defer t.deinit();
+    const ui = &t.ui;
+    try ask(ui, may_run);
+    try ui.paint();
+    try t.pty.write("y"); // 0 ms after the prompt, and read long after it
+    try untilInput(ui);
+    try std.testing.io.sleep(.fromMilliseconds(guard_ms + 50), .awake);
+    try std.testing.expect((try ui.wait(0)).input);
+    try ui.readInput(ui.now(), ui.typed_from);
+    try std.testing.expectEqual(@as(usize, 0), ui.app.actions.items.len);
+    try std.testing.expectEqualStrings("y", ui.app.editor.text.items);
+
+    try std.testing.expect(!(try ui.wait(guard_ms + 50)).input);
+    try t.pty.write("y");
+    try untilInput(ui);
+    try std.testing.expect((try ui.wait(0)).input);
+    try ui.readInput(ui.now(), ui.typed_from);
+    try std.testing.expect(ui.app.actions.items[0].answer.answer == .allow);
+    ui.app.phase = .idle;
+}
+
+test "R11, R15: an Esc right behind the answer takes it back, any other sequence does not" {
+    const t = try TestUi.init("");
+    defer t.deinit();
+    const ui = &t.ui;
+    for ([_]bool{ true, false }) |esc| {
+        ui.app.stopping = null;
+        try ask(ui, may_run);
+        try ui.paint();
+        try t.typed("y\x1b", ui.now() + guard_ms);
+        try ui.act(); // the loop goes on before it is clear what the `ESC` is
+        try std.testing.expectEqual(@as(usize, 1), ui.app.actions.items.len);
+        if (esc) try ui.flushKeys() else try t.typed("[C", ui.now() + guard_ms);
+        try std.testing.expectEqual(@as(usize, 1), ui.app.actions.items.len);
+        try std.testing.expect(ui.app.actions.items[0] == @as(std.meta.Tag(app_mod.Action), if (esc) .cancel else .answer));
+        try ui.act();
+        try std.testing.expectEqual(@as(usize, 0), ui.app.actions.items.len);
+    }
+    ui.app.phase = .idle;
+}
+
+test "R16, R25: a paste that stalls at a question and is ended by Ctrl-C answers nothing and is not lost" {
+    const t = try TestUi.init("");
+    defer t.deinit();
+    const ui = &t.ui;
+    const which: bridge.What = .{ .question = .{ .seq = 1, .text = "Which?", .options = &.{ "red", "blue" } } };
+    for ([_]bool{ false, true }) |closes| {
+        try ask(ui, which);
+        try ui.paint();
+        const at = ui.now() + 1000;
+        try t.typed("\x1b[200~2", at);
+        ui.notePaste(at + paste_stall_ms);
+        _ = try t.written();
+        try ui.paint();
+        try std.testing.expect(std.mem.indexOf(u8, try t.written(), "press Ctrl-C to end it") != null);
+        if (closes) try ui.app.turnEnded(.{ .status = .failed }, at); // the question has gone
+        try t.typed("\x03", at + paste_stall_ms);
+        try std.testing.expect(!ui.decoder.pasting());
+        try std.testing.expectEqual(null, ui.app.stopping);
+        try std.testing.expectEqual(@as(usize, 0), ui.app.actions.items.len);
+        if (closes) {
+            try std.testing.expectEqualStrings("2", ui.app.editor.text.items);
+        } else {
+            ui.notePaste(at + paste_stall_ms);
+            try ui.paint();
+            try std.testing.expect(std.mem.indexOf(u8, try t.written(), "❯ 2. ") != null);
+            try t.typed("\r", at + paste_stall_ms + 1); // the user sends it
+            try std.testing.expectEqualStrings("blue", ui.app.actions.items[0].answer.answer.text);
+            try ui.act();
+        }
+    }
+    ui.app.phase = .idle;
 }
 
 test "R25: the loop says that Ctrl-C ends a paste that has stalled" {

@@ -21,6 +21,8 @@ pub const max_effect_rows = 20_000;
 const max_line_bytes = 2000;
 
 const faint: Style = .{ .fg = .gray };
+/// Only the note that `effect` starts with has it.
+const left_out: Style = .{ .fg = .yellow, .bold = true };
 /// In front of the later rows of a title. No title and no row of a diff starts like this.
 const title_rest = "  ↳ ";
 
@@ -348,6 +350,12 @@ pub fn effect(arena: std.mem.Allocator, call: chat.ToolCall, preview: ?tools.Pre
     return sheet.finish();
 }
 
+/// How many rows at the start of an `effect` say that a part of it was left out.
+pub fn noteRows(rows: []const Row) usize {
+    for (rows, 0..) |r, i| if (r.spans.len == 0 or !std.meta.eql(r.spans[0].style, left_out)) return i;
+    return rows.len;
+}
+
 /// Lays out rows up to `max_effect_rows`, and counts the ones after that.
 const Sheet = struct {
     arena: std.mem.Allocator,
@@ -437,7 +445,7 @@ const Sheet = struct {
         var dropped: usize = 0;
         while (true) {
             const text = try std.fmt.allocPrint(s.arena, "Too large to show in full: {s}{d} lines are left out at the end.", .{ if (s.uncounted) "at least " else "", s.more + dropped });
-            const top = try wrap_mod.wrap(s.arena, &.{.{ .text = text, .style = .{ .fg = .yellow, .bold = true } }}, .{ .width = s.width });
+            const top = try wrap_mod.wrap(s.arena, &.{.{ .text = text, .style = left_out }}, .{ .width = s.width });
             if (s.rows.items.len + top.len - dropped <= max_effect_rows)
                 return std.mem.concat(s.arena, Row, &.{ top, s.rows.items[0 .. s.rows.items.len - dropped] });
             dropped = s.rows.items.len + top.len - max_effect_rows;
