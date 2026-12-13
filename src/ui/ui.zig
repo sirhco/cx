@@ -17,4 +17,5 @@ test {
     _ = @import("written.zig");
     _ = @import("diff.zig");
     _ = @import("cards.zig");
+    _ = @import("bridge.zig");
 }
