@@ -83,7 +83,7 @@ pub const Load = struct {
     /// Why cx cannot start.
     failure: ?[]const u8 = null,
 
-    fn task(l: *Load) void {
+    pub fn task(l: *Load) void {
         l.o.load(l) catch |e| {
             l.failure = std.fmt.allocPrint(l.arena.allocator(), "could not start: {t}", .{e}) catch "out of memory";
         };
@@ -117,7 +117,7 @@ pub const Load = struct {
     }
 };
 
-const Ui = struct {
+pub const Ui = struct {
     o: Options,
     tty: Tty,
     app: App,
@@ -164,7 +164,7 @@ const Ui = struct {
     /// What the completion list points into.
     files: ?std.heap.ArenaAllocator = null,
 
-    fn init(ui: *Ui, o: Options) !void {
+    pub fn init(ui: *Ui, o: Options) !void {
         ui.* = .{
             .o = o,
             .tty = try Tty.open(o.in, o.out),
@@ -270,7 +270,7 @@ const Ui = struct {
 
     /// `t` is when the input came, and it counts as typed at `from` for a prompt, see
     /// `App.typed_from`.
-    fn readInput(ui: *Ui, t: i64, from: i64) !void {
+    pub fn readInput(ui: *Ui, t: i64, from: i64) !void {
         var buf: [16 << 10]u8 = undefined;
         const n = ui.tty.read(&buf) catch |e| switch (e) {
             error.WouldBlock => return,
@@ -314,7 +314,7 @@ const Ui = struct {
         };
     }
 
-    fn finishLoading(ui: *Ui) !void {
+    pub fn finishLoading(ui: *Ui) !void {
         ui.loaded = true;
         if (ui.loading) |*f| f.await(ui.o.io);
         const l = &ui.load;
@@ -560,7 +560,7 @@ const Ui = struct {
 
     /// Stops what runs, puts the terminal back and frees everything. Returns the exit code.
     /// Ends the process instead when something does not stop in time.
-    fn leave(ui: *Ui, err: *std.Io.Writer) u8 {
+    pub fn leave(ui: *Ui, err: *std.Io.Writer) u8 {
         if (!ui.waitForLoad()) {
             // It may hang on the disk for good. It wrote nothing that must be completed, and its
             // session lock ends with the process.
@@ -719,6 +719,8 @@ fn message(gpa: std.mem.Allocator, err: *std.Io.Writer, text: []const u8) !void 
 
 const pty_mod = @import("pty");
 const Pty = pty_mod.Pty;
+const TestUi = @import("test_ui.zig").TestUi;
+const untilInput = @import("test_ui.zig").untilInput;
 const guard_ms = @import("prompt.zig").guard_ms;
 const quiet_ms = @import("prompt.zig").quiet_ms;
 
@@ -751,88 +753,6 @@ test "R3: the first frame is on the terminal before anything is loaded" {
     try std.testing.expect(Fake.seen);
     try std.testing.expectEqualStrings("cx: stop here\n", err.buffered());
 }
-
-/// A `Ui` on a pseudo-terminal in a throwaway project with the fake provider, without its loop
-/// and without a list of files.
-pub const TestUi = struct {
-    tmp: std.testing.TmpDir,
-    arena: std.heap.ArenaAllocator,
-    env: std.process.Environ.Map,
-    pty: Pty,
-    ui: Ui,
-    left: bool = false,
-
-    /// Loads with one turn's `script`.
-    pub fn init(script: []const u8) !*TestUi {
-        const gpa = std.testing.allocator;
-        const io = std.testing.io;
-        const t = try gpa.create(TestUi);
-        errdefer gpa.destroy(t);
-        t.* = .{ .tmp = std.testing.tmpDir(.{}), .arena = .init(gpa), .env = .init(gpa), .pty = undefined, .ui = undefined };
-        errdefer t.tmp.cleanup();
-        errdefer t.arena.deinit();
-        errdefer t.env.deinit();
-        const a = t.arena.allocator();
-        try t.tmp.dir.createDirPath(io, "repo/.git");
-        try t.tmp.dir.createDirPath(io, "home");
-        try t.tmp.dir.writeFile(io, .{ .sub_path = "script.jsonl", .data = script });
-        const base = try t.tmp.dir.realPathFileAlloc(io, ".", a);
-        for ([_][2][]const u8{
-            .{ "HOME", base },
-            .{ "CX_HOME", try std.fs.path.join(a, &.{ base, "home" }) },
-            .{ "CX_NO_KEYCHAIN", "1" },
-            .{ "CX_FAKE_SCRIPT", try std.fs.path.join(a, &.{ base, "script.jsonl" }) },
-            .{ "CX_CONFIG_CONTENT", "{\"model\":\"fake/m\"}" },
-        }) |v| try t.env.put(v[0], v[1]);
-        t.pty = try Pty.open(80, 24);
-        errdefer t.pty.close();
-        try t.ui.init(.{ .gpa = gpa, .io = io, .env = &t.env, .in = t.pty.slave, .out = t.pty.slave, .cwd = try std.fs.path.join(a, &.{ base, "repo" }), .walk = null });
-        errdefer _ = t.leave();
-        t.ui.load.tty = &t.ui.tty;
-        Load.task(&t.ui.load);
-        try t.ui.finishLoading();
-        // A request or turn left behind on a busy machine would make `leave` end the test program.
-        t.ui.rt.?.gw.abandon_grace_ms = 60_000;
-        t.ui.turn_grace_ms = 60_000;
-        t.ui.walk_grace_ms = 60_000;
-        return t;
-    }
-
-    pub fn leave(t: *TestUi) u8 {
-        if (t.left) return t.ui.code;
-        t.left = true;
-        var none: std.Io.Writer.Discarding = .init(&.{});
-        return t.ui.leave(&none.writer);
-    }
-
-    pub fn deinit(t: *TestUi) void {
-        _ = t.leave();
-        t.pty.close();
-        t.env.deinit();
-        t.arena.deinit();
-        t.tmp.cleanup();
-        std.testing.allocator.destroy(t);
-    }
-
-    /// All that cx wrote since the last call.
-    pub fn written(t: *TestUi) ![]const u8 {
-        return t.pty.output(t.arena.allocator());
-    }
-
-    pub fn typed(t: *TestUi, bytes: []const u8, at: i64) !void {
-        try t.pty.write(bytes);
-        while ((try t.ui.tty.poll(0)).input) try t.ui.readInput(at, at);
-    }
-
-    /// Drains until the turn has ended, and returns how.
-    fn end(t: *TestUi, items: *std.ArrayList(bridge.Item)) !bridge.Outcome {
-        for (0..2000) |_| {
-            if (try t.ui.bridge.?.drain(items)) |o| return o;
-            try std.testing.io.sleep(.fromMilliseconds(5), .awake);
-        }
-        return error.TurnNeverEnded;
-    }
-};
 
 test "keys that were held back come out together" {
     const t = try TestUi.init("");
@@ -1256,15 +1176,6 @@ fn ask(ui: *Ui, what: bridge.What) !void {
 }
 
 const may_run: bridge.What = .{ .permission = .{ .seq = 1, .call = .{ .id = "1", .name = "shell", .args_json = "{\"command\":\"ls\"}" }, .preview = null } };
-
-/// Until the terminal has passed on what was typed.
-pub fn untilInput(ui: *Ui) !void {
-    for (0..2000) |_| {
-        if (ui.tty.hasInput()) return;
-        try std.testing.io.sleep(.fromMilliseconds(5), .awake);
-    }
-    return error.NoInput;
-}
 
 test "R15: what was typed by the time the prompt is on the terminal is read at once, for the draft" {
     const t = try TestUi.init("");

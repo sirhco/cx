@@ -430,7 +430,7 @@ test "R16: answers by number, by arrow keys and in words" {
 
 // In the app.
 
-const Harness = @import("app.zig").Harness;
+const Harness = @import("test_ui.zig").Harness;
 
 fn permission(seq: u64, command: []const u8, arena: std.mem.Allocator) !bridge.What {
     return .{ .permission = .{ .seq = seq, .call = .{ .id = "1", .name = "shell", .args_json = try std.fmt.allocPrint(arena, "{{\"command\":\"{s}\"}}", .{command}) }, .preview = null } };

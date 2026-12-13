@@ -8,8 +8,6 @@ const app_mod = @import("app.zig");
 const footer = @import("footer.zig");
 const keys = @import("keys.zig");
 const picker = @import("picker.zig");
-const TestUi = @import("run.zig").TestUi;
-const untilInput = @import("run.zig").untilInput;
 
 pub const Command = union(enum) {
     /// The model named after it; null opens the list.
@@ -139,7 +137,9 @@ test "R27: /cost per model and in total; ages of sessions" {
 
 // What the app does with them.
 
-const Harness = app_mod.Harness;
+const Harness = @import("test_ui.zig").Harness;
+const TestUi = @import("test_ui.zig").TestUi;
+const untilInput = @import("test_ui.zig").untilInput;
 const expect = std.testing.expect;
 
 fn ready() !Harness {

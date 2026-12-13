@@ -1,0 +1,182 @@
+//! What the tests of turns share: a surface that counts, and all that a `Turn` needs.
+const std = @import("std");
+const shared = @import("../shared/shared.zig");
+const auth = @import("../auth/auth.zig");
+const config = @import("../config/config.zig");
+const gateway = @import("../gateway/gateway.zig");
+const tools = @import("../tools/tools.zig");
+const session = @import("../session/session.zig");
+const surface = @import("surface.zig");
+const Turn = @import("loop.zig").Turn;
+const chat = shared.chat;
+
+pub const RecordingSurface = struct {
+    events: u32 = 0,
+    tool_results: u32 = 0,
+    decision: surface.Decision = .allow,
+    asks: u32 = 0,
+    previews: u32 = 0,
+    last_failure: [256]u8 = undefined,
+    last_failure_len: usize = 0,
+    pub fn of(ctx: *anyopaque) *RecordingSurface {
+        return @ptrCast(@alignCast(ctx));
+    }
+    pub fn onEvent(ctx: *anyopaque, ev: gateway.Event) anyerror!void {
+        const self = of(ctx);
+        self.events += 1;
+        if (ev == .failure) {
+            const n = @min(ev.failure.message.len, self.last_failure.len);
+            @memcpy(self.last_failure[0..n], ev.failure.message[0..n]);
+            self.last_failure_len = n;
+        }
+    }
+    pub fn onToolStart(_: *anyopaque, _: chat.ToolCall) anyerror!void {}
+    pub fn onToolResult(ctx: *anyopaque, _: chat.ToolResult) anyerror!void {
+        of(ctx).tool_results += 1;
+    }
+    pub fn ask(ctx: *anyopaque, _: chat.ToolCall, preview: ?tools.Preview) surface.Decision {
+        of(ctx).asks += 1;
+        of(ctx).previews += @intFromBool(preview != null);
+        return of(ctx).decision;
+    }
+    pub fn get(self: *RecordingSurface) surface.Surface {
+        return .{ .ctx = self, .onEventFn = onEvent, .onToolStartFn = onToolStart, .onToolResultFn = onToolResult, .askPermissionFn = ask, .asker = null };
+    }
+    pub fn failure(self: *const RecordingSurface) []const u8 {
+        return self.last_failure[0..self.last_failure_len];
+    }
+};
+
+/// Runs turns in a throwaway project with the fake provider. Heap-allocated so the pointers between fields stay valid.
+pub const LoopHarness = struct {
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    tmp: std.testing.TmpDir,
+    base: [:0]u8,
+    root: []u8,
+    env: std.process.Environ.Map,
+    cfg: config.Config,
+    net: shared.net.Client,
+    creds: auth.credentials.Credentials,
+    gw: gateway.Gateway,
+    store: session.Store,
+    sess: *session.Session,
+    history_arena: std.heap.ArenaAllocator,
+    history: std.ArrayList(chat.Message),
+    registry: tools.Registry,
+    tool_state: tools.State,
+    cancel: std.atomic.Value(bool),
+    surface_state: RecordingSurface,
+    yes: bool,
+    t: Turn,
+    canceller: ?std.Io.Future(void),
+    model_ref: []const u8,
+
+    pub fn init(script: []const u8, max_steps: u32, list: []const tools.Tool) !*LoopHarness {
+        const gpa = std.testing.allocator;
+        const io = std.testing.io;
+        const h = try gpa.create(LoopHarness);
+        errdefer gpa.destroy(h);
+        h.gpa = gpa;
+        h.io = io;
+        h.tmp = std.testing.tmpDir(.{});
+        errdefer h.tmp.cleanup();
+        try h.tmp.dir.createDirPath(io, "repo/.git");
+        try h.tmp.dir.createDirPath(io, "home");
+        try h.tmp.dir.writeFile(io, .{ .sub_path = "script.jsonl", .data = script });
+        h.base = try h.tmp.dir.realPathFileAlloc(io, ".", gpa);
+        h.root = try std.fs.path.join(gpa, &.{ h.base, "repo" });
+        h.history_arena = std.heap.ArenaAllocator.init(gpa);
+        const a = h.history_arena.allocator();
+        const home = try std.fs.path.join(a, &.{ h.base, "home" });
+        h.env = .init(gpa);
+        try h.env.put("CX_HOME", home);
+        try h.env.put("CX_NO_KEYCHAIN", "1");
+        try h.env.put("CX_FAKE_SCRIPT", try std.fs.path.join(a, &.{ h.base, "script.jsonl" }));
+        try h.env.put("CX_FAKE_LOG", try std.fs.path.join(a, &.{ h.base, "fake.log" }));
+        h.cfg = .{ .model = "fake/m", .max_steps = max_steps };
+        h.net = try shared.net.Client.init(gpa, io, &h.env);
+        h.creds = auth.credentials.Credentials.init(gpa, io, &h.env, home, &h.cfg, &h.net);
+        h.gw = gateway.Gateway.init(gpa, io, &h.env, &h.cfg, &h.net, &h.creds);
+        h.store = session.Store.init(gpa, io, home);
+        h.sess = try h.store.create(h.root, "fake/m");
+        h.history = .empty;
+        h.registry = tools.Registry.init(list);
+        h.tool_state = tools.State.init(gpa);
+        h.cancel = std.atomic.Value(bool).init(false);
+        h.surface_state = .{};
+        h.yes = false;
+        h.canceller = null;
+        h.model_ref = "fake/m";
+        return h;
+    }
+
+    pub fn deinit(h: *LoopHarness) void {
+        if (h.canceller) |*f| f.cancel(h.io);
+        h.tool_state.deinit(h.io);
+        h.sess.close();
+        h.gw.deinit();
+        h.creds.deinit();
+        h.net.deinit();
+        h.env.deinit();
+        h.history_arena.deinit();
+        h.gpa.free(h.root);
+        h.gpa.free(h.base);
+        h.tmp.cleanup();
+        h.gpa.destroy(h);
+    }
+
+    /// Rebuilds the Turn from the current harness fields (picks up `yes` and `surface_state.decision`).
+    pub fn turn(h: *LoopHarness) *Turn {
+        h.t = .{
+            .gpa = h.gpa,
+            .io = h.io,
+            .env = &h.env,
+            .cfg = &h.cfg,
+            .gw = &h.gw,
+            .registry = &h.registry,
+            .session = h.sess,
+            .history = &h.history,
+            .history_arena = h.history_arena.allocator(),
+            .surface = h.surface_state.get(),
+            .cancel = &h.cancel,
+            .model_ref = h.model_ref,
+            .root = h.root,
+            .cwd = h.root,
+            .yes = h.yes,
+            .tool_state = &h.tool_state,
+            .net = &h.net,
+        };
+        return &h.t;
+    }
+
+    pub fn readFakeLog(h: *LoopHarness) ![]u8 {
+        return h.tmp.dir.readFileAlloc(h.io, "fake.log", h.history_arena.allocator(), .limited(1 << 20));
+    }
+
+    pub fn sessionLog(h: *LoopHarness) ![]u8 {
+        const bytes = try h.sess.logBytes(h.gpa);
+        defer h.gpa.free(bytes);
+        return h.history_arena.allocator().dupe(u8, bytes);
+    }
+
+    /// Sets the cancel flag after `ms` milliseconds, from a concurrent task.
+    pub fn cancelAfterMs(h: *LoopHarness, ms: u64) void {
+        const Flip = struct {
+            fn go(c: *std.atomic.Value(bool), i: std.Io, delay: u64) void {
+                i.sleep(.fromMilliseconds(@intCast(delay)), .awake) catch return;
+                c.store(true, .release);
+            }
+        };
+        h.canceller = h.io.concurrent(Flip.go, .{ &h.cancel, h.io, ms }) catch null;
+    }
+
+    /// The session log replays to the in-memory history with nothing to repair.
+    pub fn expectReplayable(h: *LoopHarness) !void {
+        var arena = std.heap.ArenaAllocator.init(h.gpa);
+        defer arena.deinit();
+        const hist = try session.replay.load(arena.allocator(), try h.sessionLog());
+        try std.testing.expectEqual(@as(usize, 0), hist.repaired);
+        try std.testing.expectEqual(h.history.items.len, hist.messages.len);
+    }
+};

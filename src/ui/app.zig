@@ -922,76 +922,7 @@ fn progress(arena: std.mem.Allocator, label: []const u8, since: i64, now: i64, w
 
 // ---------------------------------------------------------------- tests
 
-pub const Harness = struct {
-    app: App,
-    arena: std.heap.ArenaAllocator,
-    now: i64 = 1_000_000,
-    /// Everything that was finished, one line per row.
-    transcript: std.ArrayList(u8) = .empty,
-
-    pub fn init() Harness {
-        return .{ .app = .init(std.testing.allocator, .{ .cols = 60, .rows = 20 }), .arena = .init(std.testing.allocator) };
-    }
-    pub fn deinit(h: *Harness) void {
-        h.app.deinit();
-        h.arena.deinit();
-    }
-    pub fn typed(h: *Harness, input: []const u8) !void {
-        var d: keys.Decoder = .{};
-        var left = input;
-        while (d.next(&left)) |ev| try h.app.input(ev, h.now);
-        while (d.escPending()) if (d.flush()) |ev| try h.app.input(ev, h.now);
-    }
-    pub fn event(h: *Harness, what: bridge.What) !void {
-        var item: bridge.Item = .{ .arena = .init(std.testing.allocator), .what = what };
-        defer item.deinit();
-        // As from the bridge: nothing of the item may be used after it is freed.
-        if (what == .tool_end) {
-            const c = &item.what.tool_end.card;
-            c.arg = try item.arena.allocator().dupe(u8, c.arg);
-            c.content = try item.arena.allocator().dupe(u8, c.content);
-        }
-        try h.app.report(&item, h.now);
-    }
-    pub fn text(h: *Harness, t: []const u8) !void {
-        var list: std.ArrayList(u8) = .empty;
-        try list.appendSlice(h.arena.allocator(), t);
-        try h.event(.{ .text = list });
-    }
-    /// The live region, after moving finished rows to `transcript`.
-    pub fn screen(h: *Harness) ![]const u8 {
-        const a = h.arena.allocator();
-        const f = try h.app.frame(a, h.now);
-        for (f.finished) |r| try line(a, &h.transcript, r);
-        if (f.finished.len > 0) h.app.wroteFinished();
-        h.app.frameSeen();
-        if (f.prompt) _ = h.app.promptShown(h.now);
-        var out: std.ArrayList(u8) = .empty;
-        for (f.rows) |r| try line(a, &out, r);
-        for (f.rows) |r| try std.testing.expect(r.cols < h.app.size.cols);
-        try std.testing.expect(f.rows.len < h.app.size.rows);
-        if (f.cursor) |c| try std.testing.expect(c.col <= f.rows[c.row].cols);
-        return out.items;
-    }
-    fn line(a: std.mem.Allocator, out: *std.ArrayList(u8), r: Row) !void {
-        for (r.spans) |s| try out.appendSlice(a, s.text);
-        try out.append(a, '\n');
-    }
-    pub fn has(h: *Harness, text_: []const u8) !void {
-        const s = try h.screen();
-        if (std.mem.indexOf(u8, s, text_) != null) return;
-        std.debug.print("not on screen: {s}\n{s}", .{ text_, s });
-        return error.NotOnScreen;
-    }
-    pub fn action(h: *Harness) ?Action {
-        return if (h.app.actions.items.len > 0) h.app.actions.orderedRemove(0) else null;
-    }
-    pub fn sent(h: *Harness, want: []const u8) !void {
-        const a = h.action() orelse return error.NothingSent;
-        defer std.testing.allocator.free(a.send);
-        try std.testing.expectEqualStrings(want, a.send);
-    }
-};
+const Harness = @import("test_ui.zig").Harness;
 
 test "R3, R10, R29: messages wait for loading and for the turn" {
     var h = Harness.init();

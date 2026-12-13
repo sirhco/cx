@@ -111,8 +111,8 @@ test "R26, R8: names that could steer the terminal or break the line are not off
     }
 }
 
-const TestUi = @import("run.zig").TestUi;
-const untilInput = @import("run.zig").untilInput;
+const TestUi = @import("test_ui.zig").TestUi;
+const untilInput = @import("test_ui.zig").untilInput;
 const expect = std.testing.expect;
 
 /// A walk that takes as long as the test wants.
