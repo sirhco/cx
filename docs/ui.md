@@ -78,7 +78,7 @@ Esc and Ctrl-C normally stop a turn at once. When it still runs after 1.5 second
 
 When cx cannot save the session, for example because the disk is full, the turn stops with an error. The session then goes on from what was saved, and the model does not know the rest; cx says whether your message is part of that.
 
-The tools for files refuse everything that is not a regular file, such as named pipes and devices, because reading one may never end.
+The tools for files refuse everything that is not a regular file, such as named pipes and devices, because reading one may never end. A config file that is not a regular file, such as a `cx.jsonc` that is a pipe, is an error when cx starts.
 
 ## Colours
 

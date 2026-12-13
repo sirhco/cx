@@ -2,7 +2,7 @@
 //! model never read or that changed on disk since. Stores a SHA-256 of each file's full
 //! content, keyed by its absolute normalized path. Safe for concurrent tool calls.
 const std = @import("std");
-const regular_file = @import("regular_file.zig");
+const regular_file = @import("../shared/shared.zig").regular_file;
 
 const Sha256 = std.crypto.hash.sha2.Sha256;
 

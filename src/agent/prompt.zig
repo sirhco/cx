@@ -131,18 +131,15 @@ const Files = struct {
         const budget = @min(max_file_bytes, max_total_bytes - self.total);
         if (budget == 0) return;
         const real = std.Io.Dir.cwd().realPathFileAlloc(self.io, path, self.arena) catch |e| switch (e) {
-            error.OutOfMemory => return error.OutOfMemory,
+            error.OutOfMemory, error.Canceled => |x| return x,
             else => return,
         };
         if (confine) |c| if (!within(real, c)) return;
         for (self.blocks.items) |b| if (std.mem.eql(u8, b.source, real)) return;
-        const st = std.Io.Dir.cwd().statFile(self.io, real, .{}) catch return;
-        // Never open a FIFO or device: opening or reading one can block forever.
-        if (st.kind != .file) return;
-        var file = std.Io.Dir.cwd().openFile(self.io, real, .{}) catch return;
+        var file = shared.regular_file.open(self.io, real, .{}) catch |e| return if (e == error.Canceled) error.Canceled;
         defer file.close(self.io);
         const buf = try self.arena.alloc(u8, budget + 1);
-        const n = file.readPositionalAll(self.io, buf, 0) catch return;
+        const n = file.readPositionalAll(self.io, buf, 0) catch |e| return if (e == error.Canceled) error.Canceled;
         const truncated = n > budget;
         const content = if (truncated) utf8Floor(buf[0..budget]) else buf[0..n];
         try self.blocks.append(self.arena, .{ .source = real, .content = content, .truncated = truncated });

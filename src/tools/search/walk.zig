@@ -10,7 +10,7 @@
 //! are cx's private state are skipped (and never entered) and `skipped_private` is set.
 const std = @import("std");
 const ignore = @import("ignore.zig");
-const regular_file = @import("../regular_file.zig");
+const regular_file = @import("../../shared/shared.zig").regular_file;
 const state_guard = @import("../state_guard.zig");
 
 /// Most directory entries read in one walk.

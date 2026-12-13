@@ -243,7 +243,7 @@ pub const TestEnv = struct {
 
     /// Makes `<root>/<rel>` a named pipe.
     pub fn makeProjectPipe(t: *TestEnv, rel: []const u8) !void {
-        return @import("regular_file.zig").makePipe(try std.fs.path.join(t.ctx.arena, &.{ t.root, rel }));
+        return shared.regular_file.makePipe(try std.fs.path.join(t.ctx.arena, &.{ t.root, rel }));
     }
 
     /// Writes `data` to `<root>/<rel>`, creating parent directories.

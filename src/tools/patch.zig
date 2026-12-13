@@ -24,7 +24,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const tool = @import("tool.zig");
 const file_tools = @import("file_tools.zig");
-const regular_file = @import("regular_file.zig");
+const regular_file = @import("../shared/shared.zig").regular_file;
 
 const Allocator = std.mem.Allocator;
 const Context = tool.Context;

@@ -7,7 +7,7 @@ const tool = @import("tool.zig");
 const file_tools = @import("file_tools.zig");
 const patch = @import("patch.zig");
 const registry = @import("registry.zig");
-const regular_file = @import("regular_file.zig");
+const regular_file = shared.regular_file;
 const chat = shared.chat;
 
 const Context = tool.Context;

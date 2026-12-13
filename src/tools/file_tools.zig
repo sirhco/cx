@@ -8,7 +8,7 @@ const tool = @import("tool.zig");
 const edit_apply = @import("edit_apply.zig");
 const read_tracker = @import("read_tracker.zig");
 const patch = @import("patch.zig");
-const regular_file = @import("regular_file.zig");
+const regular_file = @import("../shared/shared.zig").regular_file;
 const state_guard = @import("state_guard.zig");
 
 const Context = tool.Context;

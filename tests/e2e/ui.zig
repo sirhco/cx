@@ -105,17 +105,24 @@ test "R2, R12, R22: a turn, its cost and context, quitting, and going on with th
     try expect(contains(lines.next().?, "\"model\":\"other\""));
 }
 
+/// cx's loading waits until somebody writes to the pipe whose path this returns.
+fn holdLoading(p: *H.Project) ![]const u8 {
+    const fifo = try std.fs.path.join(p.arena.allocator(), &.{ p.base, "hold" });
+    try std.testing.expectEqual(@as(u8, 0), (try p.runRaw(&.{ "mkfifo", fifo })).code);
+    try p.env.put("CX_TEST_LOAD_AFTER", fifo);
+    return fifo;
+}
+
 test "R3, R10: typing and sending while the config is still being read" {
     const p = try H.Project.init("{\"text\":\"Done.\"}\n");
     defer p.deinit();
-    const fifo = try std.fs.path.join(p.arena.allocator(), &.{ p.home, "config.jsonc" });
-    try std.testing.expectEqual(@as(u8, 0), (try p.runRaw(&.{ "mkfifo", fifo })).code);
+    const fifo = try holdLoading(p);
     const t = try Term.start(p, &.{});
     defer t.deinit();
     try t.see("loading…");
     try t.send("early\r");
     try t.see("queued: early");
-    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = fifo, .data = "{}", .flags = .{ .truncate = false } });
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = fifo, .data = "x", .flags = .{ .truncate = false } });
     try t.see("Done.");
     try idle(t);
     try t.count("> early", 1);
@@ -125,8 +132,7 @@ test "R3, R10: typing and sending while the config is still being read" {
 test "R3: quitting while loading hangs" {
     const p = try H.Project.init("");
     defer p.deinit();
-    const fifo = try std.fs.path.join(p.arena.allocator(), &.{ p.home, "config.jsonc" });
-    try std.testing.expectEqual(@as(u8, 0), (try p.runRaw(&.{ "mkfifo", fifo })).code);
+    _ = try holdLoading(p);
     const t = try Term.start(p, &.{});
     defer t.deinit();
     try t.see("loading…");

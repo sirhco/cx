@@ -66,10 +66,15 @@ pub fn load(gpa: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.
 const Layer = union(enum) { project, user: ?[]const u8 };
 
 fn mergeFile(a: std.mem.Allocator, io: std.Io, merged: *std.json.Value, path: []const u8, layer: Layer, warnings: *std.ArrayList([]const u8)) !void {
-    const text = std.Io.Dir.cwd().readFileAlloc(io, path, a, .limited(max_config_bytes)) catch |e| switch (e) {
+    const text = shared.regular_file.readAlloc(io, path, a, max_config_bytes) catch |e| switch (e) {
         // NotDir: a regular file named `.cx` means there is no `.cx/config.jsonc`.
         error.FileNotFound, error.NotDir => return,
-        error.OutOfMemory => return error.OutOfMemory,
+        error.OutOfMemory, error.Canceled => |x| return x,
+        // A named pipe or a device of that name in a repository must not hang cx.
+        error.NotRegularFile, error.IsDir => {
+            setError("{s}:1:1: not a regular file", .{path});
+            return error.ConfigInvalid;
+        },
         else => {
             setError("{s}:1:1: {t}", .{ path, e });
             return error.ConfigInvalid;
@@ -547,6 +552,24 @@ test "a regular file named .cx is treated as absent" {
     var loaded = try f.load_();
     defer loaded.deinit();
     try std.testing.expectEqual(@as(u32, 7), loaded.value.max_steps);
+}
+
+test "a config file that is a pipe, a device or a directory is an error that names it, and nothing waits" {
+    const io = std.testing.io;
+    for ([_][]const u8{ "repo/cx.jsonc", "repo/.cx/config.jsonc", "home/config.jsonc" }) |name| for ([_]enum { pipe, device, directory }{ .pipe, .device, .directory }) |kind| {
+        var f = try Fixture.init();
+        defer f.deinit();
+        const path = try std.fs.path.join(std.testing.allocator, &.{ f.base, name });
+        defer std.testing.allocator.free(path);
+        try f.tmp.dir.createDirPath(io, std.fs.path.dirname(name) orelse ".");
+        switch (kind) {
+            .pipe => try shared.regular_file.makePipe(path),
+            .device => try f.tmp.dir.symLink(io, "/dev/zero", name, .{}),
+            .directory => try f.tmp.dir.createDirPath(io, name),
+        }
+        try std.testing.expectError(error.ConfigInvalid, f.load_());
+        try std.testing.expect(std.mem.indexOf(u8, lastError(), path) != null and std.mem.endsWith(u8, lastError(), ": not a regular file"));
+    };
 }
 
 test "unreadable config path is ConfigInvalid with the path in lastError" {

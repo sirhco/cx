@@ -1,4 +1,5 @@
-//! Opens files that tools and previews read. Only regular ones: opening or reading a named
+//! Opens files whose name others can choose: what tools and previews read, config files and
+//! instruction files. Only regular ones: opening or reading a named
 //! pipe or a device can block for good, and no cancel ends that everywhere.
 const std = @import("std");
 const File = std.Io.File;
