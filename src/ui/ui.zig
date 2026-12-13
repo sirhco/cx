@@ -1,0 +1,8 @@
+//! The inline terminal UI behind `cx` without a subcommand.
+const std = @import("std");
+
+test {
+    _ = @import("width.zig");
+    _ = @import("style.zig");
+    _ = @import("wrap.zig");
+}

@@ -21,4 +21,5 @@ test {
     _ = @import("tools/patch.zig");
     _ = @import("tools/search/search_fuzz.zig");
     _ = @import("tools/html_md.zig");
+    _ = @import("shared/sanitize.zig");
 }

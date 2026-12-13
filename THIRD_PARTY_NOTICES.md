@@ -19,3 +19,4 @@ Each ported file starts with `// Ported from vercel-labs/fx <path> (Apache-2.0).
 | `src/tools/search/wildmatch.zig` | `src/core/indexer/wildmatch.zig` (the `debug_trace` log on budget exhaustion dropped; adds `matchCounted` work metering) |
 | `src/tools/search/ignore.zig` | `src/core/indexer/ignore.zig` (adds `decideCounted` work metering, a sorted plain-name lookup and a suffix shortcut) |
 | `src/tools/search/search_fuzz.zig` | `regex_compile` target from `src/core/regex/regex_fuzz.zig` (adapted as `regex_compile_match`; adds `gitignore_parse`) |
+| `src/ui/width_data.zig` | `src/core/shared/unicode_display_data.zig` (wide and emoji-presentation ranges merged; emoji sequences dropped; `zero` is cx-only) |

@@ -1,0 +1,262 @@
+//! Makes text from models, tools, files and the user safe to write to a terminal.
+//!
+//! `Stream` takes text in pieces of any size and gives the same output for any split. Escape
+//! sequences go as a whole, so does every other control character but line break and tab, and
+//! so do the characters that reorder text (U+202A–U+202E, U+2066–U+2069). Invalid UTF-8
+//! becomes U+FFFD. A sequence that does not end hides at most `max_sequence_bytes`, and never
+//! anything after the next line break.
+//!
+//! `visible` shows controls instead of removing them, for text that the user approves.
+const std = @import("std");
+
+pub const max_sequence_bytes = 4096;
+
+pub const Stream = struct {
+    state: State = .ground,
+    /// Bytes hidden by the sequence being skipped.
+    hidden: usize = 0,
+    /// The start of a character that the next piece completes.
+    part: [4]u8 = undefined,
+    part_len: u3 = 0,
+
+    /// `string`: OSC, DCS, APC, PM or SOS, up to BEL or ST.
+    const State = enum { ground, escape, escape_more, csi, string, string_escape };
+
+    /// Appends the safe form of `bytes` to `out`.
+    pub fn feed(self: *Stream, gpa: std.mem.Allocator, out: *std.ArrayList(u8), bytes: []const u8) !void {
+        var i: usize = 0;
+        while (i < bytes.len) {
+            if (self.part_len == 0 and self.state == .ground) {
+                // Plain ASCII in one go.
+                const start = i;
+                while (i < bytes.len and bytes[i] >= 0x20 and bytes[i] < 0x7f) i += 1;
+                try out.appendSlice(gpa, bytes[start..i]);
+                if (i == bytes.len) return;
+            }
+            const b = bytes[i];
+            if (self.part_len > 0) {
+                const need = std.unicode.utf8ByteSequenceLength(self.part[0]) catch unreachable;
+                if (b & 0xc0 != 0x80) {
+                    // Cut short: one U+FFFD, and `b` is looked at again.
+                    self.part_len = 0;
+                    try self.take(gpa, out, 0xfffd, 1);
+                    continue;
+                }
+                self.part[self.part_len] = b;
+                self.part_len += 1;
+                i += 1;
+                if (self.part_len < need) continue;
+                self.part_len = 0;
+                try self.take(gpa, out, std.unicode.utf8Decode(self.part[0..need]) catch 0xfffd, need);
+                continue;
+            }
+            i += 1;
+            const len = std.unicode.utf8ByteSequenceLength(b) catch {
+                try self.take(gpa, out, 0xfffd, 1);
+                continue;
+            };
+            if (len == 1) {
+                try self.take(gpa, out, b, 1);
+            } else {
+                self.part[0] = b;
+                self.part_len = 1;
+            }
+        }
+    }
+
+    /// The end of the text: a character that was cut off becomes U+FFFD.
+    pub fn finish(self: *Stream, gpa: std.mem.Allocator, out: *std.ArrayList(u8)) !void {
+        if (self.part_len > 0) {
+            self.part_len = 0;
+            try self.take(gpa, out, 0xfffd, 1);
+        }
+        self.* = .{};
+    }
+
+    fn take(self: *Stream, gpa: std.mem.Allocator, out: *std.ArrayList(u8), cp: u21, len: usize) !void {
+        if (self.state != .ground) {
+            self.hidden += len;
+            if (cp == '\n' or self.hidden > max_sequence_bytes) self.state = .ground;
+        }
+        switch (self.state) {
+            .ground => {},
+            .escape, .escape_more => {
+                if (cp == 0x1b) return self.enter(.escape);
+                if (self.state == .escape) switch (cp) {
+                    '[' => return self.go(.csi),
+                    ']', 'P', 'X', '^', '_' => return self.go(.string),
+                    else => {},
+                };
+                if (cp >= 0x20 and cp <= 0x2f) return self.go(.escape_more);
+                self.state = .ground;
+                if (cp > 0x2f and cp < 0x7f) return;
+                // Not part of a sequence: judged like any other character.
+            },
+            .csi => {
+                if (cp == 0x1b) return self.enter(.escape);
+                if (cp >= 0x20 and cp <= 0x3f) return;
+                self.state = .ground;
+                if (cp >= 0x40 and cp < 0x7f) return;
+            },
+            .string => switch (cp) {
+                0x07, 0x18, 0x1a, 0x9c => return self.go(.ground),
+                0x1b => return self.go(.string_escape),
+                else => return,
+            },
+            .string_escape => {
+                if (cp == '\\') return self.go(.ground);
+                // Any other sequence ends the string and starts here.
+                self.state = .escape;
+                return self.take(gpa, out, cp, 0);
+            },
+        }
+        switch (cp) {
+            0x1b => return self.enter(.escape),
+            0x9b => return self.enter(.csi),
+            0x90, 0x98, 0x9d, 0x9e, 0x9f => return self.enter(.string),
+            else => {},
+        }
+        if (isRemoved(cp)) return;
+        var buf: [4]u8 = undefined;
+        const n = std.unicode.utf8Encode(cp, &buf) catch unreachable;
+        try out.appendSlice(gpa, buf[0..n]);
+    }
+
+    fn enter(self: *Stream, state: State) void {
+        self.state = state;
+        self.hidden = 1;
+    }
+    fn go(self: *Stream, state: State) void {
+        self.state = state;
+    }
+};
+
+fn isControl(cp: u21) bool {
+    return cp < 0x20 or (cp >= 0x7f and cp < 0xa0);
+}
+fn isReordering(cp: u21) bool {
+    return (cp >= 0x202a and cp <= 0x202e) or (cp >= 0x2066 and cp <= 0x2069);
+}
+fn isRemoved(cp: u21) bool {
+    return (isControl(cp) and cp != '\n' and cp != '\t') or isReordering(cp);
+}
+
+/// The safe form of a whole text. Caller owns it.
+pub fn strip(gpa: std.mem.Allocator, bytes: []const u8) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(gpa);
+    var s: Stream = .{};
+    try s.feed(gpa, &out, bytes);
+    try s.finish(gpa, &out);
+    return out.toOwnedSlice(gpa);
+}
+
+/// `bytes` with control and reordering characters written out (`\x1b`, `\u{202e}`), and bytes
+/// that are not UTF-8 as `\xff`. Line breaks and tabs stay: cx lays them out itself, and code
+/// is full of them. Nothing is left out. Caller owns it.
+pub fn visible(gpa: std.mem.Allocator, bytes: []const u8) ![]u8 {
+    var out: std.Io.Writer.Allocating = .init(gpa);
+    errdefer out.deinit();
+    const w = &out.writer;
+    var i: usize = 0;
+    while (i < bytes.len) {
+        const n = std.unicode.utf8ByteSequenceLength(bytes[i]) catch 0;
+        const cp: ?u21 = if (n == 0 or i + n > bytes.len) null else std.unicode.utf8Decode(bytes[i..][0..n]) catch null;
+        if (cp) |c| {
+            if (!isRemoved(c)) w.writeAll(bytes[i..][0..n]) catch return error.OutOfMemory else if (c < 0x80) w.print("\\x{x:0>2}", .{c}) catch return error.OutOfMemory else w.print("\\u{{{x}}}", .{c}) catch return error.OutOfMemory;
+            i += n;
+        } else {
+            w.print("\\x{x:0>2}", .{bytes[i]}) catch return error.OutOfMemory;
+            i += 1;
+        }
+    }
+    return out.toOwnedSlice();
+}
+
+// ---------------------------------------------------------------- tests
+
+fn expectStripped(want: []const u8, in: []const u8) !void {
+    const gpa = std.testing.allocator;
+    const whole = try strip(gpa, in);
+    defer gpa.free(whole);
+    try std.testing.expectEqualStrings(want, whole);
+    for (0..in.len + 1) |cut| {
+        var out: std.ArrayList(u8) = .empty;
+        defer out.deinit(gpa);
+        var s: Stream = .{};
+        try s.feed(gpa, &out, in[0..cut]);
+        try s.feed(gpa, &out, in[cut..]);
+        try s.finish(gpa, &out);
+        try std.testing.expectEqualStrings(want, out.items);
+    }
+}
+
+test "R8: sequences and controls go, text stays, for every split" {
+    const cases = [_][2][]const u8{
+        .{ "plain\ttext\n", "plain\ttext\n" },
+        .{ "a red b", "a \x1b[1;31mred\x1b[0m b" },
+        .{ "ab", "a\x1b]52;c;AAAA\x07b" },
+        .{ "ab", "a\x1b]8;;http://x\x1b\\b" },
+        .{ "ab", "a\x1bP+q544e\x1b\\b" },
+        .{ "ab", "a\x1b[2J\x1b(Bb" },
+        .{ "ab", "a\u{9b}31mb" },
+        .{ "ab", "a\u{9d}0;title\u{9c}b" },
+        .{ "a\nb", "a\r\nb" },
+        .{ "ab", "a\x00\x08\x7f\u{85}b" },
+        .{ "ab", "a\u{202e}\u{2066}b" },
+        .{ "a\u{fffd}b", "a\xffb" },
+        .{ "a\u{fffd}b", "a\xe6\x97b" },
+        .{ "日本", "日本" },
+        .{ "a\u{fffd}", "a\xe6\x97" },
+        // Not finished: hidden to the end of the line only.
+        .{ "a\nb", "a\x1b]0;never ends\nb" },
+        .{ "a\nb", "a\x1b[31\nb" },
+        .{ "a", "a\x1b" },
+        .{ "日", "\x1b[3日" },
+        // A string cut off by another sequence.
+        .{ "x", "\x1b]0;t\x1b[31mx" },
+    };
+    for (cases) |c| try expectStripped(c[0], c[1]);
+}
+
+test "R8: an unfinished sequence hides at most 4,096 bytes" {
+    const gpa = std.testing.allocator;
+    const in = "\x1b]" ++ @as([max_sequence_bytes]u8, @splat('x')) ++ "seen";
+    const out = try strip(gpa, in);
+    defer gpa.free(out);
+    try std.testing.expect(std.mem.endsWith(u8, out, "seen"));
+    try std.testing.expect(in.len - out.len <= max_sequence_bytes + 1);
+}
+
+test "R14: visible writes controls out and keeps everything else" {
+    const gpa = std.testing.allocator;
+    const out = try visible(gpa, "rm \x1b[8m-rf\x7f\t\u{202e}日\xff\u{9b}\nend");
+    defer gpa.free(out);
+    try std.testing.expectEqualStrings("rm \\x1b[8m-rf\\x7f\t\\u{202e}日\\xff\\u{9b}\nend", out);
+}
+
+test "fuzz: sanitize_terminal" {
+    const Probe = struct {
+        fn run(_: void, smith: *std.testing.Smith) !void {
+            var buf: [2048]u8 = undefined;
+            const in = buf[0..smith.slice(&buf)];
+            const gpa = std.testing.allocator;
+            const whole = try strip(gpa, in);
+            defer gpa.free(whole);
+            var it = (try std.unicode.Utf8View.init(whole)).iterator();
+            while (it.nextCodepoint()) |cp| if (isRemoved(cp)) return error.ControlCharacterLeft;
+            var out: std.ArrayList(u8) = .empty;
+            defer out.deinit(gpa);
+            var s: Stream = .{};
+            for (in) |*b| try s.feed(gpa, &out, b[0..1]);
+            try s.finish(gpa, &out);
+            try std.testing.expectEqualStrings(whole, out.items);
+            const shown = try visible(gpa, in);
+            defer gpa.free(shown);
+            for (shown) |b| if (b < 0x20 and b != '\n' and b != '\t') return error.ControlCharacterLeft;
+        }
+    };
+    try std.testing.fuzz({}, Probe.run, .{ .corpus = &(@import("fuzz_seed").slices(.{
+        "a\x1b[1;31mred\x1b[0m", "\x1b]52;c;AAAA\x07x", "\x1bP1\x1b\\\u{9b}2J", "\xe6\x97\n\x1b]never",
+    }) ++ @import("fuzz_corpus").sanitize_terminal.*) });
+}

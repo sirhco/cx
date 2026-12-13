@@ -19,5 +19,6 @@
   {"name": "regex_compile_match", "module": "cx", "test": "fuzz: regex_compile_match", "iterations": 200000},
   {"name": "gitignore_parse", "module": "cx", "test": "fuzz: gitignore_parse", "iterations": 200000},
   {"name": "html_to_markdown", "module": "cx", "test": "fuzz: html_to_markdown", "iterations": 300000},
-  {"name": "sse_frames", "module": "cx", "test": "fuzz: sse_frames", "iterations": 500000}
+  {"name": "sse_frames", "module": "cx", "test": "fuzz: sse_frames", "iterations": 500000},
+  {"name": "sanitize_terminal", "module": "cx", "test": "fuzz: sanitize_terminal", "iterations": 300000}
 ] }
