@@ -514,6 +514,30 @@ test "R11, R15: whatever stops the turn closes the prompt, allows nothing and ke
     try std.testing.expectEqual(null, h.action());
 }
 
+test "R15: Enter right after an answer does not send the draft" {
+    for ([_][]const u8{ "y", "n" }) |answer| {
+        var h = try running();
+        defer h.deinit();
+        try h.event(try permission(1, "one", h.arena.allocator()));
+        _ = try h.screen();
+        h.now += 300;
+        try h.typed(answer);
+        try std.testing.expect(h.action().? == .answer);
+        try h.typed("\r");
+        h.now += 299;
+        try h.typed("\r");
+        // Read later, but it may have been typed before.
+        h.app.typed_from = h.now;
+        h.now += 5000;
+        try h.typed("\r");
+        try std.testing.expectEqual(null, h.app.queued);
+        try h.has("> draft");
+        h.app.typed_from += 1;
+        try h.typed("\r");
+        try std.testing.expectEqualStrings("draft", h.app.queued.?);
+    }
+}
+
 test "R15: input that waited while cx was busy counts from when it may have been typed" {
     var h = try running();
     defer h.deinit();

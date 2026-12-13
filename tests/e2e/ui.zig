@@ -454,7 +454,7 @@ fn quiet() !void {
     try io.sleep(.fromMilliseconds(1100), .awake);
 }
 
-/// Waits out the time in which a new prompt takes no answer.
+/// Waits out the time in which a new prompt takes no answer, or Enter does nothing after one.
 fn settle() !void {
     try io.sleep(.fromMilliseconds(350), .awake);
 }
@@ -591,6 +591,7 @@ test "R11: Esc stops a running command and a permission prompt in time" {
     try expect(term.nowMs() - first < 500);
     try expect(H.groupGoneWithin(try p.readPidFile("pid"), 2000));
     try t.see("\ncancelled\n"); // the turn has ended
+    try settle(); // Enter does nothing right after an answer
     try t.send("again\r");
     try t.see("Allow shell?");
     const second = term.nowMs();
@@ -788,6 +789,7 @@ test "R27: /clear forgets what was read, stops jobs and starts a new session" {
     try t.see("Started.");
     try p.waitForFile("pid", term.wait_ms);
     try idle(t);
+    try settle(); // Enter does nothing right after an answer
     try t.send("/clear\r");
     try t.see("1 background job stopped");
     try t.see("new session");
@@ -986,6 +988,7 @@ test "R26, R4: typing, a turn and leaving do not wait for a list of files that n
         try p.waitForFile("pid", term.wait_ms);
         const group = try p.readPidFile("pid");
         if (way == .stuck_turn) {
+            try settle(); // Enter does nothing right after an answer
             try t.send("more\r");
             try t.see("• read  main.zig");
         }

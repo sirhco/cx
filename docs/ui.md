@@ -50,7 +50,7 @@ Some tools run without asking. `read`, `glob` and `grep` read and search files, 
 
 Before a tool writes a file, runs a command or fetches a web page, cx shows what it would do: the diff, the whole command, or the address. `y` allows it once, `n` denies it, Esc stops the turn. When it does not fit on the screen, cx says how many lines are missing, and Ctrl-O prints them all, up to 20,000 lines.
 
-`y` and `n` answer only when the prompt has been on the screen for 300 ms and you have typed nothing for one second. A `y` or `n` that comes too early goes into your draft, and cx tells you to wait a second and press it again. Any other letter goes into your draft too, and so does a paste, which never answers a prompt.
+`y` and `n` answer only when the prompt has been on the screen for 300 ms and you have typed nothing for one second. A `y` or `n` that comes too early goes into your draft, and cx tells you to wait a second and press it again. Any other letter goes into your draft too, and so does a paste, which never answers a prompt. Enter does nothing for 300 ms after your answer, so that it does not send a draft that you have not finished.
 
 Take care when you pause while you type a message. If a prompt is open and you go on after a second, the next letter counts, also in the middle of a word: if the next letter you type is `y`, it allows the call, and `n` denies it.
 

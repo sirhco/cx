@@ -121,6 +121,8 @@ pub const App = struct {
     notice: ?Notice = null,
     /// When the last printable key or a piece of a paste was read, wherever it went.
     text_at: i64 = std.math.minInt(i64) / 2,
+    /// When the last permission prompt was answered.
+    answered_at: i64 = std.math.minInt(i64) / 2,
     /// Takes the composer's place while the turn waits.
     prompt: ?prompt_mod.Prompt = null,
     /// What `/model` or `/resume` opened. It takes the composer's place too, behind a prompt.
@@ -225,6 +227,8 @@ pub const App = struct {
         const quiet = t - app.text_at >= prompt_mod.quiet_ms;
         if (prompt_mod.isPrintable(k)) app.text_at = now;
         if (app.prompt != null) return app.promptKey(k, t, quiet, now);
+        // It was meant to confirm the answer. The draft that came back may be half a sentence.
+        if (k.code == .enter and k.plain() and t - app.answered_at < prompt_mod.guard_ms) return;
         if (app.list != null) return app.listKey(k);
         // It takes back an answer that is not given yet, whatever the composer shows by now.
         if (k.code == .esc and app.hasAnswer()) return app.stop(now);
@@ -287,6 +291,7 @@ pub const App = struct {
         errdefer if (answer == .text) app.gpa.free(answer.text);
         if (answer == .text) try app.user(answer.text);
         try app.actions.append(app.gpa, .{ .answer = .{ .seq = p.seq, .answer = answer } });
+        if (answer != .text) app.answered_at = now;
         app.closePrompt();
         if (app.notice) |n| if (n.early) {
             app.notice = null;
