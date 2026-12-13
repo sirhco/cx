@@ -66,7 +66,9 @@ INPUT_FILE_NAME = re.compile(r"in[0-9a-f]+")
 
 DEFAULT_BUDGET_SECONDS = 20 * 60
 SHORT_ITERATIONS = 20000
-SHORT_TIMEOUT_SECONDS = 60
+# A limit for hangs, not for speed: a hosted macOS runner has needed 51 seconds for a
+# target that takes 4 on Linux.
+SHORT_TIMEOUT_SECONDS = 3 * 60
 LONG_ITERATIONS = 10**12
 LONG_TIMEOUT_SECONDS = 30 * 60
 SWEEP_OUT_PATH = pathlib.PurePosixPath("zig-out/fuzz")
