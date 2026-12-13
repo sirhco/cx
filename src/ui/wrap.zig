@@ -1,6 +1,10 @@
 //! Lays styled text out in rows of at most `width` columns. Breaks at spaces, or inside a word
 //! that is longer than a row. A line break starts a new row; a tab fills up to the next multiple
 //! of 4 columns. A character wider than a whole row becomes `?`.
+//!
+//! What a terminal shows as one character (`width.Unit`) is kept together also when the spans
+//! split it, in the style it starts with. Marks and joiners without a character before them
+//! (after a line break, tab or prefix) are left out, or they would change what they land on.
 const std = @import("std");
 const width_mod = @import("width.zig");
 const style = @import("style.zig");
@@ -19,39 +23,62 @@ pub const Options = struct {
 
 pub const tab_columns = 4;
 
-/// Always at least one row. Rows point into `spans` and `arena`.
+/// Always at least one row. Rows point into `opts`, `spans` and `arena`.
 pub fn wrap(arena: std.mem.Allocator, spans: []const Span, opts: Options) ![]const Row {
     const width = @max(opts.width, 1);
-    var b: Builder = .{ .arena = arena, .opts = opts, .width = width, .first_cols = prefixColumns(opts.first, width), .rest_cols = prefixColumns(opts.rest, width) };
+    var b: Builder = .{
+        .arena = arena,
+        .opts = opts,
+        .width = width,
+        .first_cols = try prefixColumns(arena, opts.first, width),
+        .rest_cols = try prefixColumns(arena, opts.rest, width),
+    };
     try b.startRow(true);
-    for (spans) |s| {
-        var i: usize = 0;
-        while (i < s.text.len) {
-            if (s.text[i] == '\n') {
-                try b.endRow();
-                try b.startRow(false);
-                i += 1;
-                continue;
-            }
-            if (s.text[i] == '\t') {
-                const n = @min(tab_columns - (b.cols - b.prefix_cols) % tab_columns, b.room());
-                try b.put("    "[0..n], s.style, n, true);
-                i += 1;
-                continue;
-            }
-            const unit = width_mod.unitAt(s.text, i);
-            const text = s.text[i..][0..unit.len];
-            i += unit.len;
-            if (unit.cols > b.room()) try b.put("?", s.style, 1, false) else try b.put(text, s.style, unit.cols, text[0] == ' ');
+    const text = try joined(arena, spans);
+    var i: usize = 0;
+    // The span that `i` is in, and where it ends in `text`.
+    var span: usize = 0;
+    var span_end: usize = if (spans.len > 0) spans[0].text.len else 0;
+    while (i < text.len) {
+        while (i >= span_end) {
+            span += 1;
+            span_end += spans[span].text.len;
         }
+        const s = spans[span].style;
+        if (text[i] == '\n') {
+            try b.endRow();
+            try b.startRow(false);
+            i += 1;
+            continue;
+        }
+        if (text[i] == '\t') {
+            const n = @min(tab_columns - (b.cols - b.prefix_cols) % tab_columns, b.room());
+            try b.put("    "[0..n], s, n, true);
+            i += 1;
+            continue;
+        }
+        const unit = width_mod.unitAt(text, i);
+        const shown = text[i..][0..unit.len];
+        i += unit.len;
+        if (unit.cols == 0) continue;
+        if (unit.cols > b.room()) try b.put("?", s, 1, false) else try b.put(shown, s, unit.cols, shown[0] == ' ');
     }
     try b.endRow();
     return b.rows.items;
 }
 
+/// The text of all spans in one piece, so that units are found across their borders.
+fn joined(arena: std.mem.Allocator, spans: []const Span) ![]const u8 {
+    if (spans.len == 1) return spans[0].text;
+    var len: usize = 0;
+    for (spans) |s| len += s.text.len;
+    var all: std.ArrayList(u8) = try .initCapacity(arena, len);
+    for (spans) |s| all.appendSliceAssumeCapacity(s.text);
+    return all.items;
+}
+
 /// `text`, one line, with its tabs as spaces, as `wrap` would show them.
 pub fn expandTabs(arena: std.mem.Allocator, text: []const u8) ![]const u8 {
-    if (std.mem.indexOfScalar(u8, text, '\t') == null) return arena.dupe(u8, text);
     var out: std.ArrayList(u8) = .empty;
     var cols: usize = 0;
     var i: usize = 0;
@@ -64,7 +91,7 @@ pub fn expandTabs(arena: std.mem.Allocator, text: []const u8) ![]const u8 {
             continue;
         }
         const unit = width_mod.unitAt(text, i);
-        try out.appendSlice(arena, text[i..][0..unit.len]);
+        if (unit.cols > 0) try out.appendSlice(arena, text[i..][0..unit.len]);
         cols += unit.cols;
         i += unit.len;
     }
@@ -72,9 +99,8 @@ pub fn expandTabs(arena: std.mem.Allocator, text: []const u8) ![]const u8 {
 }
 
 /// 0 for a prefix that leaves less than half of the row: it is dropped.
-fn prefixColumns(prefix: []const Span, width: usize) usize {
-    var n: usize = 0;
-    for (prefix) |p| n += width_mod.columns(p.text);
+fn prefixColumns(arena: std.mem.Allocator, prefix: []const Span, width: usize) !usize {
+    const n = width_mod.columns(try joined(arena, prefix));
     return if (n * 2 <= width) n else 0;
 }
 
@@ -168,6 +194,8 @@ const Builder = struct {
 
 // ---------------------------------------------------------------- tests
 
+const repeat = @import("fuzz_seed").repeat;
+
 fn expectRows(want: []const []const u8, text: []const u8, opts: Options) !void {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -206,24 +234,118 @@ test "prefixes, tabs and wide characters" {
     try expectRows(&.{ "abc", "d" }, "abcd", .{ .width = 3, .first = &.{.{ .text = "> " }}, .rest = &.{.{ .text = "> " }} });
 }
 
+/// What a row is on screen: the width of its whole text, not of each span.
+fn shownColumns(arena: std.mem.Allocator, row: Row) !usize {
+    var all: std.ArrayList(u8) = .empty;
+    for (row.spans) |s| try all.appendSlice(arena, s.text);
+    return width_mod.columns(all.items);
+}
+
+/// `text` with every character in a span and style of its own.
+fn splitSpans(arena: std.mem.Allocator, text: []const u8) ![]const Span {
+    var spans: std.ArrayList(Span) = .empty;
+    var i: usize = 0;
+    while (i < text.len) {
+        const n = try std.unicode.utf8ByteSequenceLength(text[i]);
+        try spans.append(arena, .{ .text = text[i..][0..n], .style = .{ .bold = spans.items.len % 2 == 1 } });
+        i += n;
+    }
+    return spans.items;
+}
+
+test "expandTabs shows what wrap shows" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for ([_][]const u8{ "", "ab", "a\tb", "\u{301}a\t\u{fe0f}b", "\u{20e3}x", "日\t❤️\ty" }) |text| {
+        const rows = try wrap(a, &.{.{ .text = text }}, .{ .width = 40 });
+        try std.testing.expectEqual(@as(usize, 1), rows.len);
+        var all: std.ArrayList(u8) = .empty;
+        for (rows[0].spans) |s| try all.appendSlice(a, s.text);
+        try std.testing.expectEqualStrings(all.items, try expandTabs(a, text));
+    }
+}
+
 test "R6: no row is wider than asked, and no character is lost" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const text = "日本語 e\u{301}e\u{301} 👩‍💻👨‍👩‍👧‍👦 🇯🇵🇩🇪 averyveryverylongword\tx ❤️ 1️⃣ end of it 한국어";
-    for ([_][]const u8{ text, "a" ++ text }) |t| for (1..200) |w| for ([_]@FieldType(Options, "mode"){ .words, .exact }) |mode| {
-        const rows = try wrap(a, &.{ .{ .text = t[0..10] }, .{ .text = t[10..], .style = .{ .bold = true } } }, .{ .width = w, .mode = mode, .rest = &.{.{ .text = "> " }} });
+    const text = "日本語 e\u{301}e\u{301} 👩‍💻👨‍👩‍👧‍👦 🇯🇵🇩🇪 averyveryverylongword\tx ❤️ 1️⃣ ✌🏽 日\u{200d}本 end of it 한국어";
+    for ([_][]const u8{ text, "a" ++ text }) |t| for (1..120) |w| for ([_]@FieldType(Options, "mode"){ .words, .exact }) |mode| for ([_]bool{ false, true }) |split| {
+        const spans: []const Span = if (split) try splitSpans(a, t) else &.{ .{ .text = t[0..10] }, .{ .text = t[10..], .style = .{ .bold = true } } };
+        const rows = try wrap(a, spans, .{ .width = w, .mode = mode, .rest = &.{.{ .text = "> " }} });
         var marks: usize = 0;
         for (rows) |r| {
-            var cols: usize = 0;
-            for (r.spans) |s| {
-                cols += width_mod.columns(s.text);
-                marks += std.mem.count(u8, s.text, "e\u{301}");
-            }
-            try std.testing.expectEqual(r.cols, cols);
-            try std.testing.expect(cols <= w);
+            var all: std.ArrayList(u8) = .empty;
+            for (r.spans) |s| try all.appendSlice(a, s.text);
+            marks += std.mem.count(u8, all.items, "e\u{301}");
+            try std.testing.expectEqual(r.cols, width_mod.columns(all.items));
+            try std.testing.expect(r.cols <= w);
         }
         try std.testing.expectEqual(@as(usize, 2), marks);
         _ = arena.reset(.retain_capacity);
     };
+}
+
+test "R6: characters that meet in a row are measured together" {
+    const bold: style.Style = .{ .bold = true };
+    const Case = struct { spans: []const Span, width: usize, first: []const Span = &.{}, want: []const usize };
+    for ([_]Case{
+        // A style change inside a keycap, an emoji, a joined emoji and a flag.
+        .{ .spans = &.{ .{ .text = "aa1" }, .{ .text = "\u{20e3}", .style = bold } }, .width = 3, .want = &.{ 2, 2 } },
+        .{ .spans = &.{ .{ .text = "aa❤" }, .{ .text = "\u{fe0f}", .style = bold } }, .width = 3, .want = &.{ 2, 2 } },
+        .{ .spans = &.{ .{ .text = "👩\u{200d}" }, .{ .text = "💻", .style = bold } }, .width = 5, .want = &.{2} },
+        .{ .spans = &.{ .{ .text = "👩" }, .{ .text = "\u{200d}💻", .style = bold } }, .width = 5, .want = &.{2} },
+        .{ .spans = &.{ .{ .text = "🇯" }, .{ .text = "🇵", .style = bold } }, .width = 5, .want = &.{2} },
+        .{ .spans = &.{ .{ .text = "日\u{200d}" }, .{ .text = "本", .style = bold } }, .width = 3, .want = &.{ 2, 2 } },
+        // A tab or space without room goes, and what is after it must not join what was before.
+        .{ .spans = &.{.{ .text = "aa❤\t\u{fe0f}" }}, .width = 3, .want = &.{3} },
+        .{ .spans = &.{.{ .text = "aa1\t\u{20e3}" }}, .width = 3, .want = &.{3} },
+        .{ .spans = &.{ .{ .text = "aa1 " }, .{ .text = "\u{20e3}", .style = bold } }, .width = 3, .want = &.{3} },
+        // The prefix does not join the text, and its own spans are measured together.
+        .{ .spans = &.{.{ .text = "\u{20e3}ab" }}, .width = 3, .first = &.{.{ .text = "1" }}, .want = &.{3} },
+        .{ .spans = &.{.{ .text = "ab" }}, .width = 4, .first = &.{ .{ .text = "1" }, .{ .text = "\u{20e3}", .style = bold } }, .want = &.{4} },
+        // Wide text with joiners.
+        .{ .spans = &.{.{ .text = repeat("日\u{200d}", 100) }}, .width = 79, .want = &.{ 78, 78, 44 } },
+    }, 0..) |c, n| {
+        errdefer std.debug.print("case {d}\n", .{n});
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        const rows = try wrap(arena.allocator(), c.spans, .{ .width = c.width, .first = c.first });
+        for (rows, 0..) |r, i| {
+            const shown = try shownColumns(arena.allocator(), r);
+            errdefer std.debug.print("row {d}: cols {d}, shown {d}\n", .{ i, r.cols, shown });
+            try std.testing.expect(i < c.want.len);
+            try std.testing.expectEqual(c.want[i], r.cols);
+            try std.testing.expectEqual(c.want[i], shown);
+        }
+        try std.testing.expectEqual(c.want.len, rows.len);
+    }
+}
+
+test "R6: rows of hostile text are as wide as they say" {
+    const parts = [_][]const u8{ "a", "b", " ", " ", "日", "\t", "\n", "❤", "👩", "💻", "🇯", "🇵", "1", "🏽", "\u{fe0f}", "\u{200d}", "\u{20e3}", "\u{301}" };
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var prng: std.Random.DefaultPrng = .init(1);
+    const r = prng.random();
+    for (0..5000) |_| {
+        var text: std.ArrayList(u8) = .empty;
+        for (0..r.uintLessThan(usize, 40)) |_| try text.appendSlice(a, parts[r.uintLessThan(usize, parts.len)]);
+        const w = r.intRangeAtMost(usize, 1, 14);
+        const one = [_]Span{.{ .text = text.items }};
+        const rows = try wrap(a, if (r.boolean()) &one else try splitSpans(a, text.items), .{
+            .width = w,
+            .mode = if (r.boolean()) .words else .exact,
+            .first = &.{.{ .text = "- " }},
+            .rest = &.{.{ .text = "> " }},
+        });
+        for (rows) |row| {
+            errdefer std.debug.print("width {d}: {x}\n", .{ w, text.items });
+            try std.testing.expectEqual(row.cols, try shownColumns(a, row));
+            try std.testing.expect(row.cols <= w);
+        }
+        _ = arena.reset(.retain_capacity);
+    }
 }

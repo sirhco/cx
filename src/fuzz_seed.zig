@@ -19,6 +19,18 @@ pub fn slices(comptime seeds: anytype) [seeds.len][]const u8 {
     };
 }
 
+/// `text` `n` times, for seeds and tests that need long input.
+pub fn repeat(comptime text: []const u8, comptime n: usize) *const [text.len * n]u8 {
+    return comptime blk: {
+        const all: [n][text.len]u8 = @splat(text[0..text.len].*);
+        break :blk @ptrCast(&all);
+    };
+}
+
+test "repeat" {
+    try std.testing.expectEqualStrings("ababab", repeat("ab", 3));
+}
+
 test "slice prefixes the little-endian length" {
     const s = slice("abc");
     try std.testing.expectEqualSlices(u8, &.{ 3, 0, 0, 0, 'a', 'b', 'c' }, s);

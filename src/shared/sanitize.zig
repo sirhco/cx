@@ -38,8 +38,9 @@ pub const Stream = struct {
                 const need = std.unicode.utf8ByteSequenceLength(self.part[0]) catch unreachable;
                 if (b & 0xc0 != 0x80) {
                     // Cut short: one U+FFFD, and `b` is looked at again.
+                    const len = self.part_len;
                     self.part_len = 0;
-                    try self.take(gpa, out, 0xfffd, 1);
+                    try self.take(gpa, out, 0xfffd, len);
                     continue;
                 }
                 self.part[self.part_len] = b;
@@ -67,8 +68,7 @@ pub const Stream = struct {
     /// The end of the text: a character that was cut off becomes U+FFFD.
     pub fn finish(self: *Stream, gpa: std.mem.Allocator, out: *std.ArrayList(u8)) !void {
         if (self.part_len > 0) {
-            self.part_len = 0;
-            try self.take(gpa, out, 0xfffd, 1);
+            try self.take(gpa, out, 0xfffd, self.part_len);
         }
         self.* = .{};
     }
@@ -175,6 +175,8 @@ pub fn visible(gpa: std.mem.Allocator, bytes: []const u8) ![]u8 {
 
 // ---------------------------------------------------------------- tests
 
+const repeat = @import("fuzz_seed").repeat;
+
 fn expectStripped(want: []const u8, in: []const u8) !void {
     const gpa = std.testing.allocator;
     const whole = try strip(gpa, in);
@@ -228,6 +230,16 @@ test "R8: an unfinished sequence hides at most 4,096 bytes" {
     try std.testing.expect(in.len - out.len <= max_sequence_bytes + 1);
 }
 
+test "R8: characters cut short count in full towards the limit" {
+    const gpa = std.testing.allocator;
+    const out = try strip(gpa, "\x1b]" ++ repeat("\xf0\x9f\x98", 4000) ++ "seen");
+    defer gpa.free(out);
+    try std.testing.expect(std.mem.endsWith(u8, out, "seen"));
+    // Every cut character after the limit shows as one U+FFFD; at most 4,096 bytes are hidden.
+    const shown = std.mem.count(u8, out, "\u{fffd}");
+    try std.testing.expect(2 + (4000 - shown) * 3 <= max_sequence_bytes);
+}
+
 test "R14: visible writes controls out and keeps everything else" {
     const gpa = std.testing.allocator;
     const out = try visible(gpa, "rm \x1b[8m-rf\x7f\t\u{202e}日\xff\u{9b}\nend");
@@ -238,7 +250,8 @@ test "R14: visible writes controls out and keeps everything else" {
 test "fuzz: sanitize_terminal" {
     const Probe = struct {
         fn run(_: void, smith: *std.testing.Smith) !void {
-            var buf: [2048]u8 = undefined;
+            // Enough to pass the limit; more only makes every run slower.
+            var buf: [max_sequence_bytes + 1024]u8 = undefined;
             const in = buf[0..smith.slice(&buf)];
             const gpa = std.testing.allocator;
             const whole = try strip(gpa, in);
@@ -248,15 +261,26 @@ test "fuzz: sanitize_terminal" {
             var out: std.ArrayList(u8) = .empty;
             defer out.deinit(gpa);
             var s: Stream = .{};
-            for (in) |*b| try s.feed(gpa, &out, b[0..1]);
+            // Bytes since the last one that can start a sequence, while one is being skipped.
+            var hidden: usize = 0;
+            for (in) |*b| {
+                try s.feed(gpa, &out, b[0..1]);
+                hidden = if (s.state == .ground or b.* == 0x1b or b.* == 0xc2) 0 else hidden + 1;
+                // A character is counted when its last byte is there.
+                if (hidden > max_sequence_bytes + 3) return error.TooMuchHidden;
+            }
             try s.finish(gpa, &out);
             try std.testing.expectEqualStrings(whole, out.items);
             const shown = try visible(gpa, in);
             defer gpa.free(shown);
-            for (shown) |b| if (b < 0x20 and b != '\n' and b != '\t') return error.ControlCharacterLeft;
+            it = (try std.unicode.Utf8View.init(shown)).iterator();
+            while (it.nextCodepoint()) |cp| if (isRemoved(cp)) return error.ControlCharacterLeft;
         }
     };
     try std.testing.fuzz({}, Probe.run, .{ .corpus = &(@import("fuzz_seed").slices(.{
-        "a\x1b[1;31mred\x1b[0m", "\x1b]52;c;AAAA\x07x", "\x1bP1\x1b\\\u{9b}2J", "\xe6\x97\n\x1b]never",
+        "a\x1b[1;31mred\x1b[0m",                           "\x1b]52;c;AAAA\x07x",         "\x1bP1\x1b\\\u{9b}2J", "\xe6\x97\n\x1b]never",
+        "\x1b]" ++ repeat("\xf0\x9f\x98", 1600) ++ "seen", "\x1b[" ++ repeat("1;", 2200),
+        "\x1b]" ++ repeat("日", 1500),
+        "\u{9b}\u{202e}\u{85}",
     }) ++ @import("fuzz_corpus").sanitize_terminal.*) });
 }
