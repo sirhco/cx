@@ -95,11 +95,47 @@ pub const Conversation = struct {
 
     fn replay(self: *Conversation) !void {
         const a = self.arena.allocator();
-        const bytes = try self.sess.logBytes(self.gpa);
-        defer self.gpa.free(bytes);
-        const h = try session.replay.load(a, bytes);
+        const h = try self.readLog(a);
         try self.history.appendSlice(a, h.messages);
         for (h.records) |r| try self.ledger.add(r.model, r.usage, r.usage.input_tokens +| r.usage.output_tokens);
+        try self.logRepairs(h);
+    }
+
+    /// For after a turn that could not write to the log: makes `history` again what the log has,
+    /// with a result for every call, as `load` would. The ledger stays, as it only counts what
+    /// was written. Returns false when the turn's prompt is not in the log. On errors nothing
+    /// has changed, and the conversation must be closed.
+    pub fn reload(self: *Conversation) !bool {
+        var arena = std.heap.ArenaAllocator.init(self.gpa);
+        errdefer arena.deinit();
+        const a = arena.allocator();
+        const h = try self.readLog(a);
+        var history: std.ArrayList(chat.Message) = .empty;
+        try history.appendSlice(a, h.messages);
+        const model = try a.dupe(u8, self.recorded_model);
+        const complete = prompts(history.items) == prompts(self.history.items);
+        self.arena.deinit();
+        self.arena = arena;
+        self.history = history;
+        self.recorded_model = model;
+        // The log may still take nothing. Every later load makes the same repairs then.
+        self.logRepairs(h) catch |e| if (e == error.Canceled) self.io.recancel();
+        return complete;
+    }
+
+    fn prompts(messages: []const chat.Message) usize {
+        var n: usize = 0;
+        for (messages) |m| n += @intFromBool(m.role == .user);
+        return n;
+    }
+
+    fn readLog(self: *Conversation, a: std.mem.Allocator) !session.replay.History {
+        const bytes = try self.sess.logBytes(self.gpa);
+        defer self.gpa.free(bytes);
+        return session.replay.load(a, bytes);
+    }
+
+    fn logRepairs(self: *Conversation, h: session.replay.History) !void {
         if (h.repaired_tail == 0) return;
         for (h.messages[h.messages.len - h.repaired_tail ..]) |m| try self.sess.append(.{ .message = m });
         try self.sess.sync();

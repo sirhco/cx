@@ -151,6 +151,8 @@ pub const Ui = struct {
     /// (atomic, for an exit that does not wait for that task).
     conv: ?*runtime.Conversation = null,
     turn: ?std.Io.Future(void) = null,
+    /// The turn failed with an error: see `reloadSession`. Its task sets it.
+    turn_broke: bool = false,
     /// When the turn that runs was first cancelled.
     cancelled_at: ?i64 = null,
     /// How long after its cancel the exit waits for a turn to end.
@@ -382,7 +384,24 @@ pub const Ui = struct {
         }
         if (ended) |o| {
             try ui.app.turnEnded(o, ui.now());
+            if (ui.turn_broke) try ui.reloadSession();
         }
+    }
+
+    /// The turn left calls without results in the history, or messages that its log lacks. The
+    /// session goes on from the log, so that the model is sent what is said here.
+    fn reloadSession(ui: *Ui) !void {
+        ui.turn_broke = false;
+        const conv = ui.conv orelse return;
+        const prompt_saved = conv.reload() catch |e| {
+            if (e == error.OutOfMemory) return e;
+            try ui.failure("the session was closed, because its log cannot be read; /resume opens it again", e);
+            return ui.replaceSession(null);
+        };
+        try ui.app.note(if (prompt_saved)
+            "the session goes on from what was saved; a call without a saved result counts as interrupted"
+        else
+            "your message was not saved, and the model will not see it; Up brings it back", .{ .fg = .yellow });
     }
 
     pub fn act(ui: *Ui) !void {
@@ -491,6 +510,7 @@ pub const Ui = struct {
         errdefer ui.o.gpa.free(model);
         ui.rt.?.cancel.store(false, .release);
         ui.cancelled_at = null;
+        ui.turn_broke = false;
         ui.turn = ui.o.io.concurrent(turnTask, .{ ui, prompt, model }) catch |e| {
             try ui.app.turnEnded(.{ .err = e }, ui.now());
             ui.o.gpa.free(prompt);
@@ -544,6 +564,7 @@ pub const Ui = struct {
             .net = &rt.net,
         };
         const r = agent.runTurn(&turn, prompt);
+        if (r) |_| {} else |_| ui.turn_broke = true;
         try updateMeta(conv, surface, model, prompt);
         return .{ .status = (try r).status };
     }
@@ -861,6 +882,89 @@ test "R13: a cancel while the session's title is written is passed on" {
     defer items.deinit(std.testing.allocator);
     try std.testing.expectEqual(null, try ui.bridge.?.drain(&items));
     try std.testing.expectEqual(@as(usize, 0), items.items.len);
+}
+
+test "after a record that could not be written, the session goes on from what its log has" {
+    const script = "{\"tool_calls\":[{\"name\":\"read\",\"args\":{\"path\":\"a\"}},{\"name\":\"read\",\"args\":{\"path\":\"b\"}}]}\n" ++
+        "{\"text\":\"Done.\"}\n{\"text\":\"More.\"}\n";
+    const Case = struct {
+        /// Runs a turn while the log takes `room` bytes.
+        fn turn(t: *TestUi, prompt: []const u8, room: ?u64) !void {
+            const sess = t.ui.conv.?.sess;
+            sess.max_log_bytes = if (room) |r| r else session.max_log_bytes;
+            try t.typed(prompt, 0);
+            try t.ui.act();
+            try std.testing.expect(t.ui.turn != null);
+            for (0..4000) |_| {
+                try t.ui.drain();
+                if (t.ui.turn == null) return;
+                try std.testing.io.sleep(.fromMilliseconds(5), .awake);
+            }
+            return error.TurnNeverEnded;
+        }
+        fn open() !*TestUi {
+            const t = try TestUi.init(script);
+            errdefer t.deinit();
+            for ([_][]const u8{ "repo/a", "repo/b" }) |f| try t.tmp.dir.writeFile(std.testing.io, .{ .sub_path = f, .data = "text\n" });
+            var diag: runtime.conversation.Diag = .{};
+            t.ui.conv = try runtime.Conversation.start(&t.ui.rt.?.store, t.ui.rt.?.root, .{ .new = "fake/m" }, &diag);
+            return t;
+        }
+    };
+    var ends: std.ArrayList(u64) = .empty;
+    defer ends.deinit(std.testing.allocator);
+    {
+        const t = try Case.open();
+        defer t.deinit();
+        try Case.turn(t, "first\r", null);
+        const log = try t.ui.conv.?.sess.logBytes(std.testing.allocator);
+        defer std.testing.allocator.free(log);
+        for (log, 0..) |c, i| if (c == '\n') try ends.append(std.testing.allocator, i);
+        try std.testing.expectEqual(@as(usize, 9), ends.items.len); // two results among them
+    }
+    // The log is full at each record in turn.
+    for (ends.items, 0..) |room, record| {
+        errdefer std.debug.print("record {d} is not written\n", .{record});
+        const t = try Case.open();
+        defer t.deinit();
+        try Case.turn(t, "first\r", room);
+        try t.ui.paint();
+        const said = try t.written();
+        try std.testing.expect(std.mem.indexOf(u8, said, "the turn stopped: SessionFull") != null);
+        const unseen = std.mem.indexOf(u8, said, "your message was not saved") != null;
+        try std.testing.expectEqual(record < 2, unseen);
+        try std.testing.expectEqual(!unseen, std.mem.indexOf(u8, said, "goes on from what was saved") != null);
+
+        try Case.turn(t, "second\r", null);
+        const sent = t.ui.conv.?.history.items;
+        try std.testing.expectEqualStrings(if (unseen) "second" else "first", sent[0].text);
+        // Every call has its result, which every provider asks for.
+        for (sent, 0..) |m, i| for (m.tool_calls, 1..) |call, n| {
+            try std.testing.expect(i + n < sent.len and sent[i + n].role == .tool);
+            try std.testing.expectEqualStrings(call.id, sent[i + n].tool_result.?.call_id);
+        };
+        // And the log has the same.
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        const logged = try session.replay.load(arena.allocator(), try t.ui.conv.?.sess.logBytes(arena.allocator()));
+        try std.testing.expectEqualDeep(@as([]const shared.chat.Message, sent), @as([]const shared.chat.Message, logged.messages));
+    }
+    // A log that cannot be read any more: the next message starts a new session.
+    const t = try Case.open();
+    defer t.deinit();
+    try Case.turn(t, "first\r", null);
+    try t.ui.conv.?.sess.log.setLength(std.testing.io, 1);
+    try t.ui.reloadSession();
+    try std.testing.expectEqual(null, t.ui.conv);
+    try t.ui.paint();
+    try std.testing.expect(std.mem.indexOf(u8, try t.written(), "the session was closed") != null);
+    try t.typed("second\r", 0);
+    try t.ui.act();
+    while (t.ui.turn != null) {
+        try t.ui.drain();
+        try std.testing.io.sleep(.fromMilliseconds(5), .awake);
+    }
+    try std.testing.expectEqualStrings("second", t.ui.conv.?.history.items[0].text);
 }
 
 test "the turn's task has ended before the bridge and the terminal go" {

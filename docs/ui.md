@@ -76,6 +76,8 @@ A second SIGINT or SIGTERM ends cx at once. The session then has no result for a
 
 Esc and Ctrl-C normally stop a turn at once. When it still runs after 1.5 seconds, cx says `still stopping · press Ctrl-C to quit`. Ctrl-C then quits without waiting for the turn. In every case, leaving takes at most about 2 seconds more. The session is kept, and `cx -r <id>` with the id that cx prints goes on with it.
 
+When cx cannot save the session, for example because the disk is full, the turn stops with an error. The session then goes on from what was saved, and the model does not know the rest; cx says whether your message is part of that.
+
 The tools for files refuse everything that is not a regular file, such as named pipes and devices, because reading one may never end.
 
 ## Colours

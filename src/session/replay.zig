@@ -11,7 +11,7 @@ pub const History = struct { messages: []chat.Message, usage: chat.Usage, record
 /// One usage record with the model of the turn it belongs to; empty if the log does not say.
 pub const UsageRecord = struct { model: []const u8, usage: chat.Usage };
 
-pub const interrupted_text = "interrupted: cx stopped before this tool finished";
+pub const interrupted_text = "interrupted: cx has no result of this call; it may have run in part or whole";
 
 /// Parses complete lines of `log_bytes` (a trailing partial line is ignored, unparseable
 /// lines are skipped) and gives every assistant tool call with no result in the run of

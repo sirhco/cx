@@ -251,6 +251,7 @@ pub const Session = struct {
     /// after a failed write: the next `putBlob` counts from disk.
     blob_use: ?BlobUse = null,
     /// Lowered by tests.
+    max_log_bytes: u64 = max_log_bytes,
     max_blobs: usize = max_blobs,
     max_blob_bytes: u64 = max_blob_bytes,
 
@@ -307,7 +308,7 @@ pub const Session = struct {
     pub fn append(self: *Session, rec: Record) !void {
         const line = try record.encodeLine(self.gpa, rec);
         defer self.gpa.free(line);
-        if (self.log_len + line.len > max_log_bytes) return error.SessionFull;
+        if (self.log_len + line.len > self.max_log_bytes) return error.SessionFull;
         try self.log.writePositionalAll(self.io, line, self.log_len);
         self.log_len += line.len;
     }

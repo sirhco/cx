@@ -211,7 +211,7 @@ This part is built first.
 
 - A failed write to the terminal ends the UI: cancel, close the session, exit 1.
 - A failed turn writes `error: <message>` to the transcript and keeps the session open.
-- Session I/O errors end the turn with a message; the UI stays open so the composer's text is not lost.
+- Session I/O errors end the turn with a message; the UI stays open so the composer's text is not lost. The conversation is then read again from the log, which gives calls without a result an `interrupted` one, and a message says whether the prompt is in it. If the log cannot be read, the session is closed; `/resume` opens it again.
 - The walk task's errors leave the completion list empty.
 
 ### 9. Testing
