@@ -32,7 +32,9 @@ var shared_in: posix.fd_t = undefined;
 var shared_out: posix.fd_t = undefined;
 var shared_wake: posix.fd_t = undefined;
 var shared_settings: posix.termios = undefined;
-/// What to set the flags of `shared_out` back to; -1 when they are as they were.
+/// The flags of `shared_out` when it was opened, for `emergencyRestore`.
+var shared_open_flags: usize = undefined;
+/// What `restoreFlags` sets the flags of `shared_out` back to; -1 when they are as they were.
 var shared_flags: std.atomic.Value(i64) = .init(-1);
 var stop_count: std.atomic.Value(u8) = .init(0);
 var resized: std.atomic.Value(bool) = .init(false);
@@ -52,6 +54,7 @@ pub const Tty = struct {
     pub fn open(in: posix.fd_t, out: posix.fd_t) !Tty {
         std.debug.assert(state.load(.acquire) == .closed);
         shared_settings = try posix.tcgetattr(in);
+        shared_open_flags = getFlags(out) orelse return error.TerminalGone;
         var t: Tty = .{ .in = in, .out = out, .wake = try wakePipe(), .old_actions = undefined };
         errdefer for (t.wake) |fd| {
             _ = posix.system.close(fd);
@@ -113,6 +116,13 @@ pub const Tty = struct {
         if (t.deadline != null) return;
         t.deadline = nowMs() + last_output_ms;
         stopBlocking(t.out);
+    }
+
+    /// `limitOutput` with all of its time, also when a signal set a limit long ago. Not after a
+    /// write gave up: that terminal takes nothing.
+    pub fn renewLimit(t: *Tty) void {
+        if (!t.cut) t.deadline = null;
+        t.limitOutput();
     }
 
     /// After a write gave up: drops what the terminal has not read, so that there is room to
@@ -240,9 +250,11 @@ pub fn usable(io: std.Io, env: *const std.process.Environ.Map) bool {
 pub fn emergencyRestore() void {
     if (state.load(.seq_cst) == .closed) return;
     restoreSettings();
-    stopBlocking(shared_out); // room for one byte makes it writable, but these are more
+    // Room for one byte makes it writable, but these are more. Not with `stopBlocking` and
+    // `restoreFlags`: another thread may be in one of them, and what they share would mix.
+    setFlags(shared_out, shared_open_flags | nonblock);
     if (writableNow(shared_out)) _ = posix.system.write(shared_out, "\r\n" ++ leave_text, leave_text.len + 2);
-    restoreFlags();
+    setFlags(shared_out, shared_open_flags);
     state.store(.closed, .seq_cst);
 }
 
@@ -250,14 +262,22 @@ fn restoreSettings() void {
     while (posix.errno(posix.system.tcsetattr(shared_in, .NOW, &shared_settings)) == .INTR) {}
 }
 
-fn stopBlocking(fd: posix.fd_t) void {
+const nonblock: usize = @as(u32, @bitCast(posix.O{ .NONBLOCK = true }));
+
+fn getFlags(fd: posix.fd_t) ?usize {
     const rc = posix.system.fcntl(fd, posix.F.GETFL, @as(usize, 0));
-    if (posix.errno(rc) != .SUCCESS) return;
-    const flags: usize = @intCast(rc);
-    const nonblocking = flags | @as(u32, @bitCast(posix.O{ .NONBLOCK = true }));
-    if (nonblocking == flags) return;
+    return if (posix.errno(rc) == .SUCCESS) @intCast(rc) else null;
+}
+
+fn setFlags(fd: posix.fd_t, flags: usize) void {
+    _ = posix.system.fcntl(fd, posix.F.SETFL, flags);
+}
+
+fn stopBlocking(fd: posix.fd_t) void {
+    const flags = getFlags(fd) orelse return;
+    if (flags & nonblock != 0) return;
     shared_flags.store(@intCast(flags), .seq_cst);
-    _ = posix.system.fcntl(fd, posix.F.SETFL, nonblocking);
+    setFlags(fd, flags | nonblock);
 }
 
 /// Other programs share them: the shell, above all. Forgets them last, because a second signal
@@ -265,7 +285,7 @@ fn stopBlocking(fd: posix.fd_t) void {
 fn restoreFlags() void {
     const flags = shared_flags.load(.seq_cst);
     if (flags < 0) return;
-    _ = posix.system.fcntl(shared_out, posix.F.SETFL, @as(usize, @intCast(flags)));
+    setFlags(shared_out, @intCast(flags));
     shared_flags.store(-1, .seq_cst);
 }
 
@@ -822,22 +842,63 @@ test "R4: close alone does not wait for a full terminal" {
 }
 
 test "R4: a signal ends an open that a full terminal holds up, and everything is put back" {
+    // In a process of its own, so that a failure leaves no open terminal to the other tests.
+    const child = struct {
+        fn run(p: Pty) !void {
+            _ = Tty.open(p.slave, p.slave) catch |e| return if (e == error.TerminalBusy) {} else e;
+            return error.NotHeldUp;
+        }
+    };
     const p = try Pty.open(80, 24);
     defer p.close();
     const before = try p.settings();
     try p.fill();
-    const other = struct {
-        fn run() void {
-            while (state.load(.acquire) != .open) pty.pause();
-            for (0..50) |_| pty.pause();
-            posix.kill(posix.system.getpid(), .TERM) catch {}; // for the main thread, unlike `raise`
-        }
-    };
-    const thread = try std.Thread.spawn(.{}, other.run, .{});
-    defer thread.join();
-    try std.testing.expectError(error.TerminalBusy, Tty.open(p.slave, p.slave));
+    const pid = try pty.fork(child.run, .{p});
+    const sent = pty.signalHeldUp(p, pid, .TERM);
+    try std.testing.expectEqual(pty.End{ .exit = 0 }, try pty.wait(pid));
+    try sent;
     try std.testing.expectEqual(before, try p.settings());
     try std.testing.expect(p.blocking());
+}
+
+test "R4: the terminal blocks again when two threads put it back at once" {
+    // As when a second signal lands on another thread while cx closes the terminal.
+    const Other = struct {
+        round: std.atomic.Value(u32) = .init(0),
+        done: std.atomic.Value(u32) = .init(0),
+
+        fn run(o: *@This(), rounds: u32) void {
+            for (1..rounds + 1) |i| {
+                while (o.round.load(.acquire) != i) std.atomic.spinLoopHint();
+                emergencyRestore();
+                o.done.store(@intCast(i), .release);
+            }
+        }
+    };
+    const p = try Pty.open(80, 24);
+    defer p.close();
+    var t = try Tty.open(p.slave, p.slave);
+    defer t.close();
+    const rounds = 20_000;
+    var other: Other = .{};
+    const thread = try std.Thread.spawn(.{}, Other.run, .{ &other, rounds });
+    defer thread.join();
+    var bad: usize = 0;
+    var buf: [4096]u8 = undefined;
+    for (1..rounds + 1) |i| {
+        state.store(.open, .seq_cst);
+        stopBlocking(p.slave);
+        other.round.store(@intCast(i), .release);
+        // Both begin at about the same time, at a slightly different one in each round.
+        for (0..i % 200 * 10) |_| std.atomic.spinLoopHint();
+        restoreFlags();
+        while (other.done.load(.acquire) != i) std.atomic.spinLoopHint();
+        if (!p.blocking()) bad += 1;
+        _ = posix.system.fcntl(p.slave, posix.F.SETFL, p.slaveFlags() & ~@as(usize, pty.nonblock));
+        while ((try p.read(&buf)).len > 0) {}
+    }
+    state.store(.open, .seq_cst); // for `close`
+    try std.testing.expectEqual(0, bad);
 }
 
 test "tests wait for output that comes late" {

@@ -13,7 +13,7 @@ const set_size: c_ulong = if (builtin.os.tag == .linux) 0x5414 else 0x80087467;
 
 /// About this many milliseconds, `until` and `output` wait.
 const wait_ms = 10_000;
-const nonblock: u32 = @bitCast(posix.O{ .NONBLOCK = true });
+pub const nonblock: u32 = @bitCast(posix.O{ .NONBLOCK = true });
 
 pub const Pty = struct {
     /// The test's end. Non-blocking.
@@ -113,7 +113,14 @@ pub const Pty = struct {
     }
 
     /// Writes until the terminal has had no room for a while: Linux makes some a moment later.
+    /// In raw mode, which Linux lets write a little more after a program in line mode has found
+    /// the terminal full.
     pub fn fill(p: Pty) !void {
+        const was = try posix.tcgetattr(p.slave);
+        var raw = was;
+        raw.oflag.OPOST = false;
+        try posix.tcsetattr(p.slave, .NOW, raw);
+        defer posix.tcsetattr(p.slave, .NOW, was) catch {};
         const before = p.slaveFlags();
         _ = posix.system.fcntl(p.slave, posix.F.SETFL, before | nonblock);
         defer _ = posix.system.fcntl(p.slave, posix.F.SETFL, before);
@@ -137,7 +144,7 @@ pub const Pty = struct {
         return p.slaveFlags() & nonblock == 0;
     }
 
-    fn slaveFlags(p: Pty) usize {
+    pub fn slaveFlags(p: Pty) usize {
         return @intCast(posix.system.fcntl(p.slave, posix.F.GETFL, @as(usize, 0)));
     }
 
@@ -209,6 +216,18 @@ pub fn wait(pid: posix.pid_t) !End {
 pub fn pause() void {
     var none: [0]posix.pollfd = .{};
     _ = posix.system.poll(&none, 0, 1);
+}
+
+/// For a child that opens a terminal without room: sends `sig` once it waits in its first write.
+/// If it never gets there, the caller's `wait` still ends it.
+pub fn signalHeldUp(p: Pty, pid: posix.pid_t, sig: posix.SIG) !void {
+    for (0..10_000) |_| {
+        // The handlers are there before raw mode, and nothing but that write comes after it.
+        if (!(try p.settings()).lflag.ICANON) break;
+        pause();
+    } else return error.NeverRaw;
+    for (0..100) |_| pause();
+    try posix.kill(pid, sig);
 }
 
 /// A number that a test and its child processes share.

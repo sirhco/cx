@@ -46,6 +46,8 @@ pub fn run(o: Options, err: *std.Io.Writer) !u8 {
     const ui = try o.gpa.create(Ui);
     defer o.gpa.destroy(ui);
     ui.init(o) catch |e| {
+        // A signal came while the terminal took nothing. It would not take a message either.
+        if (e == error.TerminalBusy) return 1;
         try err.print("cx: could not set up the terminal: {t}\n", .{e});
         return 1;
     };
@@ -399,8 +401,8 @@ const Ui = struct {
             // It may hang on the disk for good. It wrote nothing that must be completed, and its
             // session lock ends with the process.
             ui.closeTty(null, .process_ends);
-            err.flush() catch {}; // or this would wait for the task that hangs
-            std.process.exit(ui.code);
+            ui.lastWords(err);
+            std.process.exit(ui.code); // a return would wait for the task that hangs
         }
         if (ui.rt != null) ui.cancelTurn();
         if (ui.turn != null) {
@@ -444,10 +446,10 @@ const Ui = struct {
     }
 
     /// Puts what finished since the last frame into the scrollback, as far as the terminal
-    /// takes it in a short time.
+    /// takes it in a short time. Once on each way out, so that its new limit is the last one.
     fn lastPaint(ui: *Ui) void {
         if (ui.terminal_gone) return;
-        ui.tty.limitOutput();
+        ui.tty.renewLimit();
         ui.paint() catch {};
     }
 
@@ -531,7 +533,8 @@ fn message(gpa: std.mem.Allocator, err: *std.Io.Writer, text: []const u8) !void 
 
 // ---------------------------------------------------------------- tests
 
-const Pty = @import("pty").Pty;
+const pty_mod = @import("pty");
+const Pty = pty_mod.Pty;
 
 test "R8: a message about the config has no control or direction characters" {
     var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
@@ -938,6 +941,95 @@ test "R4: the loop ends within a short time while the terminal takes nothing, wh
         try std.testing.expect(std.mem.indexOf(u8, out, "the UI stopped") == null);
         try std.testing.expect(std.mem.endsWith(u8, out, "\x1b[?2026l\x1b[?2004l\x1b[0m\x1b[?25h"));
     };
+}
+
+test "R4: a signal while the terminal is set up and takes nothing ends cx without a message" {
+    const cx = run;
+    const child = struct {
+        fn start(p: Pty) !void {
+            var env: std.process.Environ.Map = .init(std.testing.allocator);
+            var buf: [200]u8 = undefined;
+            var err: std.Io.Writer = .fixed(&buf);
+            const code = try cx(.{ .gpa = std.testing.allocator, .io = std.testing.io, .env = &env, .in = p.slave, .out = p.slave }, &err);
+            if (code != 1) return error.WrongCode;
+            if (err.end > 0) return error.Message; // the same terminal would hold it up
+        }
+    };
+    const pty = try Pty.open(80, 24);
+    defer pty.close();
+    try pty.fill();
+    const pid = try pty_mod.fork(child.start, .{pty});
+    const sent = pty_mod.signalHeldUp(pty, pid, .TERM);
+    try std.testing.expectEqual(pty_mod.End{ .exit = 0 }, try pty_mod.wait(pid));
+    try sent;
+}
+
+test "R4: what finished while cx waited for the turn is written, also when a signal hit a write before" {
+    const Reader = struct {
+        pty: Pty,
+        got: std.ArrayList(u8) = .empty,
+        stop: std.atomic.Value(bool) = .init(false),
+
+        /// The signal, and shortly after it the terminal reads again.
+        fn start(r: *@This()) void {
+            for (0..100) |_| pty_mod.pause();
+            // For the main thread, which then waits in `paint`.
+            std.posix.kill(std.posix.system.getpid(), .TERM) catch return;
+            for (0..50) |_| pty_mod.pause();
+            var buf: [4096]u8 = undefined;
+            while (!r.stop.load(.acquire)) {
+                var fds = [_]std.posix.pollfd{.{ .fd = r.pty.master, .events = std.posix.POLL.IN, .revents = 0 }};
+                _ = std.posix.poll(&fds, 10) catch return;
+                r.got.appendSlice(std.testing.allocator, r.pty.read(&buf) catch return) catch return;
+            }
+        }
+    };
+    const rows = 1500; // more than a terminal holds at once
+    const t = try TestUi.init("");
+    defer t.deinit();
+    const ui = &t.ui;
+    try t.pty.fill();
+    var reader: Reader = .{ .pty = t.pty };
+    defer reader.got.deinit(std.testing.allocator);
+    {
+        const thread = try std.Thread.spawn(.{}, Reader.start, .{&reader});
+        defer thread.join();
+        defer reader.stop.store(true, .release);
+        try ui.paint(); // held up, but not for long
+        try std.testing.expect(ui.tty.deadline != null and !ui.tty.cut);
+        for (0..rows) |_| try ui.app.note("a finished row, which is long enough to fill the terminal", .{});
+        try std.testing.io.sleep(.fromMilliseconds(400), .awake); // as for a turn that ends slowly
+        _ = t.leave();
+    }
+    try reader.got.appendSlice(std.testing.allocator, try t.written());
+    try std.testing.expectEqual(@as(usize, rows), std.mem.count(u8, reader.got.items, "a finished row"));
+}
+
+test "why the UI stopped is said also when loading hangs" {
+    const child = struct {
+        fn start(p: Pty, err_pty: Pty) !void {
+            const gpa = std.testing.allocator;
+            var env: std.process.Environ.Map = .init(gpa);
+            const ui = try gpa.create(Ui);
+            try ui.init(.{ .gpa = gpa, .io = std.testing.io, .env = &env, .in = p.slave, .out = p.slave });
+            ui.load.tty = &ui.tty; // loading has begun, and never ends
+            ui.code = 1;
+            ui.failed = error.OutOfMemory;
+            var buf: [200]u8 = undefined;
+            var err = (std.Io.File{ .handle = err_pty.slave, .flags = .{ .nonblocking = false } }).writerStreaming(std.testing.io, &buf);
+            _ = ui.leave(&err.interface);
+            return error.StillRuns;
+        }
+    };
+    const pty = try Pty.open(80, 24);
+    defer pty.close();
+    const err = try Pty.open(80, 24); // stands for a file: not the UI's terminal
+    defer err.close();
+    const pid = try pty_mod.fork(child.start, .{ pty, err });
+    try std.testing.expectEqual(pty_mod.End{ .exit = 1 }, try pty_mod.wait(pid));
+    const out = try err.output(std.testing.allocator);
+    defer std.testing.allocator.free(out);
+    try std.testing.expectEqualStrings("cx: the UI stopped: OutOfMemory\r\n", out);
 }
 
 test "R11: Ctrl-C that was pressed before the notice was on screen does not leave" {
