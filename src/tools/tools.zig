@@ -102,7 +102,7 @@ test "R27: resetSession forgets reads and todos and kills background jobs" {
     try s.reads.record(io, "/x", "x");
     try s.todos.items.append(s.todos.arena.allocator(), .{ .content = "c", .status = "pending" });
     _ = try s.shells.start(io, &env, dir, &.{ "sleep", "30" }, log);
-    const pid = s.shells.jobs.items[0].pid;
+    const pid = s.shells.jobs.items[0].cmd.pid;
     try std.testing.expectEqual(@as(usize, 1), s.resetSession(io));
     try std.testing.expectEqual(@as(usize, 0), s.todos.items.items.len);
     try std.testing.expectError(error.NotRead, s.reads.check(io, "/x"));

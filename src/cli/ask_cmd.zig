@@ -5,7 +5,6 @@
 //! Exit codes: 0 done, 2 a tool was denied for want of `--yes`, 1 anything else
 //! (failed, cancelled, usage or setup error).
 const std = @import("std");
-const builtin = @import("builtin");
 const shared = @import("../shared/shared.zig");
 const agent = @import("../agent/agent.zig");
 const runtime = @import("../runtime/runtime.zig");
@@ -225,7 +224,9 @@ pub fn execute(ctx: Ctx, a: AskArgs, out: *std.Io.Writer, err: *std.Io.Writer) !
 
     if (ctx.handle_sigint) installCancelSignals(&rt.cancel);
     const outcome = agent.runTurn(&turn, prompt);
-    if (ctx.handle_sigint) restoreCancelSignals();
+    // Once the old handlers are back, a signal ends cx at once, and nothing else would end the jobs.
+    rt.tool_state.shells.killRunning(ctx.io);
+    defer if (ctx.handle_sigint) restoreCancelSignals();
 
     var status: []const u8 = "failed";
     var steps: u32 = 0;
@@ -346,28 +347,26 @@ pub const Ui = union(enum) {
 //
 // The first of these signals sets the runtime's cancel flag, which the turn polls, so a
 // running tool's process group is stopped before cx exits (dying on the default action
-// would leave it running); a second one exits at once with code 1. The handler only
-// touches atomics and `_exit`.
+// would leave it running). A SIGINT or SIGTERM after that ends all commands and exits at
+// once with code 1. A further SIGHUP does not: when a window closes, the terminal and the
+// shell both send one, and the turn is to log its results. The handler only touches
+// atomics, `kill` and `_exit`.
 
 const cancel_signals = [_]std.posix.SIG{ .INT, .TERM, .HUP };
 
-var signal_count = std.atomic.Value(u8).init(0);
+var cancel_requested = std.atomic.Value(bool).init(false);
 var cancel_flag = std.atomic.Value(?*std.atomic.Value(bool)).init(null);
 var saved_actions: [cancel_signals.len]std.posix.Sigaction = undefined;
 
-fn onCancelSignal(_: std.posix.SIG) callconv(.c) void {
-    if (signal_count.fetchAdd(1, .monotonic) >= 1) exitNow(1);
+fn onCancelSignal(sig: std.posix.SIG) callconv(.c) void {
+    if (cancel_requested.swap(true, .seq_cst) and sig != .HUP) shared.process.endNow(nothing);
     if (cancel_flag.load(.acquire)) |c| c.store(true, .release);
 }
 
-/// Async-signal-safe exit: libc's `exit` runs atexit handlers, `_exit` does not.
-fn exitNow(code: u8) noreturn {
-    if (builtin.link_libc) std.c._exit(code);
-    std.process.exit(code);
-}
+fn nothing() void {}
 
 fn installCancelSignals(flag: *std.atomic.Value(bool)) void {
-    signal_count.store(0, .monotonic);
+    cancel_requested.store(false, .monotonic);
     cancel_flag.store(flag, .release);
     const act: std.posix.Sigaction = .{ .handler = .{ .handler = onCancelSignal }, .mask = std.posix.sigemptyset(), .flags = 0 };
     for (cancel_signals, &saved_actions) |sig, *saved| std.posix.sigaction(sig, &act, saved);
@@ -377,7 +376,7 @@ fn installCancelSignals(flag: *std.atomic.Value(bool)) void {
 fn restoreCancelSignals() void {
     for (cancel_signals, &saved_actions) |sig, *saved| std.posix.sigaction(sig, saved, null);
     cancel_flag.store(null, .release);
-    signal_count.store(0, .monotonic);
+    cancel_requested.store(false, .monotonic);
 }
 
 // ---------------------------------------------------------------- tests
@@ -436,7 +435,7 @@ test "SIGINT, SIGTERM and SIGHUP set the cancel flag once installed, and restore
         defer restoreCancelSignals();
         try std.posix.raise(sig);
         try std.testing.expect(flag.load(.acquire));
-        try std.testing.expectEqual(@as(u8, 1), signal_count.load(.monotonic));
+        try std.testing.expect(cancel_requested.load(.monotonic));
     }
     for (cancel_signals, before) |sig, b| {
         var after: std.posix.Sigaction = undefined;

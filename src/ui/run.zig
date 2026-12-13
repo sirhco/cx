@@ -182,7 +182,7 @@ pub const Ui = struct {
 
     fn main(ui: *Ui) !void {
         try ui.paint();
-        if (builtin.mode == .debug and ui.o.env.get("CX_TEST_PANIC") != null) @panic("test");
+        if (builtin.mode == .debug and std.mem.eql(u8, ui.o.env.get("CX_TEST_PANIC") orelse "", "1")) @panic("test");
         ui.load.tty = &ui.tty;
         ui.loading = ui.o.io.concurrent(Load.task, .{&ui.load}) catch none: {
             Load.task(&ui.load);
@@ -566,7 +566,7 @@ pub const Ui = struct {
             // session lock ends with the process.
             ui.closeTty(null, .process_ends);
             ui.lastWords(err);
-            std.process.exit(ui.code); // a return would wait for the task that hangs
+            ui.endProcess(); // a return would wait for the task that hangs
         }
         const began = ui.now();
         if (ui.rt != null) ui.cancelTurn();
@@ -575,9 +575,10 @@ pub const Ui = struct {
             ui.app.stopping = ui.app.stopping orelse ui.now(); // a queued message is not sent
             if (!ui.waitForTurn()) ui.leaveTurn(err);
         }
-        // It may hang on the disk and uses the runtime, so then only the jobs are ended.
+        // Before the old handlers are back: from then on a signal ends cx at once.
+        if (ui.rt) |rt| rt.tool_state.shells.killRunning(ui.o.io);
+        // It may hang on the disk, and uses the runtime.
         const walk_ended = ui.waitForWalk(began + ui.walk_grace_ms);
-        if (!walk_ended) ui.rt.?.tool_state.shells.killRunning(ui.o.io);
         ui.lastPaint();
         var id_buf: [32]u8 = undefined;
         var id: ?[]const u8 = null;
@@ -587,7 +588,7 @@ pub const Ui = struct {
         }
         ui.closeTty(id, if (walk_ended) .all_ended else .process_ends);
         ui.lastWords(err);
-        if (!walk_ended) std.process.exit(ui.code);
+        if (!walk_ended) ui.endProcess();
 
         if (ui.bridge) |*b| b.deinit();
         ui.app.deinit();
@@ -597,7 +598,7 @@ pub const Ui = struct {
         ui.load.arena.deinit();
         if (ui.rt) |rt| {
             _ = rt.tool_state.resetSession(ui.o.io);
-            if (rt.busy()) std.process.exit(ui.code);
+            if (rt.busy()) ui.endProcess();
             rt.deinit();
         }
         return ui.code;
@@ -607,12 +608,18 @@ pub const Ui = struct {
     /// cancel. So nothing that task may use is closed or freed. The log has every record up to
     /// the tool's call: a session that goes on gives it an `interrupted` result.
     fn leaveTurn(ui: *Ui, err: *std.Io.Writer) noreturn {
-        // Running shell calls ended with the cancel; background jobs are in groups of their own.
-        ui.rt.?.tool_state.shells.killRunning(ui.o.io);
+        // Before the old handlers are back, and also a command that was told to end just now.
+        shared.process.killAll();
         ui.app.turnEnded(.{ .status = .cancelled }, ui.now()) catch {};
         ui.lastPaint();
         ui.closeTty(if (@atomicLoad(?*runtime.Conversation, &ui.conv, .acquire)) |c| c.sess.id else null, .process_ends);
         ui.lastWords(err);
+        ui.endProcess();
+    }
+
+    /// Without waiting for the tasks that still run, but not for a command of theirs to go on.
+    fn endProcess(ui: *Ui) noreturn {
+        shared.process.killAll();
         std.process.exit(ui.code);
     }
 

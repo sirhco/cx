@@ -1,10 +1,13 @@
 //! The terminal: raw mode, size, input, signals, and putting everything back.
 //!
 //! One `Tty` at a time, because signal handlers and the panic hook must find it. A first SIGINT,
-//! SIGTERM or SIGHUP only sets `stopRequested`; a second one restores the terminal and exits.
+//! SIGTERM or SIGHUP only sets `stopRequested`; a SIGINT or SIGTERM after that ends all commands,
+//! restores the terminal and exits. A further SIGHUP does not: when a window closes, the terminal
+//! and the shell both send one, and the way out that the first began takes a limited time.
 const std = @import("std");
 const builtin = @import("builtin");
 const posix = std.posix;
+const process = @import("../shared/shared.zig").process;
 
 pub const Size = struct { cols: u16, rows: u16 };
 pub const Ready = struct { input: bool = false, closed: bool = false };
@@ -36,7 +39,7 @@ var shared_settings: posix.termios = undefined;
 var shared_open_flags: usize = undefined;
 /// What `restoreFlags` sets the flags of `shared_out` back to; -1 when they are as they were.
 var shared_flags: std.atomic.Value(i64) = .init(-1);
-var stop_count: std.atomic.Value(u8) = .init(0);
+var stop_requested: std.atomic.Value(bool) = .init(false);
 var resized: std.atomic.Value(bool) = .init(false);
 
 pub const Tty = struct {
@@ -62,7 +65,7 @@ pub const Tty = struct {
         shared_in = in;
         shared_out = out;
         shared_wake = t.wake[1];
-        stop_count.store(0, .monotonic);
+        stop_requested.store(false, .monotonic);
         resized.store(false, .monotonic);
         state.store(.opening, .seq_cst);
         errdefer state.store(.closed, .seq_cst);
@@ -233,7 +236,7 @@ pub const Tty = struct {
 
     /// A signal asked cx to end.
     pub fn stopRequested(_: *const Tty) bool {
-        return stop_count.load(.acquire) > 0;
+        return stop_requested.load(.acquire);
     }
 };
 
@@ -295,30 +298,19 @@ fn nowMs() i64 {
     return @as(i64, ts.sec) * 1000 + @divFloor(@as(i64, ts.nsec), 1_000_000);
 }
 
-fn onStop(_: posix.SIG) callconv(.c) void {
-    const saved = getErrno();
-    defer setErrno(saved);
-    if (stop_count.fetchAdd(1, .seq_cst) > 0 and state.load(.seq_cst) != .opening) {
-        emergencyRestore();
-        if (builtin.link_libc) std.c._exit(1);
-        std.process.exit(1);
-    }
+fn onStop(sig: posix.SIG) callconv(.c) void {
+    const saved = process.getErrno();
+    defer process.setErrno(saved);
+    const again = stop_requested.swap(true, .seq_cst);
+    if (again and sig != .HUP and state.load(.seq_cst) != .opening) process.endNow(emergencyRestore);
     wakeFd(shared_wake);
 }
 
 fn onResize(_: posix.SIG) callconv(.c) void {
-    const saved = getErrno();
-    defer setErrno(saved);
+    const saved = process.getErrno();
+    defer process.setErrno(saved);
     resized.store(true, .release);
     wakeFd(shared_wake);
-}
-
-/// Without libc there is no `errno` that a handler could spoil.
-fn getErrno() c_int {
-    return if (builtin.link_libc) std.c._errno().* else 0;
-}
-fn setErrno(v: c_int) void {
-    if (builtin.link_libc) std.c._errno().* = v;
 }
 
 fn wakeFd(fd: posix.fd_t) void {

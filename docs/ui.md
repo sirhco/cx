@@ -68,7 +68,9 @@ A question takes keys once it has been on the screen for 300 ms; a key that come
 
 You can leave with `/quit`, Ctrl-D, Ctrl-C twice, by closing the window, or with a signal such as SIGTERM. `/quit` also works while a turn runs, and stops it, but not while a permission prompt or a question is open: press Esc first. A waiting message is not sent, and text that you have not sent is lost.
 
-Leaving stops the background jobs, and cx does not say so. To be sure that they stop, leave with `/quit`, Ctrl-D or Ctrl-C twice, not by closing the window. When you close the window, the jobs can go on running, because cx often gets a second signal then and ends at once. They can also go on when cx crashes or is killed.
+Leaving stops every command that runs, also the background jobs, and cx does not say so. This is true for each of these ways, also when you close the window or when a second signal ends cx at once. Only when cx crashes or is killed with `kill -9`, the commands can go on running.
+
+A second SIGINT or SIGTERM ends cx at once. The session then has no result for a call that was running. A second SIGHUP does not do that, because closing a window often sends two.
 
 ## When a turn does not stop
 

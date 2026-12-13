@@ -57,7 +57,7 @@ pub const Registry = struct {
         if (args != .object) return fail(ctx, call, "invalid arguments: expected a JSON object");
         ctx.arg_error = "";
         const was = ctx.io.swapCancelProtection(.unblocked);
-        if (builtin.mode == .debug) hangForTest(ctx, call.name);
+        if (builtin.mode == .debug) faultForTest(ctx, call.name);
         const ran = tool.run(ctx, args);
         // Storing the output must not be what notices a cancel: it would hide it.
         _ = ctx.io.swapCancelProtection(.blocked);
@@ -80,8 +80,9 @@ pub const Registry = struct {
 };
 
 /// Never returns from the tool that `CX_TEST_HANG` names, whatever is cancelled: for tests of
-/// how cx is left then. Not in release builds.
-fn hangForTest(ctx: *Context, name: []const u8) void {
+/// how cx is left then. Panics in the one that `CX_TEST_PANIC` names. Not in release builds.
+fn faultForTest(ctx: *Context, name: []const u8) void {
+    if (std.mem.eql(u8, ctx.env.get("CX_TEST_PANIC") orelse "", name)) @panic("test");
     if (!std.mem.eql(u8, ctx.env.get("CX_TEST_HANG") orelse return, name)) return;
     _ = ctx.io.swapCancelProtection(.blocked);
     while (true) ctx.io.sleep(.fromSeconds(3600), .awake) catch {};
