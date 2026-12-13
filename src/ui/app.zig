@@ -116,6 +116,8 @@ pub const App = struct {
     /// The last frame, and the last one that the user could see, say that Ctrl-C leaves.
     says_leave: bool = false,
     saw_leave: bool = false,
+    /// The last frame has the chosen row of `list`.
+    shows_list: bool = false,
     notice: ?Notice = null,
     /// When the last printable key or a piece of a paste was read, wherever it went.
     text_at: i64 = std.math.minInt(i64) / 2,
@@ -155,6 +157,8 @@ pub const App = struct {
         picker: picker.Picker,
         /// Of the sessions, in the order of the items; null for models.
         ids: ?[]const []const u8,
+        /// The user has seen the row that is chosen now.
+        seen: bool = false,
     };
     const LastCall = struct {
         arena: std.heap.ArenaAllocator,
@@ -449,11 +453,14 @@ pub const App = struct {
         app.list = .{ .picker = p, .ids = ids };
     }
 
+    /// Enter and Tab take only a row that the user has seen as the chosen one.
     fn listKey(app: *App, k: keys.Key) !void {
         const l = &app.list.?;
         if (k.isCtrl('c')) return app.closeList();
+        if ((k.code == .enter or k.code == .tab) and !l.seen) return;
         switch (try l.picker.key(k)) {
-            .open, .ignored => {},
+            .open => l.seen = false, // another row may be the chosen one now
+            .ignored => {},
             .closed => app.closeList(),
             .chosen => |i| {
                 defer app.closeList();
@@ -482,6 +489,12 @@ pub const App = struct {
         app.dropActions(.read_output);
         app.printing = false;
         if (jobs > 0) try app.noteFmt("{d} background job{s} stopped", .{ jobs, if (jobs == 1) "" else "s" }, faint);
+    }
+
+    /// What is typed from now on is for another session, so the loop changes it before it goes on.
+    pub fn changesSession(app: *const App) bool {
+        for (app.actions.items) |a| if (a == .clear or a == .open_session) return true;
+        return false;
     }
 
     fn dropActions(app: *App, kind: std.meta.Tag(Action)) void {
@@ -514,8 +527,10 @@ pub const App = struct {
         app.queued = null;
         defer app.gpa.free(q);
         const draft = app.editor.text.items;
-        if (q.len + 1 + draft.len > editor_mod.max_bytes)
+        if (q.len + 1 + draft.len > editor_mod.max_bytes) {
+            try app.editor.notSent(q);
             return app.note("the queued message was not sent; the Up key brings it back", .{ .fg = .yellow });
+        }
         const both = try std.mem.concat(app.gpa, u8, if (draft.len > 0) &.{ q, "\n", draft } else &.{q});
         defer app.gpa.free(both);
         try app.editor.set(both);
@@ -767,6 +782,7 @@ pub const App = struct {
     pub fn frame(app: *App, arena: std.mem.Allocator, now: i64) !Frame {
         const stuck_now = app.stuck(now);
         app.says_leave = stuck_now and !app.paste_stalled;
+        app.shows_list = false;
         if (app.size.cols < min_size.cols or app.size.rows < min_size.rows) {
             // Nobody can answer what is not there.
             if (app.prompt) |*p| p.hidden();
@@ -827,6 +843,7 @@ pub const App = struct {
         }
         if (app.list) |*l| {
             try rows.appendSlice(arena, try l.picker.rows(arena, w, h.list));
+            app.shows_list = h.list > 1; // the first one is the title
             if (h.footer > 0) try rows.append(arena, try footer.row(arena, app.model, app.ledger, w));
             return .{ .finished = app.finished.items, .rows = rows.items, .cursor = null };
         }
@@ -852,6 +869,7 @@ pub const App = struct {
     pub fn resized(app: *App, size: Size) void {
         app.size = size;
         if (app.prompt) |*p| p.hidden();
+        if (app.list) |*l| l.seen = false;
     }
 
     /// The last frame, with the prompt, is on the terminal. True when the prompt begins to wait:
@@ -870,6 +888,7 @@ pub const App = struct {
     /// The last frame is on the terminal, and no key is left that was typed before.
     pub fn frameSeen(app: *App) void {
         app.saw_leave = app.says_leave;
+        if (app.list) |*l| l.seen = app.shows_list;
         if (app.prompt == null and app.list == null) app.files_news = .none;
     }
 

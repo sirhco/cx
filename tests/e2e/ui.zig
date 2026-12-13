@@ -845,6 +845,7 @@ test "R27, R28, R29: /resume, and a session that another cx uses" {
         // Holds the second session: -c takes the one used last, once this one lets it go.
         try t.send("/resume\r");
         try t.see("❯ first");
+        try settle(); // what comes with the frame chooses nothing
         try t.send("\r");
         try t.gone("❯ first");
         try t.count("First reply.", 2);
@@ -853,6 +854,7 @@ test "R27, R28, R29: /resume, and a session that another cx uses" {
         try other.see("Second reply.");
         try t.send("/resume\r");
         try t.see("❯ second");
+        try settle();
         try t.send("\r");
         try t.see("in use");
         try quit(other);
@@ -886,6 +888,36 @@ test "R27: a message sent right behind /resume starts a turn, not a choice of se
     try t.see("Three.");
     var lines = std.mem.splitBackwardsScalar(u8, std.mem.trim(u8, try p.fakeLog(), "\n"), '\n');
     try expect(contains(lines.next().?, "first"));
+    try quit(t);
+}
+
+test "R24, R27: what is typed right behind /model chooses nothing, and behind /clear is for the new session" {
+    const p = try H.Project.init("{\"text\":\"One.\"}\n{\"text\":\"Two.\"}\n{\"text\":\"Three.\"}\n");
+    defer p.deinit();
+    const t = try open(p, &.{});
+    defer t.deinit();
+    try t.send("first\r");
+    try t.see("One.");
+    try idle(t);
+    try t.send("/model\ropus\r\r");
+    try t.see("Model  opus");
+    try settle();
+    try t.see("❯ ");
+    try t.send("\x1b");
+    try t.gone("❯ ");
+    try t.count("model: ", 0);
+    try t.send("/clear\rsecond\r");
+    try t.see("Two.");
+    try idle(t);
+    const all = try t.all();
+    defer std.testing.allocator.free(all);
+    try expect(std.mem.indexOf(u8, all, "new session").? < std.mem.indexOf(u8, all, "> second").?);
+    try t.send("\x1b[A\r"); // still for the Up key
+    try t.see("Three.");
+    try t.count("> second", 2);
+    var lines = std.mem.splitBackwardsScalar(u8, std.mem.trim(u8, try p.fakeLog(), "\n"), '\n');
+    const last = lines.next().?;
+    try expect(contains(last, "second") and !contains(last, "first"));
     try quit(t);
 }
 

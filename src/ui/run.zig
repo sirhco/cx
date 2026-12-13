@@ -285,7 +285,10 @@ const Ui = struct {
             return ui.app.input(.paste_end, t);
         }
         var left: []const u8 = buf[0..n];
-        while (ui.decoder.next(&left)) |ev| try ui.app.input(ev, t);
+        while (ui.decoder.next(&left)) |ev| {
+            try ui.app.input(ev, t);
+            if (ui.app.changesSession()) try ui.act();
+        }
     }
 
     /// Nothing came after an `ESC`: all that waits for more was typed, and not only now.

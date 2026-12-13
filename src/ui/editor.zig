@@ -33,7 +33,7 @@ pub const Editor = struct {
     browsing: ?usize = null,
     draft: []u8 = &.{},
 
-    /// `unsent`: a displaced draft, of which there is no other copy.
+    /// `unsent`: a displaced draft, or a message that could not be sent. There is no other copy.
     const Entry = struct { text: []u8, unsent: bool };
 
     pub fn init(gpa: std.mem.Allocator) Editor {
@@ -96,6 +96,20 @@ pub const Editor = struct {
         const copy = try e.gpa.dupe(u8, prompt);
         if (e.draft.len == 0) e.stopBrowsing();
         e.push(.{ .text = copy, .unsent = false });
+    }
+
+    /// `prompt` was remembered, but not sent after all: it stays like a displaced draft.
+    pub fn notSent(e: *Editor, prompt: []const u8) !void {
+        var i = e.history.items.len;
+        while (i > 0) : (i -= 1) {
+            const h = &e.history.items[i - 1];
+            if (!std.mem.eql(u8, h.text, prompt)) continue;
+            h.unsent = true;
+            return;
+        }
+        // Displaced drafts can have pushed it out since.
+        try e.history.ensureUnusedCapacity(e.gpa, 2); // this one, and later the draft
+        e.push(.{ .text = try e.gpa.dupe(u8, prompt), .unsent = true });
     }
 
     fn newestIs(e: *Editor, text: []const u8) ?*Entry {
@@ -954,5 +968,28 @@ test "R24, R6: random keys do what a simple model does" {
             try m.expectView(scratch.allocator(), &e, r.intRangeAtMost(usize, 4, 24), r.intRangeAtMost(usize, 1, 6));
             _ = scratch.reset(.retain_capacity);
         }
+    }
+}
+
+test "R10, R24: a message that was not sent after all is kept, also when drafts had pushed it out" {
+    const up: keys.Key = .{ .code = .up };
+    var e = Editor.init(std.testing.allocator);
+    defer e.deinit();
+    for ([_]bool{ false, true }) |pushed_out| {
+        e.clearHistory();
+        try e.remember("queued");
+        try e.remember("sent");
+        var buf: [16]u8 = undefined;
+        if (pushed_out) for (0..max_history) |i| {
+            try e.set(try std.fmt.bufPrint(&buf, "draft {d}", .{i}));
+            _ = try e.key(up);
+            e.clear();
+        };
+        try e.notSent("queued");
+        try std.testing.expect(e.history.items.len <= max_history);
+        e.forgetSent();
+        _ = try e.key(up);
+        try std.testing.expectEqualStrings("queued", e.text.items);
+        e.clear();
     }
 }

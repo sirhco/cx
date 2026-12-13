@@ -9,6 +9,7 @@ const footer = @import("footer.zig");
 const keys = @import("keys.zig");
 const picker = @import("picker.zig");
 const TestUi = @import("run.zig").TestUi;
+const untilInput = @import("run.zig").untilInput;
 
 pub const Command = union(enum) {
     /// The model named after it; null opens the list.
@@ -254,7 +255,9 @@ test "R27, R11: the list of sessions; Esc and Ctrl-C only close it" {
     try h.typed("/resume\r/model\r"); // one list at a time
     try expect(h.action().? == .list_sessions);
     try h.app.chooseSession(&two_sessions, 120_000, h.now);
-    try h.typed("\x1b[B\r");
+    try h.typed("\x1b[B");
+    _ = try h.screen();
+    try h.typed("\r");
     const a = h.action().?.open_session;
     defer std.testing.allocator.free(a);
     try std.testing.expectEqualStrings("bb", a);
@@ -373,6 +376,7 @@ test "R24, R27: no draft is lost with /clear and /resume" {
         if (other) {
             try expect(h.action().? == .list_sessions);
             try h.app.chooseSession(&two_sessions, 0, h.now);
+            _ = try h.screen();
             try h.typed("\r");
             const id = h.action().?.open_session;
             std.testing.allocator.free(id);
@@ -538,6 +542,7 @@ test "R27, R29: a session that cannot be opened changes nothing of the open one"
         try ui.act();
         try std.testing.expectEqual(@as(usize, 1), ui.app.list.?.ids.?.len); // not the open one
         try std.testing.expectEqualStrings(id, ui.app.list.?.ids.?[0]);
+        try see(t, "Session");
         try t.typed("\r", 0);
         try ui.act();
         if (case == .good) break;
@@ -582,8 +587,145 @@ test "R27: commands and a message in one read use no closed session" {
     // And the other way round: opened, then closed again at once.
     try t.typed("/resume\r", 0);
     try ui.act();
+    try see(t, "Session");
     try t.typed("\r/clear\r/clear\r", 0);
     try ui.act();
     try std.testing.expectEqual(null, ui.conv);
     try std.testing.expectEqual(null, ui.app.ledger);
+}
+
+/// The label of the row that the open list shows as chosen.
+fn chosenRow(h: *Harness) ![]const u8 {
+    const s = try h.screen();
+    const at = std.mem.indexOf(u8, s, "❯ ") orelse return error.NothingChosen;
+    var words = std.mem.tokenizeAny(u8, s[at + "❯ ".len ..], " \n");
+    return words.next().?;
+}
+
+test "R27: Enter and Tab choose only the row that the screen showed as the chosen one" {
+    for ([_][]const u8{ "\r", "\t" }) |key| {
+        var h = try ready();
+        defer h.deinit();
+        const a = h.arena.allocator();
+        // Before any frame had the list, or had what the filter or an arrow key made of it.
+        for ([_][]const u8{ "", "opus", "\x1b[B" }, 0..) |before, i| {
+            try h.typed(try std.mem.concat(a, u8, &.{ if (i == 0) "/model\r" else "", before, key, key }));
+            try std.testing.expectEqualStrings("fake/m", h.app.model.?);
+            try h.has("Model  ");
+        }
+        // A window that shows no list, from the resize on.
+        _ = try h.screen();
+        h.app.resized(.{ .cols = 15, .rows = 5 });
+        for (0..2) |_| {
+            try h.typed(key);
+            try std.testing.expectEqualStrings("fake/m", h.app.model.?);
+            try std.testing.expect(std.mem.indexOf(u8, try h.screen(), "terminal") != null);
+        }
+        h.app.resized(.{ .cols = 60, .rows = 20 });
+        try h.typed(key);
+        try std.testing.expectEqualStrings("fake/m", h.app.model.?);
+        const want = try chosenRow(&h);
+        try h.typed(key);
+        try std.testing.expectEqualStrings(want, h.app.model.?);
+        // Esc and Ctrl-C close it at any time.
+        for ([_][]const u8{ "\x1b", "\x03" }) |close| {
+            try h.typed("/model\r");
+            try h.typed(close);
+            try std.testing.expectEqual(null, h.app.list);
+        }
+    }
+}
+
+/// Another session with the prompt `theirs`, closed again.
+fn addSession(t: *TestUi) !void {
+    const rt = t.ui.rt.?;
+    var diag: runtime.conversation.Diag = .{};
+    const c = try runtime.Conversation.start(&rt.store, rt.root, .{ .new = "fake/other" }, &diag);
+    defer c.close();
+    try c.sess.append(.{ .message = .{ .role = .user, .text = "theirs" } });
+}
+
+test "R27: an Enter that waits while the sessions are listed keeps the open one and its job" {
+    const t = try TestUi.init("");
+    defer t.deinit();
+    const ui = &t.ui;
+    try openWithJob(t);
+    try addSession(t);
+    const mine = ui.conv.?;
+    try t.typed("/resume\r", 0);
+    try t.pty.write("\r");
+    try untilInput(ui);
+    try ui.act();
+    try ui.paint();
+    _ = try t.written();
+    try t.typed("", 1); // reads the Enter
+    try ui.act();
+    try expect(ui.conv == mine and ui.app.list != null);
+    try std.testing.expectEqual(@as(usize, 1), ui.rt.?.tool_state.shells.liveCount());
+    // Now the user has seen it.
+    try ui.paint();
+    _ = try t.written();
+    try t.typed("\r", 2);
+    try ui.act();
+    try expect(ui.conv != mine and ui.app.list == null);
+    try std.testing.expectEqualStrings("fake/other", ui.app.model.?);
+}
+
+test "R24, R27: a message right behind /clear or a chosen session is the next session's" {
+    for ([_]bool{ false, true }) |other| {
+        const t = try TestUi.init("{\"text\":\"Finished.\"}\n");
+        defer t.deinit();
+        const ui = &t.ui;
+        try openWithJob(t);
+        try addSession(t);
+        if (other) {
+            try t.typed("/resume\r", 0);
+            try ui.act();
+            try ui.paint();
+        }
+        _ = try t.written();
+        try t.typed(if (other) "\rnext one\r" else "/clear\rnext one\r", 1);
+        try ui.act();
+        for (0..10_000) |_| {
+            try ui.drain();
+            if (ui.turn == null) break;
+            try std.testing.io.sleep(.fromMilliseconds(1), .awake);
+        }
+        try ui.paint();
+        const out = try t.written();
+        const first = std.mem.lastIndexOf(u8, out, if (other) "theirs" else "new session").?;
+        try expect(std.mem.indexOf(u8, out, "background job stopped").? < first);
+        try expect(first < std.mem.indexOf(u8, out, "next one").?);
+        try t.typed("\x1b[A", 2);
+        try std.testing.expectEqualStrings("next one", ui.app.editor.text.items);
+        try t.typed("\x1b[A", 2);
+        try std.testing.expectEqualStrings(if (other) "theirs" else "next one", ui.app.editor.text.items);
+    }
+}
+
+test "R10, R24: a queued message that did not fit into the composer again survives /clear and /resume" {
+    var h = try ready();
+    defer h.deinit();
+    const a = h.arena.allocator();
+    const half = @import("editor.zig").max_bytes / 2 + 1;
+    const queued = try a.alloc(u8, half);
+    @memset(queued, 'q');
+    const later = try a.alloc(u8, half);
+    @memset(later, 'l');
+    try h.typed("go\r");
+    try h.sent("go");
+    try h.typed(try std.mem.concat(a, u8, &.{ "\x1b[200~", queued, "\x1b[201~\r\x1b[200~", later, "\x1b[201~" }));
+    try h.typed("\x03");
+    try expect(h.action().? == .cancel);
+    try h.app.turnEnded(.{ .status = .cancelled }, h.now);
+    try printed(&h, "the Up key brings it back");
+    try h.app.sessionClosed(0);
+    var conv = try earlier(&h, "", &.{ "theirs", "again" });
+    defer conv.ledger.deinit();
+    try h.app.sessionOpened(&conv);
+    try std.testing.expectEqual(half, draft(&h).len);
+    try h.typed("\x1b[A");
+    try std.testing.expectEqualStrings(queued, draft(&h));
+    try h.typed("\x1b[A");
+    try std.testing.expectEqualStrings("again", draft(&h));
 }
