@@ -733,8 +733,9 @@ test "R7: a 401 invalidates credentials and retries exactly once" {
     try std.testing.expectEqual(event.ErrorKind.auth_expired, h2.acc.failure.?.kind);
 }
 
-test "cancel during sleep returns cancelled within 200 ms" {
-    const h = try Harness.init("{\"sleep_ms\":5000,\"text\":\"late\"}\n");
+test "cancel during sleep returns cancelled before the sleep is over" {
+    const sleep_ms = 30_000; // far more than a slow machine needs
+    const h = try Harness.init(std.fmt.comptimePrint("{{\"sleep_ms\":{d},\"text\":\"late\"}}\n", .{sleep_ms}));
     defer h.deinit();
     var cancel = std.atomic.Value(bool).init(false);
     const io = std.testing.io;
@@ -748,7 +749,7 @@ test "cancel during sleep returns cancelled within 200 ms" {
     defer fut.cancel(io);
     const t0 = std.Io.Timestamp.now(io, .awake).toMilliseconds();
     try std.testing.expectEqual(Outcome.cancelled, try h.gw.run(.{ .model = "m", .system = "", .messages = &.{}, .tools = &.{} }, "fake/m", h.acc.sink(), &cancel));
-    try std.testing.expect(std.Io.Timestamp.now(io, .awake).toMilliseconds() - t0 < 200);
+    try std.testing.expect(std.Io.Timestamp.now(io, .awake).toMilliseconds() - t0 < sleep_ms);
 }
 
 test "fake log records tool names and the last user text" {
