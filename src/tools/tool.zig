@@ -12,8 +12,9 @@ pub const ReadTracker = @import("read_tracker.zig").ReadTracker;
 pub const ShellJobs = @import("shell_jobs.zig").ShellJobs;
 pub const FetchJobs = @import("fetch_jobs.zig").FetchJobs;
 
-/// Asks the interactive user a question. Returns the answer (owned by the asker or
-/// `Context.arena`).
+/// Asks the interactive user a question. The asker owns the answer it returns, which is valid
+/// only until it is asked again: a tool copies it before it returns. An asker that returns an
+/// answer leaves a cancel of the task pending.
 pub const Asker = struct {
     ctx: *anyopaque,
     askFn: *const fn (ctx: *anyopaque, question: []const u8, options: []const []const u8) anyerror![]const u8,

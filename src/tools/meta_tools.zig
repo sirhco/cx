@@ -116,7 +116,12 @@ fn runQuestion(ctx: *Context, args: std.json.Value) anyerror!Output {
             return tool.invalid(ctx, "invalid arguments: options[{d}] is longer than {d} bytes", .{ i, max_option_bytes });
     }
     const asker = ctx.asker orelse return .{ .text = no_user_message, .status = .failed };
-    return .{ .text = try asker.ask(a.question, options) };
+    const answer = try asker.ask(a.question, options);
+    // An allocator's lock may wait and so use up a cancel, which the turn has to see.
+    const was = ctx.io.swapCancelProtection(.blocked);
+    defer _ = ctx.io.swapCancelProtection(was);
+    // The asker's next answer takes the place of this one, and results are read after that.
+    return .{ .text = try ctx.arena.dupe(u8, answer) };
 }
 
 // ---------------------------------------------------------------- read_tool_result
@@ -241,6 +246,54 @@ test "question asks the interactive user and caps options" {
     try std.testing.expect(std.mem.indexOf(u8, r2.content, "at most 10 options") != null);
     try std.testing.expectEqual(shared.chat.ToolStatus.failed, reg.execute(&t.ctx, .{ .id = "3", .name = "question", .args_json = "{\"question\":7}" }).status);
     try std.testing.expectEqual(shared.chat.ToolStatus.failed, reg.execute(&t.ctx, .{ .id = "4", .name = "question", .args_json = "{\"question\":\"\"}" }).status);
+}
+
+/// Keeps one answer at a time, and then makes the next allocation wait, as a debug allocator can.
+const OneAnswer = struct {
+    arena: std.mem.Allocator,
+    text: [1]u8 = "0".*,
+    armed: bool = false,
+
+    fn ask(p: *anyopaque, _: []const u8, _: []const []const u8) anyerror![]const u8 {
+        const self: *OneAnswer = @ptrCast(@alignCast(p));
+        self.text[0] += 1;
+        self.armed = true;
+        return &self.text;
+    }
+    fn allocator(self: *OneAnswer) std.mem.Allocator {
+        return .{ .ptr = self, .vtable = &.{ .alloc = alloc, .resize = std.mem.Allocator.noResize, .remap = std.mem.Allocator.noRemap, .free = std.mem.Allocator.noFree } };
+    }
+    fn alloc(p: *anyopaque, len: usize, alignment: std.mem.Alignment, ra: usize) ?[*]u8 {
+        const self: *OneAnswer = @ptrCast(@alignCast(p));
+        if (self.armed) std.testing.io.sleep(.fromMilliseconds(1), .awake) catch {};
+        self.armed = false;
+        return self.arena.rawAlloc(len, alignment, ra);
+    }
+};
+
+test "question copies its answer, and a cancel meanwhile is not lost" {
+    const shared = @import("../shared/shared.zig");
+    const registry = @import("registry.zig");
+    const t = try registry.TestEnv.init(1024);
+    defer t.deinit();
+    var one: OneAnswer = .{ .arena = t.arena.allocator() };
+    t.ctx.arena = one.allocator();
+    t.ctx.asker = .{ .ctx = &one, .askFn = OneAnswer.ask };
+    const reg = registry.Registry.init(&list);
+    const call: shared.chat.ToolCall = .{ .id = "1", .name = "question", .args_json = "{\"question\":\"q\"}" };
+    const first = reg.execute(&t.ctx, call);
+    const second = reg.execute(&t.ctx, call);
+    try std.testing.expectEqualStrings("1", first.content);
+    try std.testing.expectEqualStrings("2", second.content);
+
+    const Run = struct {
+        fn go(r: *const registry.Registry, ctx: *Context, c: shared.chat.ToolCall) anyerror!void {
+            const result = r.execute(ctx, c);
+            try std.testing.expectEqualStrings("3", result.content);
+            try std.testing.io.checkCancel();
+        }
+    };
+    try std.testing.expectError(error.Canceled, registry.runCanceled(Run.go, .{ &reg, &t.ctx, call }));
 }
 
 test "read_tool_result rejects traversal and malformed handles" {
