@@ -765,3 +765,224 @@ test "R14, R15: a window that is too small for the call takes no y until it has 
     try t.gone("> y\n");
     try quit(t);
 }
+
+test "R27: /clear forgets what was read, stops jobs and starts a new session" {
+    const edit = "{\"tool_calls\":[{\"name\":\"edit\",\"args\":{\"path\":\"a.txt\",\"old_string\":\"one\",\"new_string\":\"two\"}}]}\n";
+    const p = try H.Project.init("{\"tool_calls\":[{\"name\":\"read\",\"args\":{\"path\":\"a.txt\"}}]}\n" ++ job ++ "{\"text\":\"Started.\"}\n" ++ edit ++ "{\"text\":\"Finished.\"}\n");
+    defer p.deinit();
+    defer p.killGroupFromPidFile("pid");
+    try p.writeFile("a.txt", "one\n");
+    const t = try open(p, &.{});
+    defer t.deinit();
+    try t.send("go\r");
+    try t.see("Allow shell?");
+    try quiet();
+    try t.send("y");
+    try t.see("Started.");
+    try p.waitForFile("pid", term.wait_ms);
+    try idle(t);
+    try t.send("/clear\r");
+    try t.see("1 background job stopped");
+    try t.see("new session");
+    try expect(H.groupGoneWithin(try p.readPidFile("pid"), 3000));
+    try t.send("change it\r");
+    try t.see("Allow edit?");
+    try quiet();
+    try t.send("y");
+    try t.see("Finished.");
+    try t.see("✗ edit");
+    try std.testing.expectEqualStrings("one\n", try p.readFile("a.txt"));
+    // The new session's request starts with its own message.
+    var lines = std.mem.splitBackwardsScalar(u8, std.mem.trim(u8, try p.fakeLog(), "\n"), '\n');
+    try expect(!contains(lines.next().?, "Started."));
+    try quit(t);
+}
+
+test "R27: commands are never sent, and /model is refused while a turn runs" {
+    const p = try H.Project.init("{\"sleep_ms\":60000,\"text\":\"never\"}\n{\"text\":\"Finished.\",\"usage\":{\"input_tokens\":1500,\"output_tokens\":20}}\n");
+    defer p.deinit();
+    const t = try open(p, &.{});
+    defer t.deinit();
+    try t.send("/nope\r");
+    try t.see("no such command");
+    try t.send("\x03/help\r");
+    try t.see("/resume ");
+    try t.send("go\r");
+    try t.see("waiting for the model");
+    try t.send("/model\r");
+    try t.see("not while a turn runs");
+    try t.send("\x1b");
+    try t.see("\ncancelled\n");
+    try t.send("\x03//x\r");
+    try t.see("Finished.");
+    try idle(t);
+    try t.send("/cost\r");
+    try t.see("fake/m: 1.5k in, 20 out, no price");
+    const log = try p.fakeLog();
+    try expect(contains(log, "\"/x\"") and !contains(log, "//x"));
+    for ([_][]const u8{ "/nope", "/help", "/model", "/cost" }) |c| try expect(!contains(log, c));
+    try t.send("/quit\r");
+    try std.testing.expectEqual(@as(u8, 0), try t.exit());
+    try restored(t);
+}
+
+test "R27, R28, R29: /resume, and a session that another cx uses" {
+    const p = try H.Project.init("{\"text\":\"First reply.\"}\n{\"text\":\"Second reply.\"}\n{\"text\":\"Third reply.\"}\n{\"text\":\"Fourth reply.\"}\n");
+    defer p.deinit();
+    const t = try open(p, &.{});
+    defer t.deinit();
+    try t.send("/resume\r");
+    try t.see("no other session");
+    try t.send("first\r");
+    try t.see("First reply.");
+    try idle(t);
+    try t.send("/clear\r");
+    try t.see("new session");
+    try t.send("second\r");
+    try t.see("Second reply.");
+    try idle(t);
+    {
+        // Holds the second session: -c takes the one used last, once this one lets it go.
+        try t.send("/resume\r");
+        try t.see("❯ first");
+        try t.send("\r");
+        try t.gone("❯ first");
+        try t.count("First reply.", 2);
+        const other = try open(p, &.{"-c"});
+        defer other.deinit();
+        try other.see("Second reply.");
+        try t.send("/resume\r");
+        try t.see("❯ second");
+        try t.send("\r");
+        try t.see("in use");
+        try quit(other);
+    }
+    // The first one is still open, with its history.
+    try t.send("more\r");
+    try t.see("Third reply.");
+    var lines = std.mem.splitBackwardsScalar(u8, std.mem.trim(u8, try p.fakeLog(), "\n"), '\n');
+    const last = lines.next().?;
+    for ([_][]const u8{ "first", "First reply.", "more" }) |x| try expect(contains(last, x));
+    try expect(!contains(last, "Second reply."));
+    try quit(t);
+}
+
+test "R27: a message sent right behind /resume starts a turn, not a choice of sessions" {
+    const p = try H.Project.init("{\"text\":\"Old.\"}\n{\"text\":\"One.\"}\n{\"sleep_ms\":1500,\"text\":\"Two.\"}\n{\"text\":\"Three.\"}\n");
+    defer p.deinit();
+    try std.testing.expectEqual(@as(u8, 0), (try p.run(&.{ "ask", "old" }, null)).code);
+    const t = try open(p, &.{});
+    defer t.deinit();
+    try t.send("first\r");
+    try t.see("One.");
+    try idle(t);
+    try t.send("/resume\rhi\r");
+    try t.see("> hi");
+    try t.see("not while a turn runs");
+    try t.send("\r"); // would choose, if there were a list
+    try t.see("Two.");
+    try idle(t);
+    try t.send("more\r");
+    try t.see("Three.");
+    var lines = std.mem.splitBackwardsScalar(u8, std.mem.trim(u8, try p.fakeLog(), "\n"), '\n');
+    try expect(contains(lines.next().?, "first"));
+    try quit(t);
+}
+
+test "R29: without a model the prompt is kept until /model names one" {
+    const p = try H.Project.init("{\"text\":\"Finished.\"}\n");
+    defer p.deinit();
+    try p.env.put("CX_CONFIG_CONTENT", "{}");
+    const t = try Term.start(p, &.{});
+    defer t.deinit();
+    try t.see("no model");
+    try t.send("hello\r");
+    try t.see("/model");
+    try t.see("> hello");
+    try t.send("\x15/model fake/m\r");
+    try t.see(ready);
+    try t.send("hello\r");
+    try t.see("Finished.");
+    try quit(t);
+}
+
+test "R26: @ offers project files and Tab inserts one" {
+    const p = try H.Project.init("{\"text\":\"Finished.\"}\n");
+    defer p.deinit();
+    try p.writeFile("src/main.zig", "");
+    try p.writeFile("out/main.o", "");
+    try p.writeFile(".gitignore", "out/\n");
+    const t = try open(p, &.{});
+    defer t.deinit();
+    try t.send("look at @mai");
+    try t.see("❯ src/main.zig");
+    try t.count("main.o", 0);
+    try t.send("\t");
+    try t.gone("❯ ");
+    try t.send("\r");
+    try t.see("Finished.");
+    try expect(contains(try p.fakeLog(), "src/main.zig"));
+    try quit(t);
+}
+
+test "R26, R4: typing, a turn and leaving do not wait for a list of files that never comes" {
+    const Way = enum { key, signal, stuck_turn };
+    for ([_]Way{ .key, .signal, .stuck_turn }) |way| {
+        const p = try H.Project.init(job ++ "{\"text\":\"Finished.\"}\n{\"tool_calls\":[{\"name\":\"read\",\"args\":{\"path\":\"main.zig\"}}]}\n");
+        defer p.deinit();
+        defer p.killGroupFromPidFile("pid");
+        try p.writeFile("main.zig", ""); // with a list of files, Enter would choose it
+        try p.env.put("CX_TEST_HANG_WALK", "1");
+        if (way == .stuck_turn) try p.env.put("CX_TEST_HANG", "read");
+        const t = try open(p, &.{});
+        defer t.deinit();
+        try t.send("see @ma");
+        try t.see("> see @ma");
+        try t.send("\r");
+        try t.see("Allow shell?");
+        try quiet();
+        try t.send("y");
+        try t.see("Finished.");
+        try idle(t);
+        try p.waitForFile("pid", term.wait_ms);
+        const group = try p.readPidFile("pid");
+        if (way == .stuck_turn) {
+            try t.send("more\r");
+            try t.see("• read  main.zig");
+        }
+        const began = term.nowMs();
+        if (way == .key) try t.send("\x04") else try t.signal(.TERM);
+        try std.testing.expectEqual(@as(u8, if (way == .key) 0 else 1), try t.exit());
+        // 500 ms for the walk, or 2 s for the turn, and room for a busy machine.
+        try expect(term.nowMs() - began < @as(i64, if (way == .stuck_turn) 5000 else 2000));
+        try expect(H.groupGoneWithin(group, 1000));
+        try restored(t);
+        try t.see("session: ");
+        try t.count("· ask ·", 0);
+        try t.count("> see @ma", 1);
+        try expect(contains(try p.fakeLog(), "see @ma"));
+    }
+}
+
+test "R11, R26: a y right before Esc allows nothing while the draft has an open list of files" {
+    const p = try H.Project.init("{\"wait_for\":\"release\",\"tool_calls\":[{\"name\":\"shell\",\"args\":{\"command\":\"touch made\"}}]}\n");
+    defer p.deinit();
+    try p.writeFile("src/main.zig", "");
+    const t = try open(p, &.{});
+    defer t.deinit();
+    try t.send("go\rdraft @src");
+    try t.see("❯ src/main.zig");
+    try p.writeFile("release", "");
+    try t.see("Allow shell?");
+    try t.gone("❯ src/main.zig");
+    try quiet();
+    try t.send("y\x1b");
+    try t.see("\ncancelled\n");
+    try t.see("> draft @src");
+    const log = try p.sessionLog();
+    try expect(contains(log, cancelled_turn) and !contains(log, "\"denied\""));
+    try expect(!try p.fileExists("made"));
+    try t.send("\x03");
+    try t.gone("> draft");
+    try quit(t);
+}

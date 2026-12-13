@@ -25,13 +25,16 @@ pub const Editor = struct {
     cursor: usize = 0,
     /// The column that Up and Down try to keep.
     goal: ?usize = null,
-    /// Earlier prompts, oldest first.
-    history: std.ArrayList([]u8) = .empty,
+    /// Earlier prompts and displaced drafts, oldest first.
+    history: std.ArrayList(Entry) = .empty,
     history_bytes: usize = 0,
     /// The prompt shown instead of the draft, and that draft. While one is shown, `history` has
     /// room for one more entry, so that the draft can always go there.
     browsing: ?usize = null,
     draft: []u8 = &.{},
+
+    /// `unsent`: a displaced draft, of which there is no other copy.
+    const Entry = struct { text: []u8, unsent: bool };
 
     pub fn init(gpa: std.mem.Allocator) Editor {
         return .{ .gpa = gpa };
@@ -84,31 +87,66 @@ pub const Editor = struct {
     /// longer. The same one twice in a row counts once. An earlier prompt that is shown stays, and
     /// so does the draft behind it; without a draft, Up starts from the newest prompt again.
     pub fn remember(e: *Editor, prompt: []const u8) !void {
-        if (e.history.items.len > 0 and std.mem.eql(u8, e.history.items[e.history.items.len - 1], prompt)) return;
+        for (e.history.items) |*h| if (h.unsent and std.mem.eql(u8, h.text, prompt)) {
+            h.unsent = false;
+        };
+        if (e.newestIs(prompt) != null) return;
         if (prompt.len == 0 or prompt.len > max_bytes) return;
         try e.history.ensureUnusedCapacity(e.gpa, 2); // this one, and later the draft
         const copy = try e.gpa.dupe(u8, prompt);
         if (e.draft.len == 0) e.stopBrowsing();
-        e.push(copy);
+        e.push(.{ .text = copy, .unsent = false });
     }
 
-    /// Adds `entry`, which the history then owns, and drops the oldest ones beyond the limits, but
-    /// not the one that is shown: the limits have room for that and a new one.
-    fn push(e: *Editor, entry: []u8) void {
+    fn newestIs(e: *Editor, text: []const u8) ?*Entry {
+        if (e.history.items.len == 0) return null;
+        const entry = &e.history.items[e.history.items.len - 1];
+        return if (std.mem.eql(u8, entry.text, text)) entry else null;
+    }
+
+    /// Adds `entry`, which the history then owns, and drops the oldest ones beyond the limits,
+    /// sent ones first, but not the one that is shown: the limits have room for that and a new one.
+    fn push(e: *Editor, entry: Entry) void {
         comptime std.debug.assert(max_history >= 2 and max_history_bytes >= 2 * max_bytes);
-        while (e.history.items.len >= max_history or e.history_bytes + entry.len > max_history_bytes) {
-            const first_shown = if (e.browsing) |b| b == 0 else false;
-            const old = e.history.orderedRemove(@intFromBool(first_shown));
-            e.history_bytes -= old.len;
-            e.gpa.free(old);
-            if (e.browsing) |*b| b.* -|= 1;
+        while (e.history.items.len >= max_history or e.history_bytes + entry.text.len > max_history_bytes) {
+            const i = for (e.history.items, 0..) |h, i| {
+                if (!h.unsent and i != e.browsing) break i;
+            } else @intFromBool(e.browsing == 0);
+            e.drop(i);
+            if (e.browsing) |*b| b.* -= @intFromBool(i < b.*);
         }
         e.history.appendAssumeCapacity(entry);
-        e.history_bytes += entry.len;
+        e.history_bytes += entry.text.len;
+    }
+
+    fn drop(e: *Editor, i: usize) void {
+        const old = e.history.orderedRemove(i);
+        e.history_bytes -= old.text.len;
+        e.gpa.free(old.text);
+    }
+
+    /// For another session: drops the prompts that were sent in this one. The text stays, and so
+    /// do drafts that were displaced, the one behind a recalled prompt included.
+    pub fn forgetSent(e: *Editor) void {
+        e.changed();
+        var i: usize = 0;
+        while (i < e.history.items.len) if (e.history.items[i].unsent) {
+            i += 1;
+        } else e.drop(i);
+    }
+
+    /// Up then gives the displaced drafts before the prompts.
+    pub fn draftsFirst(e: *Editor) void {
+        std.debug.assert(e.browsing == null);
+        std.sort.insertion(Entry, e.history.items, {}, struct {
+            fn older(_: void, a: Entry, b: Entry) bool {
+                return !a.unsent and b.unsent;
+            }
+        }.older);
     }
 
     pub fn clearHistory(e: *Editor) void {
-        for (e.history.items) |h| e.gpa.free(h);
+        for (e.history.items) |h| e.gpa.free(h.text);
         e.history.clearRetainingCapacity();
         e.history_bytes = 0;
         e.stopBrowsing();
@@ -176,13 +214,13 @@ pub const Editor = struct {
     /// becomes the newest entry, unless it is blank or there already.
     fn changed(e: *Editor) void {
         e.goal = null;
-        if (e.browsing != null and std.mem.trim(u8, e.draft, &std.ascii.whitespace).len > 0 and
-            !std.mem.eql(u8, e.draft, e.history.items[e.history.items.len - 1]))
-        {
-            const draft = e.draft;
-            e.draft = &.{};
-            e.browsing = null;
-            e.push(draft);
+        if (e.browsing != null and std.mem.trim(u8, e.draft, &std.ascii.whitespace).len > 0) {
+            if (e.newestIs(e.draft)) |entry| entry.unsent = true else {
+                const draft = e.draft;
+                e.draft = &.{};
+                e.browsing = null;
+                e.push(.{ .text = draft, .unsent = true });
+            }
         }
         e.stopBrowsing();
     }
@@ -257,7 +295,7 @@ pub const Editor = struct {
     fn older(e: *Editor) !Result {
         const at = e.browsing orelse e.history.items.len;
         if (at == 0) return .handled;
-        const prompt = e.history.items[at - 1];
+        const prompt = e.history.items[at - 1].text;
         if (e.browsing == null) {
             try e.text.ensureTotalCapacity(e.gpa, prompt.len);
             try e.history.ensureUnusedCapacity(e.gpa, 1);
@@ -270,7 +308,7 @@ pub const Editor = struct {
     fn newer(e: *Editor) !Result {
         const at = e.browsing orelse return .handled;
         if (at + 1 < e.history.items.len) {
-            try e.show(at + 1, e.history.items[at + 1]);
+            try e.show(at + 1, e.history.items[at + 1].text);
         } else {
             try e.show(null, e.draft);
             e.stopBrowsing();
@@ -620,7 +658,7 @@ test "R24: a prompt remembered while an earlier one is shown keeps the draft" {
         for (0..ups) |_| _ = try e.key(up);
         for (0..3) |i| try e.remember(try std.fmt.bufPrint(&buf, "new {d}", .{i}));
         try std.testing.expectEqual(@as(usize, max_history), e.history.items.len);
-        try std.testing.expectEqualStrings(e.text.items, e.history.items[e.browsing.?]);
+        try std.testing.expectEqualStrings(e.text.items, e.history.items[e.browsing.?].text);
         try std.testing.expectEqualStrings(try std.fmt.bufPrint(&buf, "{d}", .{max_history - ups}), e.text.items);
         _ = try e.key(down);
         const next = if (ups == 1) "new 0" else try std.fmt.bufPrint(&buf, "{d}", .{if (ups == max_history) 4 else max_history - ups + 1});
@@ -640,7 +678,7 @@ test "R24: a prompt remembered while an earlier one is shown keeps the draft" {
     @memset(big, 'z');
     try e.remember(big);
     try std.testing.expect(e.history_bytes <= max_history_bytes);
-    try std.testing.expectEqualStrings(e.text.items, e.history.items[e.browsing.?]);
+    try std.testing.expectEqualStrings(e.text.items, e.history.items[e.browsing.?].text);
     for (0..4) |_| _ = try e.key(down);
     try std.testing.expectEqualStrings("draft", e.text.items);
 }
@@ -658,6 +696,49 @@ test "R24: clearing the history while a prompt of it is shown" {
     try std.testing.expectEqualStrings("two", e.text.items);
     _ = try e.key(.{ .code = .down });
     try std.testing.expectEqualStrings("one", e.text.items);
+}
+
+test "R24, R27: for another session only drafts that were never sent stay" {
+    const up: keys.Key = .{ .code = .up };
+    var e = Editor.init(std.testing.allocator);
+    defer e.deinit();
+    try e.remember("one");
+    try e.set("lost?");
+    _ = try e.key(up);
+    try e.set("two");
+    try e.remember("two");
+    e.clear();
+    // The same text as the newest prompt, not sent again; and it is still behind a recalled one.
+    try e.set("two");
+    _ = try e.key(up);
+    e.forgetSent();
+    try std.testing.expectEqualStrings("two", e.text.items); // the recalled one
+    e.clear();
+    // However many prompts the other session has, the drafts stay and come first.
+    var buf: [16]u8 = undefined;
+    for (0..max_history + 5) |i| try e.remember(try std.fmt.bufPrint(&buf, "{d}", .{i}));
+    e.draftsFirst();
+    try std.testing.expectEqual(@as(usize, max_history), e.history.items.len);
+    for ([_][]const u8{ "two", "lost?", "204", "203" }) |want| {
+        _ = try e.key(up);
+        try std.testing.expectEqualStrings(want, e.text.items);
+    }
+    // Sent by now, so it goes with the others.
+    e.clear();
+    try e.remember("lost?");
+    e.forgetSent();
+    for (0..2) |_| {
+        _ = try e.key(up);
+        try std.testing.expectEqualStrings("two", e.text.items);
+    }
+    e.clear();
+    // Drafts alone keep to the limit too.
+    for (0..max_history + 5) |i| {
+        try e.set(try std.fmt.bufPrint(&buf, "draft {d}", .{i}));
+        _ = try e.key(up);
+        e.clear();
+    }
+    try std.testing.expectEqual(@as(usize, max_history), e.history.items.len);
 }
 
 /// What the editor should do, written for clarity only: every step looks at the whole text.

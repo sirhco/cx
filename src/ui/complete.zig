@@ -75,7 +75,8 @@ pub const Complete = struct {
                 c.update(e);
             },
             .enter, .tab => {
-                try put(e, c.files.?[c.matches[c.selected]]);
+                // A path that itself starts with `@` is no word to complete.
+                if (try put(e, c.files.?[c.matches[c.selected]])) c.closed = if (mention(e.text.items, e.cursor)) |m| m.at else null;
                 c.update(e);
             },
             else => return false,
@@ -84,8 +85,9 @@ pub const Complete = struct {
     }
 
     /// Puts `path` in place of the mention, in one step. The rest of the word behind the cursor
-    /// goes too when the path has the whole word in one piece; anything else stays.
-    fn put(e: *Editor, path: []const u8) !void {
+    /// goes too when the path has the whole word in one piece; anything else stays. False: too
+    /// long for the composer, and nothing is put in.
+    fn put(e: *Editor, path: []const u8) !bool {
         const t = e.text.items;
         const cursor = e.cursor;
         const m = mention(t, cursor).?;
@@ -99,8 +101,9 @@ pub const Complete = struct {
         defer e.gpa.free(text);
         e.cursor = end;
         errdefer e.cursor = cursor;
-        // Too long for the composer: nothing is put in.
-        if (try e.replace(m.at, text) == .too_long) e.cursor = cursor;
+        if (try e.replace(m.at, text) != .too_long) return true;
+        e.cursor = cursor;
+        return false;
     }
 
     /// Punctuation that can end a word without being part of it.
@@ -196,6 +199,30 @@ test "R26: a file replaces the whole word, or nothing when it is too long" {
     try std.testing.expect(try c.key(&e, .{ .code = .tab }));
     try std.testing.expect(std.mem.startsWith(u8, e.text.items, "@mai x"));
     try std.testing.expectEqual("@ma".len, e.cursor);
+}
+
+test "R26: after a path that starts with @ was chosen the list is closed" {
+    for ([_][]const u8{ "@node", "see @node" }) |before| for ([_][]const u8{ "", " b", ", b", "\nb" }) |after| {
+        errdefer std.debug.print("text: {s}|{s}\n", .{ before, after });
+        var e = Editor.init(std.testing.allocator);
+        defer e.deinit();
+        var c: Complete = .{ .files = &.{ "@types/node.d.ts", "a/@types/node.d.ts" } };
+        _ = try e.insert(before);
+        _ = try e.insert(after);
+        e.cursor = before.len;
+        c.update(&e);
+        try std.testing.expectEqualStrings("@types/node.d.ts", c.files.?[c.matches[c.selected]]);
+        try std.testing.expect(try c.key(&e, .{ .code = .enter }));
+        try std.testing.expect(!c.isOpen());
+        try std.testing.expect(!try c.key(&e, .{ .code = .enter })); // sends
+        try std.testing.expect(std.mem.indexOf(u8, e.text.items, "@types/node.d.ts") != null);
+        // The next one opens as always.
+        e.clear();
+        c.update(&e);
+        _ = try e.insert("@");
+        c.update(&e);
+        try std.testing.expect(c.isOpen());
+    };
 }
 
 test "R26: text behind the cursor goes only when the path has it" {

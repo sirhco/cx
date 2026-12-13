@@ -6,6 +6,7 @@ const shared = @import("../shared/shared.zig");
 const config = @import("../config/config.zig");
 const agent = @import("../agent/agent.zig");
 const runtime = @import("../runtime/runtime.zig");
+const session = @import("../session/session.zig");
 const app_mod = @import("app.zig");
 const bridge = @import("bridge.zig");
 const keys = @import("keys.zig");
@@ -15,11 +16,12 @@ const Bridge = bridge.Bridge;
 const Live = @import("live.zig").Live;
 const tty_mod = @import("tty.zig");
 const Tty = tty_mod.Tty;
+const Walk = @import("walk.zig").Walk;
 
 /// At most 60 frames a second; what the user types is shown at once.
 const frame_ms = 16;
-/// How long the exit waits for loading to end.
-const load_grace_ms = 500;
+/// How long the exit waits for loading to end, and for the list of files.
+const grace_ms = 500;
 /// After a pause this long inside a paste, its end may never come.
 const paste_stall_ms = 1000;
 
@@ -40,6 +42,8 @@ pub const Options = struct {
     cwd: ?[]const u8 = null,
     /// Does what needs the disk, after the first frame. Tests replace it.
     load: *const fn (*Load) anyerror!void = Load.run,
+    /// Lists the files for `@`. Tests replace it; null: there is no list.
+    walk: ?*const fn (*Walk) anyerror!void = Walk.list,
 };
 
 /// Opens the UI and returns the exit code. Messages for after the UI go to `err`.
@@ -152,6 +156,14 @@ const Ui = struct {
     /// How long after its cancel the exit waits for a turn to end.
     turn_grace_ms: i64 = 2000,
 
+    walk: ?*Walk = null,
+    /// A turn has ended since it began.
+    walk_again: bool = false,
+    /// How long the exit in all may have taken while it still waits for the walk.
+    walk_grace_ms: i64 = grace_ms,
+    /// What the completion list points into.
+    files: ?std.heap.ArenaAllocator = null,
+
     fn init(ui: *Ui, o: Options) !void {
         ui.* = .{
             .o = o,
@@ -164,7 +176,7 @@ const Ui = struct {
         ui.app = .init(o.gpa, ui.tty.size());
     }
 
-    fn now(ui: *const Ui) i64 {
+    pub fn now(ui: *const Ui) i64 {
         return std.Io.Timestamp.now(ui.o.io, .awake).toMilliseconds();
     }
 
@@ -202,7 +214,11 @@ const Ui = struct {
                 typed = true;
             }
             if (!ui.loaded and ui.load.done.load(.acquire)) try ui.finishLoading();
-            if (ui.bridge != null) try ui.drain();
+            if (ui.bridge != null) {
+                const ran = ui.turn != null;
+                try ui.drain();
+                if (ran and ui.turn == null) ui.startWalk(); // it may have made files
+            }
             try ui.act();
             // `leave` paints, and does not wait for a terminal that takes nothing.
             if (ui.quitting) return;
@@ -212,6 +228,7 @@ const Ui = struct {
             dirty = (ui.decoder.pasting() and !ui.app.paste_stalled and !said) or (!typed and ui.now() - ui.painted_at < frame_ms);
             if (dirty) continue;
             typed = false;
+            ui.takeFiles();
             try ui.paint();
         }
     }
@@ -276,7 +293,7 @@ const Ui = struct {
         while (ui.decoder.escPending()) if (ui.decoder.flush()) |ev| try ui.app.input(ev, ui.now());
     }
 
-    fn paint(ui: *Ui) !void {
+    pub fn paint(ui: *Ui) !void {
         errdefer ui.live.invalidate(); // the screen may not have the frame
         ui.painted_at = ui.now();
         defer _ = ui.frame_arena.reset(.retain_capacity);
@@ -310,6 +327,33 @@ const Ui = struct {
         while (lines.next()) |line| try ui.app.note(line, .{ .fg = .yellow });
         if (ui.conv) |c| try ui.app.resumed(c);
         try ui.app.loaded(l.model, ui.now());
+        ui.startWalk();
+    }
+
+    pub fn startWalk(ui: *Ui) void {
+        ui.walk_again = ui.walk != null;
+        if (ui.walk_again) return;
+        const rt = ui.rt.?;
+        ui.walk = Walk.start(.{ .gpa = ui.o.gpa, .io = ui.o.io, .env = ui.o.env, .root = rt.root, .cwd = rt.cwd, .tty = &ui.tty, .run = ui.o.walk orelse return });
+    }
+
+    /// Right before a frame that shows them, and not while keys wait that were typed for the
+    /// last one: the loop comes back when it has read those.
+    pub fn takeFiles(ui: *Ui) void {
+        const w = ui.walk orelse return;
+        if (!w.done.load(.acquire) or ui.tty.hasInput()) return;
+        ui.finishWalk();
+        if (ui.walk_again) ui.startWalk();
+    }
+
+    fn finishWalk(ui: *Ui) void {
+        const w = ui.walk.?;
+        ui.walk = null;
+        const files = w.files;
+        const arena = w.end();
+        ui.app.setFiles(files);
+        if (ui.files) |*old| old.deinit(); // nothing points there any more
+        ui.files = arena;
     }
 
     fn wake(ctx: *anyopaque) void {
@@ -317,7 +361,7 @@ const Ui = struct {
         t.wakeUp();
     }
 
-    fn drain(ui: *Ui) !void {
+    pub fn drain(ui: *Ui) !void {
         var items: std.ArrayList(bridge.Item) = .empty;
         defer {
             for (items.items) |*i| i.deinit();
@@ -338,7 +382,7 @@ const Ui = struct {
         }
     }
 
-    fn act(ui: *Ui) !void {
+    pub fn act(ui: *Ui) !void {
         while (ui.app.actions.items.len > 0) {
             // The `ESC` behind it can be the Esc key, which takes the answer back.
             if (ui.app.actions.items[0] == .answer and ui.decoder.escPending()) return;
@@ -363,16 +407,60 @@ const Ui = struct {
                 defer ui.o.gpa.free(handle);
                 try ui.readOutput(handle);
             },
+            // `App` gives these only while no turn runs, which would use the session.
+            .clear => if (ui.turn == null) {
+                try ui.replaceSession(null);
+                try ui.app.note("new session", .{ .fg = .gray });
+            },
+            .list_sessions => if (ui.turn == null) try ui.listSessions(),
+            .open_session => |id| {
+                defer ui.o.gpa.free(id);
+                if (ui.turn == null) try ui.openSession(id);
+            },
         }
     }
 
+    /// Ends the open session with its jobs and all that tools remember of it. Takes over `next`.
+    fn replaceSession(ui: *Ui, next: ?*runtime.Conversation) !void {
+        const jobs = ui.rt.?.tool_state.resetSession(ui.o.io); // they write into its folder
+        if (ui.conv) |c| c.close();
+        ui.conv = next;
+        try ui.app.sessionClosed(jobs);
+    }
+
+    fn listSessions(ui: *Ui) !void {
+        var arena = std.heap.ArenaAllocator.init(ui.o.gpa);
+        defer arena.deinit();
+        const rt = ui.rt.?;
+        // One more, because the open session is not offered.
+        const all = rt.store.list(arena.allocator(), rt.root, app_mod.max_sessions + 1) catch |e| return ui.failure("could not list the sessions", e);
+        var others: std.ArrayList(session.Summary) = .empty;
+        for (all) |s| {
+            if (ui.conv) |c| if (std.mem.eql(u8, s.id, c.sess.id)) continue;
+            if (others.items.len < app_mod.max_sessions) try others.append(arena.allocator(), s);
+        }
+        try ui.app.chooseSession(others.items, std.Io.Timestamp.now(ui.o.io, .real).toMilliseconds(), ui.now());
+    }
+
+    /// The current session stays as it is unless the other one could be opened.
+    fn openSession(ui: *Ui, id: []const u8) !void {
+        const rt = ui.rt.?;
+        var diag: runtime.conversation.Diag = .{};
+        const conv = runtime.Conversation.start(&rt.store, rt.root, .{ .id = id }, &diag) catch |e| switch (e) {
+            error.Canceled, error.OutOfMemory => |x| return x, // `diag` has no text
+            error.Reported => return ui.app.note(diag.text, .{ .fg = .red }),
+        };
+        try ui.replaceSession(conv);
+        try ui.app.sessionOpened(conv);
+    }
+
     fn readOutput(ui: *Ui, handle: []const u8) !void {
-        const sess = (ui.conv orelse return ui.unreadable(error.NoSession)).sess;
+        const sess = (ui.conv orelse return ui.failure(unreadable, error.NoSession)).sess;
         var all: std.ArrayList(u8) = .empty;
         defer all.deinit(ui.o.gpa);
-        const size = sess.blobSize(handle) catch |e| return ui.unreadable(e);
+        const size = sess.blobSize(handle) catch |e| return ui.failure(unreadable, e);
         while (all.items.len < @min(size, bridge.max_output_bytes)) {
-            const part = sess.readBlob(ui.o.gpa, handle, all.items.len, bridge.max_output_bytes - all.items.len) catch |e| return ui.unreadable(e);
+            const part = sess.readBlob(ui.o.gpa, handle, all.items.len, bridge.max_output_bytes - all.items.len) catch |e| return ui.failure(unreadable, e);
             defer ui.o.gpa.free(part);
             if (part.len == 0) break;
             try all.appendSlice(ui.o.gpa, part);
@@ -380,9 +468,12 @@ const Ui = struct {
         try ui.app.output(all.items, size);
     }
 
-    fn unreadable(ui: *Ui, e: anyerror) !void {
-        var buf: [160]u8 = undefined;
-        try ui.app.note(std.fmt.bufPrint(&buf, "could not read the stored output: {t}", .{e}) catch "could not read the stored output", .{ .fg = .red });
+    const unreadable = "could not read the stored output";
+
+    fn failure(ui: *Ui, what: []const u8, e: anyerror) !void {
+        if (e == error.Canceled) return e;
+        var buf: [200]u8 = undefined;
+        try ui.app.note(std.fmt.bufPrint(&buf, "{s}: {t}", .{ what, e }) catch what, .{ .fg = .red });
     }
 
     fn cancelTurn(ui: *Ui) void {
@@ -474,11 +565,16 @@ const Ui = struct {
             ui.lastWords(err);
             std.process.exit(ui.code); // a return would wait for the task that hangs
         }
+        const began = ui.now();
         if (ui.rt != null) ui.cancelTurn();
+        if (ui.walk) |w| w.cancel.store(true, .release);
         if (ui.turn != null) {
             ui.app.stopping = ui.app.stopping orelse ui.now(); // a queued message is not sent
             if (!ui.waitForTurn()) ui.leaveTurn(err);
         }
+        // It may hang on the disk and uses the runtime, so then only the jobs are ended.
+        const walk_ended = ui.waitForWalk(began + ui.walk_grace_ms);
+        if (!walk_ended) ui.rt.?.tool_state.shells.killRunning(ui.o.io);
         ui.lastPaint();
         var id_buf: [32]u8 = undefined;
         var id: ?[]const u8 = null;
@@ -486,11 +582,13 @@ const Ui = struct {
             if (ui.load.failure == null) id = std.fmt.bufPrint(&id_buf, "{s}", .{c.sess.id}) catch null;
             c.close();
         }
-        ui.closeTty(id, .all_ended);
+        ui.closeTty(id, if (walk_ended) .all_ended else .process_ends);
         ui.lastWords(err);
+        if (!walk_ended) std.process.exit(ui.code);
 
         if (ui.bridge) |*b| b.deinit();
         ui.app.deinit();
+        if (ui.files) |*f| f.deinit();
         ui.live.deinit();
         ui.frame_arena.deinit();
         ui.load.arena.deinit();
@@ -565,7 +663,7 @@ const Ui = struct {
     /// False when loading does not end in time.
     fn waitForLoad(ui: *Ui) bool {
         if (ui.loaded or ui.load.tty == null) return true;
-        const end = ui.now() + load_grace_ms;
+        const end = ui.now() + grace_ms;
         while (!ui.load.done.load(.acquire)) {
             if (ui.now() >= end) return false;
             ui.nap();
@@ -586,6 +684,19 @@ const Ui = struct {
             if (ui.now() >= end) return false;
             ui.nap();
         }
+    }
+
+    /// False when the walk has not ended at `end`.
+    pub fn waitForWalk(ui: *Ui, end: i64) bool {
+        while (ui.walk) |w| {
+            if (w.done.load(.acquire)) {
+                ui.finishWalk();
+                break;
+            }
+            if (ui.now() >= end) return false;
+            ui.nap();
+        }
+        return true;
     }
 
     /// Not with the terminal's `poll`, which returns at once while input is unread.
@@ -638,8 +749,9 @@ test "R3: the first frame is on the terminal before anything is loaded" {
     try std.testing.expectEqualStrings("cx: stop here\n", err.buffered());
 }
 
-/// A `Ui` on a pseudo-terminal in a throwaway project with the fake provider, without its loop.
-const TestUi = struct {
+/// A `Ui` on a pseudo-terminal in a throwaway project with the fake provider, without its loop
+/// and without a list of files.
+pub const TestUi = struct {
     tmp: std.testing.TmpDir,
     arena: std.heap.ArenaAllocator,
     env: std.process.Environ.Map,
@@ -648,7 +760,7 @@ const TestUi = struct {
     left: bool = false,
 
     /// Loads with one turn's `script`.
-    fn init(script: []const u8) !*TestUi {
+    pub fn init(script: []const u8) !*TestUi {
         const gpa = std.testing.allocator;
         const io = std.testing.io;
         const t = try gpa.create(TestUi);
@@ -671,7 +783,7 @@ const TestUi = struct {
         }) |v| try t.env.put(v[0], v[1]);
         t.pty = try Pty.open(80, 24);
         errdefer t.pty.close();
-        try t.ui.init(.{ .gpa = gpa, .io = io, .env = &t.env, .in = t.pty.slave, .out = t.pty.slave, .cwd = try std.fs.path.join(a, &.{ base, "repo" }) });
+        try t.ui.init(.{ .gpa = gpa, .io = io, .env = &t.env, .in = t.pty.slave, .out = t.pty.slave, .cwd = try std.fs.path.join(a, &.{ base, "repo" }), .walk = null });
         errdefer _ = t.leave();
         t.ui.load.tty = &t.ui.tty;
         Load.task(&t.ui.load);
@@ -679,17 +791,18 @@ const TestUi = struct {
         // A request or turn left behind on a busy machine would make `leave` end the test program.
         t.ui.rt.?.gw.abandon_grace_ms = 60_000;
         t.ui.turn_grace_ms = 60_000;
+        t.ui.walk_grace_ms = 60_000;
         return t;
     }
 
-    fn leave(t: *TestUi) u8 {
+    pub fn leave(t: *TestUi) u8 {
         if (t.left) return t.ui.code;
         t.left = true;
         var none: std.Io.Writer.Discarding = .init(&.{});
         return t.ui.leave(&none.writer);
     }
 
-    fn deinit(t: *TestUi) void {
+    pub fn deinit(t: *TestUi) void {
         _ = t.leave();
         t.pty.close();
         t.env.deinit();
@@ -699,11 +812,11 @@ const TestUi = struct {
     }
 
     /// All that cx wrote since the last call.
-    fn written(t: *TestUi) ![]const u8 {
+    pub fn written(t: *TestUi) ![]const u8 {
         return t.pty.output(t.arena.allocator());
     }
 
-    fn typed(t: *TestUi, bytes: []const u8, at: i64) !void {
+    pub fn typed(t: *TestUi, bytes: []const u8, at: i64) !void {
         try t.pty.write(bytes);
         while ((try t.ui.tty.poll(0)).input) try t.ui.readInput(at, at);
     }
@@ -991,7 +1104,7 @@ test "R4: the loop ends within a short time while the terminal takes nothing, wh
         _ = t.leave(); // only its project and terminal are used
         _ = try t.written();
         var o = t.ui.o;
-        o.err_is_terminal = true;
+        o.err_is_terminal = true; // and without a walk, as `t`: one that is slow ends the process
         Case.fail_now.store(false, .release);
         if (way == .failure) o.load = Case.loadFails;
         var err_buf: [256]u8 = undefined;
@@ -1142,7 +1255,7 @@ fn ask(ui: *Ui, what: bridge.What) !void {
 const may_run: bridge.What = .{ .permission = .{ .seq = 1, .call = .{ .id = "1", .name = "shell", .args_json = "{\"command\":\"ls\"}" }, .preview = null } };
 
 /// Until the terminal has passed on what was typed.
-fn untilInput(ui: *Ui) !void {
+pub fn untilInput(ui: *Ui) !void {
     for (0..2000) |_| {
         if (ui.tty.hasInput()) return;
         try std.testing.io.sleep(.fromMilliseconds(5), .awake);
@@ -1284,6 +1397,6 @@ test "waiting for loading to end does not spin, whatever the terminal has" {
     const before = cpu();
     const began = ui.now();
     try std.testing.expect(!ui.waitForLoad());
-    try std.testing.expect(ui.now() - began >= load_grace_ms);
-    try std.testing.expect(cpu() - before < load_grace_ms / 4);
+    try std.testing.expect(ui.now() - began >= grace_ms);
+    try std.testing.expect(cpu() - before < grace_ms / 4);
 }

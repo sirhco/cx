@@ -3,9 +3,12 @@
 //! Times are milliseconds of a clock that only runs forward.
 const std = @import("std");
 const shared = @import("../shared/shared.zig");
+const gateway = @import("../gateway/gateway.zig");
 const runtime = @import("../runtime/runtime.zig");
+const session = @import("../session/session.zig");
 const bridge = @import("bridge.zig");
 const cards = @import("cards.zig");
+const commands = @import("commands.zig");
 const editor_mod = @import("editor.zig");
 const footer = @import("footer.zig");
 const keys = @import("keys.zig");
@@ -24,6 +27,9 @@ const Span = style.Span;
 pub const no_model_text = "no model is set: choose one with /model, or set \"model\" in the config";
 const min_size: Size = .{ .cols = 20, .rows = 6 };
 const max_composer_rows = 10;
+const max_picker_rows = 10;
+/// Most sessions that `/resume` offers.
+pub const max_sessions = 50;
 const notice_ms = 4000;
 const quit_window_ms = 2000;
 /// After this long a stopped turn counts as stuck, and Ctrl-C leaves without it.
@@ -47,12 +53,18 @@ pub const Action = union(enum) {
     answer: struct { seq: u64, answer: bridge.Answer },
     /// Read this output from the session and pass it to `App.output`. Owned as well.
     read_output: []u8,
+    /// Close the session; the next message starts a new one.
+    clear,
+    /// Pass the project's other sessions to `App.chooseSession`.
+    list_sessions,
+    /// Open this one instead of the current one. Owned.
+    open_session: []u8,
 
     fn deinit(a: Action, gpa: std.mem.Allocator) void {
         switch (a) {
-            .send, .read_output => |t| gpa.free(t),
+            .send, .read_output, .open_session => |t| gpa.free(t),
             .answer => |x| if (x.answer == .text) gpa.free(x.answer.text),
-            .cancel, .quit, .abandon => {},
+            .cancel, .quit, .abandon, .clear, .list_sessions => {},
         }
     }
 };
@@ -93,6 +105,8 @@ pub const App = struct {
 
     editor: editor_mod.Editor,
     complete: Complete = .{},
+    /// What `setFiles` did to the completion list since the user last saw it.
+    files_news: enum { none, opened, moved } = .none,
     paste: std.ArrayList(u8) = .empty,
     paste_too_long: bool = false,
     /// Sent when the turn, or loading, ends; owned.
@@ -107,6 +121,8 @@ pub const App = struct {
     text_at: i64 = std.math.minInt(i64) / 2,
     /// Takes the composer's place while the turn waits.
     prompt: ?prompt_mod.Prompt = null,
+    /// What `/model` or `/resume` opened. It takes the composer's place too, behind a prompt.
+    list: ?List = null,
     /// The question that was open, and could be answered, when the paste that is coming in began.
     /// Null: the paste goes to the composer, whatever is open when it ends.
     paste_to: ?u64 = null,
@@ -135,6 +151,11 @@ pub const App = struct {
         /// About a key that did not answer the prompt: goes when one does.
         early: bool = false,
     };
+    const List = struct {
+        picker: picker.Picker,
+        /// Of the sessions, in the order of the items; null for models.
+        ids: ?[]const []const u8,
+    };
     const LastCall = struct {
         arena: std.heap.ArenaAllocator,
         title: []const u8,
@@ -156,6 +177,7 @@ pub const App = struct {
         app.setRetry(null);
         app.editor.deinit();
         app.closePrompt();
+        app.closeList();
         if (app.last_call) |*l| l.arena.deinit();
         app.paste.deinit(app.gpa);
         if (app.queued) |q| app.gpa.free(q);
@@ -183,13 +205,11 @@ pub const App = struct {
                 if (app.paste_too_long) return app.say(too_long_text, now);
                 const text = try editor_mod.cleanPaste(app.gpa, app.paste.items);
                 defer app.gpa.free(text);
-                if (app.prompt) |*p| {
-                    if (app.paste_to == p.seq) {
-                        if (try p.paste(text) == .too_long) app.say(too_long_text, now);
-                        return;
-                    }
-                    app.say("the paste went to your draft, which comes back after this", now);
-                }
+                if (app.prompt) |*p| if (app.paste_to == p.seq) {
+                    if (try p.paste(text) == .too_long) app.say(too_long_text, now);
+                    return;
+                };
+                if (app.prompt != null or app.list != null) app.say("the paste went to your draft, which comes back after this", now);
                 try app.edited(try app.editor.insert(text), now);
             },
         }
@@ -201,9 +221,10 @@ pub const App = struct {
         const quiet = t - app.text_at >= prompt_mod.quiet_ms;
         if (prompt_mod.isPrintable(k)) app.text_at = now;
         if (app.prompt != null) return app.promptKey(k, t, quiet, now);
+        if (app.list != null) return app.listKey(k);
         // It takes back an answer that is not given yet, whatever the composer shows by now.
         if (k.code == .esc and app.hasAnswer()) return app.stop(now);
-        if (try app.complete.key(&app.editor, k)) return;
+        if (try app.completeKey(k)) return;
         if (k.code == .esc) return app.stop(now);
         if (k.isCtrl('c')) return app.interrupt(now);
         if (k.isCtrl('o')) return app.showOutput(now);
@@ -213,6 +234,18 @@ pub const App = struct {
         }
         if (k.code == .enter and k.plain()) return app.submit(now);
         try app.edited(try app.editor.key(k), now);
+    }
+
+    /// True when the completion list used the key. One that was typed before the user could see
+    /// what new files did to the list does not choose from it.
+    fn completeKey(app: *App, k: keys.Key) !bool {
+        const chooses = k.plain() and (k.code == .enter or k.code == .tab);
+        switch (app.files_news) {
+            .none => {},
+            .opened => return false,
+            .moved => if (chooses) return true,
+        }
+        return app.complete.key(&app.editor, k);
     }
 
     fn hasAnswer(app: *const App) bool {
@@ -302,6 +335,7 @@ pub const App = struct {
         app.last_call = call;
     }
 
+    const turn_runs_text = "not while a turn runs; Esc stops it";
     const too_long_text = "that does not fit: the composer holds 256 KiB";
 
     fn edited(app: *App, r: editor_mod.Result, now: i64) !void {
@@ -317,10 +351,7 @@ pub const App = struct {
             .running => {
                 app.stopping = app.stopping orelse now;
                 app.closePrompt();
-                var i: usize = 0;
-                while (i < app.actions.items.len) {
-                    if (app.actions.items[i] == .answer) app.actions.orderedRemove(i).deinit(app.gpa) else i += 1;
-                }
+                app.dropActions(.answer);
                 try app.actions.append(app.gpa, .cancel);
             },
             .loading => try app.takeBack(),
@@ -349,6 +380,7 @@ pub const App = struct {
     fn submit(app: *App, now: i64) !void {
         const text = app.editor.text.items;
         if (shared.chat.isBlank(text)) return;
+        if (commands.parse(text)) |c| return app.command(c, now);
         if (app.phase != .idle) {
             if (app.queued != null) return app.say("a message is already queued", now);
             app.queued = try app.gpa.dupe(u8, text);
@@ -361,8 +393,107 @@ pub const App = struct {
         app.complete.update(&app.editor);
     }
 
-    /// Starts a turn with a copy of `text`.
-    fn start(app: *App, text: []const u8, now: i64) !void {
+    /// What it refuses stays in the composer. Commands are not remembered for the Up key.
+    fn command(app: *App, c: commands.Command, now: i64) !void {
+        switch (c) {
+            .unknown => return app.say(commands.unknown_text, now),
+            .model, .clear, .@"resume" => {
+                if (app.phase == .loading) return app.say("cx is still loading", now);
+                if (app.phase == .running) return app.say(turn_runs_text, now);
+            },
+            .cost, .help, .quit => {},
+        }
+        var arena = std.heap.ArenaAllocator.init(app.gpa);
+        defer arena.deinit();
+        const a = arena.allocator();
+        switch (c) {
+            .unknown => unreachable,
+            .model => |name| if (name) |n| {
+                const bad = if (gateway.models.splitRef(n)) |_| false else |_| true;
+                if (bad) return app.say("a model is named provider/model, for example anthropic/claude-sonnet-5-5", now);
+                try app.setModel(n);
+            } else {
+                const p = try picker.Picker.init(app.gpa, "Model", try commands.modelItems(a));
+                app.list = .{ .picker = p, .ids = null };
+            },
+            .clear => try app.actions.append(app.gpa, .clear),
+            .@"resume" => try app.actions.append(app.gpa, .list_sessions),
+            .cost => try app.note(try commands.costText(a, app.ledger), .{}),
+            .help => try app.note(commands.help_text, .{}),
+            .quit => try app.actions.append(app.gpa, .quit),
+        }
+        app.editor.clear();
+        app.complete.update(&app.editor);
+    }
+
+    /// Only once cx has loaded, like everything that a list does.
+    fn setModel(app: *App, name: []const u8) !void {
+        const own = try app.gpa.dupe(u8, name);
+        app.gpa.free(app.model.?);
+        app.model = own;
+        try app.noteFmt("model: {s}", .{name}, faint);
+    }
+
+    /// Opens the list of `/resume`. `now_ms` is wall clock time.
+    pub fn chooseSession(app: *App, list: []const session.Summary, now_ms: i64, now: i64) !void {
+        // A message that came right behind the command has started a turn, which uses the session.
+        if (app.phase != .idle) return app.say(turn_runs_text, now);
+        if (list.len == 0) return app.say("this project has no other session", now);
+        var arena = std.heap.ArenaAllocator.init(app.gpa);
+        defer arena.deinit();
+        var p = try picker.Picker.init(app.gpa, "Session", try commands.sessionItems(arena.allocator(), list, now_ms));
+        errdefer p.deinit();
+        const ids = try p.arena.allocator().alloc([]const u8, list.len);
+        for (ids, list) |*id, s| id.* = try p.arena.allocator().dupe(u8, s.id);
+        app.closeList(); // `/model` can have come right behind as well
+        app.list = .{ .picker = p, .ids = ids };
+    }
+
+    fn listKey(app: *App, k: keys.Key) !void {
+        const l = &app.list.?;
+        if (k.isCtrl('c')) return app.closeList();
+        switch (try l.picker.key(k)) {
+            .open, .ignored => {},
+            .closed => app.closeList(),
+            .chosen => |i| {
+                defer app.closeList();
+                const ids = l.ids orelse return app.setModel(l.picker.items[i].label);
+                const own = try app.gpa.dupe(u8, ids[i]);
+                errdefer app.gpa.free(own);
+                try app.actions.append(app.gpa, .{ .open_session = own });
+            },
+        }
+    }
+
+    fn closeList(app: *App) void {
+        if (app.list) |*l| l.picker.deinit();
+        app.list = null;
+    }
+
+    /// The session was closed, and `jobs` background jobs with it. What was typed and not sent
+    /// is still there: in the composer, or with the Up key.
+    pub fn sessionClosed(app: *App, jobs: usize) !void {
+        app.ledger = null;
+        app.editor.forgetSent();
+        app.complete.update(&app.editor);
+        if (app.last_call) |*l| l.arena.deinit();
+        app.last_call = null;
+        // Ctrl-O right behind the command asked for an output of that session.
+        app.dropActions(.read_output);
+        app.printing = false;
+        if (jobs > 0) try app.noteFmt("{d} background job{s} stopped", .{ jobs, if (jobs == 1) "" else "s" }, faint);
+    }
+
+    fn dropActions(app: *App, kind: std.meta.Tag(Action)) void {
+        var i: usize = 0;
+        while (i < app.actions.items.len) {
+            if (app.actions.items[i] == kind) app.actions.orderedRemove(i).deinit(app.gpa) else i += 1;
+        }
+    }
+
+    /// Starts a turn with a copy of the message.
+    fn start(app: *App, typed: []const u8, now: i64) !void {
+        const text = commands.message(typed);
         try app.actions.ensureUnusedCapacity(app.gpa, 1);
         const own = try app.gpa.dupe(u8, text);
         {
@@ -408,6 +539,29 @@ pub const App = struct {
             return app.say(no_model_text, now);
         }
         try app.sendQueued(now);
+    }
+
+    /// The project's files for `@`; they stay valid until the next call.
+    pub fn setFiles(app: *App, files: []const []const u8) void {
+        const c = &app.complete;
+        const was_open = c.isOpen();
+        const path = c.path;
+        c.files = files;
+        c.update(&app.editor);
+        if (app.files_news != .none) return;
+        if (!was_open and c.isOpen()) app.files_news = .opened;
+        if (was_open and (!c.isOpen() or c.path != path)) app.files_news = .moved;
+    }
+
+    /// `resumed`, for a session that takes the place of another one. Its model goes on with it.
+    pub fn sessionOpened(app: *App, conv: *runtime.Conversation) !void {
+        if (conv.recorded_model.len > 0) {
+            const own = try app.gpa.dupe(u8, conv.recorded_model);
+            app.gpa.free(app.model.?);
+            app.model = own;
+        }
+        try app.resumed(conv);
+        app.editor.draftsFirst();
     }
 
     /// For the Up key: a message of an earlier run, as it would be typed.
@@ -630,7 +784,7 @@ pub const App = struct {
         for (tools, app.tools.items) |*r, t| r.* = try progress(arena, t.label, t.since, now, w);
         const composer = try app.editor.view(arena, w, max_composer_rows);
         const notice = app.noticeText(now);
-        const open = app.prompt != null;
+        const open = app.prompt != null or app.list != null;
 
         // Few rows have no room for both, and the notice is the way out.
         const crowded = stuck_now and max_rows < 10;
@@ -640,11 +794,11 @@ pub const App = struct {
             .tools = if (open) 0 else tools.len, // the question itself
             .status = @intFromBool(!open and app.phase == .running and (tools.len == 0 or (app.retry != null and !crowded))),
             .queued = @intFromBool(!open and app.queued != null and !crowded),
-            .notice = @intFromBool(!open and notice != null),
+            .notice = @intFromBool(app.prompt == null and notice != null),
             .prompt = if (app.prompt) |*p| (try p.rowsFor(w)).len else 0,
             .answer = if (app.prompt) |*p| @min(try p.answerHeight(arena, w), max_rows - 2) else 0,
             .composer = if (open) 0 else composer.rows.len,
-            .list = if (open) 0 else app.complete.len,
+            .list = if (app.prompt != null) 0 else if (app.list) |*l| @min(@max(l.picker.matches.items.len, 1) + 1, max_picker_rows) else app.complete.len,
             .footer = 1,
         }, max_rows);
 
@@ -670,6 +824,11 @@ pub const App = struct {
             else
                 try footer.row(arena, app.model, app.ledger, w));
             return .{ .finished = app.finished.items, .rows = rows.items, .cursor = at, .prompt = true };
+        }
+        if (app.list) |*l| {
+            try rows.appendSlice(arena, try l.picker.rows(arena, w, h.list));
+            if (h.footer > 0) try rows.append(arena, try footer.row(arena, app.model, app.ledger, w));
+            return .{ .finished = app.finished.items, .rows = rows.items, .cursor = null };
         }
         const shown = if (h.composer < composer.rows.len) try app.editor.view(arena, w, h.composer) else composer;
         const cursor: Cursor = .{ .row = rows.items.len + shown.cursor.row, .col = shown.cursor.col };
@@ -711,6 +870,7 @@ pub const App = struct {
     /// The last frame is on the terminal, and no key is left that was typed before.
     pub fn frameSeen(app: *App) void {
         app.saw_leave = app.says_leave;
+        if (app.prompt == null and app.list == null) app.files_news = .none;
     }
 
     /// When the frame changes without any input: milliseconds from `now`, or null.
