@@ -1,6 +1,6 @@
 # The interactive UI
 
-`cx` in a terminal opens it. It needs a model: set `model` in `~/.cx/config.jsonc`, start with `--model provider/model`, or choose one with `/model`. `cx -c` continues the newest session of the project and `cx -r <id>` a given one. cx prints the id of the session when you leave.
+`cx` in a terminal opens it. It needs a model: set `model` in `~/.cx/config.jsonc`, start with `--model provider/model`, or choose one with `/model`. `cx -r <id>` continues a given session; cx prints the id when you leave. `cx -c` continues the session of the project that was started last, even if you have used an older one since.
 
 cx does not take over the screen. Finished replies and tool results are ordinary terminal output, so scrolling, searching and copying work as always. Only the last lines change: what the model does now, the text you type, and a footer with the model, the permission mode, how full the context is, and the estimated cost, or the tokens when there is no price.
 
@@ -18,7 +18,7 @@ Without a terminal, or with `TERM=dumb`, `cx` prints its help, and with `-c`, `-
 | Up, Down | at the first and last line, earlier messages of this session |
 | Ctrl-A, Ctrl-E | start of the line, end of the line |
 | Ctrl-W, Ctrl-U, Ctrl-K | delete a word, delete to the start of the line, delete to its end |
-| Esc | stops the turn. A waiting message comes back into the composer. |
+| Esc | stops the turn. A waiting message comes back into the composer. While an `@` list is open, the first Esc only closes the list, and the second one stops the turn. |
 | Ctrl-C | stops the turn; without one, it clears the text; twice within 2 seconds with no text, it quits |
 | Ctrl-D | quits when the composer is empty and no turn runs |
 | Ctrl-O | prints the whole output of the last tool, up to 8 MiB |
@@ -31,7 +31,7 @@ A paste never sends a message. If the end of a paste gets lost, cx says so, and 
 |---|---|
 | `/model` | a list of models; `/model provider/model` takes any model, also one that is not in the list |
 | `/clear` | starts a new session |
-| `/resume` | a list of the project's other sessions, the newest 50 |
+| `/resume` | a list of the project's other sessions, at most the 50 used last |
 | `/cost` | tokens and estimated cost per model |
 | `/help` | commands and keys |
 | `/quit` | quits |
@@ -46,11 +46,13 @@ Costs are estimates from list prices that are part of cx. Models without a price
 
 ## Permission prompts
 
+Some tools run without asking. `read`, `glob` and `grep` read and search files, also outside the project. Only the stored sign-ins (`auth.json`) and the sessions in `~/.cx` are closed to them. `todo` keeps the model's task list, `question` asks you something, and `read_tool_result` reads the rest of a long tool output. What these tools return goes to the model provider.
+
 Before a tool writes a file, runs a command or fetches a web page, cx shows what it would do: the diff, the whole command, or the address. `y` allows it once, `n` denies it, Esc stops the turn. When it does not fit on the screen, cx says how many lines are missing, and Ctrl-O prints them all, up to 20,000 lines.
 
 `y` and `n` answer only when the prompt has been on the screen for 300 ms and you have typed nothing for one second. A `y` or `n` that comes too early goes into your draft, and cx tells you to wait a second and press it again. Any other letter goes into your draft too, and so does a paste, which never answers a prompt.
 
-Take care when you pause while you type a message. If a prompt is open and you go on after a second with a word that begins with `y`, that `y` allows the call. An `n` denies it.
+Take care when you pause while you type a message. If a prompt is open and you go on after a second, the next letter counts, also in the middle of a word: if the next letter you type is `y`, it allows the call, and `n` denies it.
 
 When the window shows too little of the call, `y` does not allow it, and cx says `window too small`. Make the window larger, or press `n` or Esc.
 
@@ -58,11 +60,19 @@ Control characters, and characters that you could not see, are written out in wh
 
 ## Questions
 
-The model can ask you something. Type the number of an answer, choose one with the arrow keys, or type your own answer. Enter sends it, and Esc stops the turn. What you type in the first 300 ms goes into your draft, which comes back after the question.
+The model can ask you something. Type the number of an answer, choose one with the arrow keys, or type your own answer. Enter sends it, and Esc stops the turn.
+
+A question takes keys once it has been on the screen for 300 ms; a key that comes too early starts the 300 ms again. Letters that come too early go into your draft, which comes back after the question. The one-second rule does not apply here: if you pause briefly while you type a message, the rest of it goes into the answer, and Enter sends that to the model.
+
+## Leaving
+
+You can leave with `/quit`, Ctrl-D, Ctrl-C twice, by closing the window, or with a signal such as SIGTERM. `/quit` also works while a turn runs, and stops it. A waiting message is not sent, and text that you have not sent is lost.
+
+Leaving stops the background jobs, and cx does not say so. Use `/quit` or a key for that: when you close the window, the jobs can go on running, because cx often gets a second signal then and ends at once. They can also go on when cx crashes or is killed.
 
 ## When a turn does not stop
 
-Esc and Ctrl-C normally stop a turn at once. When it still runs after 1.5 seconds, cx says `still stopping · press Ctrl-C to quit`. Ctrl-C then quits without waiting for the turn. In every case, leaving takes at most about 2 seconds more. The session is kept, and `cx -c` goes on with it.
+Esc and Ctrl-C normally stop a turn at once. When it still runs after 1.5 seconds, cx says `still stopping · press Ctrl-C to quit`. Ctrl-C then quits without waiting for the turn. In every case, leaving takes at most about 2 seconds more. The session is kept, and `cx -r <id>` with the id that cx prints goes on with it.
 
 The tools for files refuse everything that is not a regular file, such as named pipes and devices, because reading one may never end.
 
