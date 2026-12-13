@@ -300,11 +300,11 @@ fn loadConversation(conv: *runtime.Conversation, err: *std.Io.Writer) !void {
 }
 
 /// The `agent.Surface` for one `cx ask` run.
-const Ui = union(enum) {
+pub const Ui = union(enum) {
     json: sinks.JsonSink,
     plain: sinks.PlainSink,
 
-    fn surface(self: *Ui) agent.Surface {
+    pub fn surface(self: *Ui) agent.Surface {
         return .{
             .ctx = self,
             .onEventFn = onEvent,

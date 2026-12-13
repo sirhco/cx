@@ -25,6 +25,8 @@ const min_size: Size = .{ .cols = 20, .rows = 6 };
 const max_composer_rows = 10;
 const notice_ms = 4000;
 const quit_window_ms = 2000;
+/// After this long a stopped turn counts as stuck, and Ctrl-C leaves without it.
+const stuck_ms = 1500;
 /// Raw bytes of one paste; with more it cannot fit the composer.
 const max_paste_bytes = 2 * editor_mod.max_bytes;
 /// Finished rows kept back while the terminal is too small.
@@ -38,6 +40,8 @@ pub const Action = union(enum) {
     send: []u8,
     cancel,
     quit,
+    /// Quit without waiting for the turn, which does not end.
+    abandon,
     answer: struct { seq: u64, answer: bridge.Answer },
 };
 
@@ -75,9 +79,11 @@ pub const App = struct {
     paste_too_long: bool = false,
     /// Sent when the turn, or loading, ends; owned.
     queued: ?[]u8 = null,
-    /// The user stopped the turn that runs. It can still end as `done`.
-    stopping: bool = false,
+    /// When the user first stopped the turn that runs. It can still end as `done`.
+    stopping: ?i64 = null,
     notice: ?Notice = null,
+    /// Set by the loop: a paste has begun, and nothing of it came for a while.
+    paste_stalled: bool = false,
     /// Until then a second Ctrl-C quits.
     quit_until: i64 = std.math.minInt(i64),
 
@@ -134,7 +140,7 @@ pub const App = struct {
 
     fn key(app: *App, k: keys.Key, now: i64) !void {
         if (try app.complete.key(&app.editor, k)) return;
-        if (k.code == .esc) return app.stop();
+        if (k.code == .esc) return app.stop(now);
         if (k.isCtrl('c')) return app.interrupt(now);
         if (k.isCtrl('d') and app.editor.text.items.len == 0) {
             if (app.phase != .running) try app.actions.append(app.gpa, .quit);
@@ -152,10 +158,10 @@ pub const App = struct {
     }
 
     /// Esc: ends the turn. Before cx has loaded, takes the waiting message back.
-    fn stop(app: *App) !void {
+    fn stop(app: *App, now: i64) !void {
         switch (app.phase) {
             .running => {
-                app.stopping = true;
+                app.stopping = app.stopping orelse now;
                 try app.actions.append(app.gpa, .cancel);
             },
             .loading => try app.takeBack(),
@@ -163,8 +169,14 @@ pub const App = struct {
         }
     }
 
+    /// The turn was stopped long enough ago to have ended.
+    fn stuck(app: *const App, now: i64) bool {
+        return app.phase == .running and if (app.stopping) |since| now - since >= stuck_ms else false;
+    }
+
     fn interrupt(app: *App, now: i64) !void {
-        if (app.phase == .running or app.queued != null) return app.stop();
+        if (app.stuck(now)) return app.actions.append(app.gpa, .abandon);
+        if (app.phase == .running or app.queued != null) return app.stop(now);
         if (app.editor.text.items.len > 0) {
             app.editor.clear();
             app.complete.update(&app.editor);
@@ -192,12 +204,15 @@ pub const App = struct {
 
     /// Starts a turn with a copy of `text`.
     fn start(app: *App, text: []const u8, now: i64) !void {
+        try app.actions.ensureUnusedCapacity(app.gpa, 1);
         const own = try app.gpa.dupe(u8, text);
-        errdefer app.gpa.free(own);
-        try app.actions.append(app.gpa, .{ .send = own });
-        try app.user(text);
+        {
+            errdefer app.gpa.free(own);
+            try app.user(text);
+        }
+        app.actions.appendAssumeCapacity(.{ .send = own }); // owns it from here on
         app.phase = .running;
-        app.stopping = false;
+        app.stopping = null;
         app.step_written = false;
         app.working(.waiting, now);
     }
@@ -343,7 +358,7 @@ pub const App = struct {
         app.phase = .idle;
         switch (o) {
             .status => |s| switch (s) {
-                .done => if (!app.stopping) return app.sendQueued(now),
+                .done => if (app.stopping == null) return app.sendQueued(now),
                 .cancelled => try app.note("cancelled", .{ .fg = .yellow }),
                 .failed, .denied_noninteractive => {},
             },
@@ -445,7 +460,7 @@ pub const App = struct {
         const tools = try arena.alloc(Row, app.tools.items.len);
         for (tools, app.tools.items) |*r, t| r.* = try progress(arena, t.label, t.since, now, w);
         const composer = try app.editor.view(arena, w, max_composer_rows);
-        const notice = if (app.notice) |n| n.until > now else false;
+        const notice = app.noticeText(now);
 
         const h = view.fit(.{
             .reply = @min(reply.len, app.size.rows / 2),
@@ -453,7 +468,7 @@ pub const App = struct {
             .tools = tools.len,
             .status = @intFromBool(app.phase == .running and (tools.len == 0 or app.retry != null)),
             .queued = @intFromBool(app.queued != null),
-            .notice = @intFromBool(notice),
+            .notice = @intFromBool(notice != null),
             .composer = composer.rows.len,
             .list = app.complete.len,
             .footer = 1,
@@ -469,13 +484,21 @@ pub const App = struct {
             .writing => "writing",
         }, app.since, now, w));
         if (h.queued > 0) try rows.append(arena, try picker.cut(arena, &.{ .{ .text = "queued: ", .style = .{ .fg = .yellow } }, .{ .text = try picker.oneLine(arena, app.queued.?), .style = faint } }, w));
-        if (h.notice > 0) try rows.append(arena, try picker.cut(arena, &.{.{ .text = app.notice.?.text, .style = .{ .fg = .yellow } }}, w));
+        if (h.notice > 0) try rows.append(arena, try picker.cut(arena, &.{.{ .text = notice.?, .style = .{ .fg = .yellow } }}, w));
         const shown = if (h.composer < composer.rows.len) try app.editor.view(arena, w, h.composer) else composer;
         const cursor: Cursor = .{ .row = rows.items.len + shown.cursor.row, .col = shown.cursor.col };
         try rows.appendSlice(arena, shown.rows);
         if (h.list > 0) try rows.appendSlice(arena, try app.complete.rows(arena, w, h.list));
         if (h.footer > 0) try rows.append(arena, try footer.row(arena, app.model, app.ledger, w));
         return .{ .finished = app.finished.items, .rows = rows.items, .cursor = cursor };
+    }
+
+    /// What Ctrl-C does now comes first.
+    fn noticeText(app: *const App, now: i64) ?[]const u8 {
+        if (app.paste_stalled) return "the paste has not ended · press Ctrl-C to end it";
+        if (app.stuck(now)) return "still stopping · press Ctrl-C to quit";
+        const n = app.notice orelse return null;
+        return if (n.until > now) n.text else null;
     }
 
     /// The `finished` rows of the last frame are on the terminal.
@@ -493,6 +516,9 @@ pub const App = struct {
         if (app.phase == .running) {
             at = @min(at orelse std.math.maxInt(i64), nextSecond(app.since, now));
             for (app.tools.items) |t| at = @min(at.?, nextSecond(t.since, now));
+            if (app.stopping) |since| if (!app.stuck(now)) {
+                at = @min(at.?, since + stuck_ms);
+            };
         }
         return if (at) |t| std.math.lossyCast(u32, t - now) else null;
     }
@@ -635,6 +661,49 @@ test "R12: Ctrl-C clears, then quits within two seconds; Ctrl-D quits; Esc stops
     try std.testing.expectEqual(null, h.action());
 }
 
+test "R11: a stopped turn that does not end says how to leave; only from then on Ctrl-C leaves" {
+    const notice = "still stopping · press Ctrl-C to quit";
+    var h = Harness.init();
+    defer h.deinit();
+    try h.app.loaded("fake/m", h.now);
+    for ([_][]const u8{ "\x03\x03", "\x1b" }) |keys_| {
+        try h.typed("go\r");
+        try h.sent("go");
+        h.now += 200;
+        try h.typed(keys_);
+        h.now += 1499;
+        // Pressing it again does not start the wait anew.
+        try h.typed("\x03");
+        while (h.action()) |a| try std.testing.expect(a == .cancel);
+        try std.testing.expect(std.mem.indexOf(u8, try h.screen(), notice) == null);
+        try std.testing.expectEqual(@as(?u32, 1), h.app.nextChange(h.now));
+        h.now += 1;
+        try h.has(notice);
+        try std.testing.expectEqual(@as(?u32, 300), h.app.nextChange(h.now)); // the seconds
+        h.now += 60_000;
+        try h.has(notice);
+        try h.typed("\x1b");
+        try h.typed("\x04");
+        try std.testing.expect(h.action().? == .cancel);
+        try std.testing.expectEqual(null, h.action());
+        try h.typed("\x03");
+        try std.testing.expect(h.action().? == .abandon);
+        // It ended after all: Ctrl-C has its usual meaning again.
+        try h.app.turnEnded(.{ .status = .cancelled }, h.now);
+        try std.testing.expect(std.mem.indexOf(u8, try h.screen(), notice) == null);
+        try h.typed("\x03");
+        try std.testing.expectEqual(null, h.action());
+        h.now += 10_000;
+    }
+    // A new turn starts without the old one's stop.
+    try h.typed("go\r");
+    try h.sent("go");
+    h.now += 10_000;
+    try std.testing.expect(std.mem.indexOf(u8, try h.screen(), notice) == null);
+    try h.typed("\x03");
+    try std.testing.expect(h.action().? == .cancel);
+}
+
 test "R21: progress counts whole seconds; a reply that starts over says so" {
     var h = Harness.init();
     defer h.deinit();
@@ -766,4 +835,40 @@ test "R7, R24: small terminals, and a composer of many lines" {
     try std.testing.expectEqual(null, h.action());
     try h.typed("\x1b[200~" ++ shared.text.repeat("x", editor_mod.max_bytes) ++ "\x1b[201~");
     try h.has("that does not fit");
+}
+
+test "out of memory at any point of input and turns frees everything once" {
+    const run = struct {
+        fn run(gpa: std.mem.Allocator) !void {
+            var app: App = .init(gpa, .{ .cols = 60, .rows = 20 });
+            defer app.deinit();
+            var conv_ledger: runtime.Ledger = .init(gpa);
+            defer conv_ledger.deinit();
+            app.ledger = &conv_ledger;
+            const type_ = struct {
+                fn type_(a: *App, text: []const u8, now: i64) !void {
+                    var d: keys.Decoder = .{};
+                    var left = text;
+                    while (d.next(&left)) |ev| try a.input(ev, now);
+                    while (d.escPending()) if (d.flush()) |ev| try a.input(ev, now);
+                }
+            }.type_;
+            try type_(&app, "early\r", 0);
+            try app.loaded("fake/m", 1); // sends it
+            try type_(&app, "\x1b[200~two\rlines\x1b[201~\r", 2); // queued
+            var item: bridge.Item = .{ .arena = .init(std.testing.allocator), .what = .{ .tool_start = .{ .id = "1", .name = "read", .arg = "a" } } };
+            defer item.deinit();
+            try app.report(&item, 3);
+            item.what = .{ .retry = .{ .attempt = 1, .delay_ms = 10, .reason = "http 503" } };
+            try app.report(&item, 3);
+            item.what = .{ .tool_end = .{ .id = "1", .handle = null, .card = .{ .name = "read", .arg = "a", .status = .ok, .elapsed_ms = 1, .content = "x" } } };
+            try app.report(&item, 4);
+            try app.turnEnded(.{ .status = .done }, 5); // sends the queued one
+            try type_(&app, "three\rdraft\x1b", 6);
+            try app.turnEnded(.{ .status = .cancelled }, 7); // takes it back
+            try type_(&app, "\x03\x1b[A\x03\x03\x03", 8);
+            try std.testing.expect(app.actions.getLast() == .quit);
+        }
+    }.run;
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, run, .{});
 }

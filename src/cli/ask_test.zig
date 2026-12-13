@@ -346,24 +346,13 @@ test "ask: an incomplete reply says why on stderr; without text the exit code is
 }
 
 test "R14: ask without --yes denies an edit without touching the file" {
-    const h = try Harness.init("{\"tool_calls\":[{\"name\":\"edit\",\"args\":{\"path\":\"pipe\",\"old_string\":\"a\",\"new_string\":\"b\"}}]}\n{\"text\":\"ok\"}\n");
+    const h = try Harness.init("{\"tool_calls\":[{\"name\":\"edit\",\"args\":{\"path\":\"a.txt\",\"old_string\":\"a\",\"new_string\":\"b\"}}]}\n{\"text\":\"ok\"}\n");
     defer h.deinit();
-    const made = try std.process.run(h.gpa, h.io, .{ .argv = &.{ "mkfifo", "pipe" }, .cwd = .{ .path = h.repo } });
-    h.gpa.free(made.stdout);
-    h.gpa.free(made.stderr);
-    try std.testing.expectEqual(std.process.Child.Term{ .exited = 0 }, made.term);
-    const Writer = struct {
-        /// Returns only when someone opens the pipe to read it, and then ends their wait.
-        fn open(env: *Harness, opened: *std.atomic.Value(bool)) void {
-            const f = env.tmp.dir.openFile(env.io, "repo/pipe", .{ .mode = .write_only }) catch return;
-            opened.store(true, .release);
-            f.close(env.io);
-        }
-    };
-    var opened: std.atomic.Value(bool) = .init(false);
-    var writer = try h.io.concurrent(Writer.open, .{ h, &opened });
-    defer writer.cancel(h.io);
+    try h.tmp.dir.writeFile(h.io, .{ .sub_path = "repo/a.txt", .data = "a" });
     const o = try h.ask_(&.{ "--json", "--model", "fake/m", "go" }, null);
     try std.testing.expect(std.mem.indexOf(u8, o.out, "\"status\":\"denied_noninteractive\"") != null);
-    try std.testing.expect(!opened.load(.acquire));
+    try std.testing.expectEqualStrings("a", try h.tmp.dir.readFileAlloc(h.io, "repo/a.txt", h.arena.allocator(), .limited(10)));
+    // Nor is the file read for a preview that nobody would see.
+    var ui: ask.Ui = undefined;
+    try std.testing.expect(!ui.surface().wants_previews);
 }

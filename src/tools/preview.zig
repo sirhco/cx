@@ -7,6 +7,7 @@ const tool = @import("tool.zig");
 const file_tools = @import("file_tools.zig");
 const patch = @import("patch.zig");
 const registry = @import("registry.zig");
+const regular_file = @import("regular_file.zig");
 const chat = shared.chat;
 
 const Context = tool.Context;
@@ -87,7 +88,7 @@ const Texts = struct {
     /// The content of the file at `abs`; empty once over a limit.
     fn load(self: *Texts, ctx: *Context, abs: []const u8) ![]const u8 {
         if (self.large) return "";
-        const file = try std.Io.Dir.cwd().openFile(ctx.io, abs, .{});
+        const file = try regular_file.open(ctx.io, abs, .{});
         defer file.close(ctx.io);
         const size = (try file.stat(ctx.io)).size;
         self.count(size);
@@ -390,4 +391,51 @@ test "R14: a preview of large files names them all and loads little" {
         }
         try std.testing.expect(arena.queryCapacity() <= c.most);
     }
+}
+
+test "the file tools and their previews refuse a named pipe, at once, and leave it there" {
+    const t = try registry.TestEnv.init(32768);
+    defer t.deinit();
+    const io = std.testing.io;
+    const reg = registry.Registry.init(&(file_tools.list ++ @import("search_tools.zig").list));
+    try t.makeProjectPipe("ff");
+    try t.tmp.dir.symLink(io, "ff", "repo/link", .{});
+    try t.writeProjectFile("a.txt", "needle\n");
+    try t.tmp.dir.symLink(io, "a.txt", "repo/to_a", .{});
+    const patches = "{{\"patch\":\"*** Begin Patch\\n{s}\\n*** End Patch\"}}";
+    const calls = [_]struct { name: []const u8, args: []const u8 }{
+        .{ .name = "read", .args = "{\"path\":\"ff\"}" },
+        .{ .name = "read", .args = "{\"path\":\"link\"}" },
+        .{ .name = "grep", .args = "{\"pattern\":\"x\",\"path\":\"ff\"}" },
+        .{ .name = "grep", .args = "{\"pattern\":\"x\",\"path\":\"link\"}" },
+        .{ .name = "write", .args = "{\"path\":\"ff\",\"content\":\"x\"}" },
+        .{ .name = "write", .args = "{\"path\":\"link\",\"content\":\"x\"}" },
+        .{ .name = "edit", .args = "{\"path\":\"ff\",\"old_string\":\"a\",\"new_string\":\"b\"}" },
+        .{ .name = "apply_patch", .args = std.fmt.comptimePrint(patches, .{"*** Delete File: ff"}) },
+        .{ .name = "apply_patch", .args = std.fmt.comptimePrint(patches, .{"*** Update File: ff\\n@@\\n-a\\n+b"}) },
+        .{ .name = "apply_patch", .args = std.fmt.comptimePrint(patches, .{"*** Add File: ff\\n+x"}) },
+        .{ .name = "apply_patch", .args = std.fmt.comptimePrint(patches, .{"*** Update File: a.txt\\n*** Move to: ff\\n@@\\n-needle\\n+b"}) },
+    };
+    _ = reg.execute(&t.ctx, .{ .id = "0", .name = "read", .args_json = "{\"path\":\"a.txt\"}" });
+    // Also when the model read a file there before.
+    for ([_]bool{ false, true }) |was_read| {
+        if (was_read) for ([_][]const u8{ "ff", "link" }) |name| try t.reads.record(io, try std.fs.path.join(t.ctx.arena, &.{ t.root, name }), "a\n");
+        for (calls) |c| {
+            const call: chat.ToolCall = .{ .id = "1", .name = c.name, .args_json = c.args };
+            try std.testing.expectEqual(null, preview(&t.ctx, call));
+            const r = reg.execute(&t.ctx, call);
+            try std.testing.expectEqual(chat.ToolStatus.failed, r.status);
+            try std.testing.expectEqualStrings(if (std.mem.indexOf(u8, c.args, "link") != null) "link is not a regular file" else "ff is not a regular file", r.content);
+        }
+    }
+    const abs = try std.fs.path.join(t.ctx.arena, &.{ t.root, "ff" });
+    try std.testing.expectError(error.NotRegularFile, file_tools.writeFileAtomic(io, t.ctx.arena, abs, "x"));
+    try std.testing.expectEqual(std.Io.File.Kind.named_pipe, (try std.Io.Dir.cwd().statFile(io, abs, .{})).kind);
+
+    // Walks pass it by, also as a list of ignored files; a symlink to a regular file is read.
+    try t.makeProjectPipe(".gitignore");
+    const found = reg.execute(&t.ctx, .{ .id = "2", .name = "grep", .args_json = "{\"pattern\":\"needle\"}" });
+    try std.testing.expectEqualStrings("a.txt:1:needle\n", found.content);
+    const linked = reg.execute(&t.ctx, .{ .id = "3", .name = "read", .args_json = "{\"path\":\"to_a\"}" });
+    try std.testing.expectEqualStrings("     1\tneedle\n", linked.content);
 }

@@ -16,6 +16,8 @@ pub const Step = struct {
     finish: []const u8 = "",
     fail: ?struct { status: u16, retry_after_ms: ?u64 = null } = null,
     sleep_ms: u64 = 0,
+    /// The step starts once this file is there; relative to cx's working directory.
+    wait_for: []const u8 = "",
     usage: ?shared.chat.Usage = null,
 };
 
@@ -47,6 +49,11 @@ pub const Script = struct {
         } else return error.FakeScriptExhausted;
         if (std.mem.trim(u8, line, " \t\r").len == 0) return error.FakeScriptExhausted;
         const step = try parseStep(a, line);
+        while (step.wait_for.len > 0) {
+            if (cancel.load(.acquire)) return .cancelled;
+            if (std.Io.Dir.cwd().access(io, step.wait_for, .{})) |_| break else |e| if (e != error.FileNotFound) return e;
+            try io.sleep(.fromMilliseconds(10), .awake);
+        }
         var slept: u64 = 0;
         while (slept < step.sleep_ms) : (slept += 50) {
             if (cancel.load(.acquire)) return .cancelled;

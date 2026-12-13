@@ -2,6 +2,7 @@
 //! than `cfg.tool_output.max_bytes` is stored as a session blob and replaced by a preview
 //! plus a handle the model can page through with `read_tool_result`.
 const std = @import("std");
+const builtin = @import("builtin");
 const shared = @import("../shared/shared.zig");
 const config = @import("../config/config.zig");
 const session = @import("../session/session.zig");
@@ -56,6 +57,7 @@ pub const Registry = struct {
         if (args != .object) return fail(ctx, call, "invalid arguments: expected a JSON object");
         ctx.arg_error = "";
         const was = ctx.io.swapCancelProtection(.unblocked);
+        if (builtin.mode == .debug) hangForTest(ctx, call.name);
         const ran = tool.run(ctx, args);
         // Storing the output must not be what notices a cancel: it would hide it.
         _ = ctx.io.swapCancelProtection(.blocked);
@@ -76,6 +78,14 @@ pub const Registry = struct {
         return .{ .call_id = call.id, .name = call.name, .content = content, .status = out.status };
     }
 };
+
+/// Never returns from the tool that `CX_TEST_HANG` names, whatever is cancelled: for tests of
+/// how cx is left then. Not in release builds.
+fn hangForTest(ctx: *Context, name: []const u8) void {
+    if (!std.mem.eql(u8, ctx.env.get("CX_TEST_HANG") orelse return, name)) return;
+    _ = ctx.io.swapCancelProtection(.blocked);
+    while (true) ctx.io.sleep(.fromSeconds(3600), .awake) catch {};
+}
 
 /// Largest argument object accepted, in bytes (room for a whole file in a write call).
 pub const max_args_bytes = 8 << 20;
@@ -228,6 +238,11 @@ pub const TestEnv = struct {
         gpa.free(t.base);
         t.tmp.cleanup();
         gpa.destroy(t);
+    }
+
+    /// Makes `<root>/<rel>` a named pipe.
+    pub fn makeProjectPipe(t: *TestEnv, rel: []const u8) !void {
+        return @import("regular_file.zig").makePipe(try std.fs.path.join(t.ctx.arena, &.{ t.root, rel }));
     }
 
     /// Writes `data` to `<root>/<rel>`, creating parent directories.

@@ -1179,13 +1179,13 @@ const TaskCancel = struct {
         h.io.sleep(.fromMilliseconds(150), .awake) catch {};
         h.tool_state.reads.mutex.unlock(h.io);
     }
-    /// Holds a pipe open, so that the preview of an edit waits on it. Lets go after a while, so
-    /// that a preview which a cancel cannot stop fails the test instead of hanging it.
-    fn holdPipe(h: *LoopHarness) void {
-        const f = h.tmp.dir.openFile(h.io, "repo/pipe", .{ .mode = .write_only }) catch return;
-        defer f.close(h.io);
+    /// Holds the read tracker until the preview of an edit waits for it and the cancel is pending.
+    fn holdPreview(h: *LoopHarness) void {
+        const reads = &h.tool_state.reads;
+        while (reads.mutex.state.load(.acquire) != .contended) h.io.sleep(.fromMilliseconds(1), .awake) catch break;
         reached.set(h.io);
-        h.io.sleep(.fromSeconds(6), .awake) catch {};
+        h.io.sleep(.fromMilliseconds(150), .awake) catch {};
+        reads.mutex.unlock(h.io);
     }
 
     const list = [_]tools.Tool{
@@ -1221,15 +1221,15 @@ const TaskCancel = struct {
             .start => h.t.surface.onToolStartFn = startSeen,
             .patch => h.tool_state.reads.mutex.lockUncancelable(h.io),
             .preview => {
-                const made = try std.process.run(std.testing.allocator, h.io, .{ .argv = &.{ "mkfifo", "pipe" }, .cwd = .{ .path = h.root } });
-                std.testing.allocator.free(made.stdout);
-                std.testing.allocator.free(made.stderr);
-                try std.testing.expectEqual(std.process.Child.Term{ .exited = 0 }, made.term);
+                try h.tmp.dir.writeFile(h.io, .{ .sub_path = "repo/f.txt", .data = "a" });
+                const abs = try std.fs.path.join(h.history_arena.allocator(), &.{ h.root, "f.txt" });
+                try h.tool_state.reads.record(h.io, abs, "a");
+                h.tool_state.reads.mutex.lockUncancelable(h.io);
             },
         }
         var holder = switch (c.hook) {
             .patch => try h.io.concurrent(holdFirstWrite, .{h}),
-            .preview => try h.io.concurrent(holdPipe, .{h}),
+            .preview => try h.io.concurrent(holdPreview, .{h}),
             else => null,
         };
         defer if (holder) |*f| f.cancel(h.io);
@@ -1283,7 +1283,7 @@ test "R13: a task cancelled at a permission prompt" {
     try TaskCancel.check(.{ .script = comptime callsScript(&.{ "block_exec", "block_read" }), .calls = 2, .cancelled = 2, .hook = .permission });
 }
 test "R13: a task cancelled while the preview of a change is worked out" {
-    try TaskCancel.check(.{ .script = "{\"tool_calls\":[{\"name\":\"edit\",\"args\":{\"path\":\"pipe\",\"old_string\":\"a\",\"new_string\":\"b\"}}]}\n{\"text\":\"no\"}\n", .calls = 1, .cancelled = 1, .hook = .preview });
+    try TaskCancel.check(.{ .script = "{\"tool_calls\":[{\"name\":\"edit\",\"args\":{\"path\":\"f.txt\",\"old_string\":\"a\",\"new_string\":\"b\"}}]}\n{\"text\":\"no\"}\n", .calls = 1, .cancelled = 1, .hook = .preview });
 }
 test "R13: a task cancelled where no wait notices it, between steps" {
     try TaskCancel.check(.{ .script = comptime callsScript(&.{"spin_exec"}), .calls = 1, .cancelled = 0 });

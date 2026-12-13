@@ -119,6 +119,11 @@ pub const Tty = struct {
         return writeAll(t.out, bytes);
     }
 
+    /// Whether the terminal takes output now.
+    pub fn writable(t: *const Tty) bool {
+        return writableNow(t.out);
+    }
+
     /// The terminal's size; 80 by 24 when it does not say.
     pub fn size(t: *const Tty) Size {
         var ws: posix.winsize = .{ .row = 0, .col = 0, .xpixel = 0, .ypixel = 0 };
@@ -529,6 +534,9 @@ test "R4: two signals on another thread during open leave the terminal as it was
     const child = struct {
         fn run(p: Pty, flag: pty.Flag) !void {
             const delay = flag.load();
+            // Jobs of a script start with INT ignored. macOS then can drop one that comes at the
+            // very moment when `open` sets its handler.
+            posix.sigaction(.INT, &.{ .handler = .{ .handler = posix.SIG.DFL }, .mask = posix.sigemptyset(), .flags = 0 }, null);
             var ready: std.atomic.Value(bool) = .init(false);
             (try std.Thread.spawn(.{}, sendSignals, .{ &ready, delay })).detach();
             while (!ready.load(.acquire)) pty.pause();

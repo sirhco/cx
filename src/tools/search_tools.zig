@@ -365,6 +365,8 @@ fn grepWith(ctx: *Context, args: std.json.Value, limits: Limits) anyerror!Output
             if (s.done()) break;
         }
         if (w.?.cancelled) s.was_cancelled = true;
+    } else if (st.kind != .file) {
+        return file_tools.notRegular(ctx, shown_path);
     } else {
         const shown = if (baseOf(ctx, abs).in_root) baseOf(ctx, abs).sub else abs;
         try s.file(abs, shown);

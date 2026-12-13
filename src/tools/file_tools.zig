@@ -8,6 +8,7 @@ const tool = @import("tool.zig");
 const edit_apply = @import("edit_apply.zig");
 const read_tracker = @import("read_tracker.zig");
 const patch = @import("patch.zig");
+const regular_file = @import("regular_file.zig");
 const state_guard = @import("state_guard.zig");
 
 const Context = tool.Context;
@@ -49,11 +50,16 @@ pub fn failed(ctx: *Context, comptime fmt: []const u8, args: anytype) !Output {
     return .{ .text = try std.fmt.allocPrint(ctx.arena, fmt, args), .status = .failed };
 }
 
+/// For a named pipe, a device and the like, which could block for good.
+pub fn notRegular(ctx: *Context, path: []const u8) !Output {
+    return failed(ctx, "{s} is not a regular file", .{path});
+}
+
 /// Replaces the file at `abs_path` with `data` atomically: a temp file created exclusively
 /// (random name) in the same directory, synced, then renamed over the target. Missing
 /// parent directories are created. An existing file keeps its permission mode. A symlink
 /// is written through to its resolved target and stays a symlink; a dangling one gives
-/// `error.DanglingSymlink`.
+/// `error.DanglingSymlink`. What is there and is no regular file stays as it is.
 pub fn writeFileAtomic(io: std.Io, arena: std.mem.Allocator, abs_path: []const u8, data: []const u8) !void {
     const cwd = std.Io.Dir.cwd();
     var target = abs_path;
@@ -69,6 +75,7 @@ pub fn writeFileAtomic(io: std.Io, arena: std.mem.Allocator, abs_path: []const u
     var keep_mode: ?std.Io.File.Permissions = null;
     if (cwd.statFile(io, target, .{})) |st| {
         if (st.kind == .directory) return error.IsDir;
+        if (st.kind != .file) return error.NotRegularFile;
         keep_mode = st.permissions;
     } else |e| switch (e) {
         error.FileNotFound => {},
@@ -129,10 +136,11 @@ fn runRead(ctx: *Context, args: std.json.Value) anyerror!Output {
     if (offset < 1) return tool.invalid(ctx, "invalid arguments: offset must be at least 1", .{});
     if (limit < 1) return tool.invalid(ctx, "invalid arguments: limit must be at least 1", .{});
     const abs = try resolve(ctx, a.path);
-    const bytes = std.Io.Dir.cwd().readFileAlloc(ctx.io, abs, ctx.arena, .limited(max_file_bytes)) catch |e| switch (e) {
+    const bytes = regular_file.readAlloc(ctx.io, abs, ctx.arena, max_file_bytes) catch |e| switch (e) {
         error.StreamTooLong => return failed(ctx, "file too large (>10 MiB); use grep or read with offset/limit on a smaller file", .{}),
         error.FileNotFound => return failed(ctx, "file not found: {s}", .{a.path}),
         error.IsDir => return failed(ctx, "{s} is a directory, not a file", .{a.path}),
+        error.NotRegularFile => return notRegular(ctx, a.path),
         else => return e,
     };
     try ctx.reads.record(ctx.io, abs, bytes);
@@ -179,6 +187,7 @@ const WriteArgs = struct { path: []const u8, content: []const u8 };
 pub fn refusal(ctx: *Context, verb: []const u8, path: []const u8, err: anyerror) !Output {
     return switch (err) {
         error.NotRead => failed(ctx, "refusing to {s} {s}: read it first", .{ verb, path }),
+        error.NotRegularFile => notRegular(ctx, path),
         error.ChangedSinceRead => failed(ctx, "refusing to {s} {s}: it changed on disk since you read it; read it again", .{ verb, path }),
         else => err,
     };
@@ -217,6 +226,7 @@ pub fn planWrite(ctx: *Context, args: std.json.Value) !WritePlan {
     const abs = try resolve(ctx, a.path);
     const exists = if (std.Io.Dir.cwd().statFile(ctx.io, abs, .{})) |st| exists: {
         if (st.kind == .directory) return .{ .failed = try failed(ctx, "{s} is a directory, not a file", .{a.path}) };
+        if (st.kind != .file) return .{ .failed = try notRegular(ctx, a.path) };
         ctx.reads.check(ctx.io, abs) catch |e| return .{ .failed = try refusal(ctx, "write", a.path, e) };
         break :exists true;
     } else |e| switch (e) {
@@ -233,6 +243,7 @@ fn runWrite(ctx: *Context, args: std.json.Value) anyerror!Output {
     };
     writeFileAtomic(ctx.io, ctx.arena, a.abs, a.content) catch |e| switch (e) {
         error.DanglingSymlink => return failed(ctx, "refusing to write {s}: it is a symlink to a missing file", .{a.path}),
+        error.NotRegularFile => return notRegular(ctx, a.path),
         else => return e,
     };
     try ctx.reads.record(ctx.io, a.abs, a.content);
@@ -273,10 +284,11 @@ pub fn planEdit(ctx: *Context, args: std.json.Value) !EditPlan {
     if (std.mem.eql(u8, a.old_string, a.new_string))
         return tool.invalid(ctx, "invalid arguments: old_string and new_string are identical", .{});
     const abs = try resolve(ctx, a.path);
-    const content = std.Io.Dir.cwd().readFileAlloc(ctx.io, abs, ctx.arena, .limited(max_file_bytes)) catch |e| switch (e) {
+    const content = regular_file.readAlloc(ctx.io, abs, ctx.arena, max_file_bytes) catch |e| switch (e) {
         error.StreamTooLong => return .{ .failed = try failed(ctx, "file too large to edit (>10 MiB): {s}", .{a.path}) },
         error.FileNotFound => return .{ .failed = try failed(ctx, "file not found: {s}; use write to create a new file", .{a.path}) },
         error.IsDir => return .{ .failed = try failed(ctx, "{s} is a directory, not a file", .{a.path}) },
+        error.NotRegularFile => return .{ .failed = try notRegular(ctx, a.path) },
         else => return e,
     };
     // Compares the bytes being edited, so nothing can change between check and edit.
@@ -301,6 +313,7 @@ fn runEdit(ctx: *Context, args: std.json.Value) anyerror!Output {
     defer ctx.gpa.free(applied.text);
     writeFileAtomic(ctx.io, ctx.arena, a.abs, applied.text) catch |e| switch (e) {
         error.DanglingSymlink => return failed(ctx, "refusing to edit {s}: it is a symlink to a missing file", .{a.path}),
+        error.NotRegularFile => return notRegular(ctx, a.path),
         else => return e,
     };
     try ctx.reads.record(ctx.io, a.abs, applied.text);

@@ -24,6 +24,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const tool = @import("tool.zig");
 const file_tools = @import("file_tools.zig");
+const regular_file = @import("regular_file.zig");
 
 const Allocator = std.mem.Allocator;
 const Context = tool.Context;
@@ -760,10 +761,11 @@ const Existing = union(enum) { bytes: []const u8, failed: Output };
 
 /// The content of a file to update or delete, read with the `edit` size cap.
 fn readExisting(ctx: *Context, abs: []const u8, shown: []const u8) !Existing {
-    const bytes = std.Io.Dir.cwd().readFileAlloc(ctx.io, abs, ctx.arena, .limited(file_tools.max_file_bytes)) catch |e| return .{ .failed = try switch (e) {
+    const bytes = regular_file.readAlloc(ctx.io, abs, ctx.arena, file_tools.max_file_bytes) catch |e| return .{ .failed = try switch (e) {
         error.StreamTooLong => file_tools.failed(ctx, "file too large to patch (>10 MiB): {s}", .{shown}),
         error.FileNotFound => file_tools.failed(ctx, "file not found: {s}", .{shown}),
         error.IsDir => file_tools.failed(ctx, "{s} is a directory, not a file", .{shown}),
+        error.NotRegularFile => file_tools.notRegular(ctx, shown),
         error.NotDir => file_tools.failed(ctx, "file not found: {s} (a parent is not a directory)", .{shown}),
         else => return e,
     } };
@@ -781,6 +783,7 @@ fn checkTarget(ctx: *Context, abs: []const u8, shown: []const u8, replaces: *boo
         else => return e,
     };
     if (st.kind == .directory) return try file_tools.failed(ctx, "{s} is a directory, not a file", .{shown});
+    if (st.kind != .file) return try file_tools.notRegular(ctx, shown);
     ctx.reads.check(ctx.io, abs) catch |e| return try file_tools.refusal(ctx, "write", shown, e);
     replaces.* = true;
     return null;

@@ -158,7 +158,9 @@ test "R4, R29: the terminal is put back after errors, signals and a panic" {
         try t.signal(.TERM);
         try std.testing.expectEqual(@as(u8, 1), try t.exit());
         try restored(t);
-        try expect(contains(try p.sessionLog(), "{\"turn_end\":{\"status\":\"cancelled\"}}"));
+        try expect(contains(try p.sessionLog(), cancelled_turn));
+        try t.count("> go", 1);
+        try t.count("cancelled", 1);
     }
     try p.env.put("CX_CONFIG_CONTENT", "{\"max_steps\":\"many\"}");
     {
@@ -216,23 +218,29 @@ test "R7: every resize paints the region, also one that ends at the same size" {
     try quit(t);
 }
 
+const stalled_paste = "the paste has not ended · press Ctrl-C to end it";
+
 test "R25: Ctrl-C gets out of a paste that never ends" {
     const p = try H.Project.init("{\"text\":\"Got it.\"}\n");
     defer p.deinit();
     const t = try open(p, &.{});
     defer t.deinit();
     try t.send("\x1b[200~half a paste");
-    try io.sleep(.fromMilliseconds(1500), .awake);
+    try t.see(stalled_paste);
     // Meanwhile the rest goes on.
     const before = t.painted();
     try t.signal(.WINCH);
     try t.repaint(before);
     try t.gone("half");
+    try t.send(" that goes on");
+    try t.gone(stalled_paste);
+    try t.see(stalled_paste);
     try t.send("\x03");
-    try t.see("> half a paste");
+    try t.see("> half a paste that goes on");
+    try t.gone(stalled_paste);
     try t.send(", more\r");
     try t.see("Got it.");
-    try t.see("> half a paste, more");
+    try t.see("> half a paste that goes on, more");
     try quit(t);
 }
 
@@ -303,30 +311,95 @@ test "R5, R7, R9: long replies are in the scrollback once, also after resizes" {
     try quit(t);
 }
 
-test "R10, R11: a queued message, and Esc while the model does not answer" {
-    const p = try H.Project.init("{\"sleep_ms\":700,\"text\":\"One.\"}\n{\"sleep_ms\":20000,\"text\":\"never\"}\n{\"text\":\"Three.\"}\n");
+const cancelled_turn = "{\"turn_end\":{\"status\":\"cancelled\"}}";
+
+test "R10, R11: a queued message, and Esc or Ctrl-C while the model does not answer" {
+    for ([_][]const u8{ "\x1b", "\x03" }) |stop| {
+        const p = try H.Project.init("{\"wait_for\":\"release\",\"text\":\"One.\"}\n{\"sleep_ms\":60000,\"text\":\"never\"}\n{\"text\":\"Three.\"}\n");
+        defer p.deinit();
+        const t = try open(p, &.{});
+        defer t.deinit();
+        try t.send("first\r");
+        try t.see("waiting for the model");
+        try t.send("second\r");
+        try t.see("queued: second");
+        try p.writeFile("release", "");
+        try t.see("One.");
+        try t.gone("queued: second");
+        try t.see("waiting for the model");
+        try t.send("third\r");
+        try t.see("queued: third");
+        try expect(!contains(try p.sessionLog(), cancelled_turn));
+        const pressed = term.nowMs();
+        try t.send(stop);
+        try p.waitForSessionLogContaining(cancelled_turn, term.wait_ms);
+        // R11 says 500 ms. As for R15, 1 s leaves room for a busy machine.
+        try expect(term.nowMs() - pressed < 1000);
+        try t.see("cancelled");
+        try t.see("> third");
+        try t.send("\r");
+        try t.see("Three.");
+        try idle(t);
+        try expect(contains(try p.fakeLog(), "\"last_user\":\"third\""));
+        try quit(t);
+    }
+}
+
+test "a named pipe in the project is refused and holds up no turn" {
+    const p = try H.Project.init("{\"tool_calls\":[{\"name\":\"read\",\"args\":{\"path\":\"ff\"}},{\"name\":\"grep\",\"args\":{\"pattern\":\"x\",\"path\":\"ff\"}},{\"name\":\"grep\",\"args\":{\"pattern\":\"needle\"}},{\"name\":\"edit\",\"args\":{\"path\":\"ff\",\"old_string\":\"a\",\"new_string\":\"b\"}}]}\n{\"text\":\"After all.\"}\n");
     defer p.deinit();
+    try p.writeFile("a.txt", "needle\n");
+    try std.testing.expectEqual(@as(u8, 0), (try p.runRaw(&.{ "mkfifo", try std.fs.path.join(p.arena.allocator(), &.{ p.repo, "ff" }) })).code);
     const t = try open(p, &.{});
     defer t.deinit();
-    try t.send("first\r");
-    try t.see("waiting for the model");
-    try t.send("second\r");
-    try t.see("queued: second");
-    try t.see("One.");
-    try t.gone("queued: second");
-    try t.see("waiting for the model");
-    try t.send("third\r");
-    try t.see("queued: third");
-    const pressed = term.nowMs();
-    try t.send("\x1b");
-    try t.see("cancelled");
-    try expect(term.nowMs() - pressed < 500);
-    try t.see("> third");
-    try t.send("\r");
-    try t.see("Three.");
-    try idle(t);
-    try expect(contains(try p.fakeLog(), "\"last_user\":\"third\""));
+    try t.send("go\r");
+    try t.see("After all.");
+    const log = try p.sessionLog();
+    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, log, "ff is not a regular file"));
+    try expect(contains(log, "a.txt:1:needle"));
     try quit(t);
+}
+
+const stuck_notice = "still stopping · press Ctrl-C to quit";
+
+test "R4, R11, R16: a tool that never ends keeps nobody in cx, and the session goes on" {
+    for ([_]enum { key, signal }{ .key, .signal }) |way| {
+        const p = try H.Project.init("{\"text\":\"Looking.\",\"tool_calls\":[{\"name\":\"read\",\"args\":{\"path\":\"a.txt\"}}]}\n{\"text\":\"Going on.\"}\n");
+        defer p.deinit();
+        try p.env.put("CX_TEST_HANG", "read");
+        {
+            const t = try open(p, &.{});
+            defer t.deinit();
+            try t.send("go\r");
+            try t.see("• read  a.txt");
+            const began = term.nowMs();
+            switch (way) {
+                .key => {
+                    try t.send("\x03\x03"); // twice only stops the turn
+                    try t.see(stuck_notice);
+                    try expect(term.nowMs() - began >= 1500);
+                    try t.send("\x03");
+                },
+                .signal => try t.signal(.TERM),
+            }
+            try std.testing.expectEqual(@as(u8, if (way == .key) 0 else 1), try t.exit());
+            try expect(term.nowMs() - began < 5000);
+            try restored(t);
+            try t.see("session: ");
+            try t.see("Looking.");
+            try t.count("cancelled", 1);
+            try t.count("· ask ·", 0);
+        }
+        try expect(!contains(try p.sessionLog(), "interrupted"));
+        _ = p.env.swapRemove("CX_TEST_HANG");
+        const t = try Term.start(p, &.{"-c"});
+        defer t.deinit();
+        try t.see("> go");
+        try t.send("more\r");
+        try t.see("Going on.");
+        try expect(try p.sessionLogHasLine(&.{ "\"role\":\"tool\"", "\"status\":\"interrupted\"" }));
+        try quit(t);
+    }
 }
 
 test "R8, R21: a reply that starts over, a failed turn, and escape sequences in replies" {

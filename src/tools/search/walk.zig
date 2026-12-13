@@ -10,6 +10,7 @@
 //! are cx's private state are skipped (and never entered) and `skipped_private` is set.
 const std = @import("std");
 const ignore = @import("ignore.zig");
+const regular_file = @import("../regular_file.zig");
 const state_guard = @import("../state_guard.zig");
 
 /// Most directory entries read in one walk.
@@ -258,10 +259,9 @@ pub const Walker = struct {
 /// Reads a regular file without following a symlink at `abs`. Returns null if the file is
 /// larger than `max_bytes`; the caller frees the result with `gpa`.
 pub fn readFileNoFollow(io: std.Io, abs: []const u8, gpa: std.mem.Allocator, max_bytes: usize) !?[]u8 {
-    var file = try std.Io.Dir.cwd().openFile(io, abs, .{ .follow_symlinks = false, .allow_directory = false });
+    var file = try regular_file.open(io, abs, .{ .follow_symlinks = false });
     defer file.close(io);
     const st = try file.stat(io);
-    if (st.kind != .file) return error.NotAFile;
     if (st.size > max_bytes) return null;
     var reader = file.reader(io, &.{});
     return reader.interface.allocRemaining(gpa, .limited(max_bytes + 1)) catch |e| switch (e) {

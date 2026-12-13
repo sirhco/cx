@@ -48,7 +48,7 @@ pub fn run(o: Options, err: *std.Io.Writer) !u8 {
     };
     ui.main() catch |e| {
         ui.code = 1;
-        if (e != error.TerminalGone) ui.failed = e;
+        if (e == error.TerminalGone) ui.terminal_gone = true else ui.failed = e;
     };
     return ui.leave(err);
 }
@@ -114,8 +114,11 @@ const Ui = struct {
     input_at: i64 = 0,
     painted_at: i64 = std.math.minInt(i64) / 2,
     quitting: bool = false,
+    /// Leave without waiting for the turn.
+    abandoned: bool = false,
     code: u8 = 0,
     failed: ?anyerror = null,
+    terminal_gone: bool = false,
 
     load: Load,
     loading: ?std.Io.Future(void) = null,
@@ -124,9 +127,14 @@ const Ui = struct {
     /// Both set once loaded.
     rt: ?*runtime.Runtime = null,
     bridge: ?Bridge = null,
-    /// The open session. While a turn runs, its task may set it before its first report.
+    /// The open session. While a turn runs, its task may set it before its first report
+    /// (atomic, for an exit that does not wait for that task).
     conv: ?*runtime.Conversation = null,
     turn: ?std.Io.Future(void) = null,
+    /// When the turn that runs was first cancelled.
+    cancelled_at: ?i64 = null,
+    /// How long after its cancel the exit waits for a turn to end.
+    turn_grace_ms: i64 = 2000,
 
     fn init(ui: *Ui, o: Options) !void {
         ui.* = .{
@@ -178,8 +186,9 @@ const Ui = struct {
             if (ui.bridge != null) try ui.drain();
             try ui.act();
             // The rest of a paste comes first.
-            const pasting = ui.decoder.pasting() and ui.now() - ui.input_at < paste_stall_ms;
-            dirty = pasting or (!typed and ui.now() - ui.painted_at < frame_ms);
+            const said = ui.app.paste_stalled;
+            ui.notePaste(ui.now());
+            dirty = (ui.decoder.pasting() and !ui.app.paste_stalled and !said) or (!typed and ui.now() - ui.painted_at < frame_ms);
             if (dirty) continue;
             typed = false;
             try ui.paint();
@@ -187,11 +196,20 @@ const Ui = struct {
         try ui.paint();
     }
 
+    fn notePaste(ui: *Ui, t: i64) void {
+        ui.app.paste_stalled = ui.decoder.pasting() and t - ui.input_at >= paste_stall_ms;
+    }
+
     /// How long nothing happens without input.
     fn timeout(ui: *Ui, dirty: bool) ?u32 {
         const t = ui.now();
         var ms = ui.app.nextChange(t);
         if (ui.decoder.escPending()) ms = @min(ms orelse keys.esc_wait_ms, keys.esc_wait_ms);
+        // A paste that stalls is something to show.
+        if (ui.decoder.pasting() and !ui.app.paste_stalled) {
+            const left: u32 = @intCast(std.math.clamp(ui.input_at + paste_stall_ms - t, 0, paste_stall_ms));
+            ms = @min(ms orelse left, left);
+        }
         if (dirty) ms = @min(ms orelse frame_ms, frame_ms);
         return ms;
     }
@@ -275,10 +293,19 @@ const Ui = struct {
     fn act(ui: *Ui) !void {
         while (ui.app.actions.items.len > 0) switch (ui.app.actions.orderedRemove(0)) {
             .send => |prompt| try ui.startTurn(prompt),
-            .cancel => ui.rt.?.cancel.store(true, .release),
+            .cancel => ui.cancelTurn(),
             .quit => ui.quitting = true,
+            .abandon => {
+                ui.quitting = true;
+                ui.abandoned = true;
+            },
             .answer => |a| _ = try ui.bridge.?.answer(a.seq, a.answer),
         };
+    }
+
+    fn cancelTurn(ui: *Ui) void {
+        ui.rt.?.cancel.store(true, .release);
+        ui.cancelled_at = ui.cancelled_at orelse ui.now();
     }
 
     /// Takes over `prompt`.
@@ -287,6 +314,7 @@ const Ui = struct {
         const model = try ui.o.gpa.dupe(u8, ui.app.model.?);
         errdefer ui.o.gpa.free(model);
         ui.rt.?.cancel.store(false, .release);
+        ui.cancelled_at = null;
         ui.turn = ui.o.io.concurrent(turnTask, .{ ui, prompt, model }) catch |e| {
             try ui.app.turnEnded(.{ .err = e }, ui.now());
             ui.o.gpa.free(prompt);
@@ -310,13 +338,14 @@ const Ui = struct {
         const surface = b.surface();
         if (ui.conv == null) {
             var diag: runtime.conversation.Diag = .{};
-            ui.conv = runtime.Conversation.start(&rt.store, rt.root, .{ .new = model }, &diag) catch |e| switch (e) {
+            const conv = runtime.Conversation.start(&rt.store, rt.root, .{ .new = model }, &diag) catch |e| switch (e) {
                 error.Canceled, error.OutOfMemory => |x| return x, // `diag` has no text
                 error.Reported => {
                     try surface.onEvent(.{ .failure = .{ .kind = .internal, .message = diag.text } });
                     return .{ .status = .failed };
                 },
             };
+            @atomicStore(?*runtime.Conversation, &ui.conv, conv, .release);
         }
         const conv = ui.conv.?;
         var turn: agent.Turn = .{
@@ -354,6 +383,7 @@ const Ui = struct {
     }
 
     /// Stops what runs, puts the terminal back and frees everything. Returns the exit code.
+    /// Ends the process instead when something does not stop in time.
     fn leave(ui: *Ui, err: *std.Io.Writer) u8 {
         if (!ui.waitForLoad()) {
             // It may hang on the disk for good. It wrote nothing that must be completed, and its
@@ -362,11 +392,12 @@ const Ui = struct {
             err.flush() catch {}; // or this would wait for the task that hangs
             std.process.exit(ui.code);
         }
-        if (ui.rt) |rt| rt.cancel.store(true, .release);
-        if (ui.turn) |*t| {
-            ui.waitForTurn();
-            t.await(ui.o.io);
+        if (ui.rt != null) ui.cancelTurn();
+        if (ui.turn != null) {
+            ui.app.stopping = ui.app.stopping orelse ui.now(); // a queued message is not sent
+            if (!ui.waitForTurn()) ui.leaveTurn(err);
         }
+        ui.lastPaint();
         var id_buf: [32]u8 = undefined;
         var id: ?[]const u8 = null;
         if (ui.conv) |c| {
@@ -374,10 +405,7 @@ const Ui = struct {
             c.close();
         }
         ui.closeTty(id);
-        // Nobody can be told when stderr fails, and everything below must still happen.
-        if (ui.load.failure) |text| message(ui.o.gpa, err, text) catch {};
-        if (ui.failed) |e| err.print("cx: the UI stopped: {t}\n", .{e}) catch {};
-        err.flush() catch {};
+        ui.lastWords(err);
 
         if (ui.bridge) |*b| b.deinit();
         ui.app.deinit();
@@ -390,6 +418,33 @@ const Ui = struct {
             rt.deinit();
         }
         return ui.code;
+    }
+
+    /// Ends the process while the turn's task still runs, in a tool that takes no notice of the
+    /// cancel. So nothing that task may use is closed or freed. The log has every record up to
+    /// the tool's call: a session that goes on gives it an `interrupted` result.
+    fn leaveTurn(ui: *Ui, err: *std.Io.Writer) noreturn {
+        // Running shell calls ended with the cancel; background jobs are in groups of their own.
+        ui.rt.?.tool_state.shells.killRunning(ui.o.io);
+        ui.app.turnEnded(.{ .status = .cancelled }, ui.now()) catch {};
+        ui.lastPaint();
+        ui.closeTty(if (@atomicLoad(?*runtime.Conversation, &ui.conv, .acquire)) |c| c.sess.id else null);
+        ui.lastWords(err);
+        std.process.exit(ui.code);
+    }
+
+    /// Puts what finished since the last frame into the scrollback. Not when the terminal takes
+    /// nothing now: that would hold up the exit.
+    fn lastPaint(ui: *Ui) void {
+        if (ui.terminal_gone or !ui.tty.writable()) return;
+        ui.paint() catch {};
+    }
+
+    /// Nobody can be told when stderr fails, and the exit goes on.
+    fn lastWords(ui: *Ui, err: *std.Io.Writer) void {
+        if (ui.load.failure) |text| message(ui.o.gpa, err, text) catch {};
+        if (ui.failed) |e| err.print("cx: the UI stopped: {t}\n", .{e}) catch {};
+        err.flush() catch {};
     }
 
     fn closeTty(ui: *Ui, session_id: ?[]const u8) void {
@@ -406,9 +461,8 @@ const Ui = struct {
         if (ui.loaded or ui.load.tty == null) return true;
         const end = ui.now() + load_grace_ms;
         while (!ui.load.done.load(.acquire)) {
-            const left = end - ui.now();
-            if (left <= 0) return false;
-            _ = ui.tty.poll(@intCast(@min(left, 20))) catch {};
+            if (ui.now() >= end) return false;
+            ui.nap();
         }
         if (ui.loading) |*f| f.await(ui.o.io);
         ui.rt = ui.load.rt;
@@ -416,16 +470,21 @@ const Ui = struct {
         return true;
     }
 
-    /// The turn's task can wait for room in the queue, so this goes on draining.
-    fn waitForTurn(ui: *Ui) void {
+    /// False when the turn does not end in time. Its task can wait for room in the queue, so
+    /// this goes on draining.
+    fn waitForTurn(ui: *Ui) bool {
+        const end = if (ui.abandoned) 0 else ui.cancelled_at.? + ui.turn_grace_ms;
         while (true) {
-            var items: std.ArrayList(bridge.Item) = .empty;
-            const ended = ui.bridge.?.drain(&items) catch null;
-            for (items.items) |*i| i.deinit();
-            items.deinit(ui.o.gpa);
-            if (ended != null) return;
-            ui.o.io.sleep(.fromMilliseconds(5), .awake) catch {};
+            ui.drain() catch {}; // no memory for a row: the exit matters more
+            if (ui.turn == null) return true;
+            if (ui.now() >= end) return false;
+            ui.nap();
         }
+    }
+
+    /// Not with the terminal's `poll`, which returns at once while input is unread.
+    fn nap(ui: *Ui) void {
+        ui.o.io.sleep(.fromMilliseconds(5), .awake) catch {};
     }
 };
 
@@ -508,8 +567,9 @@ const TestUi = struct {
         t.ui.load.tty = &t.ui.tty;
         Load.task(&t.ui.load);
         try t.ui.finishLoading();
-        // A request left behind on a busy machine would make `leave` end the test program.
+        // A request or turn left behind on a busy machine would make `leave` end the test program.
         t.ui.rt.?.gw.abandon_grace_ms = 60_000;
+        t.ui.turn_grace_ms = 60_000;
         return t;
     }
 
@@ -684,4 +744,121 @@ test "the turn's task has ended before the bridge and the terminal go" {
         try std.testing.io.sleep(.fromMilliseconds(100), .awake);
         try std.testing.expectEqual(n, Slow.started.load(.acquire));
     }
+}
+
+test "what ended since the last frame is in the scrollback on every way out, and the queued message is not sent" {
+    for ([_]enum { runs, ended, note }{ .runs, .ended, .note }) |case| {
+        const t = try TestUi.init(if (case == .runs) "{\"sleep_ms\":60000}\n" else "{\"text\":\"All done.\"}\n");
+        defer t.deinit();
+        const ui = &t.ui;
+        if (case == .note) try ui.app.note("by itself", .{}) else {
+            try t.typed("go\rsecond\r", 0);
+            try ui.act();
+        }
+        if (case == .ended) { // and the loop has not noticed
+            const b = &ui.bridge.?;
+            for (0..2000) |_| {
+                b.mutex.lockUncancelable(b.io);
+                const ended = b.ended != null;
+                b.mutex.unlock(b.io);
+                if (ended) break;
+                try std.testing.io.sleep(.fromMilliseconds(5), .awake);
+            }
+        }
+        _ = try t.written();
+        _ = t.leave();
+        const out = try t.written();
+        const want = switch (case) {
+            .runs => "cancelled",
+            .ended => "All done.",
+            .note => "by itself",
+        };
+        try std.testing.expect(std.mem.indexOf(u8, out, want) != null);
+        // As sent, it would be bold after its prompt; back in the composer it is plain.
+        try std.testing.expectEqual(@as(usize, @intFromBool(case != .note)), std.mem.count(u8, out, "second"));
+        try std.testing.expect(std.mem.indexOf(u8, out, "\x1b[0;1msecond") == null);
+    }
+}
+
+test "R11: leaving a stuck turn does not wait for it" {
+    const t = try TestUi.init("{\"sleep_ms\":60000}\n");
+    defer t.deinit();
+    const ui = &t.ui;
+    try t.typed("go\r", 0);
+    try ui.act();
+    try ui.app.actions.append(std.testing.allocator, .abandon);
+    try ui.act();
+    try std.testing.expect(ui.quitting);
+    // Both with a limit that is never reached here.
+    const began = ui.now();
+    ui.cancelled_at = began;
+    try std.testing.expect(!ui.waitForTurn());
+    try std.testing.expect(ui.now() - began < ui.turn_grace_ms);
+    ui.abandoned = false;
+    ui.cancelled_at = began - ui.turn_grace_ms;
+    try std.testing.expect(!ui.waitForTurn());
+    ui.cancelled_at = null;
+}
+
+test "R4: a terminal that takes no output does not hold up the last frame" {
+    const t = try TestUi.init("");
+    defer t.deinit();
+    const ui = &t.ui;
+    const posix = std.posix;
+    const flags = posix.system.fcntl(t.pty.slave, posix.F.GETFL, @as(usize, 0));
+    const set = struct {
+        fn set(fd: posix.fd_t, f: anytype) void {
+            _ = posix.system.fcntl(fd, posix.F.SETFL, @as(usize, @intCast(f)));
+        }
+    }.set;
+    set(t.pty.slave, flags | @as(c_int, @bitCast(posix.O{ .NONBLOCK = true })));
+    const fill: [1024]u8 = @splat('x');
+    while (posix.errno(posix.system.write(t.pty.slave, &fill, fill.len)) == .SUCCESS) {}
+    set(t.pty.slave, flags);
+    try std.testing.expect(!ui.tty.writable());
+    try ui.app.note("too late", .{});
+    ui.lastPaint(); // would block here
+    try std.testing.expect(ui.app.finished.items.len > 0);
+    while ((try t.written()).len > 0) {}
+    ui.lastPaint();
+    try std.testing.expectEqual(@as(usize, 0), ui.app.finished.items.len);
+}
+
+test "R25: the loop says that Ctrl-C ends a paste that has stalled" {
+    const t = try TestUi.init("");
+    defer t.deinit();
+    try t.typed("\x1b[200~half", 5000);
+    t.ui.notePaste(5000 + paste_stall_ms - 1);
+    try std.testing.expect(!t.ui.app.paste_stalled);
+    t.ui.notePaste(5000 + paste_stall_ms);
+    try std.testing.expect(t.ui.app.paste_stalled);
+    try t.typed(" more", 7000);
+    t.ui.notePaste(7000);
+    try std.testing.expect(!t.ui.app.paste_stalled);
+    try t.typed("\x1b[201~", 7001);
+    t.ui.notePaste(9000);
+    try std.testing.expect(!t.ui.app.paste_stalled);
+}
+
+test "waiting for loading to end does not spin, whatever the terminal has" {
+    const t = try TestUi.init("");
+    defer t.deinit();
+    const ui = &t.ui;
+    ui.loaded = false;
+    ui.load.done.store(false, .release);
+    defer {
+        ui.loaded = true;
+        ui.load.done.store(true, .release);
+    }
+    try t.pty.write("nobody reads this");
+    const cpu = struct {
+        fn ms() i64 {
+            return std.Io.Timestamp.now(std.testing.io, .cpu_thread).toMilliseconds();
+        }
+    }.ms;
+    const before = cpu();
+    const began = ui.now();
+    try std.testing.expect(!ui.waitForLoad());
+    try std.testing.expect(ui.now() - began >= load_grace_ms);
+    try std.testing.expect(cpu() - before < load_grace_ms / 4);
 }

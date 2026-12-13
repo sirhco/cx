@@ -33,6 +33,8 @@ pub const rotate_keep_bytes: u64 = 1 << 20;
 /// SIGTERM to SIGKILL.
 pub const stop_grace_ms = 300;
 const poll_ms = 20;
+/// How long `killRunning` waits for its turn; `stop` needs up to about 500 ms.
+const kill_wait_ms = 600;
 /// How long `status` and `join` let the pump copy what an exited job left in the pipe.
 const drain_limit_ms = 200;
 const drain_poll_ms = 5;
@@ -176,6 +178,20 @@ pub const ShellJobs = struct {
         var n: usize = 0;
         for (self.jobs.items) |job| n += @intFromBool(job.live());
         return n;
+    }
+
+    /// Kills every job's process group and does nothing else: for a process that ends while a
+    /// call may still use the jobs. Waits a moment for such a call, then gives up.
+    pub fn killRunning(self: *ShellJobs, io: Io) void {
+        const was = io.swapCancelProtection(.blocked);
+        defer _ = io.swapCancelProtection(was);
+        var waited: u32 = 0;
+        while (!self.mutex.tryLock()) : (waited += poll_ms) {
+            if (waited >= kill_wait_ms) return;
+            io.sleep(.fromMilliseconds(poll_ms), .awake) catch unreachable; // blocked
+        }
+        defer self.mutex.unlock(io);
+        for (self.jobs.items) |job| if (!job.joined and job.live()) killGroup(job.pid, .KILL);
     }
 
     /// Starts `command` (an argv) in `cwd` with its output in `log_path`, a new file:
@@ -636,4 +652,32 @@ test "a new cx process takes the next free job id and leaves the logs of a resum
     try tmp.dir.access(io, "blobs/job-3.log", .{});
     try std.testing.expectError(error.UnknownJob, jobs.status(io, gpa, 1, 10));
     try std.testing.expectError(error.UnknownJob, jobs.stop(io, 1));
+}
+
+test "killRunning ends every group without touching the jobs, and waits for a call only a moment" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const base = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(base);
+    var env = try testEnv(gpa);
+    defer env.deinit();
+    var jobs = ShellJobs.init(gpa);
+    defer jobs.deinit(io);
+    for ([_][]const u8{ "a.log", "b.log" }) |name| {
+        const log = try std.fs.path.join(gpa, &.{ base, name });
+        defer gpa.free(log);
+        _ = try jobs.start(io, &env, base, &.{ "/bin/sh", "-c", "trap '' TERM; sleep 300 & wait" }, log);
+    }
+    jobs.mutex.lockUncancelable(io);
+    jobs.killRunning(io); // returns
+    try std.testing.expectEqual(@as(usize, 2), jobs.liveCount());
+    jobs.mutex.unlock(io);
+    jobs.killRunning(io);
+    for (jobs.jobs.items) |job| try expectGone(io, job.pid);
+    const s = try waitExited(&jobs, io, 1);
+    defer gpa.free(s.output_tail);
+    try std.testing.expectEqual(null, s.exit_code);
+    jobs.killRunning(io); // nothing is left to kill
 }
