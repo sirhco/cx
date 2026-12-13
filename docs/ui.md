@@ -46,7 +46,7 @@ Costs are estimates from list prices that are part of cx. Models without a price
 
 ## Permission prompts
 
-Some tools run without asking. `read`, `glob` and `grep` read and search files, also outside the project. Only the stored sign-ins (`auth.json`) and the sessions in `~/.cx` are closed to them. `todo` keeps the model's task list, `question` asks you something, and `read_tool_result` reads the rest of a long tool output. What these tools return goes to the model provider.
+Some tools run without asking. `read`, `glob` and `grep` read and search files, also outside the project. Only the stored sign-ins (`auth.json`) and the sessions in `~/.cx` are closed to them. Everything else that you can read is open to them, also an API key in `~/.cx/config.jsonc` or in a `.env` file. `todo` keeps the model's task list, `question` asks you something, and `read_tool_result` reads the rest of a long tool output. What these tools return goes to the model provider.
 
 Before a tool writes a file, runs a command or fetches a web page, cx shows what it would do: the diff, the whole command, or the address. `y` allows it once, `n` denies it, Esc stops the turn. When it does not fit on the screen, cx says how many lines are missing, and Ctrl-O prints them all, up to 20,000 lines.
 
@@ -66,9 +66,9 @@ A question takes keys once it has been on the screen for 300 ms; a key that come
 
 ## Leaving
 
-You can leave with `/quit`, Ctrl-D, Ctrl-C twice, by closing the window, or with a signal such as SIGTERM. `/quit` also works while a turn runs, and stops it. A waiting message is not sent, and text that you have not sent is lost.
+You can leave with `/quit`, Ctrl-D, Ctrl-C twice, by closing the window, or with a signal such as SIGTERM. `/quit` also works while a turn runs, and stops it, but not while a permission prompt or a question is open: press Esc first. A waiting message is not sent, and text that you have not sent is lost.
 
-Leaving stops the background jobs, and cx does not say so. Use `/quit` or a key for that: when you close the window, the jobs can go on running, because cx often gets a second signal then and ends at once. They can also go on when cx crashes or is killed.
+Leaving stops the background jobs, and cx does not say so. To be sure that they stop, leave with `/quit`, Ctrl-D or Ctrl-C twice, not by closing the window. When you close the window, the jobs can go on running, because cx often gets a second signal then and ends at once. They can also go on when cx crashes or is killed.
 
 ## When a turn does not stop
 

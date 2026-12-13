@@ -54,7 +54,7 @@ pub const help_text =
     \\Enter sends. Alt-Enter, Shift-Enter or Ctrl-J starts a new line.
     \\@ completes the names of project files.
     \\Up and Down at the first and last line bring back earlier messages.
-    \\Esc closes a list or stops the turn. Ctrl-C stops or clears text; twice quits.
+    \\Esc, Ctrl-C: stop the turn. Esc closes a list. Ctrl-C clears text; twice quits.
     \\Ctrl-D quits when there is no text and no turn runs.
     \\Ctrl-O prints the whole output of the last tool, or all of a permission prompt.
 ;
