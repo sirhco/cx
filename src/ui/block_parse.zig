@@ -8,7 +8,7 @@ pub const CodeFence = struct {
     marker: u8,
     /// Number of marker characters in the run; a closing fence needs at least this many.
     run: usize,
-    /// Leading spaces before the fence, stripped from the block's code lines.
+    /// Columns before the fence, stripped from the block's code lines.
     indent: usize,
 };
 
@@ -16,24 +16,40 @@ pub fn isBlank(line: []const u8) bool {
     return std.mem.trim(u8, line, blanks).len == 0;
 }
 
-pub fn indentOf(line: []const u8) usize {
+/// Bytes of blanks before the text.
+fn indentBytes(line: []const u8) usize {
     return line.len - std.mem.trimStart(u8, line, blanks).len;
+}
+
+/// Columns of blanks before the text.
+pub fn indentOf(line: []const u8) usize {
+    return columnAt(line, indentBytes(line));
+}
+
+/// The column of byte `at`, where a tab goes to the next multiple of 4. Any other character
+/// counts as one column: meant for blanks and list markers.
+pub fn columnAt(line: []const u8, at: usize) usize {
+    var n: usize = 0;
+    for (line[0..at]) |b| {
+        if (b == '\t') n += 4 - n % 4 else if (b & 0xc0 != 0x80) n += 1;
+    }
+    return n;
 }
 
 /// Parses an opening or closing fence of three or more backticks or tildes, allowing any
 /// leading spaces so fences inside list items are recognized.
 pub fn parseCodeFence(line: []const u8) ?CodeFence {
-    const indent = indentOf(line);
-    if (indent >= line.len) return null;
-    const marker = line[indent];
+    const start = indentBytes(line);
+    if (start >= line.len) return null;
+    const marker = line[start];
     if (marker != '`' and marker != '~') return null;
-    var i = indent;
+    var i = start;
     while (i < line.len and line[i] == marker) i += 1;
-    const run = i - indent;
+    const run = i - start;
     if (run < 3) return null;
     // "```x```" is a code span, not a fence.
     if (marker == '`' and std.mem.indexOfScalar(u8, line[i..], '`') != null) return null;
-    return .{ .marker = marker, .run = run, .indent = indent };
+    return .{ .marker = marker, .run = run, .indent = columnAt(line, start) };
 }
 
 /// True when `line` closes a block opened by `open`: same marker, a run at least as long, and
@@ -41,18 +57,22 @@ pub fn parseCodeFence(line: []const u8) ?CodeFence {
 pub fn closesCodeFence(line: []const u8, open: CodeFence) bool {
     const fence = parseCodeFence(line) orelse return false;
     if (fence.marker != open.marker or fence.run < open.run) return false;
-    return isBlank(line[fence.indent + fence.run ..]);
+    return isBlank(line[indentBytes(line) + fence.run ..]);
 }
 
 pub fn codeFenceLanguage(line: []const u8, fence: CodeFence) []const u8 {
-    const info = std.mem.trim(u8, line[fence.indent + fence.run ..], blanks);
+    const info = std.mem.trim(u8, line[indentBytes(line) + fence.run ..], blanks);
     return info[0 .. std.mem.indexOfAny(u8, info, " \t{,") orelse info.len];
 }
 
-/// Strips up to `indent` leading spaces or tabs so code inside an indented list item renders
-/// flush with the fence.
+/// Strips up to `indent` columns of leading blanks so code inside an indented list item renders
+/// flush with the fence. A tab that starts before `indent` goes as a whole.
 pub fn stripFenceIndent(line: []const u8, indent: usize) []const u8 {
-    return line[@min(indent, indentOf(line))..];
+    const end = indentBytes(line);
+    var i: usize = 0;
+    var cols: usize = 0;
+    while (i < end and cols < indent) : (i += 1) cols += if (line[i] == '\t') 4 - cols % 4 else 1;
+    return line[i..];
 }
 
 pub const Header = struct { level: usize, content: []const u8 };
@@ -60,8 +80,8 @@ pub const Header = struct { level: usize, content: []const u8 };
 /// ATX heading: up to three leading spaces, one to six `#`, a space, then content with any
 /// closing `#` run removed.
 pub fn parseHeader(line: []const u8) ?Header {
-    const start = indentOf(line);
-    if (start > 3) return null;
+    if (indentOf(line) > 3) return null;
+    const start = indentBytes(line);
     var level: usize = 0;
     while (level < 6 and start + level < line.len and line[start + level] == '#') level += 1;
     if (level == 0) return null;
@@ -74,6 +94,7 @@ pub fn parseHeader(line: []const u8) ?Header {
 }
 
 pub const ListItem = struct {
+    /// Columns before the marker.
     indent: usize,
     /// The number with its `.` or `)`; empty for an unordered item.
     number: []const u8,
@@ -82,8 +103,8 @@ pub const ListItem = struct {
 
 /// Accepts `-`, `*` and `+` plus a literal bullet, and numbers of at most nine digits.
 pub fn parseListItem(line: []const u8) ?ListItem {
-    const indent = indentOf(line);
-    const rest = line[indent..];
+    const start = indentBytes(line);
+    const rest = line[start..];
     if (rest.len == 0) return null;
     var len: usize = 0;
     if (rest[0] == '-' or rest[0] == '*' or rest[0] == '+') {
@@ -96,7 +117,7 @@ pub fn parseListItem(line: []const u8) ?ListItem {
         len += 1;
     }
     if (len >= rest.len or (rest[len] != ' ' and rest[len] != '\t')) return null;
-    return .{ .indent = indent, .number = if (std.ascii.isDigit(rest[0])) rest[0..len] else "", .content = std.mem.trimStart(u8, rest[len..], blanks) };
+    return .{ .indent = columnAt(line, start), .number = if (std.ascii.isDigit(rest[0])) rest[0..len] else "", .content = std.mem.trimStart(u8, rest[len..], blanks) };
 }
 
 pub const Task = struct { done: bool, content: []const u8 };
@@ -141,6 +162,18 @@ pub fn isSeparatorLine(line: []const u8) bool {
         else => return false,
     };
     return dash and isPipeLine(line);
+}
+
+test "a tab goes to the next multiple of four" {
+    const t = std.testing;
+    try t.expectEqual(@as(usize, 8), indentOf("  \t\tx"));
+    try t.expectEqual(@as(usize, 4), parseListItem(" \t- x").?.indent);
+    try t.expectEqual(CodeFence{ .marker = '~', .run = 3, .indent = 4 }, parseCodeFence("\t~~~ zig").?);
+    try t.expectEqualStrings("zig", codeFenceLanguage("\t~~~ zig", parseCodeFence("\t~~~ zig").?));
+    try t.expect(closesCodeFence("\t~~~", parseCodeFence("~~~").?));
+    try t.expectEqualStrings("\tx", stripFenceIndent("\t\tx", 3));
+    try t.expectEqualStrings(" x", stripFenceIndent("    x", 3));
+    try t.expect(parseHeader("\t# x") == null);
 }
 
 test "fences, headings, items, tasks, quotes, rules, tables" {
