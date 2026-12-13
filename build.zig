@@ -58,10 +58,12 @@ pub fn build(b: *std.Build) void {
     const fuzz_corpus = corpus_opts.createModule();
     const fuzz_seed = b.createModule(.{ .root_source_file = b.path("src/fuzz_seed.zig"), .target = target, .optimize = optimize });
     const fixtures = b.createModule(.{ .root_source_file = b.path("tests/fixtures/fixtures.zig"), .target = target, .optimize = optimize });
+    const pty = b.createModule(.{ .root_source_file = b.path("tests/e2e/pty.zig"), .target = target, .optimize = optimize });
     for ([_]*std.Build.Module{ exe_mod, test_mod }) |m| {
         m.addImport("fuzz_corpus", fuzz_corpus);
         m.addImport("fuzz_seed", fuzz_seed);
         m.addImport("fixtures", fixtures);
+        m.addImport("pty", pty);
     }
 
     const schema_mod = b.createModule(.{ .root_source_file = b.path("src/config/schema_main.zig"), .target = b.graph.host, .optimize = .debug });

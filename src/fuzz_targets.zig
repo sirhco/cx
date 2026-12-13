@@ -22,4 +22,5 @@ test {
     _ = @import("tools/search/search_fuzz.zig");
     _ = @import("tools/html_md.zig");
     _ = @import("shared/sanitize.zig");
+    _ = @import("ui/keys.zig");
 }
