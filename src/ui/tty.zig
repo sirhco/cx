@@ -13,6 +13,14 @@ const enter_text = "\x1b[?2004h";
 /// End of a synchronized update, paste mode off, default style, cursor shown.
 const leave_text = "\x1b[?2026l\x1b[?2004l\x1b[0m\x1b[?25h";
 
+/// After output was dropped: ends a piece of a sequence and goes below what was painted.
+const recover_text = "\x1b[?2026l\x1b[0m\r\n";
+
+/// How long all output on the way out may take.
+const last_output_ms = 300;
+/// And after output was dropped: the few bytes that put the terminal back.
+const recover_ms = 100;
+
 const stop_signals = [_]posix.SIG{ .INT, .TERM, .HUP };
 
 /// What the handlers need, valid unless `state` is `closed`. Signals can land on any thread, so
@@ -24,6 +32,8 @@ var shared_in: posix.fd_t = undefined;
 var shared_out: posix.fd_t = undefined;
 var shared_wake: posix.fd_t = undefined;
 var shared_settings: posix.termios = undefined;
+/// What to set the flags of `shared_out` back to; -1 when they are as they were.
+var shared_flags: std.atomic.Value(i64) = .init(-1);
 var stop_count: std.atomic.Value(u8) = .init(0);
 var resized: std.atomic.Value(bool) = .init(false);
 
@@ -33,6 +43,10 @@ pub const Tty = struct {
     /// Anything written to `wake[1]` ends a `poll`. Both ends are non-blocking.
     wake: [2]posix.fd_t,
     old_actions: [stop_signals.len + 1]posix.Sigaction,
+    /// Set by `limitOutput`: when writing gives up.
+    deadline: ?i64 = null,
+    /// Writing gave up, perhaps in the middle of a sequence.
+    cut: bool = false,
 
     /// Switches the terminal to raw mode and pastes on.
     pub fn open(in: posix.fd_t, out: posix.fd_t) !Tty {
@@ -67,14 +81,45 @@ pub const Tty = struct {
     /// Puts the terminal and the signal handlers back. Input that nobody read is dropped, so
     /// that the rest of a paste does not reach the shell.
     pub fn close(t: *Tty) void {
-        t.write(leave_text) catch {};
+        t.restore();
+        for (t.wake) |fd| _ = posix.system.close(fd);
+        t.* = undefined;
+    }
+
+    /// `close` for a process that ends while other threads may still call `wakeUp`: the files
+    /// for that stay open, so that their numbers cannot come to mean something else.
+    /// Takes a few hundred milliseconds at most, also when the terminal takes no output.
+    pub fn restore(t: *Tty) void {
+        t.limitOutput();
+        for (0..2) |_| {
+            t.recover();
+            if (t.write(leave_text)) |_| break else |_| {}
+        }
+        restoreFlags();
         // Not `.FLUSH`: it waits until the terminal has read all output, which may be never.
         dropInput(t.in);
         restoreSettings();
         state.store(.closed, .seq_cst);
         t.restoreSignals();
-        for (t.wake) |fd| _ = posix.system.close(fd);
-        t.* = undefined;
+    }
+
+    /// For the way out: from now on all writes together wait at most `last_output_ms` for a
+    /// terminal that takes nothing. `poll` cannot tell whether a write would block, because one
+    /// free byte is enough for it; so the file does not block until `restore`.
+    pub fn limitOutput(t: *Tty) void {
+        if (t.deadline != null) return;
+        t.deadline = nowMs() + last_output_ms;
+        stopBlocking(t.out);
+    }
+
+    /// After a write gave up: drops what the terminal has not read, so that there is room to
+    /// put it back for when it reads again.
+    pub fn recover(t: *Tty) void {
+        if (!t.cut) return;
+        t.cut = false;
+        t.deadline = nowMs() + recover_ms;
+        dropOutput(t.out);
+        t.write(recover_text) catch {};
     }
 
     fn restoreSignals(t: *Tty) void {
@@ -115,13 +160,39 @@ pub const Tty = struct {
         }
     }
 
-    pub fn write(t: *Tty, bytes: []const u8) error{TerminalGone}!void {
-        return writeAll(t.out, bytes);
+    /// `TerminalBusy` only after `limitOutput`: the time is up, and perhaps only a part is
+    /// written. Then nothing more is until `recover`.
+    pub fn write(t: *Tty, bytes: []const u8) error{ TerminalGone, TerminalBusy }!void {
+        const end = t.deadline orelse return writeAll(t.out, bytes);
+        if (t.cut) return error.TerminalBusy;
+        var left = bytes;
+        while (left.len > 0) {
+            const rc = posix.system.write(t.out, left.ptr, left.len);
+            const full = switch (posix.errno(rc)) {
+                .SUCCESS => full: {
+                    left = left[@intCast(rc)..];
+                    break :full false;
+                },
+                .INTR => false,
+                .AGAIN => true,
+                else => return error.TerminalGone,
+            };
+            const ms = end - nowMs();
+            if (left.len > 0 and ms <= 0) {
+                t.cut = true;
+                return error.TerminalBusy;
+            }
+            if (!full) continue;
+            var fds = [_]posix.pollfd{.{ .fd = t.out, .events = posix.POLL.OUT, .revents = 0 }};
+            wait(&fds, @intCast(ms)) catch |e| if (e == error.WaitFailed) return error.TerminalGone;
+        }
     }
 
-    /// Whether the terminal takes output now.
-    pub fn writable(t: *const Tty) bool {
-        return writableNow(t.out);
+    /// Whether input waits, or the terminal is gone. Unlike `poll`, leaves a `wakeUp` for later.
+    pub fn hasInput(t: *const Tty) bool {
+        var fds = [_]posix.pollfd{.{ .fd = t.in, .events = posix.POLL.IN, .revents = 0 }};
+        wait(&fds, 0) catch return false;
+        return fds[0].revents != 0;
     }
 
     /// The terminal's size; 80 by 24 when it does not say.
@@ -164,12 +235,36 @@ pub fn usable(io: std.Io, env: *const std.process.Environ.Map) bool {
 pub fn emergencyRestore() void {
     if (state.load(.seq_cst) == .closed) return;
     restoreSettings();
+    stopBlocking(shared_out); // room for one byte makes it writable, but these are more
     if (writableNow(shared_out)) _ = posix.system.write(shared_out, "\r\n" ++ leave_text, leave_text.len + 2);
+    restoreFlags();
     state.store(.closed, .seq_cst);
 }
 
 fn restoreSettings() void {
     while (posix.errno(posix.system.tcsetattr(shared_in, .NOW, &shared_settings)) == .INTR) {}
+}
+
+fn stopBlocking(fd: posix.fd_t) void {
+    const rc = posix.system.fcntl(fd, posix.F.GETFL, @as(usize, 0));
+    if (posix.errno(rc) != .SUCCESS) return;
+    const flags: usize = @intCast(rc);
+    const nonblocking = flags | @as(u32, @bitCast(posix.O{ .NONBLOCK = true }));
+    if (nonblocking == flags) return;
+    shared_flags.store(@intCast(flags), .seq_cst);
+    _ = posix.system.fcntl(fd, posix.F.SETFL, nonblocking);
+}
+
+/// Other programs share them: the shell, above all.
+fn restoreFlags() void {
+    const flags = shared_flags.swap(-1, .seq_cst);
+    if (flags >= 0) _ = posix.system.fcntl(shared_out, posix.F.SETFL, @as(usize, @intCast(flags)));
+}
+
+fn nowMs() i64 {
+    var ts: posix.timespec = undefined;
+    _ = posix.system.clock_gettime(.MONOTONIC, &ts);
+    return @as(i64, ts.sec) * 1000 + @divFloor(@as(i64, ts.nsec), 1_000_000);
 }
 
 fn onStop(_: posix.SIG) callconv(.c) void {
@@ -224,11 +319,18 @@ fn raw(settings: posix.termios) posix.termios {
 }
 
 fn dropInput(fd: posix.fd_t) void {
-    const in_queue = 0; // TCIFLUSH on Linux
+    drop(fd, 0, 1); // TCIFLUSH, FREAD
+}
+
+fn dropOutput(fd: posix.fd_t) void {
+    drop(fd, 1, 2); // TCOFLUSH, FWRITE
+}
+
+fn drop(fd: posix.fd_t, linux_queue: usize, bsd_queue: c_int) void {
     if (builtin.os.tag == .linux) {
-        _ = std.os.linux.ioctl(fd, 0x540b, in_queue); // TCFLSH
+        _ = std.os.linux.ioctl(fd, 0x540b, linux_queue); // TCFLSH
     } else {
-        var which: c_int = 1; // FREAD
+        var which = bsd_queue;
         _ = std.c.ioctl(fd, @bitCast(@as(c_uint, 0x80047410)), &which); // TIOCFLUSH
     }
 }
@@ -650,4 +752,60 @@ test "R4: close does not wait for the terminal to read, and drops input nobody r
     t.close();
     var fds = [_]posix.pollfd{.{ .fd = p.slave, .events = posix.POLL.IN, .revents = 0 }};
     try std.testing.expectEqual(@as(usize, 0), try posix.poll(&fds, 0));
+}
+
+test "a process that ends can still be woken after the terminal is put back" {
+    const p = try Pty.open(80, 24);
+    defer p.close();
+    const before = try p.settings();
+    var t = try Tty.open(p.slave, p.slave);
+    t.restore();
+    try std.testing.expectEqual(before, try p.settings());
+    t.wakeUp(); // a pipe that is still this one
+    var buf: [8]u8 = undefined;
+    try std.testing.expectEqualStrings("w", buf[0..try posix.read(t.wake[0], &buf)]);
+    for (t.wake) |fd| _ = posix.system.close(fd);
+}
+
+test "R4: output that was cut off ends its sequence and says so to later writes" {
+    const p = try Pty.open(80, 24);
+    defer p.close();
+    var t = try Tty.open(p.slave, p.slave);
+    t.limitOutput();
+    const much: [1 << 20]u8 = @splat('x');
+    try std.testing.expectError(error.TerminalBusy, t.write(&much));
+    var some: [512]u8 = undefined;
+    while ((try p.read(&some)).len == some.len) {}
+    try std.testing.expectError(error.TerminalBusy, t.write("more")); // also when there is room again
+    t.recover();
+    try t.write("session\r\n");
+    t.close();
+    var tail: std.ArrayList(u8) = .empty;
+    defer tail.deinit(std.testing.allocator);
+    var fds = [_]posix.pollfd{.{ .fd = p.master, .events = posix.POLL.IN, .revents = 0 }};
+    while (try posix.poll(&fds, 100) > 0) {
+        var buf: [4096]u8 = undefined;
+        const got = try p.read(&buf);
+        if (got.len == 0) break;
+        try tail.appendSlice(std.testing.allocator, got);
+    }
+    try std.testing.expect(std.mem.endsWith(u8, tail.items, recover_text ++ "session\r\n" ++ leave_text));
+}
+
+test "R4: close alone does not wait for a full terminal" {
+    const p = try Pty.open(80, 24);
+    defer p.close();
+    const before = try p.settings();
+    var t = try Tty.open(p.slave, p.slave);
+    stopBlocking(p.slave);
+    const x: [1024]u8 = @splat('x');
+    for (0..20) |_| { // Linux makes room again a moment later
+        while (posix.errno(posix.system.write(p.slave, &x, x.len)) == .SUCCESS) {}
+        pty.pause();
+    }
+    restoreFlags();
+    const began = nowMs();
+    t.close(); // would hang here
+    try std.testing.expect(nowMs() - began < 1500);
+    try std.testing.expectEqual(before, try p.settings());
 }

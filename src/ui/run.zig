@@ -244,6 +244,8 @@ const Ui = struct {
         const f = try ui.app.frame(ui.frame_arena.allocator(), ui.painted_at);
         if (try ui.live.frame(f.finished, f.rows, f.cursor, ui.app.size)) |bytes| try ui.tty.write(bytes);
         if (f.finished.len > 0) ui.app.wroteFinished();
+        // What was typed by now was typed before the user could see this frame.
+        if (!ui.tty.hasInput()) ui.app.frameSeen();
     }
 
     fn finishLoading(ui: *Ui) !void {
@@ -388,7 +390,7 @@ const Ui = struct {
         if (!ui.waitForLoad()) {
             // It may hang on the disk for good. It wrote nothing that must be completed, and its
             // session lock ends with the process.
-            ui.closeTty(null);
+            ui.closeTty(null, .process_ends);
             err.flush() catch {}; // or this would wait for the task that hangs
             std.process.exit(ui.code);
         }
@@ -404,7 +406,7 @@ const Ui = struct {
             if (ui.load.failure == null) id = std.fmt.bufPrint(&id_buf, "{s}", .{c.sess.id}) catch null;
             c.close();
         }
-        ui.closeTty(id);
+        ui.closeTty(id, .all_ended);
         ui.lastWords(err);
 
         if (ui.bridge) |*b| b.deinit();
@@ -428,15 +430,16 @@ const Ui = struct {
         ui.rt.?.tool_state.shells.killRunning(ui.o.io);
         ui.app.turnEnded(.{ .status = .cancelled }, ui.now()) catch {};
         ui.lastPaint();
-        ui.closeTty(if (@atomicLoad(?*runtime.Conversation, &ui.conv, .acquire)) |c| c.sess.id else null);
+        ui.closeTty(if (@atomicLoad(?*runtime.Conversation, &ui.conv, .acquire)) |c| c.sess.id else null, .process_ends);
         ui.lastWords(err);
         std.process.exit(ui.code);
     }
 
-    /// Puts what finished since the last frame into the scrollback. Not when the terminal takes
-    /// nothing now: that would hold up the exit.
+    /// Puts what finished since the last frame into the scrollback, as far as the terminal
+    /// takes it in a short time.
     fn lastPaint(ui: *Ui) void {
-        if (ui.terminal_gone or !ui.tty.writable()) return;
+        if (ui.terminal_gone) return;
+        ui.tty.limitOutput();
         ui.paint() catch {};
     }
 
@@ -447,13 +450,19 @@ const Ui = struct {
         err.flush() catch {};
     }
 
-    fn closeTty(ui: *Ui, session_id: ?[]const u8) void {
+    /// `process_ends`: a task that can still wake the loop runs on until the process ends.
+    fn closeTty(ui: *Ui, session_id: ?[]const u8, tasks: enum { all_ended, process_ends }) void {
+        ui.tty.limitOutput();
         if (ui.live.erase(ui.tty.size())) |bytes| ui.tty.write(bytes) catch {} else |_| {}
+        ui.tty.recover();
         if (session_id) |id| {
             var buf: [64]u8 = undefined;
             ui.tty.write(std.fmt.bufPrint(&buf, "session: {s}\r\n", .{id}) catch "") catch {};
         }
-        ui.tty.close();
+        switch (tasks) {
+            .all_ended => ui.tty.close(),
+            .process_ends => ui.tty.restore(),
+        }
     }
 
     /// False when loading does not end in time.
@@ -800,28 +809,84 @@ test "R11: leaving a stuck turn does not wait for it" {
     ui.cancelled_at = null;
 }
 
-test "R4: a terminal that takes no output does not hold up the last frame" {
-    const t = try TestUi.init("");
+/// Writes until the terminal has no room left. Linux makes new room a moment after it was full.
+fn fill(fd: std.posix.fd_t) !void {
+    const posix = std.posix;
+    const flags = posix.system.fcntl(fd, posix.F.GETFL, @as(usize, 0));
+    _ = posix.system.fcntl(fd, posix.F.SETFL, @as(usize, @intCast(flags)) | @as(u32, @bitCast(posix.O{ .NONBLOCK = true })));
+    defer _ = posix.system.fcntl(fd, posix.F.SETFL, @as(usize, @intCast(flags)));
+    const x: [1024]u8 = @splat('x');
+    var full: usize = 0;
+    for (0..100_000) |_| {
+        if (posix.errno(posix.system.write(fd, &x, x.len)) == .SUCCESS or posix.errno(posix.system.write(fd, &x, 1)) == .SUCCESS) {
+            full = 0;
+            continue;
+        }
+        full += 1;
+        if (full == 30) return;
+        try std.testing.io.sleep(.fromMilliseconds(1), .awake);
+    }
+    return error.NeverFull;
+}
+
+test "R4: a terminal that takes no output, or only a little, does not hold up the exit and is put back" {
+    const posix = std.posix;
+    for ([_]enum { none, few_bytes, part }{ .none, .few_bytes, .part }) |room| {
+        const t = try TestUi.init("");
+        defer t.deinit();
+        const ui = &t.ui;
+        const flags = posix.system.fcntl(t.pty.slave, posix.F.GETFL, @as(usize, 0));
+        // Far more than any terminal buffers.
+        for (0..4000) |_| try ui.app.note("a row of the last frame, which is long", .{ .fg = .red });
+        if (room != .part) try fill(t.pty.slave);
+        if (room == .few_bytes) {
+            var few: [40]u8 = undefined;
+            try std.testing.expect((try t.pty.read(&few)).len > 0);
+        }
+        const began = ui.now();
+        _ = t.leave(); // nobody reads
+        try std.testing.expect(ui.now() - began < 1500);
+        const s = try t.pty.settings();
+        try std.testing.expect(s.lflag.ICANON and s.lflag.ECHO and s.oflag.OPOST);
+        try std.testing.expectEqual(flags, posix.system.fcntl(t.pty.slave, posix.F.GETFL, @as(usize, 0)));
+        // When the terminal reads again, it is put back as well.
+        var tail: std.ArrayList(u8) = .empty;
+        var empty: usize = 0;
+        while (empty < 50) {
+            const got = try t.written();
+            try tail.appendSlice(t.arena.allocator(), got);
+            empty = if (got.len > 0) 0 else empty + 1;
+            if (got.len == 0) try std.testing.io.sleep(.fromMilliseconds(1), .awake);
+        }
+        try std.testing.expect(std.mem.endsWith(u8, tail.items, "\x1b[?2026l\x1b[?2004l\x1b[0m\x1b[?25h"));
+    }
+}
+
+test "R11: Ctrl-C that was pressed before the notice was on screen does not leave" {
+    const t = try TestUi.init("{\"sleep_ms\":60000}\n");
     defer t.deinit();
     const ui = &t.ui;
-    const posix = std.posix;
-    const flags = posix.system.fcntl(t.pty.slave, posix.F.GETFL, @as(usize, 0));
-    const set = struct {
-        fn set(fd: posix.fd_t, f: anytype) void {
-            _ = posix.system.fcntl(fd, posix.F.SETFL, @as(usize, @intCast(f)));
-        }
-    }.set;
-    set(t.pty.slave, flags | @as(c_int, @bitCast(posix.O{ .NONBLOCK = true })));
-    const fill: [1024]u8 = @splat('x');
-    while (posix.errno(posix.system.write(t.pty.slave, &fill, fill.len)) == .SUCCESS) {}
-    set(t.pty.slave, flags);
-    try std.testing.expect(!ui.tty.writable());
-    try ui.app.note("too late", .{});
-    ui.lastPaint(); // would block here
-    try std.testing.expect(ui.app.finished.items.len > 0);
-    while ((try t.written()).len > 0) {}
-    ui.lastPaint();
-    try std.testing.expectEqual(@as(usize, 0), ui.app.finished.items.len);
+    try t.typed("go\r", 0);
+    try ui.act();
+    try t.typed("\x1b", 0);
+    try ui.flushKeys();
+    try ui.act();
+    ui.app.stopping = ui.now() - 60_000;
+    defer ui.abandoned = false; // or `deinit` would end the test program
+    // While the frame with the notice is on its way.
+    try t.pty.write("\x03");
+    for (0..1000) |_| {
+        if ((try ui.tty.poll(10)).input) break;
+    }
+    try ui.paint();
+    try std.testing.expect(std.mem.indexOf(u8, try t.written(), "press Ctrl-C to quit") != null);
+    try ui.readInput(ui.now());
+    try ui.act();
+    try std.testing.expect(!ui.quitting);
+    try ui.paint(); // nothing new to write, but now the user could see it
+    try t.typed("\x03", ui.now());
+    try ui.act();
+    try std.testing.expect(ui.quitting and ui.abandoned);
 }
 
 test "R25: the loop says that Ctrl-C ends a paste that has stalled" {

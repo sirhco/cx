@@ -81,6 +81,9 @@ pub const App = struct {
     queued: ?[]u8 = null,
     /// When the user first stopped the turn that runs. It can still end as `done`.
     stopping: ?i64 = null,
+    /// The last frame, and the last one that the user could see, say that Ctrl-C leaves.
+    says_leave: bool = false,
+    saw_leave: bool = false,
     notice: ?Notice = null,
     /// Set by the loop: a paste has begun, and nothing of it came for a while.
     paste_stalled: bool = false,
@@ -175,7 +178,7 @@ pub const App = struct {
     }
 
     fn interrupt(app: *App, now: i64) !void {
-        if (app.stuck(now)) return app.actions.append(app.gpa, .abandon);
+        if (app.saw_leave and app.stuck(now)) return app.actions.append(app.gpa, .abandon);
         if (app.phase == .running or app.queued != null) return app.stop(now);
         if (app.editor.text.items.len > 0) {
             app.editor.clear();
@@ -213,6 +216,7 @@ pub const App = struct {
         app.actions.appendAssumeCapacity(.{ .send = own }); // owns it from here on
         app.phase = .running;
         app.stopping = null;
+        app.saw_leave = false;
         app.step_written = false;
         app.working(.waiting, now);
     }
@@ -446,8 +450,10 @@ pub const App = struct {
 
     /// What to show now. Rows live in `arena` or until `wroteFinished`.
     pub fn frame(app: *App, arena: std.mem.Allocator, now: i64) !Frame {
+        const stuck_now = app.stuck(now);
+        app.says_leave = stuck_now and !app.paste_stalled;
         if (app.size.cols < min_size.cols or app.size.rows < min_size.rows) {
-            const rows = try wrap_mod.wrap(arena, &.{.{ .text = "cx: terminal too small" }}, .{ .width = app.size.cols -| 1 });
+            const rows = try wrap_mod.wrap(arena, &.{.{ .text = if (app.says_leave) stuck_text else "cx: terminal too small" }}, .{ .width = app.size.cols -| 1 });
             return .{ .finished = if (app.finished.items.len > max_held_rows) app.finished.items else &.{}, .rows = rows[0..@min(rows.len, @max(app.size.rows, 2) - 1)], .cursor = null };
         }
         const w = app.width();
@@ -462,12 +468,14 @@ pub const App = struct {
         const composer = try app.editor.view(arena, w, max_composer_rows);
         const notice = app.noticeText(now);
 
+        // Few rows have no room for both, and the notice is the way out.
+        const crowded = stuck_now and max_rows < 10;
         const h = view.fit(.{
             .reply = @min(reply.len, app.size.rows / 2),
             .space = @intFromBool(app.last != .none or reply.len > 0),
             .tools = tools.len,
-            .status = @intFromBool(app.phase == .running and (tools.len == 0 or app.retry != null)),
-            .queued = @intFromBool(app.queued != null),
+            .status = @intFromBool(app.phase == .running and (tools.len == 0 or (app.retry != null and !crowded))),
+            .queued = @intFromBool(app.queued != null and !crowded),
             .notice = @intFromBool(notice != null),
             .composer = composer.rows.len,
             .list = app.complete.len,
@@ -493,10 +501,12 @@ pub const App = struct {
         return .{ .finished = app.finished.items, .rows = rows.items, .cursor = cursor };
     }
 
+    const stuck_text = "still stopping · press Ctrl-C to quit";
+
     /// What Ctrl-C does now comes first.
     fn noticeText(app: *const App, now: i64) ?[]const u8 {
         if (app.paste_stalled) return "the paste has not ended · press Ctrl-C to end it";
-        if (app.stuck(now)) return "still stopping · press Ctrl-C to quit";
+        if (app.stuck(now)) return stuck_text;
         const n = app.notice orelse return null;
         return if (n.until > now) n.text else null;
     }
@@ -505,6 +515,11 @@ pub const App = struct {
     pub fn wroteFinished(app: *App) void {
         app.finished = .empty;
         _ = app.out.reset(.{ .retain_with_limit = 1 << 20 });
+    }
+
+    /// The last frame is on the terminal, and no key is left that was typed before.
+    pub fn frameSeen(app: *App) void {
+        app.saw_leave = app.says_leave;
     }
 
     /// When the frame changes without any input: milliseconds from `now`, or null.
@@ -579,6 +594,7 @@ pub const Harness = struct {
         const f = try h.app.frame(a, h.now);
         for (f.finished) |r| try line(a, &h.transcript, r);
         if (f.finished.len > 0) h.app.wroteFinished();
+        h.app.frameSeen();
         var out: std.ArrayList(u8) = .empty;
         for (f.rows) |r| try line(a, &out, r);
         for (f.rows) |r| try std.testing.expect(r.cols < h.app.size.cols);
@@ -702,6 +718,28 @@ test "R11: a stopped turn that does not end says how to leave; only from then on
     try std.testing.expect(std.mem.indexOf(u8, try h.screen(), notice) == null);
     try h.typed("\x03");
     try std.testing.expect(h.action().? == .cancel);
+}
+
+test "R11: the notice about a stuck turn is in every frame, and Ctrl-C leaves only after one" {
+    for ([_]Size{ .{ .cols = 60, .rows = 20 }, .{ .cols = 20, .rows = 6 }, .{ .cols = 40, .rows = 7 }, .{ .cols = 15, .rows = 5 } }) |size| {
+        var h = Harness.init();
+        defer h.deinit();
+        try h.app.loaded("fake/m", h.now);
+        try h.typed("go\r");
+        try h.sent("go");
+        for ([_][]const u8{ "1", "2", "3" }) |id| try h.event(.{ .tool_start = .{ .id = id, .name = "read", .arg = "ff" } });
+        try h.event(.{ .retry = .{ .attempt = 1, .delay_ms = 1, .reason = "x" } });
+        try h.typed("queued\r\x1b[200~a\rb\rc\rd\x1b[201~");
+        h.app.size = size;
+        _ = try h.screen();
+        try h.typed("\x03");
+        h.now += 1800; // the program stood still
+        try h.typed("\x03");
+        while (h.action()) |a| try std.testing.expect(a == .cancel);
+        try h.has("still stopping");
+        try h.typed("\x03");
+        try std.testing.expect(h.action().? == .abandon);
+    }
 }
 
 test "R21: progress counts whole seconds; a reply that starts over says so" {

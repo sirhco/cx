@@ -1399,3 +1399,13 @@ test "R14: an edit of a file read in the same step is asked with its diff" {
         try std.testing.expectEqual(chat.ToolStatus.ok, h.history.items[3].tool_result.?.status);
     }
 }
+
+test "a surface that wants no previews gets none" {
+    const h = try LoopHarness.init("{\"tool_calls\":[{\"name\":\"write\",\"args\":{\"path\":\"new.txt\",\"content\":\"x\"}}]}\n{\"text\":\"ok\"}\n", 10, &tools.file_tools.list);
+    defer h.deinit();
+    const t = h.turn();
+    t.surface.wants_previews = false;
+    _ = try runTurn(t, "go");
+    try std.testing.expectEqual(@as(u32, 1), h.surface_state.asks);
+    try std.testing.expectEqual(@as(u32, 0), h.surface_state.previews);
+}
