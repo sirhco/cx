@@ -10,7 +10,7 @@ pub const max_path_bytes = 8 << 20;
 /// Paths as a tool call from `cwd` would name them, in the order of the walk, at most
 /// `max_files` and `max_path_bytes`. Ends early when `cancel` is set. All memory is `arena`'s.
 pub fn projectFiles(arena: std.mem.Allocator, gpa: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.Map, root: []const u8, cwd: []const u8, cancel: *const std.atomic.Value(bool)) ![]const []const u8 {
-    const guard = try state_guard.Guard.init(arena, io, env);
+    var guard = try state_guard.Guard.init(arena, io, env);
     var w = walk.Walker.init(arena, gpa, io, root, "");
     w.guard = &guard;
     w.cancel = cancel;

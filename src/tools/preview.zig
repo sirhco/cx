@@ -7,7 +7,6 @@ const tool = @import("tool.zig");
 const file_tools = @import("file_tools.zig");
 const patch = @import("patch.zig");
 const registry = @import("registry.zig");
-const regular_file = shared.regular_file;
 const chat = shared.chat;
 
 const Context = tool.Context;
@@ -88,7 +87,7 @@ const Texts = struct {
     /// The content of the file at `abs`; empty once over a limit.
     fn load(self: *Texts, ctx: *Context, abs: []const u8) ![]const u8 {
         if (self.large) return "";
-        const file = try regular_file.open(ctx.io, abs, .{});
+        const file = try file_tools.open(ctx, abs, abs);
         defer file.close(ctx.io);
         const size = (try file.stat(ctx.io)).size;
         self.count(size);
@@ -429,7 +428,7 @@ test "the file tools and their previews refuse a named pipe, at once, and leave 
         }
     }
     const abs = try std.fs.path.join(t.ctx.arena, &.{ t.root, "ff" });
-    try std.testing.expectError(error.NotRegularFile, file_tools.writeFileAtomic(io, t.ctx.arena, abs, "x"));
+    try std.testing.expectError(error.NotRegularFile, file_tools.writeFileAtomic(&t.ctx, abs, "x"));
     try std.testing.expectEqual(std.Io.File.Kind.named_pipe, (try std.Io.Dir.cwd().statFile(io, abs, .{})).kind);
 
     // Walks pass it by, also as a list of ignored files; a symlink to a regular file is read.

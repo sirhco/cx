@@ -3,19 +3,33 @@
 //! keys (`config.jsonc`, every other name that starts with `config.json`, and the file that
 //! `config.jsonc` links to), and every session's logs and blobs (`sessions/`). Also out of
 //! the environment of processes (`/proc/<pid>/environ` on Linux), which holds API keys too.
-//! A project's own config (`cx.jsonc`, `.cx/config.jsonc`) is open. Replacing `auth.lock` while a cx process holds it would let a second
-//! one take the lock too, and a ChatGPT refresh by both ends the sign-in.
+//! A project's own config (`cx.jsonc`, `.cx/config.jsonc`) is open.
+//!
+//! Replacing `auth.lock` while a cx process holds it would let a second one take the lock
+//! too, and a ChatGPT refresh by both ends the sign-in.
 //! `read` is auto-allowed, so without this an instruction planted in a repo could pull
 //! secrets or other sessions' prompts into the conversation (AGENTS.md: secrets never
 //! reach sessions). The current session's oversized outputs stay reachable through
 //! `read_tool_result` handles, which never take a path. `shell` is not covered: every
 //! command needs the user's approval (or `--yes`).
 //!
-//! Paths are compared after resolving symlinks, so a link planted in the repo (or a
-//! symlinked CX_HOME) does not get around the check. A path that does not exist yet is
-//! judged by the real path of its deepest existing ancestor, following dangling links.
+//! Files and folders are recognised by device and inode, not by the text of a path: a system
+//! has several names for one file (`/System/Volumes/Data/...`, `/.nofollow/...` and
+//! `/.vol/<device>/<inode>` on macOS, bind mounts on Linux, hard links, other letter case).
+//! A folder is private when it or a folder above it, found through `..`, is `sessions`. A file
+//! is private when its folder is, when its folder is CX_HOME and its name is a private one,
+//! or when it is one of the private files under another name. `covers` judges a path before
+//! use, also one that does not exist yet; `checkOpened` judges the file that was opened, and
+//! `checkTarget` a name in the opened folder that is written to. What cannot be judged is
+//! refused (`error.Undecided`). Not recognised: hard links to files in `sessions/`.
 const std = @import("std");
+const builtin = @import("builtin");
 const shared = @import("../shared/shared.zig");
+
+const Dir = std.Io.Dir;
+const linux = std.os.linux;
+const is_linux = builtin.os.tag == .linux;
+const cwd = std.posix.AT.FDCWD;
 
 /// Every denial and walk note names this, so the model learns why.
 pub const private_state = "cx's private state";
@@ -23,43 +37,372 @@ pub const explained = private_state ++ " (credentials, config and session logs u
 
 /// Most symlink hops `realish` follows through dangling links.
 const max_link_hops = 40;
+/// Most folders above one that are looked at; deeper ones are refused.
+const max_depth = 340;
+const ups = shared.text.repeat("../", max_depth);
+/// Most private files in CX_HOME remembered; with more, CX_HOME is listed for every question.
+const max_known_files = 1024;
+/// Most entries of `sessions/` compared with something that is mounted elsewhere.
+const max_session_entries = 200_000;
+/// Most answers to that remembered.
+const max_mounts = 64;
 
+pub const Error = error{
+    PrivateState,
+    /// The system does not say what this is, so it may be private.
+    Undecided,
+};
+
+const Id = struct {
+    dev: u64,
+    ino: u64,
+
+    fn is(a: Id, b: Id) bool {
+        return a.dev == b.dev and a.ino == b.ino;
+    }
+};
+
+const Info = struct {
+    id: Id,
+    kind: enum { folder, link, other },
+    nlink: u64,
+    mtime: i128,
+    /// Linux: something is mounted here, so `..` does not lead to where it really is.
+    mounted: bool = false,
+};
+
+/// What `path`, relative to the folder `dir`, is; `dir` itself when `path` is empty. Null when
+/// it does not exist. Asks the system itself because `std.Io.File.Stat` has no device.
+fn info(dir: std.posix.fd_t, path: []const u8, follow: bool) error{Undecided}!?Info {
+    const name = std.posix.toPosixPath(path) catch return error.Undecided;
+    while (true) {
+        var st: if (is_linux) linux.Statx else std.c.Stat = undefined;
+        const err = if (is_linux) linux.errno(linux.statx(dir, &name, linux.AT.NO_AUTOMOUNT | @as(u32, if (path.len == 0) linux.AT.EMPTY_PATH else if (follow) 0 else linux.AT.SYMLINK_NOFOLLOW), linux.STATX.BASIC_STATS, &st)) else std.posix.errno(if (path.len == 0)
+            std.c.fstat(dir, &st)
+        else
+            std.c.fstatat(dir, &name, &st, if (follow) 0 else std.posix.AT.SYMLINK_NOFOLLOW));
+        switch (err) {
+            .SUCCESS => {},
+            .INTR => continue,
+            .NOENT, .NOTDIR => return null,
+            else => return error.Undecided,
+        }
+        const mode: std.posix.mode_t = st.mode;
+        const mtime = if (is_linux) st.mtime else st.mtimespec;
+        return .{
+            .id = if (is_linux) .{ .dev = @as(u64, st.dev_major) << 32 | st.dev_minor, .ino = st.ino } else .{ .dev = @as(u32, @bitCast(st.dev)), .ino = st.ino },
+            .kind = if (std.posix.S.ISDIR(mode)) .folder else if (std.posix.S.ISLNK(mode)) .link else .other,
+            .nlink = st.nlink,
+            .mtime = @as(i128, mtime.sec) * std.time.ns_per_s + mtime.nsec,
+            // STATX_ATTR_MOUNT_ROOT; the fields of `linux.STATX_ATTR` are not where the kernel has them.
+            .mounted = is_linux and @as(u64, @bitCast(st.attributes)) & 0x2000 != 0,
+        };
+    }
+}
+
+/// Opens a folder only to reach names in it, which needs no right to list it.
+pub fn openFolder(path: []const u8) !Dir {
+    const search: u32 = 0x40000000; // O_SEARCH of macOS is this and O_DIRECTORY
+    var flags: std.posix.O = if (is_linux) .{ .PATH = true } else @bitCast(search);
+    flags.DIRECTORY = true;
+    flags.CLOEXEC = true;
+    return .{ .handle = try std.posix.openat(cwd, path, flags, 0) };
+}
+
+/// Whether the open file or folder `fd` is on a proc file system, wherever that is mounted.
+fn isProc(fd: std.posix.fd_t) bool {
+    if (!is_linux) return false;
+    var buf: [32]u64 = undefined; // larger than `struct statfs`, which starts with the type
+    return linux.errno(linux.syscall2(.fstatfs, @as(u32, @bitCast(fd)), @intFromPtr(&buf))) == .SUCCESS and buf[0] == 0x9fa0;
+}
+
+/// What the files in a folder have to be checked for.
+pub const Folder = struct {
+    /// `sessions` or below it.
+    private: bool = false,
+    /// CX_HOME itself.
+    home: bool = false,
+    /// A private file in CX_HOME is a link, so what it leads to can be in any folder.
+    linked: bool = false,
+};
+
+/// For one tool call, on one thread.
 pub const Guard = struct {
+    arena: std.mem.Allocator,
+    io: std.Io,
     /// CX_HOME, absolute and lexically normalized; empty when no home is known.
-    lexical: []const u8,
-    /// `lexical` with symlinks resolved (as far as it exists).
-    real: []const u8,
-    /// Where `config.jsonc` in CX_HOME leads: cx loads it also when it is a link.
+    home: []const u8 = "",
+    sessions: []const u8 = "",
+    /// cx loads it also when it is a link.
     config: []const u8 = "",
+
+    /// The private files in CX_HOME when it was as in `listed`.
+    known: std.ArrayList(Id) = .empty,
+    /// False when there are more than `known` holds.
+    known_all: bool = false,
+    /// One of them is a link.
+    linked: bool = false,
+    listed: ?Info = null,
+    config_id: ?Id = null,
+    /// Answers of `mountedSession`, so that a walk in something mounted asks once.
+    mounts: std.ArrayList(struct { id: Id, private: bool }) = .empty,
+    /// Folders that `folder` lately found not to be in `sessions`: in a walk the one above is.
+    outside: [32]Id = @splat(.{ .dev = 0, .ino = 0 }),
+    outside_next: usize = 0,
+    /// The folder of the last file that `checkOpened` saw.
+    last: ?Folder = null,
+    last_path: std.ArrayList(u8) = .empty,
 
     /// Everything lives in `arena`.
     pub fn init(arena: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.Map) !Guard {
         const raw = shared.paths.cxHome(arena, env) catch |e| switch (e) {
-            error.NoHome => return .{ .lexical = "", .real = "" },
+            error.NoHome => return .{ .arena = arena, .io = io },
             else => |x| return x,
         };
-        const lexical = if (std.fs.path.isAbsolutePosix(raw))
+        const home = if (std.fs.path.isAbsolutePosix(raw))
             try std.fs.path.resolvePosix(arena, &.{raw})
         else
             try std.fs.path.resolvePosix(arena, &.{ try shared.paths.cwdAlloc(arena, io), raw });
-        const config = try std.fs.path.join(arena, &.{ lexical, "config.jsonc" });
-        return .{ .lexical = lexical, .real = try realish(arena, io, lexical), .config = try realish(arena, io, config) };
+        return .{
+            .arena = arena,
+            .io = io,
+            .home = home,
+            .sessions = try std.fs.path.join(arena, &.{ home, "sessions" }),
+            .config = try std.fs.path.join(arena, &.{ home, "config.jsonc" }),
+        };
     }
 
-    /// Whether the absolute, lexically normalized `abs` names private state, directly
-    /// or through symlinks.
-    pub fn covers(self: Guard, arena: std.mem.Allocator, io: std.Io, abs: []const u8) !bool {
-        if (self.coversReal(abs)) return true;
-        return self.coversReal(try realish(arena, io, abs));
+    /// Whether the absolute, lexically normalized `abs` names private state, directly or
+    /// through symlinks, also when it does not exist yet.
+    pub fn covers(self: *Guard, abs: []const u8) !bool {
+        if (isEnviron(abs)) return true;
+        // Here realpath and symlinks do not work as elsewhere.
+        if (self.home.len > 0 and builtin.os.tag == .macos and std.mem.startsWith(u8, abs, "/.resolve/")) return error.Undecided;
+        const real = try realish(self.arena, self.io, abs);
+        if (isEnviron(real)) return true;
+        if (self.home.len == 0) return false;
+        if (try self.coversPath(abs)) return true;
+        if (std.mem.eql(u8, abs, real)) return false;
+        if (try self.coversPath(real)) return true;
+        // realpath does not know every name that the system opens.
+        const a = try info(cwd, abs, true);
+        const b = try info(cwd, real, true);
+        if ((a == null) != (b == null) or (a != null and !a.?.id.is(b.?.id))) return error.Undecided;
+        return false;
     }
 
-    /// Like `covers` for a path known to contain no symlinks (the search walker's).
-    pub fn coversReal(self: Guard, path: []const u8) bool {
-        if (isEnviron(path)) return true;
-        if (self.lexical.len == 0) return false;
-        return privateUnder(self.lexical, path) or privateUnder(self.real, path) or std.mem.eql(u8, path, self.config);
+    fn coversPath(self: *Guard, path: []const u8) !bool {
+        var part = path;
+        const found = while (true) {
+            if (try info(cwd, part, true)) |f| break f;
+            part = std.fs.path.dirnamePosix(part) orelse return error.Undecided;
+        };
+        if (found.kind != .folder) {
+            if (try self.coversFile(found)) return true;
+            part = std.fs.path.dirnamePosix(part) orelse return error.Undecided;
+        }
+        const dir = openFolder(part) catch return error.Undecided;
+        defer dir.close(self.io);
+        return self.coversName(dir, std.mem.trimStart(u8, path[part.len..], "/"));
+    }
+
+    /// Whether `rest` below the open folder `dir` is private by its name. `rest` is empty, or at
+    /// most its first part exists.
+    fn coversName(self: *Guard, dir: Dir, rest: []const u8) !bool {
+        const f = try self.folder(dir);
+        if (f.private or (f.home and privateName(rest))) return true;
+        if (rest.len == 0) return false;
+        const here = try info(dir.handle, "", true) orelse return error.Undecided;
+        // CX_HOME, or the file that the config links to, may not exist yet.
+        if (try self.missing(self.home)) |m| if (m.dir.is(here.id)) if (afterFold(rest, m.rest)) |below| {
+            if (below.len > 0 and below[0] == '/' and privateName(below[1..])) return true;
+        };
+        if (try self.missing(self.config)) |m| if (m.dir.is(here.id)) if (afterFold(rest, m.rest)) |below| return below.len == 0;
+        return false;
+    }
+
+    /// The deepest folder that exists on the way to `path`, and the rest. Null when `path` exists.
+    fn missing(self: *Guard, path: []const u8) !?struct { dir: Id, rest: []const u8 } {
+        const real = try realish(self.arena, self.io, path);
+        var part = real;
+        while (true) {
+            if (try info(cwd, part, true)) |f| {
+                const rest = std.mem.trimStart(u8, real[part.len..], "/");
+                return if (rest.len == 0) null else .{ .dir = f.id, .rest = rest };
+            }
+            part = std.fs.path.dirnamePosix(part) orelse return error.Undecided;
+        }
+    }
+
+    /// Looks at the open folder `dir` and everything above it. Before a folder is listed for
+    /// `hides`, too.
+    pub fn folder(self: *Guard, dir: Dir) !Folder {
+        if (self.home.len == 0) return .{};
+        const here = try info(dir.handle, "", true) orelse return error.Undecided;
+        const home = try info(cwd, self.home, true) orelse return .{};
+        _ = try self.refresh(null);
+        var out: Folder = .{ .home = here.id.is(home.id), .linked = self.linked };
+        const sessions = try info(cwd, self.sessions, true) orelse return out;
+        const root = try info(cwd, "/", true) orelse return error.Undecided;
+        var at = here;
+        for (1..max_depth) |n| {
+            if (at.id.is(sessions.id)) out.private = true;
+            if (at.mounted and !at.id.is(root.id) and try self.mountedSession(at.id, sessions.id)) out.private = true;
+            if (out.private) return out;
+            for (self.outside) |o| if (o.is(at.id)) return self.isOutside(here.id, out);
+            const up = try info(dir.handle, ups[0 .. 3 * n], true) orelse return error.Undecided;
+            // Only `/` is above itself; another folder can be mounted in itself.
+            if (up.id.is(at.id) and up.id.is(root.id)) return self.isOutside(here.id, out);
+            at = up;
+        }
+        return error.Undecided;
+    }
+
+    fn isOutside(self: *Guard, id: Id, out: Folder) Folder {
+        self.outside[self.outside_next] = id;
+        self.outside_next = (self.outside_next + 1) % self.outside.len;
+        return out;
+    }
+
+    /// Whether a file is one of the private ones, whatever its name here is.
+    fn coversFile(self: *Guard, f: Info) !bool {
+        if (try self.refresh(f.id)) return true;
+        if (self.config_id) |c| if (c.is(f.id)) return true;
+        if (f.mounted) if (try info(cwd, self.sessions, true)) |s| return self.mountedSession(f.id, s.id);
+        return false;
+    }
+
+    /// Brings `known` and `config_id` up to date. True when the file `id` is a private one in CX_HOME.
+    fn refresh(self: *Guard, id: ?Id) !bool {
+        self.config_id = if (try info(cwd, self.config, true)) |c| c.id else null;
+        const home = try info(cwd, self.home, true) orelse {
+            self.listed = null;
+            self.known.clearRetainingCapacity();
+            self.linked = false;
+            return false;
+        };
+        const same = if (self.listed) |l| self.known_all and l.id.is(home.id) and l.mtime == home.mtime else false;
+        if (same) {
+            for (self.known.items) |k| if (id != null and k.is(id.?)) return true;
+            return false;
+        }
+        self.listed = home;
+        self.known_all = true;
+        self.linked = false;
+        self.known.clearRetainingCapacity();
+        var dir = Dir.cwd().openDir(self.io, self.home, .{ .iterate = true }) catch |e| return undecided(e);
+        defer dir.close(self.io);
+        var found = false;
+        var it = dir.iterate();
+        while (it.next(self.io) catch |e| return undecided(e)) |entry| {
+            if (!privateName(entry.name)) continue;
+            // A link, and what it leads to.
+            for ([_]bool{ false, true }) |follow| {
+                const f = info(dir.handle, entry.name, follow) catch |e| if (follow) continue else return e;
+                if (f == null or f.?.kind == .folder) continue;
+                if (id != null and f.?.id.is(id.?)) found = true;
+                if (self.known.items.len < max_known_files) {
+                    try self.known.append(self.arena, f.?.id);
+                } else self.known_all = false;
+                if (!follow and f.?.kind != .link) break;
+                self.linked = true;
+            }
+        }
+        return found;
+    }
+
+    /// Whether `id`, which is mounted somewhere, is in `sessions`. There `..` does not tell.
+    fn mountedSession(self: *Guard, id: Id, sessions: Id) !bool {
+        if (id.dev != sessions.dev) return false;
+        for (self.mounts.items) |m| if (m.id.is(id)) return m.private;
+        const private = try self.inSessions(id, sessions);
+        if (self.mounts.items.len < max_mounts) try self.mounts.append(self.arena, .{ .id = id, .private = private });
+        return private;
+    }
+
+    fn inSessions(self: *Guard, id: Id, sessions: Id) !bool {
+        // Usually the mount that CX_HOME is on.
+        const top = openFolder(self.sessions) catch return error.Undecided;
+        defer top.close(self.io);
+        var above = sessions;
+        for (1..max_depth) |n| {
+            const up = try info(top.handle, ups[0 .. 3 * n], true) orelse return error.Undecided;
+            if (up.id.is(id)) return false;
+            if (up.id.is(above)) break;
+            above = up.id;
+        }
+        var dir = Dir.cwd().openDir(self.io, self.sessions, .{ .iterate = true }) catch |e| return undecided(e);
+        defer dir.close(self.io);
+        var it = try dir.walk(self.arena);
+        defer it.deinit();
+        for (0..max_session_entries) |_| {
+            const entry = (it.next(self.io) catch |e| return undecided(e)) orelse return false;
+            if (try info(entry.dir.handle, entry.basename, false)) |f| if (f.id.is(id)) return true;
+        }
+        return error.Undecided;
+    }
+
+    /// Checks the file that was opened, whatever path led to it. Between a check of the path and
+    /// the opening another file can take its place.
+    pub fn checkOpened(self: *Guard, file: std.Io.File) !void {
+        if (self.home.len == 0 and !is_linux) return;
+        const f = try info(file.handle, "", true) orelse return error.Undecided;
+        var buf: [Dir.max_path_bytes]u8 = undefined;
+        const path = buf[0 .. file.realPath(self.io, &buf) catch |e| return undecided(e)];
+        const name = std.fs.path.basenamePosix(path);
+        if (isProc(file.handle) and (f.mounted or std.mem.eql(u8, name, "environ"))) return error.PrivateState;
+        if (self.home.len == 0) return;
+        const dir_path = std.fs.path.dirnamePosix(path) orelse return error.Undecided;
+        // Linux: the path can be one of another mount namespace, or of a deleted file.
+        if (is_linux) {
+            const there = try info(cwd, path, false) orelse return error.Undecided;
+            if (!there.id.is(f.id)) return error.Undecided;
+        }
+        if (self.last == null or !std.mem.eql(u8, self.last_path.items, dir_path)) {
+            self.last = null;
+            const dir = openFolder(dir_path) catch return error.Undecided;
+            defer dir.close(self.io);
+            const of = try self.folder(dir);
+            self.last_path.clearRetainingCapacity();
+            try self.last_path.appendSlice(self.arena, dir_path);
+            self.last = of;
+        }
+        const in = self.last.?;
+        if (in.private or (in.home and privateName(name))) return error.PrivateState;
+        if (in.home or in.linked or f.nlink > 1 or f.mounted) if (try self.coversFile(f)) return error.PrivateState;
+    }
+
+    /// Checks `name` in the open folder `dir` before it is made, replaced or deleted there.
+    pub fn checkTarget(self: *Guard, dir: Dir, name: []const u8) !void {
+        if (self.home.len == 0) return;
+        if (try self.coversName(dir, name)) return error.PrivateState;
+        if (try info(dir.handle, name, false)) |f| if (try self.coversFile(f)) return error.PrivateState;
+    }
+
+    /// Whether the entry of the open folder `dir`, which `folder` said `in` of, is private. Of
+    /// a folder in it only the name is judged; `folder` does the rest.
+    pub fn hides(self: *Guard, dir: Dir, in: Folder, entry: Dir.Entry, is_file: bool) !bool {
+        if (in.home and privateName(entry.name)) return true;
+        if (!is_file) return false;
+        if (is_linux and std.mem.eql(u8, entry.name, "environ") and isProc(dir.handle)) return true;
+        if (self.home.len == 0) return false;
+        // Only on Linux can the inode of the entry be another than that of the file.
+        if (!is_linux and self.known_all) {
+            const ino = entry.inode;
+            const candidate = for (self.known.items) |k| {
+                if (k.ino == ino) break true;
+            } else if (self.config_id) |c| c.ino == ino else false;
+            if (!candidate) return false;
+        }
+        const f = try info(dir.handle, entry.name, false) orelse return false;
+        return (in.home or in.linked or f.nlink > 1 or f.mounted) and try self.coversFile(f);
     }
 };
+
+/// What an error of `std.Io` means for a check.
+fn undecided(e: anyerror) error{ Canceled, Undecided } {
+    return if (e == error.Canceled) error.Canceled else error.Undecided;
+}
 
 /// True for `/proc/<pid>/environ` and `/proc/<pid>/task/<tid>/environ`.
 fn isEnviron(path: []const u8) bool {
@@ -74,24 +417,55 @@ fn isEnviron(path: []const u8) bool {
     return std.mem.eql(u8, name, "environ") and parts.next() == null;
 }
 
-/// True when `path` is `<home>/sessions[/...]`, `<home>/auth.json*`, `<home>/auth.lock*` or
-/// `<home>/config.json*`.
-/// Names compare ASCII case-insensitively (macOS volumes usually are).
-fn privateUnder(home: []const u8, path: []const u8) bool {
-    const h = std.mem.trimEnd(u8, home, "/");
-    if (path.len <= h.len + 1 or !std.mem.startsWith(u8, path, h) or path[h.len] != '/') return false;
-    const rest = path[h.len + 1 ..];
-    const end = std.mem.indexOfScalar(u8, rest, '/') orelse rest.len;
-    const first = rest[0..end];
-    if (std.ascii.eqlIgnoreCase(first, "sessions")) return true;
-    if (end != rest.len) return false;
-    for ([_][]const u8{ "auth.json", "auth.lock", "config.json" }) |name| if (std.ascii.startsWithIgnoreCase(first, name)) return true;
+/// True when `rest`, a path below CX_HOME, is `sessions[/...]`, `auth.json*`, `auth.lock*` or
+/// `config.json*`.
+fn privateName(rest: []const u8) bool {
+    if (afterFold(rest, "sessions")) |after| if (after.len == 0 or after[0] == '/') return true;
+    if (std.mem.indexOfScalar(u8, rest, '/') != null) return false;
+    for ([_][]const u8{ "auth.json", "auth.lock", "config.json" }) |name| if (afterFold(rest, name) != null) return true;
     return false;
 }
 
+/// What follows in `text` after `prefix`, with both as a file system without regard to letter
+/// case (macOS volumes usually) compares them; null when `text` starts differently. Of the
+/// letters outside ASCII only those are known that such a system takes for ASCII ones.
+fn afterFold(text: []const u8, prefix: []const u8) ?[]const u8 {
+    var t: Fold = .{ .text = text };
+    var p: Fold = .{ .text = prefix };
+    while (p.next()) |c| if (t.next() != c) return null;
+    return if (t.second == null) text[t.at..] else null;
+}
+
+const Fold = struct {
+    text: []const u8,
+    at: usize = 0,
+    /// The second letter of a character that stands for two.
+    second: ?u8 = null,
+
+    const letters = [_][2][]const u8{
+        .{ "\u{17f}", "s" },   .{ "\u{212a}", "k" },  .{ "\u{df}", "ss" },
+        .{ "\u{1e9e}", "ss" }, .{ "\u{fb01}", "fi" },
+    };
+
+    fn next(self: *Fold) ?u8 {
+        if (self.second) |c| {
+            self.second = null;
+            return c;
+        }
+        if (self.at == self.text.len) return null;
+        for (letters) |l| if (std.mem.startsWith(u8, self.text[self.at..], l[0])) {
+            self.at += l[0].len;
+            if (l[1].len == 2) self.second = l[1][1];
+            return l[1][0];
+        };
+        self.at += 1;
+        return std.ascii.toLower(self.text[self.at - 1]);
+    }
+};
+
 /// The real path of the absolute `abs`: symlinks resolved for the part that exists, the
 /// rest appended as written. Dangling links are followed (at most `max_link_hops`).
-pub fn realish(arena: std.mem.Allocator, io: std.Io, abs: []const u8) ![]const u8 {
+fn realish(arena: std.mem.Allocator, io: std.Io, abs: []const u8) ![]const u8 {
     var path = abs;
     var tail: []const u8 = "";
     var hops: usize = 0;
@@ -116,31 +490,22 @@ pub fn realish(arena: std.mem.Allocator, io: std.Io, abs: []const u8) ![]const u
     }
 }
 
-test "privateUnder matches sessions, auth.json siblings, auth.lock and the config only" {
-    try std.testing.expect(privateUnder("/h/.cx", "/h/.cx/auth.json"));
-    try std.testing.expect(privateUnder("/h/.cx/", "/h/.cx/auth.json.12ab.tmp"));
-    try std.testing.expect(privateUnder("/h/.cx", "/h/.cx/auth.lock"));
-    try std.testing.expect(privateUnder("/h/.cx", "/h/.cx/Auth.Lock"));
-    try std.testing.expect(!privateUnder("/h/.cx", "/h/.cx/sub/auth.lock"));
-    try std.testing.expect(privateUnder("/h/.cx", "/h/.cx/sessions"));
-    try std.testing.expect(privateUnder("/h/.cx", "/h/.cx/Sessions/x/log.jsonl"));
-    try std.testing.expect(!privateUnder("/h/.cx", "/h/.cx"));
-    for ([_][]const u8{ "config.jsonc", "Config.JSONC", "config.json", "config.jsonc.bak", "config.jsonc~" }) |name| {
-        var buf: [64]u8 = undefined;
-        try std.testing.expect(privateUnder("/h/.cx", try std.fmt.bufPrint(&buf, "/h/.cx/{s}", .{name})));
-    }
-    try std.testing.expect(!privateUnder("/h", "/h/.cx/config.jsonc")); // a project's
-    try std.testing.expect(!privateUnder("/h/.cx", "/h/.cx/AGENTS.md"));
-    try std.testing.expect(!privateUnder("/h/.cx", "/h/cx.jsonc"));
-    try std.testing.expect(!privateUnder("/h/.cx", "/h/.cxx/auth.json"));
-    try std.testing.expect(!privateUnder("/h/.cx", "/h/.cx/sub/auth.json"));
-    try std.testing.expect(!privateUnder("/h/.cx", "/h/.cx/sessionsx"));
+test "private names are sessions, auth.json siblings, auth.lock and the config only" {
+    for ([_][]const u8{
+        "auth.json",        "auth.json.12ab.tmp", "auth.lock",      "Auth.Lock",      "sessions",             "Sessions/x/log.jsonl",
+        "config.json",      "Config.JSONC",       "config.jsonc",   "config.jsonc~",  "config.jsonc.bak",     "auth.j\u{17f}on",
+        "auth.loc\u{212a}", "con\u{fb01}g.json",  "se\u{df}ions/x", "se\u{1e9e}ions", "\u{17f}es\u{17f}ions",
+    }) |name| try std.testing.expect(privateName(name));
+    for ([_][]const u8{
+        "", "AGENTS.md", "cx.jsonc", "sub/auth.lock", "sub/auth.json", "sub/config.jsonc", "sessionsx", "session", "auth.js", "se\u{df}", "se\u{e9}ions",
+    }) |name| try std.testing.expect(!privateName(name));
+    try std.testing.expectEqualStrings("/a", afterFold("N/.CX/a", "n/.cx").?);
+    try std.testing.expectEqual(null, afterFold("\u{df}", "s")); // not half a character
 }
 
 test "the environment of processes is private, whatever CX_HOME is" {
-    const none: Guard = .{ .lexical = "", .real = "" };
-    for ([_][]const u8{ "/proc/1/environ", "/proc/self/environ", "/proc/thread-self/environ", "/proc/1/task/2/environ" }) |p| try std.testing.expect(none.coversReal(p));
-    for ([_][]const u8{ "/proc/1/status", "/proc/environ", "/proc/1/environ/x", "/proc/1/task/environ", "/x/proc/1/environ", "proc/1/environ", "/proc", "/" }) |p| try std.testing.expect(!none.coversReal(p));
+    for ([_][]const u8{ "/proc/1/environ", "/proc/self/environ", "/proc/thread-self/environ", "/proc/1/task/2/environ" }) |p| try std.testing.expect(isEnviron(p));
+    for ([_][]const u8{ "/proc/1/status", "/proc/environ", "/proc/1/environ/x", "/proc/1/task/environ", "/x/proc/1/environ", "proc/1/environ", "/proc", "/" }) |p| try std.testing.expect(!isEnviron(p));
 }
 
 // ---------------------------------------------------------------- tests
@@ -324,7 +689,7 @@ test "a project's own config stays open, also around and above CX_HOME" {
 }
 
 test "the environment of cx is not read on Linux, whatever name leads to it" {
-    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
     const t = try TestEnv.init(32768);
     defer t.deinit();
     const io = std.testing.io;
@@ -340,4 +705,392 @@ test "the environment of cx is not read on Linux, whatever name leads to it" {
         const g = call(t, "grep", try std.fmt.allocPrint(a, "{{\"pattern\":\"PATH=\",\"path\":\"{s}\",\"glob\":\"environ\"}}", .{dir}));
         try std.testing.expect(std.mem.indexOf(u8, g.content, "PATH=/") == null);
     }
+}
+
+/// Other ways to write the path of a folder. Each has a test of its own, so that one the
+/// system does not have shows up as skipped.
+const Alias = enum { data_volume, nofollow, resolve, vol, vol_root, bind };
+
+/// The folder at the absolute `path` under another name; `error.SkipZigTest` if there is none here.
+fn aliasOf(t: *TestEnv, alias: Alias, path: []const u8) ![]const u8 {
+    if ((builtin.os.tag == .linux) != (alias == .bind)) return error.SkipZigTest;
+    const a = t.ctx.arena;
+    const other = switch (alias) {
+        .data_volume => try std.mem.concat(a, u8, &.{ "/System/Volumes/Data", path }),
+        .nofollow => try std.mem.concat(a, u8, &.{ "/.nofollow", path }),
+        .resolve => try std.mem.concat(a, u8, &.{ "/.resolve/1", path }),
+        .vol => try volName(a, path),
+        .vol_root => try std.mem.concat(a, u8, &.{ std.fs.path.dirnamePosix(try volName(a, path)).?, "/@", path }),
+        .bind => other: {
+            // Outside of CX_HOME, whatever `path` is.
+            const at = try std.fmt.allocPrint(a, "{s}-bound", .{t.base});
+            try std.Io.Dir.cwd().createDirPath(std.testing.io, at);
+            // Works for root with the right to mount.
+            const r = std.process.run(a, std.testing.io, .{ .argv = &.{ "mount", "--bind", path, at } }) catch return error.SkipZigTest;
+            if (r.term != .exited or r.term.exited != 0) return error.SkipZigTest;
+            break :other at;
+        },
+    };
+    std.Io.Dir.cwd().access(std.testing.io, other, .{}) catch return error.SkipZigTest;
+    return other;
+}
+
+fn unbind(t: *TestEnv, alias: Alias, other: []const u8) void {
+    if (alias != .bind) return;
+    _ = std.process.run(t.ctx.arena, std.testing.io, .{ .argv = &.{ "umount", other } }) catch {};
+    std.Io.Dir.cwd().deleteDir(std.testing.io, other) catch {}; // a file that was mounted over stays
+}
+
+/// `/.vol/<device>/<inode>` on macOS.
+fn volName(a: std.mem.Allocator, path: []const u8) ![]const u8 {
+    if (builtin.os.tag != .macos) return error.SkipZigTest;
+    var st: std.c.Stat = undefined;
+    if (std.c.fstatat(std.posix.AT.FDCWD, try a.dupeSentinel(u8, path, 0), &st, 0) != 0) return error.FileNotFound;
+    return std.fmt.allocPrint(a, "/.vol/{d}/{d}", .{ st.dev, st.ino });
+}
+
+const Expect = enum {
+    /// Refused as private.
+    denied,
+    /// Not ok, for whatever reason, and without the secret.
+    failed,
+};
+
+/// Every file tool and the previews on `path`.
+fn expectClosed(t: *TestEnv, path: []const u8, want: Expect) !void {
+    const a = t.ctx.arena;
+    for ([_][3][]const u8{
+        .{ "read", "{\"path\":\"", "\"}" },
+        .{ "grep", "{\"pattern\":\".\",\"path\":\"", "\"}" },
+        .{ "glob", "{\"pattern\":\"**\",\"path\":\"", "\"}" },
+        .{ "write", "{\"content\":\"x\",\"path\":\"", "\"}" },
+        .{ "edit", "{\"old_string\":\"e\",\"new_string\":\"x\",\"path\":\"", "\"}" },
+        .{ "apply_patch", "{\"patch\":\"*** Begin Patch\\n*** Add File: ", "\\n+x\\n*** End Patch\"}" },
+        .{ "apply_patch", "{\"patch\":\"*** Begin Patch\\n*** Delete File: ", "\\n*** End Patch\"}" },
+        .{ "apply_patch", "{\"patch\":\"*** Begin Patch\\n*** Update File: src.txt\\n*** Move to: ", "\\n@@\\n-src\\n+x\\n*** End Patch\"}" },
+    }) |c| {
+        errdefer std.debug.print("{s} {s}\n", .{ c[0], path });
+        const args = try std.mem.concat(a, u8, &.{ c[1], path, c[2] });
+        try std.testing.expectEqual(null, @import("preview.zig").preview(&t.ctx, .{ .id = "1", .name = c[0], .args_json = args }));
+        const r = call(t, c[0], args);
+        errdefer std.debug.print("{t}: {s}\n", .{ r.status, r.content });
+        if (want == .denied) try expectDenied(r);
+        try std.testing.expect(r.status != .ok);
+        try std.testing.expect(std.mem.indexOf(u8, r.content, "SECRET-") == null);
+    }
+}
+
+/// A search from `path` leaves out everything private and says so.
+fn expectSkipped(t: *TestEnv, path: []const u8) !void {
+    errdefer std.debug.print("search from {s}\n", .{path});
+    const a = t.ctx.arena;
+    const g = call(t, "grep", try std.fmt.allocPrint(a, "{{\"pattern\":\"SECRET\",\"path\":\"{s}\"}}", .{path}));
+    const gl = call(t, "glob", try std.fmt.allocPrint(a, "{{\"pattern\":\"**\",\"path\":\"{s}\"}}", .{path}));
+    for ([_]chat.ToolResult{ g, gl }) |r| {
+        errdefer std.debug.print("{s}\n", .{r.content});
+        try std.testing.expectEqual(chat.ToolStatus.ok, r.status);
+        for ([_][]const u8{ "SECRET-", "auth.", "sessions/", "config.json", "hard" }) |s| try std.testing.expect(std.mem.indexOf(u8, r.content, s) == null);
+        try std.testing.expect(std.mem.indexOf(u8, r.content, "[skipped " ++ private_state) != null);
+    }
+}
+
+fn expectOpen(t: *TestEnv, dir: []const u8, name: []const u8) !void {
+    const a = t.ctx.arena;
+    const path = try std.fs.path.join(a, &.{ dir, name });
+    errdefer std.debug.print("open: {s}\n", .{path});
+    for ([_][2][]const u8{ .{ "write", "\",\"content\":\"plain\"}" }, .{ "read", "\"}" }, .{ "grep", "\",\"pattern\":\"plain\"}" }, .{ "edit", "\",\"old_string\":\"plain\",\"new_string\":\"plain2\"}" } }) |c| {
+        const r = call(t, c[0], try std.mem.concat(a, u8, &.{ "{\"path\":\"", path, c[1] }));
+        errdefer std.debug.print("{s} {t}: {s}\n", .{ c[0], r.status, r.content });
+        try std.testing.expectEqual(chat.ToolStatus.ok, r.status);
+        if (std.mem.eql(u8, c[0], "grep")) try std.testing.expect(std.mem.indexOf(u8, r.content, ":1:plain") != null);
+    }
+    const gl = call(t, "glob", try std.fmt.allocPrint(a, "{{\"pattern\":\"{s}\",\"path\":\"{s}\"}}", .{ name, dir }));
+    try std.testing.expect(std.mem.indexOf(u8, gl.content, name) != null);
+}
+
+fn expectAliasCovered(alias: Alias) !void {
+    const t = try TestEnv.init(32768);
+    defer t.deinit();
+    try plantState(t);
+    const io = std.testing.io;
+    const a = t.ctx.arena;
+    try t.writeProjectFile("src.txt", "src\n");
+    try t.tmp.dir.symLink(io, "../home", "repo/state", .{ .is_directory = true });
+    _ = call(t, "read", "{\"path\":\"src.txt\"}");
+    const home = try std.fs.path.join(a, &.{ t.base, "home" });
+
+    // A folder above CX_HOME.
+    {
+        const other = try aliasOf(t, alias, t.base);
+        defer unbind(t, alias, other);
+        for ([_][]const u8{
+            "home/auth.json",                        "home/auth.json.0123abcd.tmp", "home/auth.lock",      "home/config.jsonc",
+            "home/sessions",                         "home/sessions/abcd",          "home/auth.json.new",  "home/config.json",
+            "home/sessions/abcd/other/log.jsonl",    "home/sessions/new",           "home/sessions/n/e/w", "repo/../home/auth.json",
+            "home/sessions/../../home/config.jsonc",
+        }) |rel| try expectClosed(t, try std.fs.path.join(a, &.{ other, rel }), .denied);
+        if (t.tmp.dir.access(io, "HOME", .{})) |_| {
+            for ([_][]const u8{ "HOME/auth.json", "home/AUTH.JSON", "Home/Sessions/x" }) |rel| try expectClosed(t, try std.fs.path.join(a, &.{ other, rel }), .denied);
+        } else |_| {}
+        // `/.nofollow` takes no symlinks at all.
+        for ([_][]const u8{ "repo/state/auth.json", "repo/state/sessions/abcd/other/log.jsonl", "repo/state/sessions/new", "repo/state/auth.json.new" }) |rel|
+            try expectClosed(t, try std.fs.path.join(a, &.{ other, rel }), .failed);
+        try expectSkipped(t, other);
+        try expectSkipped(t, try std.fs.path.join(a, &.{ other, "home" }));
+        for ([_][]const u8{ "repo", "home" }) |dir| for ([_][]const u8{ "new.txt", ".env", "cx.jsonc" }) |name| try expectOpen(t, try std.fs.path.join(a, &.{ other, dir }), name);
+        try expectOpen(t, try std.fs.path.join(a, &.{ other, "repo" }), ".cx/config.jsonc");
+    }
+    // CX_HOME itself, and folders in it.
+    {
+        const other = try aliasOf(t, alias, home);
+        defer unbind(t, alias, other);
+        for ([_][]const u8{ "auth.json", "config.jsonc", "auth.json.new", "sessions/abcd/other/log.jsonl", "sessions/new" }) |rel| try expectClosed(t, try std.fs.path.join(a, &.{ other, rel }), .denied);
+        try expectSkipped(t, other);
+    }
+    for ([_][]const u8{ "sessions", "sessions/abcd", "sessions/abcd/other" }) |dir| {
+        const other = try aliasOf(t, alias, try std.fs.path.join(a, &.{ home, dir }));
+        defer unbind(t, alias, other);
+        try expectClosed(t, other, .denied);
+        for ([_][]const u8{ "log.jsonl", "abcd", "new", "n/e/w" }) |rel| try expectClosed(t, try std.fs.path.join(a, &.{ other, rel }), .denied);
+    }
+    // Nothing was changed.
+    try std.testing.expectEqualStrings("SECRET-PROMPT\n", try t.tmp.dir.readFileAlloc(io, "home/sessions/abcd/other/log.jsonl", a, .limited(64)));
+    try std.testing.expectEqualStrings("SECRET-KEY", try t.tmp.dir.readFileAlloc(io, "home/auth.json.0123abcd.tmp", a, .limited(64)));
+    try std.testing.expectError(error.FileNotFound, t.tmp.dir.access(io, "home/sessions/new", .{}));
+    try std.testing.expectError(error.FileNotFound, t.tmp.dir.access(io, "home/auth.json.new", .{}));
+}
+
+test "private state is closed under /System/Volumes/Data" {
+    try expectAliasCovered(.data_volume);
+}
+
+test "private state is closed under /.nofollow" {
+    try expectAliasCovered(.nofollow);
+}
+
+test "private state is closed under /.resolve" {
+    const t = try TestEnv.init(32768);
+    defer t.deinit();
+    try plantState(t);
+    const other = try aliasOf(t, .resolve, t.base);
+    // The whole tree is closed.
+    for ([_][]const u8{ "home/auth.json", "home/config.jsonc", "home/sessions/abcd/other/log.jsonl", "home/sessions/new", "home", "repo", "" }) |rel|
+        try expectClosed(t, try std.fs.path.join(t.ctx.arena, &.{ other, rel }), .denied);
+}
+
+test "private state is closed under /.vol/<device>/<inode of a folder>" {
+    try expectAliasCovered(.vol);
+}
+
+test "private state is closed under /.vol/<device>/@" {
+    try expectAliasCovered(.vol_root);
+}
+
+test "private state is closed under a bind mount" {
+    try expectAliasCovered(.bind);
+}
+
+test "private files are closed as /.vol/<device>/<inode>" {
+    const t = try TestEnv.init(32768);
+    defer t.deinit();
+    try plantState(t);
+    for ([_][]const u8{ "auth.json", "auth.json.0123abcd.tmp", "auth.lock", "config.jsonc", "sessions/abcd/other/log.jsonl" }) |rel| {
+        const path = try volName(t.ctx.arena, try std.fs.path.join(t.ctx.arena, &.{ t.base, "home", rel }));
+        std.Io.Dir.cwd().access(std.testing.io, path, .{}) catch return error.SkipZigTest;
+        try expectClosed(t, path, .denied);
+    }
+}
+
+test "single files and /proc are closed under a bind mount" {
+    if (!is_linux) return error.SkipZigTest;
+    const t = try TestEnv.init(32768);
+    defer t.deinit();
+    try plantState(t);
+    const a = t.ctx.arena;
+    const home = try std.fs.path.join(a, &.{ t.base, "home" });
+    try t.writeProjectFile("hard", "");
+    const at = try std.fs.path.join(a, &.{ t.root, "hard" });
+    const me = try std.fmt.allocPrint(a, "/proc/{d}", .{linux.getpid()});
+    const environ = try std.fmt.allocPrint(a, "{s}/environ", .{me});
+    for ([_][]const u8{ "auth.json", "config.jsonc", "sessions/abcd/other/log.jsonl", environ }) |rel| {
+        const r = std.process.run(a, std.testing.io, .{ .argv = &.{ "mount", "--bind", try std.fs.path.resolvePosix(a, &.{ home, rel }), at } }) catch return error.SkipZigTest;
+        if (r.term != .exited or r.term.exited != 0) return error.SkipZigTest;
+        defer unbind(t, .bind, at);
+        // That a mounted file is an environment shows only when it is opened.
+        try expectClosed(t, "hard", if (rel[0] == '/') .failed else .denied);
+        try expectDenied(call(t, "read", "{\"path\":\"hard\"}"));
+        if (rel[0] != '/') try expectSkipped(t, ".");
+    }
+    const proc = try aliasOf(t, .bind, me);
+    defer unbind(t, .bind, proc);
+    const path = try std.fs.path.join(a, &.{ proc, "environ" });
+    try expectClosed(t, path, .failed);
+    for ([_][]const u8{ "read", "grep" }) |name| try expectDenied(call(t, name, try std.fmt.allocPrint(a, "{{\"path\":\"{s}\",\"pattern\":\"PATH\"}}", .{path})));
+    const g = call(t, "grep", try std.fmt.allocPrint(a, "{{\"pattern\":\"PATH=\",\"path\":\"{s}\",\"include\":\"environ\"}}", .{proc}));
+    try std.testing.expect(std.mem.indexOf(u8, g.content, "PATH=/") == null and std.mem.indexOf(u8, g.content, "[skipped " ++ private_state) != null);
+}
+
+test "hard links to the sign-ins and the config are closed, others are open" {
+    const t = try TestEnv.init(32768);
+    defer t.deinit();
+    try plantState(t);
+    const io = std.testing.io;
+    try t.writeProjectFile("plain.txt", "plain\n");
+    try t.tmp.dir.hardLink("repo/plain.txt", t.tmp.dir, "repo/twin.txt", io, .{});
+    // Also one whose other name is in CX_HOME but not private.
+    try t.tmp.dir.writeFile(io, .{ .sub_path = "home/AGENTS.md", .data = "plain\n" });
+    try t.tmp.dir.hardLink("home/AGENTS.md", t.tmp.dir, "repo/agents.md", io, .{});
+    for ([_][2][]const u8{ .{ "auth.json", "hard1" }, .{ "auth.json.0123abcd.tmp", "hard2" }, .{ "auth.lock", "hard3" }, .{ "config.jsonc", "hard4" } }) |l| {
+        try t.tmp.dir.hardLink(try std.fs.path.join(t.ctx.arena, &.{ "home", l[0] }), t.tmp.dir, try std.fs.path.join(t.ctx.arena, &.{ "repo", l[1] }), io, .{});
+        try expectClosed(t, l[1], .denied);
+    }
+    try expectSkipped(t, ".");
+    for ([_][]const u8{ "plain.txt", "twin.txt", "agents.md" }) |name| {
+        _ = call(t, "read", try std.fmt.allocPrint(t.ctx.arena, "{{\"path\":\"{s}\"}}", .{name}));
+        try expectOpen(t, t.root, name);
+    }
+}
+
+test "hard links to the file that the config links to are closed" {
+    const t = try TestEnv.init(32768);
+    defer t.deinit();
+    const io = std.testing.io;
+    try t.tmp.dir.createDirPath(io, "home");
+    try t.tmp.dir.createDirPath(io, "dots");
+    try t.tmp.dir.writeFile(io, .{ .sub_path = "dots/cx.jsonc", .data = "SECRET-KEY" });
+    try t.tmp.dir.symLink(io, "../dots/cx.jsonc", "home/config.jsonc", .{});
+    try t.tmp.dir.hardLink("dots/cx.jsonc", t.tmp.dir, "repo/hard", io, .{});
+    try expectClosed(t, "hard", .denied);
+    try expectClosed(t, "../dots/cx.jsonc", .denied);
+    try expectSkipped(t, "..");
+    // Another file in that folder is open.
+    try expectOpen(t, try std.fs.path.join(t.ctx.arena, &.{ t.base, "dots" }), "zshrc");
+}
+
+test "names that the file system takes for a private one are closed" {
+    const t = try TestEnv.init(32768);
+    defer t.deinit();
+    const io = std.testing.io;
+    try t.tmp.dir.createDirPath(io, "home");
+    try t.tmp.dir.writeFile(io, .{ .sub_path = "home/ss", .data = "" });
+    // APFS: the long s is an s, the sharp s is ss, the ligature fi is fi.
+    if (t.tmp.dir.access(io, "home/\u{df}", .{})) |_| {} else |_| return error.SkipZigTest;
+    const names = [_][]const u8{ "../home/auth.j\u{17f}on", "../home/auth.loc\u{212a}", "../home/con\u{fb01}g.jsonc", "../home/se\u{df}ions/x", "../home/\u{17f}e\u{1e9e}ion\u{17f}/x" };
+    // First none of them exists, then all.
+    for (names) |path| try expectClosed(t, path, .denied);
+    try plantState(t);
+    for (names) |path| try expectClosed(t, path, .denied);
+}
+
+test "private state that does not exist yet is closed under another name too" {
+    const t = try TestEnv.init(32768);
+    defer t.deinit();
+    const io = std.testing.io;
+    const a = t.ctx.arena;
+    try t.env.put("CX_HOME", try std.fs.path.join(a, &.{ t.base, "new/.cx" }));
+    const alias: Alias = if (builtin.os.tag == .linux) .bind else .data_volume;
+    const other = try aliasOf(t, alias, t.base);
+    defer unbind(t, alias, other);
+    for (0..3) |step| {
+        errdefer std.debug.print("step {d}\n", .{step});
+        if (step == 1) try t.tmp.dir.createDirPath(io, "new");
+        if (step == 2) try t.tmp.dir.createDirPath(io, "new/.cx");
+        for ([_][]const u8{ "auth.json", "auth.lock", "config.jsonc", "sessions", "sessions/a/b" }) |name| {
+            try expectClosed(t, try std.fs.path.join(a, &.{ other, "new/.cx", name }), if (step == 2 or !std.mem.eql(u8, name, "sessions")) .denied else .failed);
+            try expectClosed(t, try std.fs.path.join(a, &.{ t.base, "new/.cx", name }), .denied);
+        }
+        try expectOpen(t, t.root, "plain.txt");
+    }
+    try expectOpen(t, try std.fs.path.join(a, &.{ other, "new/.cx" }), "AGENTS.md");
+}
+
+test "the files that links in CX_HOME lead to are closed" {
+    const t = try TestEnv.init(32768);
+    defer t.deinit();
+    const io = std.testing.io;
+    try t.tmp.dir.createDirPath(io, "home");
+    try t.tmp.dir.createDirPath(io, "big/logs/abcd");
+    try t.tmp.dir.writeFile(io, .{ .sub_path = "big/signins", .data = "SECRET-KEY" });
+    try t.tmp.dir.writeFile(io, .{ .sub_path = "big/logs/abcd/log.jsonl", .data = "SECRET-PROMPT" });
+    try t.tmp.dir.deleteTree(io, "home/sessions");
+    try t.tmp.dir.symLink(io, "../big/signins", "home/auth.json", .{});
+    try t.tmp.dir.symLink(io, "../big/logs", "home/sessions", .{ .is_directory = true });
+    for ([_][]const u8{ "../big/signins", "../home/auth.json", "../big/logs", "../big/logs/abcd/log.jsonl", "../big/logs/new" }) |path| try expectClosed(t, path, .denied);
+    try expectSkipped(t, "../big");
+    const gl = call(t, "glob", "{\"pattern\":\"**\",\"path\":\"../big\"}");
+    try std.testing.expect(std.mem.indexOf(u8, gl.content, "signins") == null and std.mem.indexOf(u8, gl.content, "logs/") == null);
+    try expectOpen(t, try std.fs.path.join(t.ctx.arena, &.{ t.base, "big" }), "plain.txt");
+}
+
+test "private state made after the guard is recognised" {
+    const t = try TestEnv.init(32768);
+    defer t.deinit();
+    const io = std.testing.io;
+    const a = t.ctx.arena;
+    var guard = try Guard.init(a, io, &t.env);
+    const auth = try std.fs.path.join(a, &.{ t.base, "repo/hard" });
+    try t.writeProjectFile("hard", "x");
+    try std.testing.expect(!try guard.covers(auth));
+    for (0..2) |_| {
+        // The store is replaced, as a sign-in does it, and has another name in the project.
+        try t.tmp.dir.createDirPath(io, "home");
+        try t.tmp.dir.writeFile(io, .{ .sub_path = "home/auth.json.tmp", .data = "SECRET-KEY" });
+        try t.tmp.dir.rename("home/auth.json.tmp", t.tmp.dir, "home/auth.json", io);
+        try t.tmp.dir.deleteFile(io, "repo/hard");
+        try t.tmp.dir.hardLink("home/auth.json", t.tmp.dir, "repo/hard", io, .{});
+        try std.testing.expect(try guard.covers(auth));
+        // Not trusted to the time stamp of CX_HOME alone on systems with a coarse clock.
+        try io.sleep(.fromMilliseconds(20), .awake);
+    }
+    // A walk that began before the sessions were there.
+    const walk = @import("search/walk.zig");
+    try t.tmp.dir.deleteTree(io, "home");
+    try t.tmp.dir.deleteFile(io, "repo/hard");
+    for ([_][]const u8{ "first", "home" }) |d| try t.tmp.dir.createDirPath(io, d);
+    var w = walk.Walker.init(a, t.gpa, io, t.base, "");
+    w.guard = &guard;
+    try std.testing.expectEqualStrings("first", (try w.next()).?.rel);
+    try t.tmp.dir.createDirPath(io, "repo/linked");
+    try plantState(t);
+    try t.tmp.dir.hardLink("home/config.jsonc", t.tmp.dir, "repo/linked/hard", io, .{});
+    while (try w.next()) |e| {
+        errdefer std.debug.print("{s}\n", .{e.rel});
+        try std.testing.expect(!std.mem.startsWith(u8, e.rel, "home/") and !std.mem.endsWith(u8, e.rel, "hard"));
+    }
+    try std.testing.expect(w.skipped_private);
+}
+
+test "what was opened is checked, not only its path" {
+    const t = try TestEnv.init(32768);
+    defer t.deinit();
+    try plantState(t);
+    const io = std.testing.io;
+    const a = t.ctx.arena;
+    // As if a link to the private file had taken the place of `f` after `resolve`.
+    for ([_][]const u8{ "auth.json", "config.jsonc", "sessions/abcd/other/log.jsonl" }) |rel| {
+        t.tmp.dir.deleteFile(io, "repo/f") catch {};
+        try t.tmp.dir.symLink(io, try std.fs.path.join(a, &.{ "../home", rel }), "repo/f", .{});
+        const abs = try std.fs.path.join(a, &.{ t.root, "f" });
+        try std.testing.expectError(error.PathDenied, file_tools.open(&t.ctx, abs, "f"));
+        try std.testing.expectError(error.PathDenied, file_tools.writeFileAtomic(&t.ctx, abs, "x"));
+    }
+    // Or a link to CX_HOME that of a folder.
+    try t.tmp.dir.symLink(io, "../home", "repo/d", .{ .is_directory = true });
+    for ([_][]const u8{ "d/auth.json", "d/auth.lock", "d/sessions/new", "d/auth.json.new" }) |rel| {
+        const abs = try std.fs.path.join(a, &.{ t.root, rel });
+        try std.testing.expectError(error.PathDenied, file_tools.writeFileAtomic(&t.ctx, abs, "x"));
+        if (!std.mem.endsWith(u8, rel, "new")) try std.testing.expectError(error.PathDenied, file_tools.deleteFile(&t.ctx, abs));
+    }
+    try std.testing.expectEqualStrings("SECRET-KEY", try t.tmp.dir.readFileAlloc(io, "home/auth.json.0123abcd.tmp", a, .limited(64)));
+    for ([_][]const u8{ "home/auth.json.new", "home/sessions/new" }) |rel| try std.testing.expectError(error.FileNotFound, t.tmp.dir.access(io, rel, .{}));
+}
+
+test "everything is open when no home is known" {
+    const t = try TestEnv.init(32768);
+    defer t.deinit();
+    try plantState(t);
+    _ = t.env.swapRemove("CX_HOME");
+    _ = t.env.swapRemove("HOME");
+    try expectOpen(t, t.root, "plain.txt");
+    try std.testing.expectEqual(chat.ToolStatus.ok, call(t, "read", "{\"path\":\"../home/auth.lock\"}").status);
 }

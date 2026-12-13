@@ -24,7 +24,6 @@ const std = @import("std");
 const builtin = @import("builtin");
 const tool = @import("tool.zig");
 const file_tools = @import("file_tools.zig");
-const regular_file = @import("../shared/shared.zig").regular_file;
 
 const Allocator = std.mem.Allocator;
 const Context = tool.Context;
@@ -677,7 +676,7 @@ fn runApplyPatch(ctx: *Context, args: std.json.Value) anyerror!Output {
     for (steps, 0..) |*s, i| {
         writeStep(ctx, s) catch |e| return stopped(ctx, steps, i, e, false);
         if (builtin.is_test and s.abs_dest.len > 0) if (test_before_remove) |hook| hook(ctx.io);
-        if (s.abs_dest.len > 0) removeMoved(ctx.io, s.abs) catch |e| return stopped(ctx, steps, i, e, true);
+        if (s.abs_dest.len > 0) removeMoved(ctx, s.abs) catch |e| return stopped(ctx, steps, i, e, true);
         if (i > 0) try out.writer.writeByte('\n');
         try summary(&out.writer, s.op);
     }
@@ -761,7 +760,7 @@ const Existing = union(enum) { bytes: []const u8, failed: Output };
 
 /// The content of a file to update or delete, read with the `edit` size cap.
 fn readExisting(ctx: *Context, abs: []const u8, shown: []const u8) !Existing {
-    const bytes = regular_file.readAlloc(ctx.io, abs, ctx.arena, file_tools.max_file_bytes) catch |e| return .{ .failed = try switch (e) {
+    const bytes = file_tools.readAlloc(ctx, abs, shown) catch |e| return .{ .failed = try switch (e) {
         error.StreamTooLong => file_tools.failed(ctx, "file too large to patch (>10 MiB): {s}", .{shown}),
         error.FileNotFound => file_tools.failed(ctx, "file not found: {s}", .{shown}),
         error.IsDir => file_tools.failed(ctx, "{s} is a directory, not a file", .{shown}),
@@ -793,10 +792,10 @@ fn checkTarget(ctx: *Context, abs: []const u8, shown: []const u8, replaces: *boo
 /// Written files are recorded as read, so a follow-up patch needs no re-read.
 fn writeStep(ctx: *Context, s: *const Step) !void {
     switch (s.op) {
-        .delete => try std.Io.Dir.cwd().deleteFile(ctx.io, s.abs),
+        .delete => try file_tools.deleteFile(ctx, s.abs),
         .add, .update => {
             const target = if (s.abs_dest.len > 0) s.abs_dest else s.abs;
-            try file_tools.writeFileAtomic(ctx.io, ctx.arena, target, s.content);
+            try file_tools.writeFileAtomic(ctx, target, s.content);
             try ctx.reads.record(ctx.io, target, s.content);
         },
     }
@@ -804,10 +803,10 @@ fn writeStep(ctx: *Context, s: *const Step) !void {
 
 /// Removes the source of a move whose destination is written. A cancel waits until it is done,
 /// so that it never leaves both files; the next wait reports it.
-fn removeMoved(io: std.Io, abs: []const u8) !void {
-    const was = io.swapCancelProtection(.blocked);
-    defer _ = io.swapCancelProtection(was);
-    return std.Io.Dir.cwd().deleteFile(io, abs);
+fn removeMoved(ctx: *Context, abs: []const u8) !void {
+    const was = ctx.io.swapCancelProtection(.blocked);
+    defer _ = ctx.io.swapCancelProtection(was);
+    return file_tools.deleteFile(ctx, abs);
 }
 
 fn summary(w: *std.Io.Writer, op: Op) !void {

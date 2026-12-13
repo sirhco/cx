@@ -44,6 +44,11 @@ fn check(st: File.Stat) error{ IsDir, NotRegularFile, SymLinkLoop }!void {
 pub fn readAlloc(io: std.Io, path: []const u8, gpa: std.mem.Allocator, limit: usize) ![]u8 {
     var file = try open(io, path, .{});
     defer file.close(io);
+    return readOpenAlloc(io, file, gpa, limit);
+}
+
+/// Like `readAlloc`, for a file that `open` opened.
+pub fn readOpenAlloc(io: std.Io, file: File, gpa: std.mem.Allocator, limit: usize) ![]u8 {
     var reader = file.reader(io, &.{});
     return reader.interface.allocRemainingAlignedSentinel(gpa, .limited(limit), .of(u8), null) catch |e| switch (e) {
         error.ReadFailed => reader.err.?,
