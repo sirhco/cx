@@ -5,11 +5,9 @@
 //! Exit codes: 0 done, 2 a tool was denied for want of `--yes`, 1 anything else
 //! (failed, cancelled, usage or setup error).
 const std = @import("std");
-const builtin = @import("builtin");
 const shared = @import("../shared/shared.zig");
 const agent = @import("../agent/agent.zig");
 const runtime = @import("../runtime/runtime.zig");
-const session = @import("../session/session.zig");
 const config = @import("../config/config.zig");
 const gateway = @import("../gateway/gateway.zig");
 const tools = @import("../tools/tools.zig");
@@ -18,13 +16,10 @@ const chat = shared.chat;
 
 pub const usage_text = "usage: cx ask [flags] <prompt>";
 pub const no_model_text = "no model configured: pass --model provider/model or set \"model\" in ~/.cx/config.jsonc";
-pub const no_session_text = "no session to continue in this project";
 /// Most bytes of the prompt words joined with spaces.
 pub const max_prompt_words_bytes = 64 * 1024;
 /// Most bytes read from a non-terminal stdin.
 pub const max_stdin_bytes = 1 << 20;
-/// A new session's title: the first this many characters of its first prompt.
-pub const title_chars = 60;
 
 pub const AskArgs = struct {
     json: bool = false,
@@ -186,29 +181,21 @@ pub fn execute(ctx: Ctx, a: AskArgs, out: *std.Io.Writer, err: *std.Io.Writer) !
         return 1;
     }
 
-    const sess = openSession(rt, a, a.model orelse fallback_model orelse "", err) catch |e| switch (e) {
+    const conv = openConversation(rt, a, a.model orelse fallback_model orelse "", err) catch |e| switch (e) {
         error.Reported => return 1,
         else => |x| return x,
     };
-    var sess_open = true;
-    defer if (sess_open) sess.close();
+    var conv_open = true;
+    defer if (conv_open) conv.close();
 
-    var model_arena = std.heap.ArenaAllocator.init(gpa);
-    defer model_arena.deinit();
-    const recorded: ?[]const u8 = if (resumed and a.model == null) blk: {
-        const m = readMeta(model_arena.allocator(), ctx.io, sess) orelse break :blk null;
-        break :blk nonEmpty(m.model);
-    } else null;
-    const model = a.model orelse recorded orelse fallback_model orelse {
+    const model = a.model orelse (if (resumed) nonEmpty(conv.recorded_model) else null) orelse fallback_model orelse {
         try fail(err, no_model_text);
         return 1;
     };
-
-    var history_arena = std.heap.ArenaAllocator.init(gpa);
-    defer history_arena.deinit();
-    const ha = history_arena.allocator();
-    var history: std.ArrayList(chat.Message) = .empty;
-    if (resumed) try replayInto(gpa, ha, sess, &history);
+    if (resumed) loadConversation(conv, err) catch |e| switch (e) {
+        error.Reported => return 1,
+        else => |x| return x,
+    };
 
     var ui: Ui = if (a.json) .{ .json = .{ .w = out } } else .{ .plain = .{ .out = out, .err = err, .hold = if (ctx.stdout_tty) null else gpa } };
     defer switch (ui) {
@@ -222,9 +209,9 @@ pub fn execute(ctx: Ctx, a: AskArgs, out: *std.Io.Writer, err: *std.Io.Writer) !
         .cfg = &rt.cfg,
         .gw = &rt.gw,
         .registry = &rt.registry,
-        .session = sess,
-        .history = &history,
-        .history_arena = ha,
+        .session = conv.sess,
+        .history = &conv.history,
+        .history_arena = conv.arena.allocator(),
         .surface = ui.surface(),
         .cancel = &rt.cancel,
         .model_ref = model,
@@ -237,7 +224,9 @@ pub fn execute(ctx: Ctx, a: AskArgs, out: *std.Io.Writer, err: *std.Io.Writer) !
 
     if (ctx.handle_sigint) installCancelSignals(&rt.cancel);
     const outcome = agent.runTurn(&turn, prompt);
-    if (ctx.handle_sigint) restoreCancelSignals();
+    // Once the old handlers are back, a signal ends cx at once, and nothing else would end the jobs.
+    rt.tool_state.shells.killRunning(ctx.io);
+    defer if (ctx.handle_sigint) restoreCancelSignals();
 
     var status: []const u8 = "failed";
     var steps: u32 = 0;
@@ -253,14 +242,14 @@ pub fn execute(ctx: Ctx, a: AskArgs, out: *std.Io.Writer, err: *std.Io.Writer) !
         err.flush() catch {};
     }
 
-    updateMeta(gpa, ctx.io, sess, rt.root, model, prompt) catch |e| {
+    conv.updateMeta(model, prompt) catch |e| {
         err.print("cx: warning: could not update the session meta: {t}\n", .{e}) catch {};
     };
     var id_buf: [20]u8 = undefined;
-    const id_len = sess.id.len;
-    @memcpy(id_buf[0..id_len], sess.id);
-    sess.close();
-    sess_open = false;
+    const id_len = conv.sess.id.len;
+    @memcpy(id_buf[0..id_len], conv.sess.id);
+    conv.close();
+    conv_open = false;
 
     const id = id_buf[0..id_len];
     switch (ui) {
@@ -292,123 +281,38 @@ pub fn buildPrompt(gpa: std.mem.Allocator, words: []const u8, stdin_text: ?[]con
     return std.mem.concat(gpa, u8, &.{ words, "\n", piped });
 }
 
-/// Opens the session `a` asks for, or creates one. Errors the user should see are
-/// printed and returned as `error.Reported`.
-fn openSession(rt: *runtime.Runtime, a: AskArgs, model: []const u8, err: *std.Io.Writer) !*session.Session {
-    if (a.cont) {
-        const id = try rt.store.newest(rt.gpa, rt.root) orelse {
-            try fail(err, no_session_text);
-            return error.Reported;
-        };
-        defer rt.gpa.free(id);
-        return openId(rt, id, err);
-    }
-    if (a.resume_id) |id| return openId(rt, id, err);
-    return rt.store.create(rt.root, model) catch |e| {
-        try err.print("cx: could not create a session: {t}\n", .{e});
-        return error.Reported;
+/// Opens the session `a` asks for, or creates one. A resumed one still has to be loaded.
+/// Errors the user should see are printed and returned as `error.Reported`.
+fn openConversation(rt: *runtime.Runtime, a: AskArgs, model: []const u8, err: *std.Io.Writer) !*runtime.Conversation {
+    var diag: runtime.conversation.Diag = .{};
+    const choice: runtime.Conversation.Choice = if (a.cont) .newest else if (a.resume_id) |id| .{ .id = id } else .{ .new = model };
+    return runtime.Conversation.open(&rt.store, rt.root, choice, &diag) catch |e| {
+        if (e == error.Reported) try fail(err, diag.text);
+        return e;
     };
 }
 
-fn openId(rt: *runtime.Runtime, id: []const u8, err: *std.Io.Writer) !*session.Session {
-    return rt.store.open(rt.root, id) catch |e| {
-        var buf: [128]u8 = undefined;
-        const msg = switch (e) {
-            error.SessionInUse => std.fmt.bufPrint(&buf, "session {s} is in use by another cx process", .{printableId(id)}),
-            error.SessionNotFound => std.fmt.bufPrint(&buf, "session {s} not found in this project", .{printableId(id)}),
-            else => std.fmt.bufPrint(&buf, "could not open session {s}: {t}", .{ printableId(id), e }),
-        } catch "could not open the session";
-        try fail(err, msg);
-        return error.Reported;
+fn loadConversation(conv: *runtime.Conversation, err: *std.Io.Writer) !void {
+    var diag: runtime.conversation.Diag = .{};
+    conv.load(&diag) catch |e| {
+        if (e == error.Reported) try fail(err, diag.text);
+        return e;
     };
-}
-
-/// User-typed ids are echoed only when well-formed (20 lowercase hex characters).
-fn printableId(id: []const u8) []const u8 {
-    if (id.len != 20) return "<invalid id>";
-    for (id) |c| switch (c) {
-        '0'...'9', 'a'...'f' => {},
-        else => return "<invalid id>",
-    };
-    return id;
-}
-
-/// Loads the session's history. Tool calls a kill left without a result get
-/// `interrupted` results, and those at the end of the log are appended to it now, so
-/// the log itself is repaired before the new turn is written after it.
-fn replayInto(gpa: std.mem.Allocator, ha: std.mem.Allocator, sess: *session.Session, history: *std.ArrayList(chat.Message)) !void {
-    const bytes = try sess.logBytes(gpa);
-    defer gpa.free(bytes);
-    const h = try session.replay.load(ha, bytes);
-    try history.appendSlice(ha, h.messages);
-    if (h.repaired_tail == 0) return;
-    for (h.messages[h.messages.len - h.repaired_tail ..]) |m| try sess.append(.{ .message = m });
-    try sess.sync();
-}
-
-/// Sets `updated_ms` and `model`, and the title if the session has none yet.
-fn updateMeta(gpa: std.mem.Allocator, io: std.Io, sess: *session.Session, root: []const u8, model: []const u8, prompt: []const u8) !void {
-    var arena = std.heap.ArenaAllocator.init(gpa);
-    defer arena.deinit();
-    const ar = arena.allocator();
-    const now = std.Io.Timestamp.now(io, .real).toMilliseconds();
-    var meta: session.Meta = readMeta(ar, io, sess) orelse .{ .id = sess.id, .project_root = root, .created_ms = now, .updated_ms = now };
-    meta.updated_ms = now;
-    meta.model = model;
-    var title_buf: [title_chars * 4]u8 = undefined;
-    if (meta.title.len == 0) meta.title = makeTitle(&title_buf, prompt);
-    try sess.writeMeta(meta);
-}
-
-/// The session's `meta.json`, or null if it is missing or unreadable. Lives in `ar`.
-fn readMeta(ar: std.mem.Allocator, io: std.Io, sess: *session.Session) ?session.Meta {
-    const path = std.fs.path.join(ar, &.{ sess.dir_path, "meta.json" }) catch return null;
-    const text = std.Io.Dir.cwd().readFileAlloc(io, path, ar, .limited(1 << 20)) catch return null;
-    return std.json.parseFromSliceLeaky(session.Meta, ar, text, .{ .ignore_unknown_fields = true }) catch null;
-}
-
-/// The first `title_chars` characters of `prompt` on one line, as valid UTF-8:
-/// whitespace and control bytes become spaces, invalid bytes '?'.
-pub fn makeTitle(buf: *[title_chars * 4]u8, prompt: []const u8) []const u8 {
-    const p = std.mem.trim(u8, prompt, " \t\r\n");
-    var n: usize = 0;
-    var chars: usize = 0;
-    var i: usize = 0;
-    while (i < p.len and chars < title_chars) : (chars += 1) {
-        const len = std.unicode.utf8ByteSequenceLength(p[i]) catch 0;
-        if (len == 0 or i + len > p.len or !std.unicode.utf8ValidateSlice(p[i .. i + len])) {
-            buf[n] = '?';
-            n += 1;
-            i += 1;
-            continue;
-        }
-        if (len == 1) {
-            const c = p[i];
-            buf[n] = if (c < 0x20 or c == 0x7f) ' ' else c;
-        } else if (len == 2 and p[i] == 0xC2 and p[i + 1] <= 0x9f) {
-            buf[n] = ' '; // C1 control
-            n += 1;
-            i += 2;
-            continue;
-        } else @memcpy(buf[n..][0..len], p[i .. i + len]);
-        n += len;
-        i += len;
-    }
-    return buf[0..n];
 }
 
 /// The `agent.Surface` for one `cx ask` run.
-const Ui = union(enum) {
+pub const Ui = union(enum) {
     json: sinks.JsonSink,
     plain: sinks.PlainSink,
 
-    fn surface(self: *Ui) agent.Surface {
+    pub fn surface(self: *Ui) agent.Surface {
         return .{
             .ctx = self,
             .onEventFn = onEvent,
             .onToolStartFn = onToolStart,
             .onToolResultFn = onToolResult,
             .askPermissionFn = askPermission,
+            .wants_previews = false,
             .asker = null,
         };
     }
@@ -434,7 +338,7 @@ const Ui = union(enum) {
         }
     }
     /// Headless: nobody can answer. (`--yes` approves before this is asked.)
-    fn askPermission(_: *anyopaque, _: []const u8, _: []const u8) agent.Decision {
+    fn askPermission(_: *anyopaque, _: chat.ToolCall, _: ?tools.Preview) agent.Decision {
         return .deny_noninteractive;
     }
 };
@@ -443,28 +347,26 @@ const Ui = union(enum) {
 //
 // The first of these signals sets the runtime's cancel flag, which the turn polls, so a
 // running tool's process group is stopped before cx exits (dying on the default action
-// would leave it running); a second one exits at once with code 1. The handler only
-// touches atomics and `_exit`.
+// would leave it running). A SIGINT or SIGTERM after that ends all commands and exits at
+// once with code 1. A further SIGHUP does not: when a window closes, the terminal and the
+// shell both send one, and the turn is to log its results. The handler only touches
+// atomics, `kill` and `_exit`.
 
 const cancel_signals = [_]std.posix.SIG{ .INT, .TERM, .HUP };
 
-var signal_count = std.atomic.Value(u8).init(0);
+var cancel_requested = std.atomic.Value(bool).init(false);
 var cancel_flag = std.atomic.Value(?*std.atomic.Value(bool)).init(null);
 var saved_actions: [cancel_signals.len]std.posix.Sigaction = undefined;
 
-fn onCancelSignal(_: std.posix.SIG) callconv(.c) void {
-    if (signal_count.fetchAdd(1, .monotonic) >= 1) exitNow(1);
+fn onCancelSignal(sig: std.posix.SIG) callconv(.c) void {
+    if (cancel_requested.swap(true, .seq_cst) and sig != .HUP) shared.process.endNow(nothing);
     if (cancel_flag.load(.acquire)) |c| c.store(true, .release);
 }
 
-/// Async-signal-safe exit: libc's `exit` runs atexit handlers, `_exit` does not.
-fn exitNow(code: u8) noreturn {
-    if (builtin.link_libc) std.c._exit(code);
-    std.process.exit(code);
-}
+fn nothing() void {}
 
 fn installCancelSignals(flag: *std.atomic.Value(bool)) void {
-    signal_count.store(0, .monotonic);
+    cancel_requested.store(false, .monotonic);
     cancel_flag.store(flag, .release);
     const act: std.posix.Sigaction = .{ .handler = .{ .handler = onCancelSignal }, .mask = std.posix.sigemptyset(), .flags = 0 };
     for (cancel_signals, &saved_actions) |sig, *saved| std.posix.sigaction(sig, &act, saved);
@@ -474,7 +376,7 @@ fn installCancelSignals(flag: *std.atomic.Value(bool)) void {
 fn restoreCancelSignals() void {
     for (cancel_signals, &saved_actions) |sig, *saved| std.posix.sigaction(sig, saved, null);
     cancel_flag.store(null, .release);
-    signal_count.store(0, .monotonic);
+    cancel_requested.store(false, .monotonic);
 }
 
 // ---------------------------------------------------------------- tests
@@ -524,16 +426,6 @@ test "buildPrompt appends trimmed stdin on a new line and ignores blank stdin" {
     }
 }
 
-test "makeTitle keeps 60 characters on one line as valid UTF-8" {
-    var buf: [title_chars * 4]u8 = undefined;
-    try std.testing.expectEqualStrings("fix the bug in x", makeTitle(&buf, "  fix the\nbug\tin x\n"));
-    const long = shared.text.repeat("é", 70);
-    const t = makeTitle(&buf, long);
-    try std.testing.expectEqual(@as(usize, 120), t.len);
-    try std.testing.expect(std.unicode.utf8ValidateSlice(t));
-    try std.testing.expectEqualStrings("a?b c ", makeTitle(&buf, "a\xffb\xc2\x9bc\x1b"));
-}
-
 test "SIGINT, SIGTERM and SIGHUP set the cancel flag once installed, and restore puts the old handlers back" {
     var before: [cancel_signals.len]std.posix.Sigaction = undefined;
     for (cancel_signals, &before) |sig, *b| std.posix.sigaction(sig, null, b);
@@ -543,7 +435,7 @@ test "SIGINT, SIGTERM and SIGHUP set the cancel flag once installed, and restore
         defer restoreCancelSignals();
         try std.posix.raise(sig);
         try std.testing.expect(flag.load(.acquire));
-        try std.testing.expectEqual(@as(u8, 1), signal_count.load(.monotonic));
+        try std.testing.expect(cancel_requested.load(.monotonic));
     }
     for (cancel_signals, before) |sig, b| {
         var after: std.posix.Sigaction = undefined;

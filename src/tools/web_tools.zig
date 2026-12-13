@@ -21,7 +21,6 @@ pub const max_redirects = 5;
 pub const max_url_bytes = 8192;
 /// One hop, connect to last body byte.
 pub const fetch_timeout_ms = 60_000;
-const poll_ms = 50;
 
 const schema =
     \\{"type":"object","properties":{"url":{"type":"string","description":"http or https URL to fetch"},"max_bytes":{"type":"integer","minimum":1,"maximum":10485760,"description":"Most response bytes to read (default 5242880)"}},"required":["url"]}
@@ -45,7 +44,7 @@ fn runFetch(ctx: *Context, args: std.json.Value) anyerror!Output {
     var url: []const u8 = a.url;
     var hops: usize = 0;
     while (true) {
-        var res = fetchCancellable(ctx, url, opts) catch |e| return describe(ctx, url, e);
+        var res = ctx.fetches.fetch(ctx.io, ctx.net, url, opts, ctx.cancel, fetch_timeout_ms) catch |e| return describe(ctx, url, e);
         defer res.deinit(ctx.gpa);
         if (isRedirect(res.status) and res.location.len > 0) {
             if (hops == max_redirects) return failed(ctx, "stopped after {d} redirects at {s}", .{ max_redirects, url });
@@ -106,61 +105,15 @@ fn textPrefix(body: []const u8, truncated: bool) ?[]const u8 {
     return null;
 }
 
-const FetchError = error{ Cancelled, Timeout };
-
-/// `fetchWeb` on its own task, abandoned when `ctx.cancel` is set or after
-/// `fetch_timeout_ms`; a blocked connect or read is interrupted, not waited for.
-fn fetchCancellable(ctx: *Context, url: []const u8, opts: net.WebOptions) !net.WebResponse {
-    const Task = struct {
-        result: ?(anyerror!net.WebResponse) = null,
-        done: std.atomic.Value(bool) = .init(false),
-
-        fn go(t: *@This(), client: *net.Client, gpa: std.mem.Allocator, u: []const u8, o: net.WebOptions) void {
-            t.result = client.fetchWeb(gpa, u, o);
-            t.done.store(true, .release);
-        }
-
-        /// Cancels the task and frees a response it may have finished meanwhile.
-        fn abandon(t: *@This(), fut: anytype, io: std.Io, gpa: std.mem.Allocator) void {
-            fut.cancel(io);
-            if (t.result) |r| if (r) |ok| {
-                var res = ok;
-                res.deinit(gpa);
-            } else |_| {};
-        }
-    };
-    var task: Task = .{};
-    var fut = try ctx.io.concurrent(Task.go, .{ &task, ctx.net, ctx.gpa, url, opts });
-    const start = nowMs(ctx.io);
-    while (!task.done.load(.acquire)) {
-        if (ctx.cancel.load(.acquire)) {
-            task.abandon(&fut, ctx.io, ctx.gpa);
-            return error.Cancelled;
-        }
-        if (nowMs(ctx.io) - start >= fetch_timeout_ms) {
-            task.abandon(&fut, ctx.io, ctx.gpa);
-            return error.Timeout;
-        }
-        ctx.io.sleep(.fromMilliseconds(poll_ms), .awake) catch |e| {
-            task.abandon(&fut, ctx.io, ctx.gpa);
-            return e;
-        };
-    }
-    fut.await(ctx.io);
-    return task.result.?;
-}
-
-fn nowMs(io: std.Io) i64 {
-    return std.Io.Timestamp.now(io, .awake).toMilliseconds();
-}
-
 fn describe(ctx: *Context, url: []const u8, err: anyerror) !Output {
     return switch (err) {
         error.PrivateAddress => failed(ctx, "refused {s}: the host is or resolves to a private, loopback, link-local or other non-public address (only the global config setting web_fetch.allow_private permits this)", .{url}),
         error.NonCanonicalAddress => failed(ctx, "refused {s}: a numeric host must be a plain dotted IPv4 address such as 93.184.216.34", .{url}),
         error.UnsupportedScheme => failed(ctx, "refused {s}: only http and https URLs can be fetched", .{url}),
         error.CredentialsInUrl => failed(ctx, "refused {s}: URLs with a user name or password are not fetched", .{url}),
-        error.Cancelled => .{ .text = "[cancelled]", .status = .cancelled },
+        // The registry turns both into a cancelled result.
+        error.Canceled, error.Cancelled => err,
+        error.TooManyFetches => failed(ctx, "not fetched: {d} other fetches are still running or ending; try again later", .{tool_mod.FetchJobs.max_kept}),
         error.Timeout => failed(ctx, "fetching {s} timed out after {d}s", .{ url, fetch_timeout_ms / 1000 }),
         error.OutOfMemory => err,
         else => failed(ctx, "fetching {s} failed: {t}", .{ url, err }),

@@ -3,6 +3,7 @@
 const std = @import("std");
 const ask = @import("ask_cmd.zig");
 const session = @import("../session/session.zig");
+const runtime = @import("../runtime/runtime.zig");
 const shared = @import("../shared/shared.zig");
 
 const Harness = struct {
@@ -170,7 +171,7 @@ test "ask: usage, missing model, -c without a session, bad config, unknown provi
 
     const c = try h.ask_(&.{ "-c", "--model", "fake/m", "hi" }, null);
     try std.testing.expectEqual(@as(u8, 1), c.code);
-    try std.testing.expectEqualStrings("cx: " ++ ask.no_session_text ++ "\n", c.err);
+    try std.testing.expectEqualStrings("cx: " ++ runtime.conversation.no_session_text ++ "\n", c.err);
 
     const r = try h.ask_(&.{ "-r", "../../etc", "--model", "fake/m", "hi" }, null);
     try std.testing.expectEqual(@as(u8, 1), r.code);
@@ -188,6 +189,25 @@ test "ask: usage, missing model, -c without a session, bad config, unknown provi
     try std.testing.expectEqual(@as(u8, 1), b.code);
     try std.testing.expect(std.mem.startsWith(u8, b.err, "cx: "));
     try std.testing.expect(std.mem.indexOf(u8, b.err, "max_steps") != null);
+}
+
+test "ask: a resume without any model says so and leaves the log as it is" {
+    const h = try Harness.init(text_script);
+    defer h.deinit();
+    const id = Harness.sessionId(try h.ask_(&.{ "--model", "fake/m", "hi" }, null));
+    {
+        var store = session.Store.init(h.gpa, h.io, h.home);
+        const s = try store.open(h.repo, id);
+        defer s.close();
+        // A call without a result: a replay would repair it in the log.
+        try s.append(.{ .message = .{ .role = .assistant, .tool_calls = &.{.{ .id = "c1", .name = "shell", .args_json = "{}" }} } });
+        try s.writeMeta(.{ .id = s.id, .project_root = h.repo, .created_ms = 1, .updated_ms = 1 });
+    }
+    const before = try h.sessionLog(id);
+    const o = try h.ask_(&.{ "-c", "again" }, null);
+    try std.testing.expectEqual(@as(u8, 1), o.code);
+    try std.testing.expectEqualStrings("cx: " ++ ask.no_model_text ++ "\n", o.err);
+    try std.testing.expectEqualStrings(before, try h.sessionLog(id));
 }
 
 test "ask: stdin is appended to the prompt" {
@@ -323,4 +343,16 @@ test "ask: an incomplete reply says why on stderr; without text the exit code is
     defer h.deinit();
     const o = try h.ask_(&.{ "--json", "--model", "fake/m", "hi" }, null);
     try std.testing.expect(std.mem.indexOf(u8, o.out, "{\"type\":\"finish\",\"reason\":\"length\"}") != null);
+}
+
+test "R14: ask without --yes denies an edit without touching the file" {
+    const h = try Harness.init("{\"tool_calls\":[{\"name\":\"edit\",\"args\":{\"path\":\"a.txt\",\"old_string\":\"a\",\"new_string\":\"b\"}}]}\n{\"text\":\"ok\"}\n");
+    defer h.deinit();
+    try h.tmp.dir.writeFile(h.io, .{ .sub_path = "repo/a.txt", .data = "a" });
+    const o = try h.ask_(&.{ "--json", "--model", "fake/m", "go" }, null);
+    try std.testing.expect(std.mem.indexOf(u8, o.out, "\"status\":\"denied_noninteractive\"") != null);
+    try std.testing.expectEqualStrings("a", try h.tmp.dir.readFileAlloc(h.io, "repo/a.txt", h.arena.allocator(), .limited(10)));
+    // Nor is the file read for a preview that nobody would see.
+    var ui: ask.Ui = undefined;
+    try std.testing.expect(!ui.surface().wants_previews);
 }

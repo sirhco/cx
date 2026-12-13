@@ -6,6 +6,7 @@ pub const replay = @import("replay.zig");
 pub const Store = store.Store;
 pub const Session = store.Session;
 pub const Meta = store.Meta;
+pub const Summary = store.Summary;
 pub const validBlobHandle = store.validBlobHandle;
 pub const Record = record.Record;
 pub const max_log_bytes = store.max_log_bytes;

@@ -6,9 +6,12 @@ const Record = @import("record.zig").Record;
 
 /// `repaired_tail`: how many of the last messages are repairs. Those are the ones to
 /// persist; a repair placed before a later message is redone on every load instead.
-pub const History = struct { messages: []chat.Message, usage: chat.Usage, repaired: usize, repaired_tail: usize = 0 };
+pub const History = struct { messages: []chat.Message, usage: chat.Usage, records: []const UsageRecord = &.{}, repaired: usize, repaired_tail: usize = 0 };
 
-pub const interrupted_text = "interrupted: cx stopped before this tool finished";
+/// One usage record with the model of the turn it belongs to; empty if the log does not say.
+pub const UsageRecord = struct { model: []const u8, usage: chat.Usage };
+
+pub const interrupted_text = "interrupted: cx has no result of this call; it may have run in part or whole";
 
 /// Parses complete lines of `log_bytes` (a trailing partial line is ignored, unparseable
 /// lines are skipped) and gives every assistant tool call with no result in the run of
@@ -18,11 +21,16 @@ pub const interrupted_text = "interrupted: cx stopped before this tool finished"
 pub fn load(arena: std.mem.Allocator, log_bytes: []const u8) !History {
     var msgs: std.ArrayList(chat.Message) = .empty;
     var usage: chat.Usage = .{};
+    var records: std.ArrayList(UsageRecord) = .empty;
+    var model: []const u8 = "";
     const complete_end = if (std.mem.lastIndexOfScalar(u8, log_bytes, '\n')) |i| i + 1 else 0;
     var lines = std.mem.splitScalar(u8, log_bytes[0..complete_end], '\n');
     while (lines.next()) |line| {
         if (line.len == 0) continue;
-        const rec = std.json.parseFromSliceLeaky(Record, arena, line, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch continue;
+        const rec = std.json.parseFromSliceLeaky(Record, arena, line, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch |e| switch (e) {
+            error.OutOfMemory => return e,
+            else => continue,
+        };
         switch (rec) {
             .message => |m| try msgs.append(arena, m),
             .usage => |u| {
@@ -31,7 +39,9 @@ pub fn load(arena: std.mem.Allocator, log_bytes: []const u8) !History {
                 usage.output_tokens +|= u.output_tokens;
                 usage.cache_read_tokens +|= u.cache_read_tokens;
                 usage.cache_write_tokens +|= u.cache_write_tokens;
+                try records.append(arena, .{ .model = model, .usage = u });
             },
+            .turn_start => |t| model = t.model,
             else => {},
         }
     }
@@ -60,7 +70,7 @@ pub fn load(arena: std.mem.Allocator, log_bytes: []const u8) !History {
         }
         i = j - 1;
     }
-    return .{ .messages = out.items, .usage = usage, .repaired = repaired, .repaired_tail = tail };
+    return .{ .messages = out.items, .usage = usage, .records = records.items, .repaired = repaired, .repaired_tail = tail };
 }
 
 test "partial trailing line is ignored and open tool calls get interrupted results" {

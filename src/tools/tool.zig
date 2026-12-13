@@ -10,9 +10,11 @@ const chat = shared.chat;
 
 pub const ReadTracker = @import("read_tracker.zig").ReadTracker;
 pub const ShellJobs = @import("shell_jobs.zig").ShellJobs;
+pub const FetchJobs = @import("fetch_jobs.zig").FetchJobs;
 
-/// Asks the interactive user a question. Returns the answer (owned by the asker or
-/// `Context.arena`).
+/// Asks the interactive user a question. The asker owns the answer it returns, which is valid
+/// only until it is asked again: a tool copies it before it returns. An asker that returns an
+/// answer leaves a cancel of the task pending.
 pub const Asker = struct {
     ctx: *anyopaque,
     askFn: *const fn (ctx: *anyopaque, question: []const u8, options: []const []const u8) anyerror![]const u8,
@@ -47,7 +49,12 @@ pub const Context = struct {
     cancel: *const std.atomic.Value(bool),
     net: *shared.net.Client,
     shells: *ShellJobs,
+    fetches: *FetchJobs,
     asker: ?Asker,
+    /// Set by `Registry.execute` when the tool ended with `error.Canceled`, and by a tool that
+    /// got it and returns a result all the same: the task that ran it was cancelled, and
+    /// `std.Io` will not report that again.
+    task_canceled: bool = false,
     /// Set by `decodeArgs` (or a tool) before returning `error.InvalidArguments`.
     arg_error: []const u8 = "",
 };

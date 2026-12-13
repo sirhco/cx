@@ -12,6 +12,9 @@ const auth = @import("../auth/auth.zig");
 const gateway = @import("../gateway/gateway.zig");
 const session = @import("../session/session.zig");
 const tools = @import("../tools/tools.zig");
+pub const conversation = @import("conversation.zig");
+pub const Conversation = conversation.Conversation;
+pub const Ledger = @import("ledger.zig").Ledger;
 
 pub const Runtime = struct {
     /// Must be thread-safe: concurrent tools allocate from it (see `agent.Turn.gpa`).
@@ -86,6 +89,11 @@ pub const Runtime = struct {
         return rt;
     }
 
+    /// Whether a request that was stopped has not ended yet, so that `deinit` would wait.
+    pub fn busy(self: *Runtime) bool {
+        return self.gw.busy() or self.tool_state.fetches.busy(self.io);
+    }
+
     /// Kills background shell jobs, waits for abandoned model attempts, then frees
     /// everything. Close any session first: tools that use it have ended by then.
     pub fn deinit(self: *Runtime) void {
@@ -141,6 +149,7 @@ test "initWith loads project config, finds the root, and deinit frees everything
     try std.testing.expectEqualStrings(sub, rt.cwd);
     try std.testing.expectEqualStrings(home, rt.home);
     try std.testing.expect(rt.registry.find("read") != null);
+    try std.testing.expect(!rt.busy());
     try std.testing.expect(!rt.cancel.load(.acquire));
     try std.testing.expect(std.mem.indexOf(u8, warn.buffered(), "cx: warning: ") != null);
     try std.testing.expect(std.mem.indexOf(u8, warn.buffered(), "sk-secret-value") == null);
@@ -171,4 +180,9 @@ test "initWith reports a broken config as ConfigInvalid" {
 
 test {
     std.testing.refAllDecls(@This());
+}
+
+test {
+    _ = @import("conversation.zig");
+    _ = @import("ledger.zig");
 }

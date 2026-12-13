@@ -2,6 +2,7 @@
 //! model never read or that changed on disk since. Stores a SHA-256 of each file's full
 //! content, keyed by its absolute normalized path. Safe for concurrent tool calls.
 const std = @import("std");
+const regular_file = @import("../shared/shared.zig").regular_file;
 
 const Sha256 = std.crypto.hash.sha2.Sha256;
 
@@ -51,9 +52,10 @@ pub const ReadTracker = struct {
 
     /// `error.NotRead` if `abs_path` was never recorded; `error.ChangedSinceRead` if its
     /// current content (read with the same 10 MiB cap) hashes differently, or it is gone.
+    /// `error.NotRegularFile` if something else that is no directory is there now.
     pub fn check(self: *ReadTracker, io: std.Io, abs_path: []const u8) !void {
         const want = self.lookup(io, abs_path) orelse return error.NotRead;
-        var file = std.Io.Dir.cwd().openFile(io, abs_path, .{}) catch |e| switch (e) {
+        var file = regular_file.open(io, abs_path, .{}) catch |e| switch (e) {
             error.FileNotFound => return error.ChangedSinceRead,
             else => return e,
         };

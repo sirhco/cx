@@ -8,10 +8,10 @@ tasks:
     desc: ReleaseSmall stripped build
     cmds: [zig build -Doptimize=ReleaseSmall]
   run:
-    desc: "Run cx: task run -- <args>"
+    desc: "Run cx: task run [-- <args>]"
     cmds:
-      - '{{if not .CLI_ARGS}}echo "usage: task run -- <cx args>" >&2; exit 2{{end}}'
-      - zig build run -- {{.CLI_ARGS}}
+      - zig build
+      - zig-out/bin/cx {{.CLI_ARGS}}
   test:
     desc: Unit tests
     cmds: [zig build test --summary all]

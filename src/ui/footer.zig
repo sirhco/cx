@@ -1,0 +1,87 @@
+//! The last row: model, mode, context use and cost. Also how tokens and money are written.
+const std = @import("std");
+const gateway = @import("../gateway/gateway.zig");
+const runtime = @import("../runtime/runtime.zig");
+const picker = @import("picker.zig");
+const style = @import("style.zig");
+const Row = @import("wrap.zig").Row;
+const Span = style.Span;
+
+const faint: style.Style = .{ .fg = .gray };
+
+/// `model` is empty while there is none, null while cx still loads.
+pub fn row(arena: std.mem.Allocator, model: ?[]const u8, ledger: ?*const runtime.Ledger, width: usize) !Row {
+    const name = if (model) |m| (if (m.len > 0) m else "no model") else "loading…";
+    const used = if (ledger) |l| l.context_tokens else null;
+    const context = if (used != null and model != null and model.?.len > 0)
+        try std.fmt.allocPrint(arena, "context {d}%", .{percent(used.?, window(model.?))})
+    else
+        "context –";
+    return picker.cut(arena, &.{
+        .{ .text = try picker.oneLine(arena, name), .style = .{ .fg = .cyan } },
+        .{ .text = " · ask · ", .style = faint },
+        .{ .text = context, .style = faint },
+        .{ .text = " · ", .style = faint },
+        .{ .text = try cost(arena, model orelse "", ledger), .style = faint },
+    }, width);
+}
+
+fn window(model: []const u8) u64 {
+    const ref = gateway.models.splitRef(model) catch return gateway.models.lookup("", "").context_window;
+    return gateway.models.lookup(ref.provider, ref.model).context_window;
+}
+
+fn percent(used: u64, all: u64) u64 {
+    return (used *| 100) / @max(all, 1);
+}
+
+/// The session's cost; tokens when nothing has a price; a `+` when only a part has one.
+fn cost(arena: std.mem.Allocator, model: []const u8, ledger: ?*const runtime.Ledger) ![]const u8 {
+    const t = if (ledger) |l| l.total() else null;
+    if (t == null or ledger.?.rows.items.len == 0)
+        return if (gateway.prices.cost(model, .{}) != null) "$0.00" else "0 tokens";
+    if (!t.?.priced) return std.fmt.allocPrint(arena, "{s} tokens", .{try tokens(arena, t.?.row.usage.input_tokens +| t.?.row.usage.output_tokens)});
+    return std.fmt.allocPrint(arena, "{s}{s}", .{ try money(arena, t.?.row.cost), if (t.?.row.unpriced) "+" else "" });
+}
+
+/// From 10^-12 dollars: `$1.24`, and four digits below ten cents.
+pub fn money(arena: std.mem.Allocator, pico: u64) ![]const u8 {
+    const ten_thousandths = (pico +| 50_000_000) / 100_000_000;
+    if (ten_thousandths < 1000) return if (pico == 0) "$0.00" else std.fmt.allocPrint(arena, "$0.{d:0>4}", .{ten_thousandths});
+    const cents = (pico +| 5_000_000_000) / 10_000_000_000;
+    return std.fmt.allocPrint(arena, "${d}.{d:0>2}", .{ cents / 100, cents % 100 });
+}
+
+/// `950`, `12.3k`, `4.5M`.
+pub fn tokens(arena: std.mem.Allocator, n: u64) ![]const u8 {
+    if (n < 1000) return std.fmt.allocPrint(arena, "{d}", .{n});
+    if (n < 1_000_000) return std.fmt.allocPrint(arena, "{d}.{d}k", .{ n / 1000, n % 1000 / 100 });
+    return std.fmt.allocPrint(arena, "{d}.{d}M", .{ n / 1_000_000, n % 1_000_000 / 100_000 });
+}
+
+test "R22, R23: the footer" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var l = runtime.Ledger.init(std.testing.allocator);
+    defer l.deinit();
+    const expect = struct {
+        fn f(al: std.mem.Allocator, model: ?[]const u8, ledger: *const runtime.Ledger, want: []const u8) !void {
+            var out: std.ArrayList(u8) = .empty;
+            for ((try row(al, model, ledger, 100)).spans) |s| try out.appendSlice(al, s.text);
+            try std.testing.expectEqualStrings(want, out.items);
+        }
+    }.f;
+    try expect(a, null, &l, "loading… · ask · context – · 0 tokens");
+    try expect(a, "", &l, "no model · ask · context – · 0 tokens");
+    try expect(a, "anthropic/claude-sonnet-5-5", &l, "anthropic/claude-sonnet-5-5 · ask · context – · $0.00");
+    try l.add("fake/m", .{ .input_tokens = 60_000, .output_tokens = 4_000 }, 64_000);
+    try expect(a, "fake/m", &l, "fake/m · ask · context 50% · 64.0k tokens");
+    try l.add("anthropic/claude-sonnet-5-5", .{ .input_tokens = 1_000_000 }, 500_000);
+    const t = l.total().row.cost;
+    try expect(a, "anthropic/claude-sonnet-5-5", &l, try std.fmt.allocPrint(a, "anthropic/claude-sonnet-5-5 · ask · context 50% · {s}+", .{try money(a, t)}));
+    try std.testing.expectEqualStrings("$0.0012", try money(a, 1_200_000_000));
+    try std.testing.expectEqualStrings("$12.35", try money(a, 12_345_000_000_000));
+    try std.testing.expectEqualStrings("4.5M", try tokens(a, 4_540_000));
+    try std.testing.expectEqual(@as(usize, 10), (try row(a, "fake/m", &l, 10)).cols);
+}

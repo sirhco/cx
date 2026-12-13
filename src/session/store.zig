@@ -22,6 +22,11 @@ const max_blob_read: usize = 1 << 30;
 
 pub const Meta = struct { id: []const u8, project_root: []const u8, created_ms: i64, updated_ms: i64, title: []const u8 = "", model: []const u8 = "" };
 
+/// One session in `Store.list`.
+pub const Summary = struct { id: []const u8, title: []const u8, updated_ms: i64 };
+/// Most `meta.json` files `Store.list` reads.
+pub const max_listed_metas = 1000;
+
 const IndexLine = struct { id: []const u8, project: []const u8, created_ms: i64 };
 
 const Permissions = std.Io.File.Permissions;
@@ -74,6 +79,8 @@ pub const Store = struct {
     gpa: std.mem.Allocator,
     io: std.Io,
     home: []const u8,
+    /// Lowered by tests.
+    max_listed_metas: usize = max_listed_metas,
 
     pub fn init(gpa: std.mem.Allocator, io: std.Io, home: []const u8) Store {
         return .{ .gpa = gpa, .io = io, .home = home };
@@ -104,7 +111,10 @@ pub const Store = struct {
         if (!validId(id)) return error.SessionNotFound;
         const dir_path = try self.sessionDir(self.gpa, project_root, id);
         defer self.gpa.free(dir_path);
-        std.Io.Dir.cwd().access(self.io, dir_path, .{}) catch return error.SessionNotFound;
+        std.Io.Dir.cwd().access(self.io, dir_path, .{}) catch |e| switch (e) {
+            error.FileNotFound => return error.SessionNotFound,
+            else => return e,
+        };
         return Session.openAt(self.gpa, self.io, dir_path, id);
     }
 
@@ -122,7 +132,10 @@ pub const Store = struct {
         var lines = std.mem.splitScalar(u8, bytes, '\n');
         while (lines.next()) |line| {
             if (line.len == 0) continue;
-            const p = std.json.parseFromSlice(IndexLine, gpa, line, .{ .ignore_unknown_fields = true }) catch continue;
+            const p = std.json.parseFromSlice(IndexLine, gpa, line, .{ .ignore_unknown_fields = true }) catch |e| switch (e) {
+                error.OutOfMemory => return e,
+                else => continue,
+            };
             defer p.deinit();
             if (!std.mem.eql(u8, p.value.project, project_root)) continue;
             if (!validId(p.value.id)) continue;
@@ -133,6 +146,73 @@ pub const Store = struct {
             }
         }
         return best;
+    }
+
+    /// The project's sessions, last used first, at most `max`. Reads the metas of the newest
+    /// `max_listed_metas` sessions and skips what it cannot read. The result is in `arena`.
+    pub fn list(self: *Store, arena: std.mem.Allocator, project_root: []const u8, max: usize) ![]const Summary {
+        const path = try self.sessionDir(self.gpa, project_root, "");
+        defer self.gpa.free(path);
+        var dir = std.Io.Dir.cwd().openDir(self.io, path, .{ .iterate = true }) catch |e| switch (e) {
+            error.FileNotFound => return &.{},
+            else => return e,
+        };
+        defer dir.close(self.io);
+
+        // Never more than twice the cap: when full, the older half goes.
+        var ids: std.ArrayList([20]u8) = .empty;
+        defer ids.deinit(self.gpa);
+        var it = dir.iterate();
+        while (try it.next(self.io)) |e| {
+            if (!validId(e.name)) continue;
+            if (ids.items.len == 2 * self.max_listed_metas) keepNewest(&ids, self.max_listed_metas);
+            try ids.append(self.gpa, e.name[0..20].*);
+        }
+        keepNewest(&ids, self.max_listed_metas);
+
+        // Sorted, at most `max`; the titles are in `gpa`.
+        var best: std.ArrayList(Summary) = .empty;
+        defer {
+            for (best.items) |s| self.gpa.free(s.title);
+            best.deinit(self.gpa);
+        }
+        var scratch = std.heap.ArenaAllocator.init(self.gpa);
+        defer scratch.deinit();
+        for (ids.items) |*id| {
+            _ = scratch.reset(.retain_capacity);
+            const a = scratch.allocator();
+            const meta_path = try std.fs.path.join(a, &.{ id, "meta.json" });
+            const text = dir.readFileAlloc(self.io, meta_path, a, .limited(64 << 10)) catch |e| switch (e) {
+                error.OutOfMemory, error.Canceled => return e,
+                else => continue,
+            };
+            const m = std.json.parseFromSliceLeaky(Meta, a, text, .{ .ignore_unknown_fields = true }) catch |e| switch (e) {
+                error.OutOfMemory => return e,
+                else => continue,
+            };
+            // Equal times: the newer id, which came first, stays first.
+            var at = best.items.len;
+            while (at > 0 and best.items[at - 1].updated_ms < m.updated_ms) at -= 1;
+            if (at == max) continue;
+            try best.ensureUnusedCapacity(self.gpa, 1);
+            const title = try self.gpa.dupe(u8, m.title);
+            if (best.items.len == max) self.gpa.free(best.pop().?.title);
+            best.insertAssumeCapacity(at, .{ .id = id, .title = title, .updated_ms = m.updated_ms });
+        }
+
+        const out = try arena.alloc(Summary, best.items.len);
+        for (out, best.items) |*o, s| o.* = .{ .id = try arena.dupe(u8, s.id), .title = try arena.dupe(u8, s.title), .updated_ms = s.updated_ms };
+        return out;
+    }
+
+    /// Sorts `ids`, newest first, and drops what is past `max`.
+    fn keepNewest(ids: *std.ArrayList([20]u8), max: usize) void {
+        std.mem.sort([20]u8, ids.items, {}, struct {
+            fn newer(_: void, a: [20]u8, b: [20]u8) bool {
+                return std.mem.lessThan(u8, &b, &a);
+            }
+        }.newer);
+        ids.shrinkRetainingCapacity(@min(ids.items.len, max));
     }
 
     fn appendIndex(self: *Store, line: IndexLine) !void {
@@ -171,6 +251,7 @@ pub const Session = struct {
     /// after a failed write: the next `putBlob` counts from disk.
     blob_use: ?BlobUse = null,
     /// Lowered by tests.
+    max_log_bytes: u64 = max_log_bytes,
     max_blobs: usize = max_blobs,
     max_blob_bytes: u64 = max_blob_bytes,
 
@@ -227,7 +308,7 @@ pub const Session = struct {
     pub fn append(self: *Session, rec: Record) !void {
         const line = try record.encodeLine(self.gpa, rec);
         defer self.gpa.free(line);
-        if (self.log_len + line.len > max_log_bytes) return error.SessionFull;
+        if (self.log_len + line.len > self.max_log_bytes) return error.SessionFull;
         try self.log.writePositionalAll(self.io, line, self.log_len);
         self.log_len += line.len;
     }
@@ -379,6 +460,105 @@ test "create, append, sync, reopen after close, read log" {
     const newest = (try store.newest(gpa, "/proj")).?;
     defer gpa.free(newest);
     try std.testing.expectEqualStrings(id, newest);
+}
+
+test "R27: list gives the project's sessions, last used first" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(home);
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    var store = Store.init(gpa, io, home);
+    try std.testing.expectEqual(@as(usize, 0), (try store.list(arena.allocator(), "/p", 50)).len);
+    var ids: [3][20]u8 = undefined;
+    for (&ids, [_]i64{ 300, 100, 200 }) |*id, at| {
+        const s = try store.create("/p", "m");
+        defer s.close();
+        @memcpy(id, s.id);
+        try s.writeMeta(.{ .id = s.id, .project_root = "/p", .created_ms = 1, .updated_ms = at, .title = "t" });
+    }
+    const other = try store.create("/other", "m");
+    other.close();
+    const got = try store.list(arena.allocator(), "/p", 2);
+    try std.testing.expectEqual(@as(usize, 2), got.len);
+    try std.testing.expectEqualStrings(&ids[0], got[0].id);
+    try std.testing.expectEqualStrings(&ids[2], got[1].id);
+}
+
+test "list skips metas it cannot use and gives the caller only what it returns" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(home);
+    var store = Store.init(gpa, io, home);
+    const title = try gpa.alloc(u8, 65 << 10);
+    defer gpa.free(title);
+    @memset(title, 't');
+    const Kind = enum { good, missing, corrupt, oversized };
+    for (0..24) |i| {
+        const s = try store.create("/p", "m");
+        defer s.close();
+        const kind: Kind = @fromBackingInt(@intCast(i % 4));
+        // Large, but of use: what `list` does not return must not fill the caller's arena.
+        const model = title[0 .. 40 << 10];
+        try s.writeMeta(.{ .id = s.id, .project_root = "/p", .created_ms = 1, .updated_ms = @intCast(i), .title = if (kind == .oversized) title else "ok", .model = model });
+        const path = try std.fs.path.join(gpa, &.{ s.dir_path, "meta.json" });
+        defer gpa.free(path);
+        switch (kind) {
+            .good, .oversized => {},
+            .missing => try std.Io.Dir.cwd().deleteFile(io, path),
+            .corrupt => try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = "{\"id\":" }),
+        }
+    }
+    var buf: [4096]u8 = undefined;
+    var fixed = std.heap.FixedBufferAllocator.init(&buf);
+    const got = try store.list(fixed.allocator(), "/p", 50);
+    try std.testing.expectEqual(@as(usize, 6), got.len);
+    for (got, 0..) |s, i| {
+        try std.testing.expectEqual(@as(i64, @intCast(20 - 4 * i)), s.updated_ms);
+        try std.testing.expectEqualStrings("ok", s.title);
+    }
+}
+
+test "list reads the metas of the newest sessions only" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(home);
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    var store = Store.init(gpa, io, home);
+    store.max_listed_metas = 3;
+    var ids: [10][20]u8 = undefined;
+    for (&ids, 0..) |*id, i| {
+        const s = try store.create("/p", "m");
+        defer s.close();
+        @memcpy(id, s.id);
+        // The older the session, the later its last use.
+        try s.writeMeta(.{ .id = s.id, .project_root = "/p", .created_ms = 1, .updated_ms = @intCast(100 - i) });
+    }
+    std.mem.sort([20]u8, &ids, {}, struct {
+        fn newer(_: void, a: [20]u8, b: [20]u8) bool {
+            return std.mem.lessThan(u8, &b, &a);
+        }
+    }.newer);
+    const got = try store.list(arena.allocator(), "/p", 50);
+    try std.testing.expectEqual(@as(usize, 3), got.len);
+    for (got) |s| {
+        const among = for (ids[0..3]) |*id| {
+            if (std.mem.eql(u8, id, s.id)) break true;
+        } else false;
+        try std.testing.expect(among);
+    }
+    try std.testing.expectEqual(@as(usize, 1), (try store.list(arena.allocator(), "/p", 1)).len);
+    try std.testing.expectEqual(@as(usize, 0), (try store.list(arena.allocator(), "/p", 0)).len);
 }
 
 test "second writer gets SessionInUse" {

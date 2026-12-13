@@ -74,7 +74,15 @@ pub const TurnResult = struct {
 
 /// Runs one user turn. Writes `turn_start`, the messages, and `turn_end` to the session.
 /// Returns an error only for session I/O, allocation, or a surface callback error.
+///
+/// A cancel of the task that runs the turn (`std.Io` cancellation) ends the turn the way
+/// `Turn.cancel` does. `std.Io` reports such a cancel once, at whatever wait comes next, so
+/// it is blocked here except at the places that turn it into `Turn.cancel`: `unblocked`
+/// calls, `drain`, `pollCancel`, `Registry.execute` around a tool, and `tools.preview`.
+/// Session writes are never interrupted.
 pub fn runTurn(t: *Turn, user_text: []const u8) !TurnResult {
+    const was = t.io.swapCancelProtection(.blocked);
+    defer _ = t.io.swapCancelProtection(was);
     const ha = t.history_arena;
     const user: chat.Message = .{ .role = .user, .text = try ha.dupe(u8, user_text) };
     try t.history.append(ha, user);
@@ -90,10 +98,20 @@ pub fn runTurn(t: *Turn, user_text: []const u8) !TurnResult {
     while (step <= t.cfg.max_steps) : (step += 1) {
         result.steps = step;
         if (try runStep(t, &result, base_prompt, step == t.cfg.max_steps, &cut_off_replies) == .stop) break;
+        if (pollCancel(t)) break;
     }
+    if (pollCancel(t) and result.status == .done) result.status = .cancelled;
     try t.session.append(.{ .turn_end = .{ .status = @tagName(result.status) } });
     try t.session.sync();
     return result;
+}
+
+/// Turns a pending cancel of this task into `Turn.cancel`. Returns whether the turn is cancelled.
+fn pollCancel(t: *Turn) bool {
+    const was = t.io.swapCancelProtection(.unblocked);
+    defer _ = t.io.swapCancelProtection(was);
+    t.io.checkCancel() catch t.cancel.store(true, .release);
+    return t.cancel.load(.acquire);
 }
 
 const Next = enum { next, stop };
@@ -110,11 +128,19 @@ fn runStep(t: *Turn, result: *TurnResult, base_prompt: []const u8, final: bool, 
     defer acc.deinit();
     var tee: Tee = .{ .acc = &acc, .surface = t.surface };
     const req: gateway.Request = .{ .model = t.model_ref, .system = system, .messages = t.history.items, .tools = specs };
-    const out = t.gw.run(req, t.model_ref, tee.sink(), t.cancel) catch |err| out: {
-        if (tee.surface_err) |e| return e;
+    const ran = ran: {
+        const was = t.io.swapCancelProtection(.unblocked);
+        defer _ = t.io.swapCancelProtection(was);
+        break :ran t.gw.run(req, t.model_ref, tee.sink(), t.cancel);
+    };
+    const out = ran catch |err| out: {
+        if (tee.surface_err) |e| if (e != error.Canceled) return e;
         const kind = runErrorKind(err, t.model_ref) orelse switch (err) {
             // The task itself was cancelled: end the turn like a user's cancel.
-            error.Canceled => break :out .cancelled,
+            error.Canceled => {
+                t.cancel.store(true, .release);
+                break :out .cancelled;
+            },
             else => return err,
         };
         var buf: [512]u8 = undefined;
@@ -122,6 +148,7 @@ fn runStep(t: *Turn, result: *TurnResult, base_prompt: []const u8, final: bool, 
         result.status = .failed;
         return .stop;
     };
+    if (out != .completed and !std.meta.eql(acc.usage, chat.Usage{})) try logUsage(t, result, &tee, false);
     switch (out) {
         .cancelled => {
             // Partial text only: a partial tool call must never reach the log.
@@ -147,8 +174,7 @@ fn runStep(t: *Turn, result: *TurnResult, base_prompt: []const u8, final: bool, 
     // provider accepts back; persisting it would make every later request fail. Replay
     // does not need it: the next user message simply follows the previous one.
     if (chat.sendable(msg) or msg.reasoning.len > 0) try persist(t, msg);
-    try t.session.append(.{ .usage = acc.usage });
-    addUsage(&result.usage, acc.usage);
+    try logUsage(t, result, &tee, true);
     try t.session.sync();
     if (msg.tool_calls.len == 0) {
         // Incomplete text is kept; the surface knows from the finish event.
@@ -158,8 +184,8 @@ fn runStep(t: *Turn, result: *TurnResult, base_prompt: []const u8, final: bool, 
     }
 
     const results = if (cut_off) |why|
-        try fixedResults(ha, msg.tool_calls, .failed, try ha.print("not run: the reply was cut off before its end ({s}), so this call may be incomplete; call again, with less in one reply", .{why}))
-    else if (final) try fixedResults(ha, msg.tool_calls, .denied, final_step_text) else try runBatch(t, msg.tool_calls, result);
+        try fixedResults(t, msg.tool_calls, .failed, try ha.print("not run: the reply was cut off before its end ({s}), so this call may be incomplete; call again, with less in one reply", .{why}))
+    else if (final) try fixedResults(t, msg.tool_calls, .denied, final_step_text) else try runBatch(t, msg.tool_calls, result);
     // Persist the whole batch before reporting it, so a failing surface cannot leave
     // calls without results.
     for (results) |r| try persist(t, .{ .role = .tool, .tool_result = r });
@@ -175,6 +201,15 @@ fn runStep(t: *Turn, result: *TurnResult, base_prompt: []const u8, final: bool, 
         return .stop;
     };
     return if (final) .stop else .next;
+}
+
+/// Records what a step used, its retried attempts included.
+fn logUsage(t: *Turn, result: *TurnResult, tee: *const Tee, completed: bool) !void {
+    const u = tee.acc.usage;
+    try t.session.append(.{ .usage = u });
+    addUsage(&result.usage, u);
+    // A step that was cut off does not say how full the context is.
+    t.surface.onUsage(u, if (completed) (u.input_tokens +| u.output_tokens) -| tee.retried_tokens else 0);
 }
 
 /// Ends the turn as failed over a reply that completed but is of no use.
@@ -196,6 +231,9 @@ fn withWholeArgs(a: std.mem.Allocator, calls: []const chat.ToolCall) ![]const ch
 const Slot = struct {
     arena: std.heap.ArenaAllocator,
     result: chat.ToolResult = undefined,
+    /// Set when a call that runs in the group has ended.
+    ended: std.Io.Event = .unset,
+    in_group: bool = false,
 };
 
 /// Decides and runs `calls`, returning one result per call in call order, allocated in
@@ -215,11 +253,11 @@ fn runBatch(t: *Turn, calls: []const chat.ToolCall, result: *TurnResult) ![]chat
 
     for (calls, slots, 0..) |call, *slot, i| {
         if (i >= max_calls_per_step) {
-            slot.result = fixed(call, .failed, too_many_calls_text);
+            settle(t, call, slot, .failed, too_many_calls_text);
             continue;
         }
         if (t.cancel.load(.acquire)) {
-            slot.result = fixed(call, .cancelled, cancelled_text);
+            settle(t, call, slot, .cancelled, cancelled_text);
             continue;
         }
         // Unknown tool: the registry produces the failed result.
@@ -227,28 +265,66 @@ fn runBatch(t: *Turn, calls: []const chat.ToolCall, result: *TurnResult) ![]chat
             runOne(t, call, slot);
             continue;
         };
-        if (decide(t, tool, call, result)) |denied| {
-            slot.result = fixed(call, .denied, denied);
-            continue;
-        }
-        if (concurrentSafe(tool)) {
-            try t.surface.onToolStart(call);
-            group.concurrent(t.io, runOne, .{ t, call, slot }) catch runOne(t, call, slot);
-            continue;
-        }
-        try group.await(t.io);
+        const alone = !concurrentSafe(tool);
+        // Also before the question: what it shows may depend on those reads.
+        if (alone) drain(t, &group, slots[0..i]);
+        const denied = if (t.cancel.load(.acquire)) null else decide(t, tool, call, result);
+        // First, because a cancelled permission prompt answers `deny`.
         if (t.cancel.load(.acquire)) {
-            slot.result = fixed(call, .cancelled, cancelled_text);
+            settle(t, call, slot, .cancelled, cancelled_text);
+            continue;
+        }
+        if (denied) |text| {
+            settle(t, call, slot, .denied, text);
             continue;
         }
         try t.surface.onToolStart(call);
-        runOne(t, call, slot);
+        if (alone) {
+            runOne(t, call, slot);
+            continue;
+        }
+        slot.in_group = true;
+        group.concurrent(t.io, runInGroup, .{ t, call, slot }) catch runInGroup(t, call, slot);
     }
-    try group.await(t.io);
+    drain(t, &group, slots);
 
     const out = try t.history_arena.alloc(chat.ToolResult, calls.len);
     for (slots, out) |s, *r| r.* = try dupeResult(t.history_arena, s.result);
     return out;
+}
+
+/// Waits for the group's calls. A cancel of this task meanwhile first sets `Turn.cancel`,
+/// which the tools poll, and then cancels the group; `Group.await` would cancel it without
+/// setting the flag.
+fn drain(t: *Turn, group: *std.Io.Group, slots: []Slot) void {
+    const was = t.io.swapCancelProtection(.unblocked);
+    defer _ = t.io.swapCancelProtection(was);
+    for (slots) |*s| {
+        if (!s.in_group) continue;
+        s.ended.wait(t.io) catch {
+            t.cancel.store(true, .release);
+            group.cancel(t.io); // returns when every call has ended
+        };
+        s.in_group = false;
+    }
+    _ = t.io.swapCancelProtection(.blocked);
+    group.await(t.io) catch unreachable; // blocked
+}
+
+/// `runOne` for a call in the group. Blocks the cancel of its task except while the tool runs
+/// (`Registry.execute`): any wait uses it up, even the lock that the debug allocator takes to
+/// record a stack trace, and the tool would then not hear of it.
+fn runInGroup(t: *Turn, call: chat.ToolCall, slot: *Slot) void {
+    const was = t.io.swapCancelProtection(.blocked);
+    defer _ = t.io.swapCancelProtection(was);
+    runOne(t, call, slot);
+    slot.ended.set(t.io);
+}
+
+/// Gives a call that does not run its result.
+fn settle(t: *Turn, call: chat.ToolCall, slot: *Slot, status: chat.ToolStatus, text: []const u8) void {
+    slot.result = fixed(call, status, text);
+    t.surface.onToolFinish(call, slot.result, 0);
 }
 
 /// Read and bookkeeping tools may overlap. `question` talks to the user, so it runs alone.
@@ -256,7 +332,7 @@ fn concurrentSafe(tool: tools.Tool) bool {
     return (tool.effect == .read or tool.effect == .meta) and !std.mem.eql(u8, tool.name, "question");
 }
 
-/// Null when the call may run; otherwise the text of its denied result.
+/// Null when the call may run, or when `Turn.cancel` is set; otherwise the text of its denied result.
 fn decide(t: *Turn, tool: tools.Tool, call: chat.ToolCall, result: *TurnResult) ?[]const u8 {
     switch (permissions.m1Default(tool.effect)) {
         .allow => return null,
@@ -264,7 +340,20 @@ fn decide(t: *Turn, tool: tools.Tool, call: chat.ToolCall, result: *TurnResult) 
         .ask => {},
     }
     if (t.yes) return null;
-    return switch (t.surface.askPermission(call.name, call.args_json)) {
+    var arena = std.heap.ArenaAllocator.init(t.gpa);
+    defer arena.deinit();
+    var ctx = context(t, arena.allocator());
+    const preview = if (t.surface.wants_previews) tools.preview(&ctx, call) else null;
+    if (ctx.task_canceled) {
+        t.cancel.store(true, .release);
+        return null; // the caller looks at the flag first
+    }
+    const answer = answer: {
+        const was = t.io.swapCancelProtection(.unblocked);
+        defer _ = t.io.swapCancelProtection(was);
+        break :answer t.surface.askPermission(call, preview);
+    };
+    return switch (answer) {
         .allow => null,
         .deny => denied_by_user_text,
         .deny_noninteractive => blk: {
@@ -276,10 +365,18 @@ fn decide(t: *Turn, tool: tools.Tool, call: chat.ToolCall, result: *TurnResult) 
 
 /// Runs one call into `slot`. Never fails: the registry turns every error into a result.
 fn runOne(t: *Turn, call: chat.ToolCall, slot: *Slot) void {
-    var ctx: tools.Context = .{
+    var ctx = context(t, slot.arena.allocator());
+    const start = nowMs(t.io);
+    slot.result = t.registry.execute(&ctx, call);
+    if (ctx.task_canceled) t.cancel.store(true, .release);
+    t.surface.onToolFinish(call, slot.result, @intCast(@max(0, nowMs(t.io) - start)));
+}
+
+fn context(t: *Turn, arena: std.mem.Allocator) tools.Context {
+    return .{
         .gpa = t.gpa,
         .io = t.io,
-        .arena = slot.arena.allocator(),
+        .arena = arena,
         .env = t.env,
         .root = t.root,
         .cfg = t.cfg,
@@ -289,18 +386,25 @@ fn runOne(t: *Turn, call: chat.ToolCall, slot: *Slot) void {
         .cancel = t.cancel,
         .net = t.net,
         .shells = &t.tool_state.shells,
+        .fetches = &t.tool_state.fetches,
         .asker = t.surface.asker,
     };
-    slot.result = t.registry.execute(&ctx, call);
+}
+
+fn nowMs(io: std.Io) i64 {
+    return std.Io.Timestamp.now(io, .awake).toMilliseconds();
 }
 
 fn fixed(call: chat.ToolCall, status: chat.ToolStatus, text: []const u8) chat.ToolResult {
     return .{ .call_id = call.id, .name = call.name, .content = text, .status = status };
 }
 
-fn fixedResults(a: std.mem.Allocator, calls: []const chat.ToolCall, status: chat.ToolStatus, text: []const u8) ![]chat.ToolResult {
-    const out = try a.alloc(chat.ToolResult, calls.len);
-    for (calls, out) |c, *r| r.* = fixed(c, status, text);
+fn fixedResults(t: *Turn, calls: []const chat.ToolCall, status: chat.ToolStatus, text: []const u8) ![]chat.ToolResult {
+    const out = try t.history_arena.alloc(chat.ToolResult, calls.len);
+    for (calls, out) |c, *r| {
+        r.* = fixed(c, status, text);
+        t.surface.onToolFinish(c, r.*, 0);
+    }
     return out;
 }
 
@@ -394,6 +498,8 @@ const Tee = struct {
     acc: *gateway.Accumulator,
     surface: surface.Surface,
     surface_err: ?anyerror = null,
+    /// Input plus output tokens of the attempts before the last retry.
+    retried_tokens: u64 = 0,
 
     fn sink(self: *Tee) gateway.Sink {
         return .{ .ctx = self, .emitFn = emit };
@@ -402,6 +508,7 @@ const Tee = struct {
     fn emit(ctx: *anyopaque, ev: gateway.Event) anyerror!void {
         const self: *Tee = @ptrCast(@alignCast(ctx));
         try self.acc.add(ev);
+        if (ev == .retry) self.retried_tokens = self.acc.usage.input_tokens +| self.acc.usage.output_tokens;
         self.surface.onEvent(ev) catch |e| {
             self.surface_err = e;
             return e;
@@ -410,8 +517,6 @@ const Tee = struct {
 };
 
 // ---------------------------------------------------------------- tests
-
-const auth = @import("../auth/auth.zig");
 
 fn slowRead(ctx: *tools.Context, _: std.json.Value) anyerror!tools.Output {
     try ctx.io.sleep(.fromMilliseconds(200), .awake);
@@ -426,174 +531,8 @@ const test_tools = [_]tools.Tool{
     .{ .name = "se", .description = "", .schema_json = "{}", .effect = .exec, .run = slowExec },
 };
 
-const RecordingSurface = struct {
-    events: u32 = 0,
-    tool_results: u32 = 0,
-    decision: surface.Decision = .allow,
-    asks: u32 = 0,
-    last_failure: [256]u8 = undefined,
-    last_failure_len: usize = 0,
-    fn of(ctx: *anyopaque) *RecordingSurface {
-        return @ptrCast(@alignCast(ctx));
-    }
-    fn onEvent(ctx: *anyopaque, ev: gateway.Event) anyerror!void {
-        const self = of(ctx);
-        self.events += 1;
-        if (ev == .failure) {
-            const n = @min(ev.failure.message.len, self.last_failure.len);
-            @memcpy(self.last_failure[0..n], ev.failure.message[0..n]);
-            self.last_failure_len = n;
-        }
-    }
-    fn onToolStart(_: *anyopaque, _: chat.ToolCall) anyerror!void {}
-    fn onToolResult(ctx: *anyopaque, _: chat.ToolResult) anyerror!void {
-        of(ctx).tool_results += 1;
-    }
-    fn ask(ctx: *anyopaque, _: []const u8, _: []const u8) surface.Decision {
-        of(ctx).asks += 1;
-        return of(ctx).decision;
-    }
-    fn get(self: *RecordingSurface) surface.Surface {
-        return .{ .ctx = self, .onEventFn = onEvent, .onToolStartFn = onToolStart, .onToolResultFn = onToolResult, .askPermissionFn = ask, .asker = null };
-    }
-    fn failure(self: *const RecordingSurface) []const u8 {
-        return self.last_failure[0..self.last_failure_len];
-    }
-};
-
-/// Heap-allocated so the pointers between fields stay valid.
-const LoopHarness = struct {
-    gpa: std.mem.Allocator,
-    io: std.Io,
-    tmp: std.testing.TmpDir,
-    base: [:0]u8,
-    root: []u8,
-    env: std.process.Environ.Map,
-    cfg: config.Config,
-    net: shared.net.Client,
-    creds: auth.credentials.Credentials,
-    gw: gateway.Gateway,
-    store: session.Store,
-    sess: *session.Session,
-    history_arena: std.heap.ArenaAllocator,
-    history: std.ArrayList(chat.Message),
-    registry: tools.Registry,
-    tool_state: tools.State,
-    cancel: std.atomic.Value(bool),
-    surface_state: RecordingSurface,
-    yes: bool,
-    t: Turn,
-    canceller: ?std.Io.Future(void),
-    model_ref: []const u8,
-
-    fn init(script: []const u8, max_steps: u32, list: []const tools.Tool) !*LoopHarness {
-        const gpa = std.testing.allocator;
-        const io = std.testing.io;
-        const h = try gpa.create(LoopHarness);
-        errdefer gpa.destroy(h);
-        h.gpa = gpa;
-        h.io = io;
-        h.tmp = std.testing.tmpDir(.{});
-        errdefer h.tmp.cleanup();
-        try h.tmp.dir.createDirPath(io, "repo/.git");
-        try h.tmp.dir.createDirPath(io, "home");
-        try h.tmp.dir.writeFile(io, .{ .sub_path = "script.jsonl", .data = script });
-        h.base = try h.tmp.dir.realPathFileAlloc(io, ".", gpa);
-        h.root = try std.fs.path.join(gpa, &.{ h.base, "repo" });
-        h.history_arena = std.heap.ArenaAllocator.init(gpa);
-        const a = h.history_arena.allocator();
-        const home = try std.fs.path.join(a, &.{ h.base, "home" });
-        h.env = .init(gpa);
-        try h.env.put("CX_HOME", home);
-        try h.env.put("CX_NO_KEYCHAIN", "1");
-        try h.env.put("CX_FAKE_SCRIPT", try std.fs.path.join(a, &.{ h.base, "script.jsonl" }));
-        try h.env.put("CX_FAKE_LOG", try std.fs.path.join(a, &.{ h.base, "fake.log" }));
-        h.cfg = .{ .model = "fake/m", .max_steps = max_steps };
-        h.net = try shared.net.Client.init(gpa, io, &h.env);
-        h.creds = auth.credentials.Credentials.init(gpa, io, &h.env, home, &h.cfg, &h.net);
-        h.gw = gateway.Gateway.init(gpa, io, &h.env, &h.cfg, &h.net, &h.creds);
-        h.store = session.Store.init(gpa, io, home);
-        h.sess = try h.store.create(h.root, "fake/m");
-        h.history = .empty;
-        h.registry = tools.Registry.init(list);
-        h.tool_state = tools.State.init(gpa);
-        h.cancel = std.atomic.Value(bool).init(false);
-        h.surface_state = .{};
-        h.yes = false;
-        h.canceller = null;
-        h.model_ref = "fake/m";
-        return h;
-    }
-
-    fn deinit(h: *LoopHarness) void {
-        if (h.canceller) |*f| f.cancel(h.io);
-        h.tool_state.deinit(h.io);
-        h.sess.close();
-        h.gw.deinit();
-        h.creds.deinit();
-        h.net.deinit();
-        h.env.deinit();
-        h.history_arena.deinit();
-        h.gpa.free(h.root);
-        h.gpa.free(h.base);
-        h.tmp.cleanup();
-        h.gpa.destroy(h);
-    }
-
-    /// Rebuilds the Turn from the current harness fields (picks up `yes` and `surface_state.decision`).
-    fn turn(h: *LoopHarness) *Turn {
-        h.t = .{
-            .gpa = h.gpa,
-            .io = h.io,
-            .env = &h.env,
-            .cfg = &h.cfg,
-            .gw = &h.gw,
-            .registry = &h.registry,
-            .session = h.sess,
-            .history = &h.history,
-            .history_arena = h.history_arena.allocator(),
-            .surface = h.surface_state.get(),
-            .cancel = &h.cancel,
-            .model_ref = h.model_ref,
-            .root = h.root,
-            .cwd = h.root,
-            .yes = h.yes,
-            .tool_state = &h.tool_state,
-            .net = &h.net,
-        };
-        return &h.t;
-    }
-
-    fn readFakeLog(h: *LoopHarness) ![]u8 {
-        return h.tmp.dir.readFileAlloc(h.io, "fake.log", h.history_arena.allocator(), .limited(1 << 20));
-    }
-
-    fn sessionLog(h: *LoopHarness) ![]u8 {
-        const bytes = try h.sess.logBytes(h.gpa);
-        defer h.gpa.free(bytes);
-        return h.history_arena.allocator().dupe(u8, bytes);
-    }
-
-    /// Sets the cancel flag after `ms` milliseconds, from a concurrent task.
-    fn cancelAfterMs(h: *LoopHarness, ms: u64) void {
-        const Flip = struct {
-            fn go(c: *std.atomic.Value(bool), i: std.Io, delay: u64) void {
-                i.sleep(.fromMilliseconds(@intCast(delay)), .awake) catch return;
-                c.store(true, .release);
-            }
-        };
-        h.canceller = h.io.concurrent(Flip.go, .{ &h.cancel, h.io, ms }) catch null;
-    }
-
-    /// The session log replays to the in-memory history with nothing to repair.
-    fn expectReplayable(h: *LoopHarness) !void {
-        var arena = std.heap.ArenaAllocator.init(h.gpa);
-        defer arena.deinit();
-        const hist = try session.replay.load(arena.allocator(), try h.sessionLog());
-        try std.testing.expectEqual(@as(usize, 0), hist.repaired);
-        try std.testing.expectEqual(h.history.items.len, hist.messages.len);
-    }
-};
+const RecordingSurface = @import("test_loop.zig").RecordingSurface;
+const LoopHarness = @import("test_loop.zig").LoopHarness;
 
 test "R12: stops at the step cap and the final request has no tools" {
     const h = try LoopHarness.init(
@@ -1009,4 +948,294 @@ test "a cut-off final step still ends the turn with its summary" {
         try std.testing.expectEqualStrings("did half", h.history.items[3].text);
         try h.expectReplayable();
     }
+}
+
+/// Cancels the task running a turn at a chosen moment and checks what R13 promises.
+const TaskCancel = struct {
+    /// Set by the tool, the surface or the script when the moment has come.
+    var reached: std.Io.Event = .unset;
+
+    fn run(t: *Turn) anyerror!TurnResult {
+        return runTurn(t, "go");
+    }
+    fn block(ctx: *tools.Context, _: std.json.Value) anyerror!tools.Output {
+        reached.set(ctx.io);
+        try ctx.io.sleep(.fromSeconds(20), .awake);
+        return .{ .text = "late" };
+    }
+    /// Ends by itself just after the cancel, without a wait that could notice it.
+    fn spin(ctx: *tools.Context, _: std.json.Value) anyerror!tools.Output {
+        reached.set(ctx.io);
+        const was = ctx.io.swapCancelProtection(.blocked);
+        defer _ = ctx.io.swapCancelProtection(was);
+        ctx.io.sleep(.fromMilliseconds(150), .awake) catch {};
+        return .{ .text = "ok" };
+    }
+    fn fetchBlock(_: *shared.net.Client, _: std.mem.Allocator, _: []const u8, _: shared.net.WebOptions) anyerror!shared.net.WebResponse {
+        reached.set(std.testing.io);
+        try std.testing.io.sleep(.fromSeconds(20), .awake);
+        return error.Late;
+    }
+    /// Waits like the UI does: a cancel of the task sets the flag and denies.
+    fn askBlock(ctx: *anyopaque, _: chat.ToolCall, _: ?tools.Preview) surface.Decision {
+        const h: *LoopHarness = @ptrCast(@alignCast(ctx));
+        reached.set(h.io);
+        h.io.sleep(.fromSeconds(20), .awake) catch h.cancel.store(true, .release);
+        return .deny;
+    }
+    /// The last event of a reply, on the turn's own task with the fake provider.
+    fn finishSeen(_: *anyopaque, ev: gateway.Event) anyerror!void {
+        if (ev != .finish) return;
+        const io = std.testing.io;
+        reached.set(io);
+        const was = io.swapCancelProtection(.blocked);
+        defer _ = io.swapCancelProtection(was);
+        io.sleep(.fromMilliseconds(150), .awake) catch {};
+    }
+
+    /// The cancel is pending before the tool starts.
+    fn startSeen(_: *anyopaque, _: chat.ToolCall) anyerror!void {
+        const io = std.testing.io;
+        reached.set(io);
+        io.sleep(.fromMilliseconds(150), .awake) catch {}; // the loop blocks cancels here
+    }
+    /// Holds the read tracker, so that a patch stays in its first operation until the cancel is pending.
+    fn holdFirstWrite(h: *LoopHarness) void {
+        while (true) {
+            if (h.tmp.dir.access(h.io, "repo/p0.txt", .{})) |_| break else |_| {}
+            h.io.sleep(.fromMilliseconds(1), .awake) catch break;
+        }
+        reached.set(h.io);
+        h.io.sleep(.fromMilliseconds(150), .awake) catch {};
+        h.tool_state.reads.mutex.unlock(h.io);
+    }
+    /// Holds the read tracker until the preview of an edit waits for it and the cancel is pending.
+    fn holdPreview(h: *LoopHarness) void {
+        const reads = &h.tool_state.reads;
+        while (reads.mutex.state.load(.acquire) != .contended) h.io.sleep(.fromMilliseconds(1), .awake) catch break;
+        reached.set(h.io);
+        h.io.sleep(.fromMilliseconds(150), .awake) catch {};
+        reads.mutex.unlock(h.io);
+    }
+
+    const list = [_]tools.Tool{
+        .{ .name = "block_read", .description = "", .schema_json = "{}", .effect = .read, .run = block },
+        .{ .name = "block_exec", .description = "", .schema_json = "{}", .effect = .exec, .run = block },
+        .{ .name = "spin_exec", .description = "", .schema_json = "{}", .effect = .exec, .run = spin },
+        .{ .name = "spin_read", .description = "", .schema_json = "{}", .effect = .read, .run = spin },
+        tools.web_tools.web_fetch,
+    } ++ tools.file_tools.list;
+
+    const Case = struct {
+        script: []const u8,
+        calls: usize = 0,
+        cancelled: usize = 0,
+        hook: enum { none, permission, finish, fetch, start, patch, preview } = .none,
+        /// Part of the one result.
+        text: []const u8 = "",
+        /// A file in the project that must not be there afterwards.
+        absent: []const u8 = "never",
+    };
+
+    fn check(c: Case) !void {
+        const h = try LoopHarness.init(c.script, 10, &list);
+        defer h.deinit();
+        reached = .unset;
+        h.yes = c.hook != .permission and c.hook != .preview;
+        _ = h.turn();
+        switch (c.hook) {
+            .none => {},
+            .permission => h.t.surface = .{ .ctx = h, .onEventFn = quietEvent, .onToolStartFn = RecordingSurface.onToolStart, .onToolResultFn = quietResult, .askPermissionFn = askBlock, .asker = null },
+            .finish => h.t.surface.onEventFn = finishSeen,
+            .fetch => h.tool_state.fetches.fetchFn = fetchBlock,
+            .start => h.t.surface.onToolStartFn = startSeen,
+            .patch => h.tool_state.reads.mutex.lockUncancelable(h.io),
+            .preview => {
+                try h.tmp.dir.writeFile(h.io, .{ .sub_path = "repo/f.txt", .data = "a" });
+                const abs = try std.fs.path.join(h.history_arena.allocator(), &.{ h.root, "f.txt" });
+                try h.tool_state.reads.record(h.io, abs, "a");
+                h.tool_state.reads.mutex.lockUncancelable(h.io);
+            },
+        }
+        var holder = switch (c.hook) {
+            .patch => try h.io.concurrent(holdFirstWrite, .{h}),
+            .preview => try h.io.concurrent(holdPreview, .{h}),
+            else => null,
+        };
+        defer if (holder) |*f| f.cancel(h.io);
+        var fut = try h.io.concurrent(run, .{&h.t});
+        reached.waitTimeout(h.io, .{ .duration = .{ .raw = .fromSeconds(10), .clock = .awake } }) catch |e| {
+            _ = fut.cancel(h.io) catch {};
+            return e;
+        };
+        const t0 = nowMs(h.io);
+        const r = try fut.cancel(h.io);
+        try std.testing.expect(nowMs(h.io) - t0 < 5_000);
+        try std.testing.expectEqual(TurnResult.Status.cancelled, r.status);
+        var results: usize = 0;
+        var cancelled: usize = 0;
+        for (h.history.items) |m| if (m.tool_result) |res| {
+            results += 1;
+            if (res.status == .cancelled) cancelled += 1;
+            try std.testing.expect(res.status != .denied);
+            try std.testing.expect(std.mem.indexOf(u8, res.content, c.text) != null);
+        };
+        const absent = try std.fs.path.join(h.history_arena.allocator(), &.{ "repo", c.absent });
+        try std.testing.expectError(error.FileNotFound, h.tmp.dir.access(h.io, absent, .{}));
+        try std.testing.expectEqual(c.calls, results);
+        try std.testing.expectEqual(c.cancelled, cancelled);
+        try std.testing.expectEqual(@as(u32, 0), h.surface_state.asks);
+        try std.testing.expect(std.mem.endsWith(u8, try h.sessionLog(), "{\"turn_end\":{\"status\":\"cancelled\"}}\n"));
+        try h.expectReplayable();
+    }
+    fn quietEvent(_: *anyopaque, _: gateway.Event) anyerror!void {}
+    fn quietResult(_: *anyopaque, _: chat.ToolResult) anyerror!void {}
+};
+
+fn callsScript(names: []const []const u8) []const u8 {
+    {
+        var s: []const u8 = "{\"tool_calls\":[";
+        for (names, 0..) |n, i| s = s ++ (if (i == 0) "" else ",") ++ "{\"name\":\"" ++ n ++ "\"}";
+        return s ++ "]}\n{\"text\":\"must not be asked for\"}\n";
+    }
+}
+
+test "R13: a task cancelled during a concurrent batch" {
+    try TaskCancel.check(.{ .script = comptime callsScript(&.{ "block_read", "block_read", "block_exec" }), .calls = 3, .cancelled = 3 });
+}
+test "R13: a task cancelled during a tool that runs alone" {
+    try TaskCancel.check(.{ .script = comptime callsScript(&.{ "block_exec", "block_exec" }), .calls = 2, .cancelled = 2 });
+}
+test "R13: a task cancelled during web_fetch" {
+    try TaskCancel.check(.{ .script = "{\"tool_calls\":[{\"name\":\"web_fetch\",\"args\":{\"url\":\"http://x.invalid/\"}}]}\n{\"text\":\"no\"}\n", .calls = 1, .cancelled = 1, .hook = .fetch });
+}
+test "R13: a task cancelled at a permission prompt" {
+    try TaskCancel.check(.{ .script = comptime callsScript(&.{ "block_exec", "block_read" }), .calls = 2, .cancelled = 2, .hook = .permission });
+}
+test "R13: a task cancelled while the preview of a change is worked out" {
+    try TaskCancel.check(.{ .script = "{\"tool_calls\":[{\"name\":\"edit\",\"args\":{\"path\":\"f.txt\",\"old_string\":\"a\",\"new_string\":\"b\"}}]}\n{\"text\":\"no\"}\n", .calls = 1, .cancelled = 1, .hook = .preview });
+}
+test "R13: a task cancelled where no wait notices it, between steps" {
+    try TaskCancel.check(.{ .script = comptime callsScript(&.{"spin_exec"}), .calls = 1, .cancelled = 0 });
+    try TaskCancel.check(.{ .script = comptime callsScript(&.{"spin_read"}), .calls = 1, .cancelled = 0 });
+}
+test "R13: a task cancelled just before a file tool starts" {
+    try TaskCancel.check(.{ .script = "{\"tool_calls\":[{\"name\":\"write\",\"args\":{\"path\":\"new.txt\",\"content\":\"x\"}}]}\n{\"text\":\"no\"}\n", .calls = 1, .cancelled = 1, .hook = .start, .absent = "new.txt" });
+    try TaskCancel.check(.{ .script = "{\"tool_calls\":[{\"name\":\"apply_patch\",\"args\":{\"patch\":\"*** Begin Patch\\n*** Add File: new.txt\\n+x\\n*** End Patch\"}}]}\n{\"text\":\"no\"}\n", .calls = 1, .cancelled = 1, .hook = .start, .absent = "new.txt" });
+}
+test "R13: a task cancelled in the middle of a patch says what was applied" {
+    try TaskCancel.check(.{ .script = "{\"tool_calls\":[{\"name\":\"apply_patch\",\"args\":{\"patch\":\"*** Begin Patch\\n*** Add File: p0.txt\\n+x\\n*** Add File: p1.txt\\n+x\\n*** End Patch\"}}]}\n{\"text\":\"no\"}\n", .calls = 1, .cancelled = 1, .hook = .patch, .text = "applied:\nA p0.txt\nnot applied:\nA p1.txt", .absent = "p1.txt" });
+}
+test "R13: a task cancelled after the last step" {
+    try TaskCancel.check(.{ .script = "{\"text\":\"all\"}\n", .hook = .finish });
+}
+
+test "R20: a call reports its end while a slower one of the same step still runs" {
+    const Seen = struct {
+        var order: [4][]const u8 = undefined;
+        var n: std.atomic.Value(u32) = .init(0);
+        fn finish(_: *anyopaque, call: chat.ToolCall, r: chat.ToolResult, _: u64) void {
+            std.debug.assert(std.mem.eql(u8, call.id, r.call_id));
+            order[n.fetchAdd(1, .acq_rel)] = switch (r.status) {
+                .ok => if (std.mem.eql(u8, r.name, "slow")) "slow" else "fast",
+                .failed => "unknown",
+                else => "other",
+            };
+        }
+        fn slow(ctx: *tools.Context, _: std.json.Value) anyerror!tools.Output {
+            for (0..1000) |_| {
+                if (n.load(.acquire) >= 2) return .{ .text = "s" };
+                try ctx.io.sleep(.fromMilliseconds(10), .awake);
+            }
+            return error.FastNeverReported;
+        }
+        fn fast(_: *tools.Context, _: std.json.Value) anyerror!tools.Output {
+            return .{ .text = "f" };
+        }
+        const list = [_]tools.Tool{
+            .{ .name = "slow", .description = "", .schema_json = "{}", .effect = .read, .run = slow },
+            .{ .name = "fast", .description = "", .schema_json = "{}", .effect = .read, .run = fast },
+        };
+    };
+    const h = try LoopHarness.init(comptime callsScript(&.{ "slow", "fast", "nope" }), 10, &Seen.list);
+    defer h.deinit();
+    Seen.n.store(0, .release);
+    _ = h.turn();
+    h.t.surface.onToolFinishFn = Seen.finish;
+    _ = try runTurn(&h.t, "go");
+    try std.testing.expectEqual(@as(u32, 3), Seen.n.load(.acquire));
+    try std.testing.expectEqualStrings("slow", Seen.order[2]);
+}
+
+test "R20: calls of a reply that was cut off report their end" {
+    const Seen = struct {
+        var n: usize = 0;
+        fn finish(_: *anyopaque, _: chat.ToolCall, r: chat.ToolResult, _: u64) void {
+            if (r.status == .failed) n += 1;
+        }
+    };
+    const h = try LoopHarness.init("{\"tool_calls\":[{\"name\":\"a\"},{\"name\":\"b\"}],\"finish\":\"length\"}\n{\"text\":\"ok\"}\n", 10, &test_tools);
+    defer h.deinit();
+    Seen.n = 0;
+    _ = h.turn();
+    h.t.surface.onToolFinishFn = Seen.finish;
+    _ = try runTurn(&h.t, "go");
+    try std.testing.expectEqual(@as(usize, 2), Seen.n);
+}
+
+test "a failed step that reported no usage logs none" {
+    const h = try LoopHarness.init("{\"fail\":{\"status\":400}}\n", 10, &test_tools);
+    defer h.deinit();
+    const r = try runTurn(h.turn(), "go");
+    try std.testing.expectEqual(TurnResult.Status.failed, r.status);
+    try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, try h.sessionLog(), "\"usage\""));
+}
+
+test "R22: usage is reported per step, with the context of its last attempt" {
+    const h = try LoopHarness.init("", 10, &test_tools);
+    defer h.deinit();
+    const Seen = struct {
+        var step_context: u64 = 0;
+        fn usage(_: *anyopaque, _: chat.Usage, tokens: u64) void {
+            step_context = tokens;
+        }
+    };
+    _ = h.turn();
+    h.t.surface.onUsageFn = Seen.usage;
+    var acc = gateway.Accumulator.init(h.gpa);
+    defer acc.deinit();
+    var tee: Tee = .{ .acc = &acc, .surface = h.t.surface };
+    try tee.sink().emit(.{ .usage = .{ .input_tokens = 100, .output_tokens = 1 } });
+    try tee.sink().emit(.{ .retry = .{ .attempt = 1, .delay_ms = 0, .reason = "x" } });
+    try tee.sink().emit(.{ .usage = .{ .input_tokens = 100, .output_tokens = 7 } });
+    var r: TurnResult = .{ .status = .failed, .steps = 1, .usage = .{} };
+    try logUsage(&h.t, &r, &tee, false);
+    try std.testing.expectEqual(@as(u64, 0), Seen.step_context);
+    r.usage = .{};
+    try logUsage(&h.t, &r, &tee, true);
+    try std.testing.expectEqual(@as(u64, 107), Seen.step_context);
+    try std.testing.expectEqual(@as(u64, 200), r.usage.input_tokens);
+    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, try h.sessionLog(), "\"usage\""));
+}
+
+test "R14: an edit of a file read in the same step is asked with its diff" {
+    const script = "{\"tool_calls\":[{\"name\":\"read\",\"args\":{\"path\":\"a.txt\"}},{\"name\":\"edit\",\"args\":{\"path\":\"a.txt\",\"old_string\":\"1\",\"new_string\":\"2\"}}]}\n{\"text\":\"ok\"}\n";
+    for (0..20) |_| {
+        const h = try LoopHarness.init(script, 10, &tools.file_tools.list);
+        defer h.deinit();
+        try h.tmp.dir.writeFile(h.io, .{ .sub_path = "repo/a.txt", .data = "1\n" });
+        _ = try runTurn(h.turn(), "go");
+        try std.testing.expectEqual(@as(u32, 1), h.surface_state.previews);
+        try std.testing.expectEqual(chat.ToolStatus.ok, h.history.items[3].tool_result.?.status);
+    }
+}
+
+test "a surface that wants no previews gets none" {
+    const h = try LoopHarness.init("{\"tool_calls\":[{\"name\":\"write\",\"args\":{\"path\":\"new.txt\",\"content\":\"x\"}}]}\n{\"text\":\"ok\"}\n", 10, &tools.file_tools.list);
+    defer h.deinit();
+    const t = h.turn();
+    t.surface.wants_previews = false;
+    _ = try runTurn(t, "go");
+    try std.testing.expectEqual(@as(u32, 1), h.surface_state.asks);
+    try std.testing.expectEqual(@as(u32, 0), h.surface_state.previews);
 }

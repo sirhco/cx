@@ -21,6 +21,7 @@
 //! as a whole is not: if a write fails midway, the operations before it stay applied, and
 //! the result lists which were applied and which were not.
 const std = @import("std");
+const builtin = @import("builtin");
 const tool = @import("tool.zig");
 const file_tools = @import("file_tools.zig");
 
@@ -128,6 +129,29 @@ pub fn parseDiag(arena: Allocator, text: []const u8, diag: *Diag) ParseError![]c
     return p.finish(n + 1);
 }
 
+/// A line that names a file.
+pub const Header = struct {
+    kind: enum { add, delete, update, move_to },
+    /// The line's fixed part.
+    prefix: []const u8,
+    /// Empty when it is missing.
+    path: []const u8,
+};
+
+/// Null for every other line. A blank after the colon is not needed.
+pub fn header(line: []const u8) ?Header {
+    if (!std.mem.startsWith(u8, line, "***")) return null;
+    for ([_]Header{
+        .{ .kind = .add, .prefix = "*** Add File:", .path = "" },
+        .{ .kind = .delete, .prefix = "*** Delete File:", .path = "" },
+        .{ .kind = .update, .prefix = "*** Update File:", .path = "" },
+        .{ .kind = .move_to, .prefix = "*** Move to:", .path = "" },
+    }) |h| if (std.mem.startsWith(u8, line, h.prefix)) {
+        return .{ .kind = h.kind, .prefix = h.prefix, .path = std.mem.trim(u8, std.mem.trimEnd(u8, line[h.prefix.len..], " \t\r"), " \t") };
+    };
+    return null;
+}
+
 fn isHunkPrefix(c: u8) bool {
     return c == ' ' or c == '-' or c == '+';
 }
@@ -187,11 +211,11 @@ const Parser = struct {
                 return p.top(n, m);
             },
             .update_start => {
-                if (std.mem.startsWith(u8, m, "*** Move to:")) {
+                if (header(m)) |h| if (h.kind == .move_to) {
                     if (p.move_to != null) return p.diag.fail("line {d}: a second *** Move to", .{n});
-                    p.move_to = try p.pathAfter(n, m, "*** Move to:");
+                    p.move_to = try p.pathOf(n, h);
                     return;
-                }
+                };
                 if (std.mem.startsWith(u8, raw, "@@")) return p.startHunk(n, contextOf(raw[2..]));
                 if (raw.len > 0 and isHunkPrefix(raw[0])) {
                     // Codex accepts a first hunk without its `@@` line.
@@ -238,27 +262,29 @@ const Parser = struct {
             p.state = .done;
             return;
         }
-        if (std.mem.startsWith(u8, m, "*** Add File:")) {
-            try p.startOp(n, try p.pathAfter(n, m, "*** Add File:"));
-            p.add_buf = .empty;
-            p.state = .add;
-        } else if (std.mem.startsWith(u8, m, "*** Delete File:")) {
-            try p.startOp(n, try p.pathAfter(n, m, "*** Delete File:"));
-            try p.ops.append(p.arena, .{ .delete = p.path });
-        } else if (std.mem.startsWith(u8, m, "*** Update File:")) {
-            try p.startOp(n, try p.pathAfter(n, m, "*** Update File:"));
-            p.move_to = null;
-            p.hunks = .empty;
-            p.state = .update_start;
-        } else if (m.len != 0) {
+        if (m.len == 0) return;
+        const h = header(m);
+        if (h == null or h.?.kind == .move_to)
             return p.diag.fail("line {d}: expected *** Add File:, *** Delete File:, *** Update File:, or *** End Patch", .{n});
+        try p.startOp(n, try p.pathOf(n, h.?));
+        switch (h.?.kind) {
+            .add => {
+                p.add_buf = .empty;
+                p.state = .add;
+            },
+            .delete => try p.ops.append(p.arena, .{ .delete = p.path }),
+            .update => {
+                p.move_to = null;
+                p.hunks = .empty;
+                p.state = .update_start;
+            },
+            .move_to => unreachable,
         }
     }
 
-    fn pathAfter(p: *Parser, n: usize, m: []const u8, prefix: []const u8) ParseError![]const u8 {
-        const path = std.mem.trim(u8, m[prefix.len..], " \t");
-        if (path.len == 0) return p.diag.fail("line {d}: missing path after {s}", .{ n, prefix });
-        return path;
+    fn pathOf(p: *Parser, n: usize, h: Header) ParseError![]const u8 {
+        if (h.path.len == 0) return p.diag.fail("line {d}: missing path after {s}", .{ n, h.prefix });
+        return h.path;
     }
 
     fn startOp(p: *Parser, n: usize, path: []const u8) ParseError!void {
@@ -575,8 +601,11 @@ pub const apply_patch: Tool = .{
 
 const Args = struct { patch: []const u8 };
 
+/// Tests set this to act between the two halves of a move.
+var test_before_remove: ?*const fn (std.Io) void = null;
+
 /// One validated operation, ready to write.
-const Step = struct {
+pub const Step = struct {
     op: Op,
     abs: []const u8,
     /// For a move: the destination.
@@ -584,17 +613,25 @@ const Step = struct {
     /// The new content (add, update, move), owned by `ctx.gpa` for updates.
     content: []const u8 = "",
     owned: bool = false,
+    /// The file before a delete or update, in `ctx.arena`.
+    old: []const u8 = "",
+    /// The file to add, or the destination of a move, exists and is overwritten.
+    replaces: bool = false,
     /// Bytes read from disk to validate the step.
     read_len: usize = 0,
 };
 
-fn runApplyPatch(ctx: *Context, args: std.json.Value) anyerror!Output {
+pub const Plan = union(enum) { failed: Output, ok: []Step };
+
+/// Parses the patch and checks every operation without writing. Also used by `preview`.
+/// Free the steps with `freeSteps`.
+pub fn plan(ctx: *Context, args: std.json.Value) !Plan {
     const a = try tool.decodeArgs(Args, ctx, args);
     if (a.patch.len > max_patch_bytes)
         return tool.invalid(ctx, "invalid arguments: patch is larger than {d} bytes", .{max_patch_bytes});
     var diag: Diag = .{};
     const ops = parseDiag(ctx.arena, a.patch, &diag) catch |e| switch (e) {
-        error.InvalidPatch => return file_tools.failed(ctx, "invalid patch: {s}", .{diag.message()}),
+        error.InvalidPatch => return .{ .failed = try file_tools.failed(ctx, "invalid patch: {s}", .{diag.message()}) },
         else => return e,
     };
 
@@ -604,26 +641,42 @@ fn runApplyPatch(ctx: *Context, args: std.json.Value) anyerror!Output {
     var seen: std.StringHashMapUnmanaged([]const u8) = .empty;
     for (ops, steps) |op, *s| {
         s.* = .{ .op = op, .abs = try file_tools.resolve(ctx, opPath(op)) };
-        if (try claim(ctx, &seen, s.abs, opPath(op))) |o| return o;
+        if (try claim(ctx, &seen, s.abs, opPath(op))) |o| return .{ .failed = o };
         if (op == .update) if (op.update.move_to) |dest| {
             s.abs_dest = try file_tools.resolve(ctx, dest);
-            if (try claim(ctx, &seen, s.abs_dest, dest)) |o| return o;
+            if (try claim(ctx, &seen, s.abs_dest, dest)) |o| return .{ .failed = o };
         };
     }
 
-    defer for (steps) |s| if (s.owned) ctx.gpa.free(s.content);
+    var keep = false;
+    defer if (!keep) freeSteps(ctx, steps);
     var held: usize = 0;
     for (steps) |*s| {
-        if (try validate(ctx, s, &diag)) |o| return o;
+        if (try validate(ctx, s, &diag)) |o| return .{ .failed = o };
         held += s.read_len + s.content.len;
         if (held > max_plan_bytes)
-            return file_tools.failed(ctx, "the patch touches more than {d} MiB of file content; split it into smaller patches", .{max_plan_bytes >> 20});
+            return .{ .failed = try file_tools.failed(ctx, "the patch touches more than {d} MiB of file content; split it into smaller patches", .{max_plan_bytes >> 20}) };
     }
+    keep = true;
+    return .{ .ok = steps };
+}
+
+pub fn freeSteps(ctx: *Context, steps: []const Step) void {
+    for (steps) |s| if (s.owned) ctx.gpa.free(s.content);
+}
+
+fn runApplyPatch(ctx: *Context, args: std.json.Value) anyerror!Output {
+    const steps = switch (try plan(ctx, args)) {
+        .failed => |o| return o,
+        .ok => |x| x,
+    };
+    defer freeSteps(ctx, steps);
 
     var out: std.Io.Writer.Allocating = .init(ctx.arena);
     for (steps, 0..) |*s, i| {
         writeStep(ctx, s) catch |e| return stopped(ctx, steps, i, e, false);
-        if (s.abs_dest.len > 0) std.Io.Dir.cwd().deleteFile(ctx.io, s.abs) catch |e| return stopped(ctx, steps, i, e, true);
+        if (builtin.is_test and s.abs_dest.len > 0) if (test_before_remove) |hook| hook(ctx.io);
+        if (s.abs_dest.len > 0) removeMoved(ctx, s.abs) catch |e| return stopped(ctx, steps, i, e, true);
         if (i > 0) try out.writer.writeByte('\n');
         try summary(&out.writer, s.op);
     }
@@ -641,7 +694,10 @@ fn opPath(op: Op) []const u8 {
 /// Fails if another operation already uses the file at `abs`. Paths are compared after
 /// resolving symlinks (of the file, or of its parent directory when it does not exist).
 fn claim(ctx: *Context, seen: *std.StringHashMapUnmanaged([]const u8), abs: []const u8, shown: []const u8) !?Output {
-    const key = identity(ctx, abs) catch abs;
+    const key = identity(ctx, abs) catch |e| switch (e) {
+        error.OutOfMemory, error.Canceled => return e,
+        else => abs,
+    };
     const gop = try seen.getOrPut(ctx.arena, key);
     if (gop.found_existing)
         return try file_tools.failed(ctx, "invalid patch: {s} is the same file as {s}; use one operation per file", .{ shown, gop.value_ptr.* });
@@ -650,7 +706,10 @@ fn claim(ctx: *Context, seen: *std.StringHashMapUnmanaged([]const u8), abs: []co
 }
 
 fn identity(ctx: *Context, abs: []const u8) ![]const u8 {
-    if (std.Io.Dir.realPathFileAbsoluteAlloc(ctx.io, abs, ctx.arena)) |r| return r else |_| {}
+    if (std.Io.Dir.realPathFileAbsoluteAlloc(ctx.io, abs, ctx.arena)) |r| return r else |e| switch (e) {
+        error.OutOfMemory, error.Canceled => return e,
+        else => {},
+    }
     const dir = std.fs.path.dirnamePosix(abs) orelse return abs;
     const real_dir = try std.Io.Dir.realPathFileAbsoluteAlloc(ctx.io, dir, ctx.arena);
     return std.fs.path.join(ctx.arena, &.{ real_dir, std.fs.path.basenamePosix(abs) });
@@ -661,7 +720,7 @@ fn identity(ctx: *Context, abs: []const u8) ![]const u8 {
 fn validate(ctx: *Context, s: *Step, diag: *Diag) !?Output {
     switch (s.op) {
         .add => |x| {
-            if (try checkTarget(ctx, s.abs, x.path)) |o| return o;
+            if (try checkTarget(ctx, s.abs, x.path, &s.replaces)) |o| return o;
             s.content = x.content;
         },
         .delete => |p| {
@@ -670,6 +729,7 @@ fn validate(ctx: *Context, s: *Step, diag: *Diag) !?Output {
                 .failed => |o| return o,
             };
             s.read_len = bytes.len;
+            s.old = bytes;
             ctx.reads.checkContent(ctx.io, s.abs, bytes) catch |e| return try file_tools.refusal(ctx, "delete", p, e);
         },
         .update => |x| {
@@ -678,8 +738,9 @@ fn validate(ctx: *Context, s: *Step, diag: *Diag) !?Output {
                 .failed => |o| return o,
             };
             s.read_len = bytes.len;
+            s.old = bytes;
             ctx.reads.checkContent(ctx.io, s.abs, bytes) catch |e| return try file_tools.refusal(ctx, "edit", x.path, e);
-            if (x.move_to) |dest| if (try checkTarget(ctx, s.abs_dest, dest)) |o| return o;
+            if (x.move_to) |dest| if (try checkTarget(ctx, s.abs_dest, dest, &s.replaces)) |o| return o;
             if (x.hunks.len == 0) {
                 s.content = bytes;
             } else {
@@ -699,10 +760,11 @@ const Existing = union(enum) { bytes: []const u8, failed: Output };
 
 /// The content of a file to update or delete, read with the `edit` size cap.
 fn readExisting(ctx: *Context, abs: []const u8, shown: []const u8) !Existing {
-    const bytes = std.Io.Dir.cwd().readFileAlloc(ctx.io, abs, ctx.arena, .limited(file_tools.max_file_bytes)) catch |e| return .{ .failed = try switch (e) {
+    const bytes = file_tools.readAlloc(ctx, abs, shown) catch |e| return .{ .failed = try switch (e) {
         error.StreamTooLong => file_tools.failed(ctx, "file too large to patch (>10 MiB): {s}", .{shown}),
         error.FileNotFound => file_tools.failed(ctx, "file not found: {s}", .{shown}),
         error.IsDir => file_tools.failed(ctx, "{s} is a directory, not a file", .{shown}),
+        error.NotRegularFile => file_tools.notRegular(ctx, shown),
         error.NotDir => file_tools.failed(ctx, "file not found: {s} (a parent is not a directory)", .{shown}),
         else => return e,
     } };
@@ -711,21 +773,18 @@ fn readExisting(ctx: *Context, abs: []const u8, shown: []const u8) !Existing {
 
 /// Checks a file about to be created or replaced (Add File, Move to): fine when missing;
 /// when it exists it must have been read and be unchanged, like `write`. Directories and
-/// dangling symlinks are refused here so the write phase does not fail on them.
-fn checkTarget(ctx: *Context, abs: []const u8, shown: []const u8) !?Output {
-    const cwd = std.Io.Dir.cwd();
-    const st = cwd.statFile(ctx.io, abs, .{ .follow_symlinks = false }) catch |e| switch (e) {
-        error.FileNotFound => return null,
+/// dangling symlinks are refused here so the write phase does not fail on them. Sets
+/// `replaces` when a file is there.
+fn checkTarget(ctx: *Context, abs: []const u8, shown: []const u8, replaces: *bool) !?Output {
+    const st = std.Io.Dir.cwd().statFile(ctx.io, abs, .{}) catch |e| switch (e) {
+        error.FileNotFound => return file_tools.missingLink(ctx, abs, shown),
         error.NotDir => return try file_tools.failed(ctx, "cannot create {s}: a parent is not a directory", .{shown}),
         else => return e,
     };
-    var kind = st.kind;
-    if (kind == .sym_link) kind = (cwd.statFile(ctx.io, abs, .{}) catch |e| switch (e) {
-        error.FileNotFound => return try file_tools.failed(ctx, "refusing to write {s}: it is a symlink to a missing file", .{shown}),
-        else => return e,
-    }).kind;
-    if (kind == .directory) return try file_tools.failed(ctx, "{s} is a directory, not a file", .{shown});
+    if (st.kind == .directory) return try file_tools.failed(ctx, "{s} is a directory, not a file", .{shown});
+    if (st.kind != .file) return try file_tools.notRegular(ctx, shown);
     ctx.reads.check(ctx.io, abs) catch |e| return try file_tools.refusal(ctx, "write", shown, e);
+    replaces.* = true;
     return null;
 }
 
@@ -733,13 +792,21 @@ fn checkTarget(ctx: *Context, abs: []const u8, shown: []const u8) !?Output {
 /// Written files are recorded as read, so a follow-up patch needs no re-read.
 fn writeStep(ctx: *Context, s: *const Step) !void {
     switch (s.op) {
-        .delete => try std.Io.Dir.cwd().deleteFile(ctx.io, s.abs),
+        .delete => try file_tools.deleteFile(ctx, s.abs),
         .add, .update => {
             const target = if (s.abs_dest.len > 0) s.abs_dest else s.abs;
-            try file_tools.writeFileAtomic(ctx.io, ctx.arena, target, s.content);
+            try file_tools.writeFileAtomic(ctx, target, s.content);
             try ctx.reads.record(ctx.io, target, s.content);
         },
     }
+}
+
+/// Removes the source of a move whose destination is written. A cancel waits until it is done,
+/// so that it never leaves both files; the next wait reports it.
+fn removeMoved(ctx: *Context, abs: []const u8) !void {
+    const was = ctx.io.swapCancelProtection(.blocked);
+    defer _ = ctx.io.swapCancelProtection(was);
+    return file_tools.deleteFile(ctx, abs);
 }
 
 fn summary(w: *std.Io.Writer, op: Op) !void {
@@ -752,7 +819,8 @@ fn summary(w: *std.Io.Writer, op: Op) !void {
 
 /// The result when the write phase fails at step `i`. Earlier steps stay applied (each
 /// was atomic on its own); nothing is rolled back. `moved` means step `i` wrote its move
-/// destination but could not remove the source.
+/// destination but could not remove the source. A cancel of the task gives a cancelled result
+/// that still lists what was applied.
 fn stopped(ctx: *Context, steps: []const Step, i: usize, err: anyerror, moved: bool) !Output {
     var out: std.Io.Writer.Allocating = .init(ctx.arena);
     const w = &out.writer;
@@ -776,7 +844,9 @@ fn stopped(ctx: *Context, steps: []const Step, i: usize, err: anyerror, moved: b
         try w.writeByte('\n');
         try summary(w, s.op);
     }
-    return .{ .text = out.written(), .status = .failed };
+    if (err != error.Canceled) return .{ .text = out.written(), .status = .failed };
+    ctx.task_canceled = true;
+    return .{ .text = out.written(), .status = .cancelled };
 }
 
 // ---------------------------------------------------------------- tests
@@ -1128,4 +1198,39 @@ test "fuzz: patch_apply" {
         }
     };
     try std.testing.fuzz({}, Probe.run, .{ .corpus = &(@import("fuzz_seed").slices(.{"*** Begin Patch\n*** Update File: a\n@@\n-a\n+b\n*** End Patch\n"}) ++ @import("fuzz_corpus").patch_apply.*) });
+}
+
+test "a cancel in the middle of a move finishes the move, then stops the patch" {
+    const t = try TestEnv.init(32768);
+    defer t.deinit();
+    const io = std.testing.io;
+    try t.writeProjectFile("a.txt", "one\n");
+    const S = struct {
+        var half: std.Io.Event = .unset;
+        fn wait(i: std.Io) void {
+            half.set(i);
+            const was = i.swapCancelProtection(.blocked);
+            defer _ = i.swapCancelProtection(was);
+            i.sleep(.fromMilliseconds(150), .awake) catch {};
+        }
+        fn go(env: *TestEnv) chat.ToolResult {
+            const reg = Registry.init(&file_tools.list);
+            _ = reg.execute(&env.ctx, .{ .id = "1", .name = "read", .args_json = "{\"path\":\"a.txt\"}" });
+            return reg.execute(&env.ctx, .{ .id = "2", .name = "apply_patch", .args_json =
+                \\{"patch":"*** Begin Patch\n*** Update File: a.txt\n*** Move to: b.txt\n@@\n-one\n+two\n*** Add File: c.txt\n+c\n*** End Patch"}
+            });
+        }
+    };
+    S.half = .unset;
+    test_before_remove = S.wait;
+    defer test_before_remove = null;
+    var fut = try io.concurrent(S.go, .{t});
+    S.half.waitUncancelable(io);
+    const r = fut.cancel(io);
+    try std.testing.expectEqual(chat.ToolStatus.cancelled, r.status);
+    try std.testing.expect(t.ctx.task_canceled);
+    try std.testing.expect(std.mem.indexOf(u8, r.content, "applied:\nR a.txt -> b.txt\nnot applied:\nA c.txt") != null);
+    try std.testing.expectEqualStrings("two\n", try t.readProjectFile("b.txt"));
+    try std.testing.expectError(error.FileNotFound, t.readProjectFile("a.txt"));
+    try std.testing.expectError(error.FileNotFound, t.readProjectFile("c.txt"));
 }

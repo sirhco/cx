@@ -6,6 +6,8 @@ const event = @import("event.zig");
 
 /// The most bytes `play` reads from `CX_FAKE_SCRIPT`.
 pub const max_script_bytes = 8 << 20;
+/// The most bytes of each message's text or result that `CX_FAKE_LOG` records.
+const max_logged_bytes = 200;
 
 pub const Step = struct {
     text: []const u8 = "",
@@ -14,6 +16,8 @@ pub const Step = struct {
     finish: []const u8 = "",
     fail: ?struct { status: u16, retry_after_ms: ?u64 = null } = null,
     sleep_ms: u64 = 0,
+    /// The step starts once this file is there; relative to cx's working directory.
+    wait_for: []const u8 = "",
     usage: ?shared.chat.Usage = null,
 };
 
@@ -45,6 +49,11 @@ pub const Script = struct {
         } else return error.FakeScriptExhausted;
         if (std.mem.trim(u8, line, " \t\r").len == 0) return error.FakeScriptExhausted;
         const step = try parseStep(a, line);
+        while (step.wait_for.len > 0) {
+            if (cancel.load(.acquire)) return .cancelled;
+            if (std.Io.Dir.cwd().access(io, step.wait_for, .{})) |_| break else |e| if (e != error.FileNotFound) return e;
+            try io.sleep(.fromMilliseconds(10), .awake);
+        }
         var slept: u64 = 0;
         while (slept < step.sleep_ms) : (slept += 50) {
             if (cancel.load(.acquire)) return .cancelled;
@@ -88,7 +97,15 @@ pub const Script = struct {
         for (req.messages) |m| if (m.role == .user) {
             last_user = m.text;
         };
-        const line = try std.json.Stringify.valueAlloc(a, .{ .model = req.model, .system_len = req.system.len, .messages = req.messages.len, .tools = names.items, .last_user = last_user }, .{});
+        const Brief = struct { role: []const u8, text: []const u8 };
+        const history = try a.alloc(Brief, req.messages.len);
+        for (req.messages, history) |m, *b| {
+            const body = if (m.tool_result) |r| r.content else m.text;
+            var n = @min(body.len, max_logged_bytes);
+            while (n > 0 and n < body.len and body[n] & 0xC0 == 0x80) n -= 1;
+            b.* = .{ .role = @tagName(m.role), .text = body[0..n] };
+        }
+        const line = try std.json.Stringify.valueAlloc(a, .{ .model = req.model, .system_len = req.system.len, .messages = req.messages.len, .tools = names.items, .last_user = last_user, .history = history }, .{});
         var f = try std.Io.Dir.cwd().createFile(io, path, .{ .truncate = false });
         defer f.close(io);
         const end = try f.length(io);

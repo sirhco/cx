@@ -138,7 +138,7 @@ fn globWith(ctx: *Context, args: std.json.Value, limits: Limits) anyerror!Output
     if (st.kind != .directory) return file_tools.failed(ctx, "{s} is not a directory", .{shown_path});
     const base = baseOf(ctx, abs);
 
-    const guard = try state_guard.Guard.init(ctx.arena, ctx.io, ctx.env);
+    var guard = try state_guard.Guard.init(ctx.arena, ctx.io, ctx.env);
     var w = walk.Walker.init(ctx.arena, ctx.gpa, ctx.io, base.walk_root, base.sub);
     w.cancel = ctx.cancel;
     w.max_ignore_work = limits.ignore_work;
@@ -151,7 +151,7 @@ fn globWith(ctx: *Context, args: std.json.Value, limits: Limits) anyerror!Output
             if (gm.over) break;
             continue;
         }
-        const mtime: i96 = if (cwd.statFile(ctx.io, e.abs, .{ .follow_symlinks = false })) |s| s.mtime.nanoseconds else |_| 0;
+        const mtime: i96 = if (cwd.statFile(ctx.io, e.abs, .{ .follow_symlinks = false })) |s| s.mtime.nanoseconds else |err| if (err == error.Canceled) return err else 0;
         const shown = display(base, e);
         const p = if (e.kind == .dir) try std.fmt.allocPrint(ctx.arena, "{s}/", .{shown}) else try ctx.arena.dupe(u8, shown);
         try hits.append(ctx.arena, .{ .path = p, .mtime = mtime });
@@ -181,7 +181,7 @@ fn walkNotes(wr: *std.Io.Writer, w: *const walk.Walker) !void {
 
 /// Why a walk ended early or left entries out, if it did.
 fn limitNotes(wr: *std.Io.Writer, w: *const walk.Walker) !void {
-    if (w.skipped_private) try wr.writeAll("[skipped " ++ state_guard.private_state ++ " under CX_HOME: credentials and session logs]\n");
+    if (w.skipped_private) try wr.writeAll("[skipped " ++ state_guard.explained ++ "]\n");
     if (w.ignore_limit) {
         try wr.writeAll("[stopped: .gitignore matching limit reached; narrow the path]\n");
     } else if (w.truncated) {
@@ -213,6 +213,7 @@ const GrepArgs = struct {
 
 const Search = struct {
     ctx: *Context,
+    guard: *state_guard.Guard,
     re: *const regex.Regex,
     fold: bool,
     max_results: usize,
@@ -227,11 +228,12 @@ const Search = struct {
         return s.results >= s.max_results or s.out_of_budget or s.was_cancelled;
     }
 
-    /// Searches one file; skips it if unreadable, too large, or binary.
+    /// Searches one file; skips it if unreadable, too large, or binary. `state_guard.Error` for
+    /// one that is private.
     fn file(s: *Search, abs: []const u8, shown: []const u8) !void {
         const gpa = s.ctx.gpa;
-        const bytes = (walk.readFileNoFollow(s.ctx.io, abs, gpa, max_grep_file_bytes) catch |e| switch (e) {
-            error.OutOfMemory => return e,
+        const bytes = (walk.readFileNoFollow(s.ctx.io, abs, gpa, max_grep_file_bytes, s.guard) catch |e| switch (e) {
+            error.OutOfMemory, error.Canceled, error.PrivateState, error.Undecided => return e,
             else => return,
         }) orelse return;
         defer gpa.free(bytes);
@@ -343,11 +345,11 @@ fn grepWith(ctx: *Context, args: std.json.Value, limits: Limits) anyerror!Output
     };
 
     var out: std.Io.Writer.Allocating = .init(ctx.arena);
-    var s: Search = .{ .ctx = ctx, .re = &re, .fold = a.case_insensitive, .max_results = @intCast(max_results), .out = &out.writer, .budget = limits.regex_work };
+    var guard = try state_guard.Guard.init(ctx.arena, ctx.io, ctx.env);
+    var s: Search = .{ .ctx = ctx, .guard = &guard, .re = &re, .fold = a.case_insensitive, .max_results = @intCast(max_results), .out = &out.writer, .budget = limits.regex_work };
     var gm: GlobMeter = .{ .limit = limits.glob_work };
     defer s.line_buf.deinit(ctx.gpa);
 
-    const guard = try state_guard.Guard.init(ctx.arena, ctx.io, ctx.env);
     var w: ?walk.Walker = null;
     if (st.kind == .directory) {
         const base = baseOf(ctx, abs);
@@ -361,13 +363,18 @@ fn grepWith(ctx: *Context, args: std.json.Value, limits: Limits) anyerror!Output
                 if (gm.over) break;
                 continue;
             };
-            try s.file(e.abs, display(base, e));
+            s.file(e.abs, display(base, e)) catch |err| switch (err) {
+                error.PrivateState, error.Undecided => w.?.skipped_private = true,
+                else => return err,
+            };
             if (s.done()) break;
         }
         if (w.?.cancelled) s.was_cancelled = true;
+    } else if (st.kind != .file) {
+        return file_tools.notRegular(ctx, shown_path);
     } else {
         const shown = if (baseOf(ctx, abs).in_root) baseOf(ctx, abs).sub else abs;
-        try s.file(abs, shown);
+        s.file(abs, shown) catch |e| return file_tools.refusePrivate(ctx, shown_path, e);
     }
 
     if (gm.over) try out.writer.writeAll(glob_limit_note);
@@ -495,7 +502,8 @@ test "grep stops when the regex work budget runs out or the call is cancelled" {
     var re = try regex.compile(std.testing.allocator, "a?a?a?a?a?a?a?a?aaaaaaaaz");
     defer re.deinit(std.testing.allocator);
     var out: std.Io.Writer.Allocating = .init(t.ctx.arena);
-    var s: Search = .{ .ctx = &t.ctx, .re = &re, .fold = false, .max_results = 10, .out = &out.writer, .budget = 1000 };
+    var guard = try state_guard.Guard.init(t.ctx.arena, t.ctx.io, t.ctx.env);
+    var s: Search = .{ .ctx = &t.ctx, .guard = &guard, .re = &re, .fold = false, .max_results = 10, .out = &out.writer, .budget = 1000 };
     defer s.line_buf.deinit(t.ctx.gpa);
     const abs = try std.fs.path.join(t.ctx.arena, &.{ t.root, "a.txt" });
     try s.file(abs, "a.txt");
@@ -563,4 +571,22 @@ test "grep charges empty lines, so an epsilon-heavy pattern over many empty line
     const args = try std.fmt.allocPrint(t.ctx.arena, "{{\"pattern\":\"{s}\"}}", .{&pattern});
     const r = try grepWith(&t.ctx, try testArgs(t, args), .{ .regex_work = 10_000_000 });
     try std.testing.expect(std.mem.indexOf(u8, r.text, "regex work limit reached") != null);
+}
+
+test "a cancel that meets a file does not skip it" {
+    const t = try TestEnv.init(32768);
+    defer t.deinit();
+    try t.writeProjectFile("a.txt", "main\n");
+    const S = struct {
+        fn go(ctx: *Context) anyerror!void {
+            var re = try regex.compile(ctx.gpa, "main");
+            defer re.deinit(ctx.gpa);
+            var out: std.Io.Writer.Allocating = .init(ctx.arena);
+            var guard = try state_guard.Guard.init(ctx.arena, ctx.io, ctx.env);
+            var s: Search = .{ .ctx = ctx, .guard = &guard, .re = &re, .fold = false, .max_results = 1, .out = &out.writer };
+            defer s.line_buf.deinit(ctx.gpa);
+            try s.file(try std.fs.path.join(ctx.arena, &.{ ctx.root, "a.txt" }), "a.txt");
+        }
+    };
+    try std.testing.expectError(error.Canceled, registry.runCanceled(S.go, .{&t.ctx}));
 }

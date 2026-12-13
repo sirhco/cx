@@ -7,6 +7,8 @@ pub const chat = @import("chat.zig");
 pub const net = @import("net.zig");
 pub const deadlines = @import("deadlines.zig");
 pub const process = @import("process.zig");
+pub const sanitize = @import("sanitize.zig");
+pub const regular_file = @import("regular_file.zig");
 
 test {
     std.testing.refAllDecls(@This());
@@ -18,4 +20,6 @@ test {
     _ = @import("net.zig");
     _ = @import("deadlines.zig");
     _ = @import("process.zig");
+    _ = @import("sanitize.zig");
+    _ = @import("regular_file.zig");
 }

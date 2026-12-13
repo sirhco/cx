@@ -7,6 +7,7 @@ pub const text =
     \\cx - a lightweight agentic coding harness
     \\
     \\Usage:
+    \\  cx [-c | -r <id>] [--model <p/m>]   Open the interactive UI
     \\  cx ask [options] "<prompt>"   Run one headless turn
     \\  cx auth login <provider>      Sign in (chatgpt, copilot, google-cloud) or store an API key
     \\  cx auth list                  List stored credentials
@@ -14,7 +15,7 @@ pub const text =
     \\  cx --version                  Print the version
     \\  cx --help                     Print this help
     \\
-    \\ask options:
+    \\ask options (--model, -c and -r also without ask):
     \\  --json            Emit NDJSON events
     \\  --model <p/m>     provider/model, e.g. anthropic/claude-sonnet-5-5
     \\  --yes             Approve every permission prompt for this run

@@ -2,6 +2,7 @@
 //! than `cfg.tool_output.max_bytes` is stored as a session blob and replaced by a preview
 //! plus a handle the model can page through with `read_tool_result`.
 const std = @import("std");
+const builtin = @import("builtin");
 const shared = @import("../shared/shared.zig");
 const config = @import("../config/config.zig");
 const session = @import("../session/session.zig");
@@ -16,6 +17,7 @@ const Output = tool_mod.Output;
 const TodoList = tool_mod.TodoList;
 const ReadTracker = tool_mod.ReadTracker;
 const ShellJobs = tool_mod.ShellJobs;
+const FetchJobs = tool_mod.FetchJobs;
 
 pub const Registry = struct {
     list: []const Tool,
@@ -40,6 +42,9 @@ pub const Registry = struct {
     /// error each become a `.failed` result with a message. Content is always valid UTF-8
     /// (invalid bytes become U+FFFD) and at most the output cap; longer output is stored as a session blob behind a preview and handle.
     /// Content may point into `ctx.arena`.
+    ///
+    /// The tool runs with task cancellation unblocked whatever the caller's setting; a tool
+    /// that ends with `error.Canceled` gives a `.cancelled` result and `ctx.task_canceled`.
     pub fn execute(self: *const Registry, ctx: *Context, call: chat.ToolCall) chat.ToolResult {
         const tool = self.find(call.name) orelse {
             const name = tool_mod.sanitized(ctx.arena, call.name, max_name_in_message);
@@ -51,7 +56,17 @@ pub const Registry = struct {
             return fail(ctx, call, "invalid arguments: not valid JSON");
         if (args != .object) return fail(ctx, call, "invalid arguments: expected a JSON object");
         ctx.arg_error = "";
-        const out = tool.run(ctx, args) catch |e| {
+        const was = ctx.io.swapCancelProtection(.unblocked);
+        if (builtin.mode == .debug) faultForTest(ctx, call.name);
+        const ran = tool.run(ctx, args);
+        // Storing the output must not be what notices a cancel: it would hide it.
+        _ = ctx.io.swapCancelProtection(.blocked);
+        defer _ = ctx.io.swapCancelProtection(was);
+        const out = ran catch |e| {
+            if (e == error.Canceled or e == error.Cancelled) {
+                if (e == error.Canceled) ctx.task_canceled = true;
+                return .{ .call_id = call.id, .name = call.name, .content = cancelled_text, .status = .cancelled };
+            }
             if (e == error.InvalidArguments) return fail(ctx, call, if (ctx.arg_error.len > 0) ctx.arg_error else "invalid arguments");
             if (e == error.PathDenied) {
                 const r = fail(ctx, call, if (ctx.arg_error.len > 0) ctx.arg_error else "denied");
@@ -64,8 +79,20 @@ pub const Registry = struct {
     }
 };
 
+/// Never returns from the tool that `CX_TEST_HANG` names, whatever is cancelled: for tests of
+/// how cx is left then. Panics in the one that `CX_TEST_PANIC` names. Not in release builds.
+fn faultForTest(ctx: *Context, name: []const u8) void {
+    if (std.mem.eql(u8, ctx.env.get("CX_TEST_PANIC") orelse "", name)) @panic("test");
+    if (!std.mem.eql(u8, ctx.env.get("CX_TEST_HANG") orelse return, name)) return;
+    _ = ctx.io.swapCancelProtection(.blocked);
+    while (true) ctx.io.sleep(.fromSeconds(3600), .awake) catch {};
+}
+
 /// Largest argument object accepted, in bytes (room for a whole file in a write call).
 pub const max_args_bytes = 8 << 20;
+
+/// The result of a call that was cancelled while it ran.
+pub const cancelled_text = "[cancelled]";
 
 /// Longest tool name echoed back in an "unknown tool" message.
 const max_name_in_message = 128;
@@ -88,11 +115,41 @@ fn capOutput(ctx: *Context, text: []const u8) ![]const u8 {
     return std.fmt.allocPrint(ctx.arena, "{s}\n[output truncated: {d} bytes total. Read more with read_tool_result(handle=\"{s}\", offset={d})]", .{ preview.text, text.len, handle, preview.consumed });
 }
 
+/// The blob handle in the truncation notice that ends a tool result, or null.
+pub fn outputHandle(content: []const u8) ?[]const u8 {
+    if (!std.mem.endsWith(u8, content, ")]")) return null;
+    const line = if (std.mem.lastIndexOfScalar(u8, content, '\n')) |i| content[i + 1 ..] else content;
+    if (!std.mem.startsWith(u8, line, "[output truncated: ")) return null;
+    const key = "read_tool_result(handle=\"";
+    const at = (std.mem.indexOf(u8, line, key) orelse return null) + key.len;
+    const len = std.mem.indexOfScalar(u8, line[at..], '"') orelse return null;
+    const handle = line[at..][0..len];
+    return if (session.validBlobHandle(handle)) handle else null;
+}
+
 /// The preview without a handle, for when the blob could not be stored.
 fn unstoredPreview(ctx: *Context, text: []const u8, err: anyerror) []const u8 {
     const max = tool_mod.outputCap(ctx);
     const preview = tool_mod.sanitized(ctx.arena, text, max - tool_mod.notice_reserve);
     return std.fmt.allocPrint(ctx.arena, "{s}\n[output truncated: {d} bytes total; the rest could not be stored ({t})]", .{ preview, text.len, err }) catch preview;
+}
+
+/// Runs `f(args)` on its own task with a cancel of that task already pending, for tests.
+pub fn runCanceled(comptime f: anytype, args: anytype) anyerror!void {
+    const io = std.testing.io;
+    const S = struct {
+        fn go(ready: *std.Io.Event, a: @TypeOf(args)) anyerror!void {
+            const was = io.swapCancelProtection(.blocked);
+            ready.set(io);
+            io.sleep(.fromMilliseconds(150), .awake) catch {};
+            _ = io.swapCancelProtection(was);
+            return @call(.auto, f, a);
+        }
+    };
+    var ready: std.Io.Event = .unset;
+    var fut = try io.concurrent(S.go, .{ &ready, args });
+    ready.waitUncancelable(io);
+    return fut.cancel(io);
 }
 
 /// Shared by the tool tests in Tasks 22–26 via `@import("registry.zig").TestEnv`.
@@ -109,6 +166,7 @@ pub const TestEnv = struct {
     reads: ReadTracker,
     todos: TodoList,
     shells: ShellJobs,
+    fetches: FetchJobs,
     net: shared.net.Client,
     cancel: std.atomic.Value(bool),
     ctx: Context,
@@ -144,6 +202,7 @@ pub const TestEnv = struct {
         t.reads = ReadTracker.init(gpa);
         t.todos = .{ .arena = std.heap.ArenaAllocator.init(gpa) };
         t.shells = ShellJobs.init(gpa);
+        t.fetches = FetchJobs.init(gpa);
         t.net = try shared.net.Client.init(gpa, io, &t.env);
         t.cancel = std.atomic.Value(bool).init(false);
         t.ctx = .{
@@ -159,6 +218,7 @@ pub const TestEnv = struct {
             .cancel = &t.cancel,
             .net = &t.net,
             .shells = &t.shells,
+            .fetches = &t.fetches,
             .asker = null,
         };
         return t;
@@ -167,6 +227,7 @@ pub const TestEnv = struct {
     pub fn deinit(t: *TestEnv) void {
         const gpa = t.gpa;
         const io = std.testing.io;
+        t.fetches.deinit(io);
         t.net.deinit();
         t.shells.deinit(io);
         t.todos.arena.deinit();
@@ -178,6 +239,11 @@ pub const TestEnv = struct {
         gpa.free(t.base);
         t.tmp.cleanup();
         gpa.destroy(t);
+    }
+
+    /// Makes `<root>/<rel>` a named pipe.
+    pub fn makeProjectPipe(t: *TestEnv, rel: []const u8) !void {
+        return shared.regular_file.makePipe(try std.fs.path.join(t.ctx.arena, &.{ t.root, rel }));
     }
 
     /// Writes `data` to `<root>/<rel>`, creating parent directories.
@@ -219,6 +285,9 @@ test "oversized output becomes preview + handle; read_tool_result returns the re
     try std.testing.expect(r.content.len <= 1024);
     const h_start = std.mem.indexOf(u8, r.content, "handle=\"").? + 8;
     const handle = r.content[h_start .. h_start + 17];
+    try std.testing.expectEqualStrings(handle, outputHandle(r.content).?);
+    try std.testing.expect(outputHandle("x\n[output truncated: 9 bytes total. Read more with read_tool_result(handle=\"../../etc/passwd\", offset=1)]") == null);
+    try std.testing.expect(outputHandle("plain") == null);
     const args = try std.fmt.allocPrint(t.ctx.arena, "{{\"handle\":\"{s}\",\"offset\":1000,\"limit\":100}}", .{handle});
     const r2 = reg.execute(&t.ctx, .{ .id = "2", .name = "read_tool_result", .args_json = args });
     try std.testing.expectEqual(chat.ToolStatus.ok, r2.status);

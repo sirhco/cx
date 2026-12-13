@@ -296,4 +296,6 @@ test "mock: keeps serving after a malformed request and a connection without one
 
 test {
     _ = @import("providers.zig");
+    _ = @import("ui.zig");
+    _ = @import("leaving.zig");
 }

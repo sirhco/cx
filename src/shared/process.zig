@@ -9,7 +9,13 @@
 //! final SIGKILL, so members that redirected their output elsewhere die too.
 //! Every wait is bounded by a 50 ms poll; nothing blocks past the timeout or a
 //! cancel request.
+//!
+//! `Command` starts every process whose group cx must end, here and in the background jobs of
+//! the `shell` tool, and keeps the group in a table that a signal handler can read: `endNow` and
+//! `killAll` end all of them when cx ends without cleaning up.
 const std = @import("std");
+const builtin = @import("builtin");
+const posix = std.posix;
 const Io = std.Io;
 const File = Io.File;
 const Child = std.process.Child;
@@ -78,15 +84,181 @@ pub fn childEnv(gpa: std.mem.Allocator, env: *const std.process.Environ.Map) !st
     return out;
 }
 
-/// Reaps the child on its own task, so the poll loop can keep enforcing the
+/// Most commands at once; with more, `Command.spawn` fails.
+pub const max_groups = 32;
+
+/// The groups of the commands that run, by their leader's process id. An id is here only while
+/// its leader runs or is a zombie, so that it cannot belong to another process by now.
+var groups: [max_groups]std.atomic.Value(posix.pid_t) = @splat(.init(free));
+const free: posix.pid_t = 0;
+const reserved: posix.pid_t = -1;
+/// Commands that are being started, so that their group is not in `groups` yet.
+var starting: std.atomic.Value(u32) = .init(0);
+/// Calls that are about to signal a group they took from `groups`.
+var signalling: std.atomic.Value(u32) = .init(0);
+/// cx ends: no command may start any more, and one that is being started is ended.
+var closing: std.atomic.Value(bool) = .init(false);
+/// What `endNow` left to the thread that is starting a command, and since when.
+var end_last: std.atomic.Value(?*const fn () void) = .init(null);
+var end_since: std.atomic.Value(i64) = .init(0);
+/// How long a command that is being started can hold up `endNow`, when it is asked again.
+const end_wait_ms = 500;
+
+/// Tests: runs between the start of a command and the entry in `groups`.
+var test_started: ?*const fn (posix.pid_t) void = null;
+
+/// A child process that leads a process group of its own.
+pub const Command = struct {
+    child: Child,
+    /// Also the id of its group.
+    pid: posix.pid_t,
+    group: *std.atomic.Value(posix.pid_t),
+
+    /// `options.pgid` must be 0.
+    pub fn spawn(io: Io, options: std.process.SpawnOptions) !Command {
+        std.debug.assert(options.pgid.? == 0);
+        const group = for (&groups) |*g| {
+            if (g.cmpxchgStrong(free, reserved, .seq_cst, .monotonic) == null) break g;
+        } else return error.TooManyCommands;
+        errdefer group.store(free, .seq_cst);
+        _ = starting.fetchAdd(1, .seq_cst);
+        defer started();
+        if (closing.load(.seq_cst)) return error.Closing;
+        const child = try std.process.spawn(io, options);
+        if (builtin.is_test) if (test_started) |f| f(child.id.?);
+        group.store(child.id.?, .seq_cst);
+        return .{ .child = child, .pid = child.id.?, .group = group };
+    }
+
+    /// Signals every process of the group. Does nothing after `reap`.
+    pub fn signal(c: *const Command, sig: posix.SIG) void {
+        _ = signalling.fetchAdd(1, .seq_cst);
+        defer _ = signalling.fetchSub(1, .seq_cst);
+        if (c.group.load(.seq_cst) == c.pid) killGroup(c.pid, sig);
+    }
+
+    /// Waits until the child has exited, and leaves it a zombie: its id, which is the group's
+    /// too, stays taken until `reap`. Blocks the thread, and takes no notice of a cancel.
+    pub fn waitExit(c: *const Command) Child.Term {
+        const linux = std.os.linux;
+        const on_linux = builtin.os.tag == .linux;
+        var info: if (on_linux) linux.siginfo_t else std.c.siginfo_t = undefined;
+        while (true) {
+            const e = if (on_linux)
+                linux.errno(linux.waitid(.PID, c.pid, &info, linux.W.EXITED | linux.W.NOWAIT, null))
+            else
+                posix.errno(darwin.waitid(darwin.P_PID, @intCast(c.pid), &info, darwin.WEXITED | darwin.WNOWAIT));
+            switch (e) {
+                .SUCCESS => break,
+                .INTR => {},
+                else => return .{ .unknown = 0 },
+            }
+        }
+        const status: u32 = @bitCast(if (on_linux) info.fields.common.second.sigchld.status else info.status);
+        return switch (info.code) {
+            1 => .{ .exited = @truncate(status) }, // CLD_EXITED
+            2, 3 => .{ .signal = @fromBackingInt(@intCast(status)) }, // CLD_KILLED, CLD_DUMPED
+            else => .{ .unknown = status },
+        };
+    }
+
+    /// Waits for the child's exit and forgets its group, whatever still runs in it. Not
+    /// interrupted by a cancel, which would leave a zombie.
+    pub fn reap(c: *Command, io: Io) void {
+        _ = c.waitExit();
+        c.group.store(free, .seq_cst);
+        // Whoever took the id before that still means this group.
+        while (signalling.load(.seq_cst) > 0) std.atomic.spinLoopHint();
+        const was = io.swapCancelProtection(.blocked);
+        defer _ = io.swapCancelProtection(was);
+        _ = c.child.wait(io) catch {};
+    }
+};
+
+const darwin = struct {
+    extern "c" fn waitid(idtype: c_int, id: c_uint, info: *std.c.siginfo_t, options: c_int) c_int;
+    const P_PID = 1;
+    const WEXITED = 4;
+    const WNOWAIT = 0x20;
+};
+
+/// A command has been started, or not. If cx ends meanwhile, its group could not be ended then.
+fn started() void {
+    const others = starting.fetchSub(1, .seq_cst) - 1;
+    if (!closing.load(.seq_cst)) return;
+    killGroups();
+    if (others == 0) if (end_last.load(.seq_cst)) |last| end(last);
+}
+
+/// Only for signal handlers: ends all commands, calls `last` and ends the process with code 1.
+/// Makes only calls that are allowed there, if `last` does, and leaves `errno` as it was.
+///
+/// Returns when a command is being started at this moment, perhaps by the thread that the
+/// signal interrupted: its group is not known yet, so that thread does the rest as soon as it
+/// is. Should that take long, the next call does not wait for it.
+pub fn endNow(last: *const fn () void) void {
+    const saved = getErrno();
+    defer setErrno(saved);
+    closing.store(true, .seq_cst);
+    const asked = end_last.swap(last, .seq_cst) != null;
+    if (!asked) end_since.store(monotonicMs(), .seq_cst);
+    // First this, and then the groups: one that began before is in the table by now.
+    const all_known = starting.load(.seq_cst) == 0;
+    killGroups();
+    if (all_known or (asked and monotonicMs() - end_since.load(.seq_cst) >= end_wait_ms)) end(last);
+}
+
+fn end(last: *const fn () void) noreturn {
+    last();
+    if (builtin.link_libc) std.c._exit(1);
+    std.process.exit(1);
+}
+
+/// Ends all commands, for a process that ends right after this call; none can start any more.
+/// Waits a moment for one that is being started.
+pub fn killAll() void {
+    closing.store(true, .seq_cst);
+    const until = monotonicMs() + end_wait_ms;
+    while (starting.load(.seq_cst) > 0 and monotonicMs() < until) {
+        var none: [0]posix.pollfd = .{};
+        _ = posix.system.poll(&none, 0, 1);
+    }
+    killGroups();
+}
+
+/// For any thread and for signal handlers.
+fn killGroups() void {
+    _ = signalling.fetchAdd(1, .seq_cst);
+    defer _ = signalling.fetchSub(1, .seq_cst);
+    for (&groups) |*g| {
+        const pid = g.load(.seq_cst);
+        if (pid > 0) killGroup(pid, .KILL);
+    }
+}
+
+fn monotonicMs() i64 {
+    var ts: posix.timespec = undefined;
+    _ = posix.system.clock_gettime(.MONOTONIC, &ts);
+    return @as(i64, ts.sec) * 1000 + @divFloor(@as(i64, ts.nsec), 1_000_000);
+}
+
+/// Without libc there is no `errno` that a signal handler could spoil.
+pub fn getErrno() c_int {
+    return if (builtin.link_libc) std.c._errno().* else 0;
+}
+pub fn setErrno(v: c_int) void {
+    if (builtin.link_libc) std.c._errno().* = v;
+}
+
+/// Waits for the child's exit on its own task, so the poll loop can keep enforcing the
 /// timeout even after the child has closed its output.
-const Reaper = struct {
-    child: *Child,
+const Waiter = struct {
+    cmd: *const Command,
     done: std.atomic.Value(bool) = .init(false),
 
-    fn go(r: *Reaper, io: Io) Child.WaitError!Child.Term {
-        defer r.done.store(true, .release);
-        return r.child.wait(io);
+    fn go(w: *Waiter) Child.Term {
+        defer w.done.store(true, .release);
+        return w.cmd.waitExit();
     }
 };
 
@@ -98,12 +270,12 @@ fn feedStdin(io: Io, file: File, bytes: []const u8) void {
 
 const Pump = struct {
     mr: *File.MultiReader,
-    reaper: *Reaper,
+    waiter: *Waiter,
     max_output_bytes: usize,
     eof: bool = false,
 
     fn finished(p: *const Pump) bool {
-        return p.eof and p.reaper.done.load(.acquire);
+        return p.eof and p.waiter.done.load(.acquire);
     }
 
     fn overCap(p: *Pump) bool {
@@ -135,7 +307,7 @@ pub fn run(gpa: std.mem.Allocator, io: Io, opts: RunOptions) !RunResult {
     var env = try childEnv(gpa, opts.env);
     defer env.deinit();
 
-    var child = try std.process.spawn(io, .{
+    var cmd = try Command.spawn(io, .{
         .argv = opts.argv,
         .cwd = if (opts.cwd) |c| .{ .path = c } else .inherit,
         .environ_map = &env,
@@ -144,7 +316,7 @@ pub fn run(gpa: std.mem.Allocator, io: Io, opts: RunOptions) !RunResult {
         .stderr = .pipe,
         .pgid = 0,
     });
-    const pid = child.id.?;
+    const child = &cmd.child;
     // Own the pipe ends: `wait` would close them under in-flight reads.
     const stdin_file = child.stdin;
     const stdout_file = child.stdout.?;
@@ -155,18 +327,23 @@ pub fn run(gpa: std.mem.Allocator, io: Io, opts: RunOptions) !RunResult {
     defer stdout_file.close(io);
     defer stderr_file.close(io);
 
-    var reaper: Reaper = .{ .child = &child };
-    var reaper_fut = io.concurrent(Reaper.go, .{ &reaper, io }) catch |err| {
-        if (stdin_file) |f| f.close(io);
-        killGroup(pid, .KILL);
-        _ = child.wait(io) catch {};
-        return err;
-    };
-    // Any early return must still leave no process behind and no zombie.
+    // On every way out no process is left behind, and no zombie. Members that closed or
+    // redirected their output can still run when the child has exited; this reaches them too.
     var reaped = false;
     defer if (!reaped) {
-        killGroup(pid, .KILL);
-        _ = reaper_fut.await(io) catch {};
+        cmd.signal(.KILL);
+        cmd.reap(io);
+    };
+
+    var waiter: Waiter = .{ .cmd = &cmd };
+    var waiter_fut = io.concurrent(Waiter.go, .{&waiter}) catch |err| {
+        if (stdin_file) |f| f.close(io);
+        return err;
+    };
+    var exited = false;
+    defer if (!exited) {
+        cmd.signal(.KILL);
+        _ = awaitExit(&waiter_fut, io);
     };
 
     var feeder: ?Io.Future(void) = null;
@@ -185,9 +362,10 @@ pub fn run(gpa: std.mem.Allocator, io: Io, opts: RunOptions) !RunResult {
     mr.init(gpa, io, mr_buf.toStreams(), &.{ stdout_file, stderr_file });
     defer mr.deinit();
 
-    var pump: Pump = .{ .mr = &mr, .reaper = &reaper, .max_output_bytes = opts.max_output_bytes };
+    var pump: Pump = .{ .mr = &mr, .waiter = &waiter, .max_output_bytes = opts.max_output_bytes };
     const start = nowMs(io);
     var stop: Stop = .none;
+    var canceled = false;
     // When the direct child was first seen exited while output stayed open.
     var exited_at: ?u64 = null;
     while (!pump.finished()) {
@@ -199,7 +377,7 @@ pub fn run(gpa: std.mem.Allocator, io: Io, opts: RunOptions) !RunResult {
             stop = .cancelled;
         } else if (now - start >= opts.timeout_ms) {
             stop = .timed_out;
-        } else if (reaper.done.load(.acquire)) {
+        } else if (waiter.done.load(.acquire)) {
             // Only a background member of the group can still hold the output.
             const t0 = exited_at orelse now;
             exited_at = t0;
@@ -209,22 +387,27 @@ pub fn run(gpa: std.mem.Allocator, io: Io, opts: RunOptions) !RunResult {
     }
 
     if (stop != .none) {
-        killGroup(pid, .TERM);
+        cmd.signal(.TERM);
         // Keep draining during the grace period so a child blocked on a full
         // pipe can act on SIGTERM; stop early once everything is gone.
         const grace_end = nowMs(io) + opts.kill_grace_ms;
         while (!pump.finished() and !pump.overCap() and nowMs(io) < grace_end) {
-            pump.step(io) catch break;
+            pump.step(io) catch |e| {
+                // Reported below, once the child is reaped.
+                canceled = e == error.Canceled;
+                break;
+            };
         }
-        killGroup(pid, .KILL);
+        cmd.signal(.KILL);
     }
 
-    const term = try reaper_fut.await(io);
+    const term = awaitExit(&waiter_fut, io);
+    exited = true;
+    cmd.signal(.KILL);
+    cmd.reap(io);
     reaped = true;
-    // Members that closed or redirected their output are still running; the
-    // group id stays reserved while any member is alive, so this reaches them.
-    killGroup(pid, .KILL);
 
+    if (canceled) return error.Canceled;
     // The grace-period drain ignores errors; surface any it hit.
     try mr.checkAnyError();
     // Interrupt reads still pending after a kill before taking the buffers.
@@ -254,6 +437,13 @@ pub fn run(gpa: std.mem.Allocator, io: Io, opts: RunOptions) !RunResult {
 
 fn nowMs(io: Io) u64 {
     return @intCast(Io.Timestamp.now(io, .awake).toMilliseconds());
+}
+
+/// Waits for the child's exit, also when this task is cancelled: the waiter uses `run`'s frame.
+fn awaitExit(fut: *Io.Future(Child.Term), io: Io) Child.Term {
+    const was = io.swapCancelProtection(.blocked);
+    defer _ = io.swapCancelProtection(was);
+    return fut.await(io);
 }
 
 /// Signals every process in the group led by `pid`. A group that is already
@@ -580,4 +770,193 @@ test "a background child with its output redirected is killed when the run ends"
     try std.testing.expect(!r.timed_out);
     try std.testing.expectEqual(@as(?u8, 0), r.exit_code);
     try expectGone(io, try firstLinePid(r.output));
+}
+
+test "a cancel of the task during the grace period leaves no zombie" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(dir);
+    var env = try testEnv(gpa);
+    defer env.deinit();
+    const S = struct {
+        fn go(cwd: []const u8, e: *const std.process.Environ.Map) anyerror!void {
+            const r = try run(std.testing.allocator, std.testing.io, .{
+                .argv = &.{ "/bin/sh", "-c", "trap 'echo > termed' TERM; echo $$ > pid; while :; do sleep 0.05; done" },
+                .cwd = cwd,
+                .env = e,
+                .timeout_ms = 300,
+                .kill_grace_ms = 10_000,
+            });
+            std.testing.allocator.free(r.output);
+        }
+    };
+    var fut = try io.concurrent(S.go, .{ dir, &env });
+    // The trap shows that the grace period has begun.
+    var waited: u32 = 0;
+    while (waited < 5_000) : (waited += 10) {
+        if (tmp.dir.access(io, "termed", .{})) |_| break else |_| {}
+        try io.sleep(.fromMilliseconds(10), .awake);
+    }
+    try std.testing.expectError(error.Canceled, fut.cancel(io));
+    try std.testing.expect(waited < 5_000);
+    var buf: [32]u8 = undefined;
+    // A zombie of ours would stay: nobody else reaps it.
+    try expectGone(io, try firstLinePid(try tmp.dir.readFile(io, "pid", &buf)));
+}
+
+const pty = @import("pty");
+
+/// Whether no process is left in the group. Its last members can be zombies for a moment.
+fn groupGone(pid: posix.pid_t) !bool {
+    if (pid <= 1) return error.NoGroup; // `kill` would mean others
+    for (0..2000) |_| {
+        if (posix.errno(posix.system.kill(-pid, @fromBackingInt(@intCast(0)))) == .SRCH) return true;
+        pty.pause();
+    }
+    _ = posix.system.kill(-pid, .KILL);
+    return false;
+}
+
+/// In processes of their own, because cx ends there.
+const EndTest = struct {
+    /// The group of the command, and what `last` saw.
+    var group: pty.Flag = undefined;
+    var ended: pty.Flag = undefined;
+
+    fn last() void {
+        ended.set(ended.load() + 1);
+    }
+    fn begin(io: Io) !Command {
+        const c = try Command.spawn(io, .{ .argv = &.{ "/bin/sh", "-c", "trap '' TERM HUP INT; sleep 30 & wait" }, .pgid = 0 });
+        group.set(@intCast(c.pid));
+        return c;
+    }
+    fn running() !void {
+        var threaded: Io.Threaded = .init(std.heap.page_allocator, .{});
+        _ = try begin(threaded.io());
+        errnoKept();
+        return error.StillRuns;
+    }
+    fn errnoKept() void {
+        if (builtin.link_libc) std.c._errno().* = @backingInt(posix.E.DOM);
+        endNow(last);
+    }
+    /// What a signal does that comes between the start of a command and its entry in the table.
+    fn interrupted(pid: posix.pid_t) void {
+        group.set(@intCast(pid));
+        if (builtin.link_libc) std.c._errno().* = @backingInt(posix.E.DOM);
+        endNow(last); // returns, because this is the thread that starts it
+        if (ended.load() != 0) ended.set(100);
+        if (builtin.link_libc and std.c._errno().* != @backingInt(posix.E.DOM)) ended.set(200);
+    }
+    fn whileStarting() !void {
+        test_started = interrupted;
+        var threaded: Io.Threaded = .init(std.heap.page_allocator, .{});
+        _ = try begin(threaded.io());
+        return error.StillRuns;
+    }
+    /// The start takes too long for whoever asks again.
+    fn slowStart(pid: posix.pid_t) void {
+        group.set(@intCast(pid));
+        endNow(last);
+        endNow(last);
+        if (ended.load() != 0) ended.set(100);
+        for (0..end_wait_ms + 20) |_| pty.pause();
+        endNow(last);
+    }
+    fn whileHanging() !void {
+        test_started = slowStart;
+        var threaded: Io.Threaded = .init(std.heap.page_allocator, .{});
+        _ = try begin(threaded.io());
+        return error.StillRuns;
+    }
+    /// Another thread starts commands all the time while this one ends the process.
+    fn race() !void {
+        const S = struct {
+            fn go(io: Io) void {
+                while (true) {
+                    const c = Command.spawn(io, .{ .argv = &.{ "/bin/sleep", "30" }, .pgid = 0 }) catch continue;
+                    group.set(@intCast(c.pid));
+                }
+            }
+        };
+        const delay = ended.load();
+        ended.set(0);
+        var threaded: Io.Threaded = .init(std.heap.page_allocator, .{});
+        (try std.Thread.spawn(.{}, S.go, .{threaded.io()})).detach();
+        while (group.load() == 0) std.atomic.spinLoopHint();
+        for (0..delay * 2000) |_| std.atomic.spinLoopHint();
+        if (delay % 2 == 0) {
+            endNow(last);
+            while (true) pty.pause(); // the other thread ends the process
+        }
+        killAll();
+        if (builtin.link_libc) std.c._exit(1);
+        std.process.exit(1);
+    }
+};
+
+test "R4: endNow ends every command and the process, also one that is just being started" {
+    EndTest.group = try .init();
+    defer EndTest.group.deinit();
+    EndTest.ended = try .init();
+    defer EndTest.ended.deinit();
+    inline for (.{ EndTest.running, EndTest.whileStarting, EndTest.whileHanging }) |child| {
+        EndTest.group.set(0);
+        EndTest.ended.set(0);
+        try std.testing.expectEqual(pty.End{ .exit = 1 }, try pty.wait(try pty.fork(child, .{})));
+        try std.testing.expectEqual(@as(u32, 1), EndTest.ended.load());
+        const gone = try groupGone(@intCast(EndTest.group.load()));
+        // Only a start that hangs is given up.
+        try std.testing.expectEqual(child != EndTest.whileHanging, gone);
+    }
+}
+
+test "R4: no command outlives endNow or killAll, whatever moment of its start they hit" {
+    EndTest.group = try .init();
+    defer EndTest.group.deinit();
+    EndTest.ended = try .init();
+    defer EndTest.ended.deinit();
+    for (0..40) |i| {
+        EndTest.group.set(0);
+        EndTest.ended.set(@intCast(i));
+        const pid = try pty.fork(EndTest.race, .{});
+        try std.testing.expectEqual(pty.End{ .exit = 1 }, try pty.wait(pid));
+        // The command that began last is the only one that can have been missed.
+        try std.testing.expect(try groupGone(@intCast(EndTest.group.load())));
+    }
+}
+
+test "a full table refuses a command, and a reaped one leaves it without its group being hit" {
+    const io = std.testing.io;
+    var cmds: [max_groups]Command = undefined;
+    var n: usize = 0;
+    defer for (cmds[0..n]) |*c| {
+        c.signal(.KILL);
+        c.reap(io);
+    };
+    while (n < max_groups) : (n += 1) cmds[n] = try Command.spawn(io, .{ .argv = &.{ "/bin/sleep", "30" }, .pgid = 0 });
+    const more: std.process.SpawnOptions = .{ .argv = &.{ "/bin/sh", "-c", "exit 7" }, .pgid = 0 };
+    try std.testing.expectError(error.TooManyCommands, Command.spawn(io, more));
+    n -= 1;
+    cmds[n].signal(.KILL);
+    try std.testing.expectEqual(Child.Term{ .signal = .KILL }, cmds[n].waitExit());
+    cmds[n].reap(io);
+    var c = try Command.spawn(io, more);
+    try std.testing.expectEqual(Child.Term{ .exited = 7 }, c.waitExit());
+    // It has exited, but its id is not free yet.
+    try posix.kill(c.pid, @fromBackingInt(@intCast(0)));
+    c.reap(io);
+    try std.testing.expectError(error.ProcessNotFound, posix.kill(c.pid, @fromBackingInt(@intCast(0))));
+    // Its place in the table may have another group by now.
+    var next = try Command.spawn(io, .{ .argv = &.{ "/bin/sleep", "30" }, .pgid = 0 });
+    c.signal(.KILL);
+    try io.sleep(.fromMilliseconds(50), .awake);
+    try posix.kill(next.pid, @fromBackingInt(@intCast(0)));
+    next.signal(.TERM);
+    try std.testing.expectEqual(Child.Term{ .signal = .TERM }, next.waitExit());
+    next.reap(io);
 }

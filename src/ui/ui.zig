@@ -1,0 +1,33 @@
+//! The inline terminal UI behind `cx` without a subcommand.
+const std = @import("std");
+const run_mod = @import("run.zig");
+pub const tty = @import("tty.zig");
+
+pub const Options = run_mod.Options;
+pub const run = run_mod.run;
+
+test {
+    _ = @import("width.zig");
+    _ = @import("style.zig");
+    _ = @import("wrap.zig");
+    _ = @import("keys.zig");
+    _ = @import("tty.zig");
+    _ = @import("live.zig");
+    _ = @import("block_parse.zig");
+    _ = @import("highlight.zig");
+    _ = @import("markdown.zig");
+    _ = @import("editor.zig");
+    _ = @import("picker.zig");
+    _ = @import("complete.zig");
+    _ = @import("written.zig");
+    _ = @import("diff.zig");
+    _ = @import("cards.zig");
+    _ = @import("bridge.zig");
+    _ = @import("footer.zig");
+    _ = @import("view.zig");
+    _ = @import("prompt.zig");
+    _ = @import("commands.zig");
+    _ = @import("app.zig");
+    _ = @import("walk.zig");
+    _ = @import("run.zig");
+}

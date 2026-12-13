@@ -21,7 +21,7 @@ This is the umbrella architecture spec. Each milestone (M1–M4, see Design §11
   - `src/core/permissions/permissions.zig`: permission modes.
   - `src/core/indexer/`, `src/core/regex/`: in-process gitignore-aware file index and linear-time regex.
   - `src/core/compactor/`: compaction that keeps the full text on disk.
-  - `src/ui/render_engine/`: inline scrollback renderer.
+  - `src/core/agent/presentation/`: markdown block parsing and code highlighting. (`src/ui/render_engine/` is not ported: it depends on most of fx's 208,000-line UI. cx has its own renderer; see `2026-12-12-cx-m1b2-inline-ui-design.md`.)
   - `src/core/shared/net_proxy.zig`, `process_group.zig`: network and process helpers.
   - Fuzz pattern: `src/fuzz_targets.zig` (registry root), `tests/fuzz/targets.json` (entries `{name, module, test, iterations}`), `tests/fuzz/corpus/` (embedded through a generated `fuzz_corpus` build module), and a nightly per-target CI job. `zig build fuzz` replays saved inputs; `zig build fuzz --fuzz=N` searches for new ones.
   - Note: `src/main.zig` (20k lines), `src/core/agent/runtime/orchestrator.zig` (18k), and `src/core/agent/worker_runtime.zig` (15k) are monoliths; cx does not port them.
@@ -150,7 +150,7 @@ This is the umbrella architecture spec. Each milestone (M1–M4, see Design §11
 
 **Surfaces**
 - R28. `cx` (no subcommand) starts the inline UI. Finished transcript blocks are written to normal terminal scrollback; only the live region is redrawn.
-- R29. The inline UI supports markdown rendering, diffs for edits, collapsible tool cards, `@file` completion, slash commands (`/model`, `/clear`, `/resume`, `/cost` in M1; `/mode`, shift-tab mode cycling, and `/compact` added in M2; `/agents` and `/mcp` added in M3), and a footer showing model, mode, context %, and session cost.
+- R29. The inline UI supports markdown rendering, diffs for edits, short tool cards (Ctrl-O prints the full output), `@file` completion, slash commands (`/model`, `/clear`, `/resume`, `/cost` in M1; `/mode`, shift-tab mode cycling, and `/compact` added in M2; `/agents` and `/mcp` added in M3), and a footer showing model, mode, context %, and session cost.
 - R30. All external text is stripped of terminal control sequences before rendering.
 - R31. `cx ask "<prompt>" [--json] [--model M] [--yes]` runs one turn headlessly (`--mode X` added in M2).
   - `--yes` answers every permission `ask` with allow for that run. In M2 and later, danger-rule asks still deny under `--yes` unless the mode is `full-access`.
@@ -216,7 +216,7 @@ tests/
 | `lsp/` | Lazy LSP clients, incremental sync, diagnostics wait | `Lsp.diagnosticsAfterEdit(path, 3s)` | shared |
 | `vcs/` | git subprocess wrapper, worktrees | `Worktrees.create/remove/list` | shared |
 | `workflow/` | tdd/sdd/plan engines driving `agent.runTurn` | `Workflow.run(kind, spec, opts)` | agent, subagent, vcs |
-| `ui/` | Inline renderer (fx `render_engine` core), composer, markdown/diff, footer; implements `EventSink` | `InlineUi.sink()` | shared |
+| `ui/` | Inline renderer (cx's own), composer, markdown/diff, footer; implements `agent.Surface` | `ui.run(options)` | shared, config, runtime, agent, gateway, session, tools |
 | `acp/` | JSON-RPC stdio server; implements `EventSink` and the permission prompter | `Acp.serve(rt)` | agent, shared |
 | `cli/` | Subcommand parsing and dispatch; `ask` NDJSON sink | `Cli.run(argv)` | all surfaces |
 | `runtime/` | Composition root object holding config, auth, gateway, tools, sessions, MCP, LSP | `Runtime.init/deinit` | everything above |
@@ -303,7 +303,7 @@ Config: `provider.google-cloud.{project, location}` (default `location: "global"
 
 ### 8. Surfaces
 
-- **Inline UI:** ported fx `render_engine` core (frame builder, terminal diff, frozen prefix, live region), plus a small built-in syntax highlighter (zig, rust, go, ts/js, python, c/c++, json, yaml, shell, markdown).
+- **Inline UI:** a small renderer written for cx: finished blocks go to scrollback, and only a live region below them is redrawn. It has a small built-in syntax highlighter (zig, rust, go, ts/js, python, c/c++, json, yaml, shell, markdown). Detailed in `2026-12-12-cx-m1b2-inline-ui-design.md`.
 - **`ask --json`:** serializes `Event` and tool results as NDJSON.
 - **ACP:** `acp/` maps ACP methods to `Runtime` and `agent.runTurn`, using the same `EventSink`.
 

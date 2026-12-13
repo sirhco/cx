@@ -10,6 +10,7 @@
 //! are cx's private state are skipped (and never entered) and `skipped_private` is set.
 const std = @import("std");
 const ignore = @import("ignore.zig");
+const regular_file = @import("../../shared/shared.zig").regular_file;
 const state_guard = @import("../state_guard.zig");
 
 /// Most directory entries read in one walk.
@@ -34,7 +35,8 @@ pub const Kind = enum { file, dir };
 /// only until the next call to `next`.
 pub const Entry = struct { rel: []const u8, abs: []const u8, kind: Kind };
 
-const Child = struct { name: []const u8, kind: Kind };
+/// `private`: `guard` hides it.
+const Child = struct { name: []const u8, kind: Kind, private: bool };
 
 const Frame = struct {
     dir_rel: []const u8,
@@ -60,13 +62,9 @@ pub const Walker = struct {
     /// The walk stopped because `max_ignore_work` ran out.
     ignore_limit: bool = false,
     /// Skips cx's private state; see `state_guard`.
-    guard: ?*const state_guard.Guard = null,
-    /// An entry was skipped because `guard` covers it.
+    guard: ?*state_guard.Guard = null,
+    /// An entry was skipped because `guard` hides it.
     skipped_private: bool = false,
-    /// Real path of `root_abs/sub`, set at start when `guard` is set. Nothing below the
-    /// start is a followed symlink, so an entry's real path is this plus its rel past `sub`.
-    real_start: []const u8 = "",
-    real_buf: std.ArrayList(u8) = .empty,
 
     stack: std.ArrayList(Frame) = .empty,
     lists: std.ArrayList(*const ignore.PatternList) = .empty,
@@ -121,13 +119,13 @@ pub const Walker = struct {
             };
             if (decision == .excluded) continue;
             if (self.root_abs.len + 1 + rel.len > std.Io.Dir.max_path_bytes) continue;
-            if (self.guard) |g| if (g.coversReal(try self.realOf(rel))) {
+            if (child.private) {
                 self.skipped_private = true;
                 continue;
-            };
+            }
             if (child.kind == .dir) {
                 const owned = try self.arena.dupe(u8, rel);
-                try self.enterDir(owned);
+                if (!try self.enterDir(owned)) continue;
                 // `enterDir` reuses `abs_buf`, so the path is built after it.
                 return .{ .rel = owned, .abs = try self.absOf(owned), .kind = .dir };
             }
@@ -138,7 +136,6 @@ pub const Walker = struct {
 
     fn start(self: *Walker) !void {
         self.started = true;
-        if (self.guard != null) self.real_start = try state_guard.realish(self.arena, self.io, try self.arena.dupe(u8, try self.absOf(self.sub)));
         try self.loadIgnore(".git/info/exclude", "");
         // Lists run from lowest to highest precedence: info/exclude, then the root and each
         // directory down to `sub` (whose own list `enterDir` loads).
@@ -152,19 +149,7 @@ pub const Walker = struct {
         // `decide` is used per entry rather than `isPathExcluded`: excluded directories are
         // never entered, so it gives the same answer, and an explicitly requested `sub` is
         // still searched when an ancestor rule excludes it.
-        try self.enterDir(try self.arena.dupe(u8, self.sub));
-    }
-
-    /// The real path of entry `rel` (which starts with `sub`).
-    fn realOf(self: *Walker, rel: []const u8) ![]const u8 {
-        self.real_buf.clearRetainingCapacity();
-        try self.real_buf.appendSlice(self.arena, self.real_start);
-        const below = std.mem.trimStart(u8, rel[self.sub.len..], "/");
-        if (below.len > 0) {
-            if (self.real_start.len == 0 or self.real_start[self.real_start.len - 1] != '/') try self.real_buf.append(self.arena, '/');
-            try self.real_buf.appendSlice(self.arena, below);
-        }
-        return self.real_buf.items;
+        _ = try self.enterDir(try self.arena.dupe(u8, self.sub));
     }
 
     fn absOf(self: *Walker, rel: []const u8) ![]const u8 {
@@ -190,8 +175,8 @@ pub const Walker = struct {
             return;
         }
         const abs = try self.arena.dupe(u8, try self.absOf(rel_path));
-        const contents = (readFileNoFollow(self.io, abs, self.gpa, max_ignore_file_bytes) catch |e| switch (e) {
-            error.OutOfMemory => return e,
+        const contents = (readFileNoFollow(self.io, abs, self.gpa, max_ignore_file_bytes, self.guard) catch |e| switch (e) {
+            error.OutOfMemory, error.Canceled => return e,
             else => return,
         }) orelse return;
         defer self.gpa.free(contents);
@@ -203,8 +188,8 @@ pub const Walker = struct {
     }
 
     /// Lists `dir_rel` (sorted by name), loads its `.gitignore`, and pushes a frame. An
-    /// unreadable directory gets an empty frame.
-    fn enterDir(self: *Walker, dir_rel: []const u8) !void {
+    /// unreadable directory gets an empty frame. False, and no frame, for a private one.
+    fn enterDir(self: *Walker, dir_rel: []const u8) !bool {
         const ignore_len = self.lists.items.len;
         try self.loadDirIgnore(dir_rel);
         var children: std.ArrayList(Child) = .empty;
@@ -213,11 +198,26 @@ pub const Walker = struct {
             // The starting directory was named by the caller and may be a symlink; below it
             // nothing is followed.
             const is_start = std.mem.eql(u8, dir_rel, self.sub);
-            var dir = std.Io.Dir.cwd().openDir(self.io, abs, .{ .iterate = true, .follow_symlinks = is_start }) catch break :list;
+            var dir = std.Io.Dir.cwd().openDir(self.io, abs, .{ .iterate = true, .follow_symlinks = is_start }) catch |e| switch (e) {
+                error.Canceled => return error.Canceled,
+                else => break :list,
+            };
             defer dir.close(self.io);
+            const in = if (self.guard) |g| g.folder(dir) catch |e| switch (e) {
+                error.Undecided => state_guard.Folder{ .private = true },
+                else => return e,
+            } else state_guard.Folder{};
+            if (in.private) {
+                self.skipped_private = true;
+                self.lists.shrinkRetainingCapacity(ignore_len);
+                return false;
+            }
             var it = dir.iterate();
             while (true) {
-                const e = (it.next(self.io) catch break) orelse break;
+                const e = (it.next(self.io) catch |err| switch (err) {
+                    error.Canceled => return error.Canceled,
+                    else => break,
+                }) orelse break;
                 if (std.mem.eql(u8, e.name, ".git")) continue;
                 if (self.listed >= self.max_entries) {
                     self.truncated = true;
@@ -227,14 +227,21 @@ pub const Walker = struct {
                 const kind: Kind = switch (e.kind) {
                     .file => .file,
                     .directory => .dir,
-                    .unknown => switch ((dir.statFile(self.io, e.name, .{ .follow_symlinks = false }) catch continue).kind) {
+                    .unknown => switch ((dir.statFile(self.io, e.name, .{ .follow_symlinks = false }) catch |err| switch (err) {
+                        error.Canceled => return error.Canceled,
+                        else => continue,
+                    }).kind) {
                         .file => .file,
                         .directory => .dir,
                         else => continue,
                     },
                     else => continue, // symlinks, devices, pipes, sockets
                 };
-                try children.append(self.arena, .{ .name = try self.arena.dupe(u8, e.name), .kind = kind });
+                const private = if (self.guard) |g| g.hides(dir, in, e, kind == .file) catch |err| switch (err) {
+                    error.Undecided => true,
+                    else => return err,
+                } else false;
+                try children.append(self.arena, .{ .name = try self.arena.dupe(u8, e.name), .kind = kind, .private = private });
             }
         }
         std.mem.sort(Child, children.items, {}, struct {
@@ -243,16 +250,17 @@ pub const Walker = struct {
             }
         }.lt);
         try self.stack.append(self.arena, .{ .dir_rel = dir_rel, .children = children.items, .ignore_len = ignore_len });
+        return true;
     }
 };
 
 /// Reads a regular file without following a symlink at `abs`. Returns null if the file is
-/// larger than `max_bytes`; the caller frees the result with `gpa`.
-pub fn readFileNoFollow(io: std.Io, abs: []const u8, gpa: std.mem.Allocator, max_bytes: usize) !?[]u8 {
-    var file = try std.Io.Dir.cwd().openFile(io, abs, .{ .follow_symlinks = false, .allow_directory = false });
+/// larger than `max_bytes`; the caller frees the result with `gpa`. `guard` checks the opened file.
+pub fn readFileNoFollow(io: std.Io, abs: []const u8, gpa: std.mem.Allocator, max_bytes: usize, guard: ?*state_guard.Guard) !?[]u8 {
+    var file = try regular_file.open(io, abs, .{ .follow_symlinks = false });
     defer file.close(io);
+    if (guard) |g| try g.checkOpened(file);
     const st = try file.stat(io);
-    if (st.kind != .file) return error.NotAFile;
     if (st.size > max_bytes) return null;
     var reader = file.reader(io, &.{});
     return reader.interface.allocRemaining(gpa, .limited(max_bytes + 1)) catch |e| switch (e) {
@@ -351,7 +359,7 @@ test "walker never follows symlinks, so it cannot leave the tree or loop" {
     var w = try t.walk("in");
     try testing.expectEqualStrings("f:in/a.txt", try collect(t.arena.allocator(), &w));
     const abs = try std.fs.path.join(t.arena.allocator(), &.{ t.root, "in/link.txt" });
-    try testing.expectError(error.SymLinkLoop, readFileNoFollow(io, abs, testing.allocator, 100));
+    try testing.expectError(error.SymLinkLoop, readFileNoFollow(io, abs, testing.allocator, 100, null));
 }
 
 test "walker skips unreadable directories" {
@@ -390,8 +398,8 @@ test "readFileNoFollow returns null for files over the limit" {
     var t = try Tree.init(&.{.{ "big", "0123456789" }});
     defer t.deinit();
     const abs = try std.fs.path.join(t.arena.allocator(), &.{ t.root, "big" });
-    try testing.expectEqual(@as(?[]u8, null), try readFileNoFollow(testing.io, abs, testing.allocator, 9));
-    const got = (try readFileNoFollow(testing.io, abs, testing.allocator, 10)).?;
+    try testing.expectEqual(@as(?[]u8, null), try readFileNoFollow(testing.io, abs, testing.allocator, 9, null));
+    const got = (try readFileNoFollow(testing.io, abs, testing.allocator, 10, null)).?;
     defer testing.allocator.free(got);
     try testing.expectEqualStrings("0123456789", got);
 }
@@ -414,4 +422,16 @@ test "walker stops with ignore_limit when hostile .gitignore patterns exhaust th
     // (which costs ~20x this budget here).
     try testing.expect(w.ignore_work > w.max_ignore_work);
     try testing.expect(w.ignore_work < w.max_ignore_work + 1000);
+}
+
+test "a cancel that meets an ignore file ends the walk" {
+    var t = try Tree.init(&.{.{ "a.txt", "" }});
+    defer t.deinit();
+    const S = struct {
+        fn go(tree: *Tree) anyerror!void {
+            var w = Walker.init(tree.arena.allocator(), testing.allocator, testing.io, tree.root, "");
+            _ = try collect(tree.arena.allocator(), &w);
+        }
+    };
+    try testing.expectError(error.Canceled, @import("../registry.zig").runCanceled(S.go, .{&t}));
 }

@@ -10,10 +10,14 @@ pub const meta_tools = @import("meta_tools.zig");
 pub const file_tools = @import("file_tools.zig");
 pub const edit_apply = @import("edit_apply.zig");
 pub const patch = @import("patch.zig");
+pub const preview_mod = @import("preview.zig");
+pub const preview = preview_mod.preview;
+pub const Preview = preview_mod.Preview;
 pub const search_tools = @import("search_tools.zig");
 pub const shell_tool = @import("shell_tool.zig");
 pub const web_tools = @import("web_tools.zig");
 pub const html_md = @import("html_md.zig");
+pub const projectFiles = @import("file_list.zig").projectFiles;
 
 pub const Context = tool.Context;
 pub const Asker = tool.Asker;
@@ -22,8 +26,10 @@ pub const Tool = tool.Tool;
 pub const TodoList = tool.TodoList;
 pub const ReadTracker = tool.ReadTracker;
 pub const ShellJobs = tool.ShellJobs;
+pub const FetchJobs = tool.FetchJobs;
 pub const decodeArgs = tool.decodeArgs;
 pub const Registry = registry.Registry;
+pub const outputHandle = registry.outputHandle;
 
 /// Per-session tool state shared by every call: what the model has read, its todo list,
 /// and its background shell jobs.
@@ -31,18 +37,39 @@ pub const State = struct {
     reads: ReadTracker,
     todos: TodoList,
     shells: ShellJobs,
+    fetches: FetchJobs,
 
     pub fn init(gpa: std.mem.Allocator) State {
         return .{
             .reads = ReadTracker.init(gpa),
             .todos = .{ .arena = std.heap.ArenaAllocator.init(gpa) },
             .shells = ShellJobs.init(gpa),
+            .fetches = FetchJobs.init(gpa),
         };
     }
 
-    /// Kills every background job's process group, then frees everything.
+    /// Forgets what belongs to one session: files read, todos, and background jobs, which
+    /// are killed. Returns how many of those still had something running. Job ids go on, so
+    /// that an id from before never names a new job.
+    pub fn resetSession(self: *State, io: std.Io) usize {
+        const gpa = self.shells.gpa;
+        const running = self.shells.liveCount();
+        const next_id = self.shells.next_id;
+        self.shells.deinit(io);
+        self.shells = ShellJobs.init(gpa);
+        self.shells.next_id = next_id;
+        self.reads.deinit();
+        self.reads = ReadTracker.init(gpa);
+        self.todos.items = .empty;
+        _ = self.todos.arena.reset(.free_all);
+        return running;
+    }
+
+    /// Kills every background job's process group, waits for abandoned fetches, then frees
+    /// everything. Fetches use the HTTP client, so call this before freeing it.
     pub fn deinit(self: *State, io: std.Io) void {
         self.shells.deinit(io);
+        self.fetches.deinit(io);
         self.todos.arena.deinit();
         self.reads.deinit();
         self.* = undefined;
@@ -56,6 +83,69 @@ const builtin_list = file_tools.list ++ search_tools.list ++ [_]Tool{ shell_tool
 pub fn builtin(cfg: *const config.Config) []const Tool {
     _ = cfg;
     return &builtin_list;
+}
+
+test "R27: resetSession forgets reads and todos and kills background jobs" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(dir);
+    const log = try std.fs.path.join(gpa, &.{ dir, "job.log" });
+    defer gpa.free(log);
+    var env: std.process.Environ.Map = .init(gpa);
+    defer env.deinit();
+    try env.put("PATH", "/usr/bin:/bin");
+    var s = State.init(gpa);
+    defer s.deinit(io);
+    try s.reads.record(io, "/x", "x");
+    try s.todos.items.append(s.todos.arena.allocator(), .{ .content = "c", .status = "pending" });
+    _ = try s.shells.start(io, &env, dir, &.{ "sleep", "30" }, log);
+    const pid = s.shells.jobs.items[0].cmd.pid;
+    try std.testing.expectEqual(@as(usize, 1), s.resetSession(io));
+    try std.testing.expectEqual(@as(usize, 0), s.todos.items.items.len);
+    try std.testing.expectError(error.NotRead, s.reads.check(io, "/x"));
+    try std.testing.expectError(error.ProcessNotFound, std.posix.kill(pid, @fromBackingInt(@intCast(0))));
+    try std.testing.expectEqual(@as(usize, 0), s.resetSession(io));
+}
+
+test "R27: resetSession counts a job whose shell ended but whose child still runs" {
+    const t = try registry.TestEnv.init(32768);
+    defer t.deinit();
+    const io = t.ctx.io;
+    var s = State.init(std.testing.allocator);
+    defer s.deinit(io);
+    _ = try s.shells.startInSession(io, t.ctx.env, t.ctx.root, &.{ "/bin/sh", "-c", "echo first; sleep 30 &" }, t.ctx.session.dir_path);
+    for (0..500) |_| {
+        if (s.shells.jobs.items[0].exited.load(.acquire)) break;
+        try io.sleep(.fromMilliseconds(10), .awake);
+    } else return error.JobStillRunning;
+    try std.testing.expectEqual(@as(usize, 1), s.resetSession(io));
+}
+
+test "R27: a job started after resetSession leaves the logs of earlier jobs alone" {
+    const t = try registry.TestEnv.init(32768);
+    defer t.deinit();
+    const io = t.ctx.io;
+    var s = State.init(std.testing.allocator);
+    defer s.deinit(io);
+    const dir = t.ctx.session.dir_path;
+    const first = try s.shells.startInSession(io, t.ctx.env, t.ctx.root, &.{ "/bin/sh", "-c", "echo first" }, dir);
+    try s.shells.stop(io, first);
+    const log = try std.fs.path.join(t.ctx.arena, &.{ dir, "blobs/job-1.log" });
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = log, .data = "first\n" });
+    _ = s.resetSession(io);
+    const second = try s.shells.startInSession(io, t.ctx.env, t.ctx.root, &.{ "/bin/sh", "-c", "echo second" }, dir);
+    try std.testing.expectEqualStrings("first\n", try std.Io.Dir.cwd().readFileAlloc(io, log, t.ctx.arena, .limited(64)));
+    try std.testing.expectEqual(first + 1, second);
+    // The old id is as unknown as any other, also through the tool.
+    t.ctx.shells = &s.shells;
+    const reg = Registry.init(&.{shell_tool.tool});
+    for ([_][]const u8{ "{\"action\":\"status\",\"id\":1}", "{\"action\":\"stop\",\"id\":1}" }) |args| {
+        const r = reg.execute(&t.ctx, .{ .id = "1", .name = "shell", .args_json = args });
+        try std.testing.expectEqualStrings("no background job with id 1", r.content);
+    }
 }
 
 test "builtin list hides web_search and includes core tools" {
@@ -80,10 +170,13 @@ test {
     _ = @import("edit_apply.zig");
     _ = @import("file_tools.zig");
     _ = @import("state_guard.zig");
+    _ = @import("file_list.zig");
     _ = @import("patch.zig");
+    _ = @import("preview.zig");
     _ = @import("shell_jobs.zig");
     _ = @import("shell_tool.zig");
     _ = @import("web_tools.zig");
+    _ = @import("fetch_jobs.zig");
     _ = @import("html_md.zig");
     _ = @import("search_tools.zig");
     _ = @import("search/regex.zig");

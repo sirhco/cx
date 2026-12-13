@@ -6,11 +6,11 @@ pub const Model = struct { provider: []const u8, id: []const u8, context_window:
 /// the defaults in `lookup`. Limits come from models.dev; `context_window` is its input
 /// limit where it lists one. For `openai` and `copilot`, `reasoning` selects the Responses
 /// API (`providers.resolve`), so `copilot` models that Copilot serves only through Chat
-/// Completions leave it unset.
+/// Completions leave it unset. `max_output` is also the output size cx asks for.
 pub const table = [_]Model{
-    .{ .provider = "anthropic", .id = "claude-opus-5-5", .context_window = 200_000, .max_output = 32_000, .reasoning = true },
-    .{ .provider = "anthropic", .id = "claude-sonnet-5-5", .context_window = 200_000, .max_output = 64_000, .reasoning = true },
-    .{ .provider = "anthropic", .id = "claude-haiku-5-5", .context_window = 200_000, .max_output = 32_000 },
+    .{ .provider = "anthropic", .id = "claude-opus-5-5", .context_window = 1_000_000, .max_output = 32_000, .reasoning = true },
+    .{ .provider = "anthropic", .id = "claude-sonnet-5-5", .context_window = 1_000_000, .max_output = 64_000, .reasoning = true },
+    .{ .provider = "anthropic", .id = "claude-haiku-5-5", .context_window = 1_000_000, .max_output = 32_000 },
     .{ .provider = "google-cloud", .id = "gemini-3.8-flash", .context_window = 1_048_576, .max_output = 65_536, .reasoning = true },
     .{ .provider = "google-cloud", .id = "gemini-2.5-pro", .context_window = 1_048_576, .max_output = 65_536, .reasoning = true },
     .{ .provider = "google-cloud", .id = "gemini-2.5-flash", .context_window = 1_048_576, .max_output = 65_536, .reasoning = true },

@@ -2,18 +2,18 @@
 //! with `AI_AGENT=cx` (see `shared.process.childEnv`). Its stdout and stderr share one
 //! pipe that a pump task copies into the job's log file, so the log has a hard size
 //! cap: past `max_log_bytes` the oldest output is dropped and the newest
-//! `rotate_keep_bytes` kept. A second task reaps the direct child as soon as it exits,
-//! so no job is left a zombie.
+//! `rotate_keep_bytes` kept. A second task waits for the direct child's exit, and reaps it
+//! once the log pipe is at its end as well.
 //!
 //! Job ids are small integers assigned here; ids from the model are only looked up,
 //! never used to build paths. `stop` and `deinit` signal the whole group (SIGTERM, then
 //! SIGKILL) and wait for the reap.
 //!
 //! A group is signalled only while the job's direct child is running or something in
-//! the group still holds the log pipe open. A background member that exited its parent
-//! and redirected its output elsewhere is not tracked once both are done; signalling a
-//! group id long after its last known member could hit an unrelated group that reused
-//! the id.
+//! the group still holds the log pipe open. Until both are done the child is at least a
+//! zombie, which keeps the group's id from being reused (see `shared.process.Command`). A
+//! background member that exited its parent and redirected its output elsewhere is not
+//! tracked after that.
 const std = @import("std");
 const builtin = @import("builtin");
 const Io = std.Io;
@@ -24,6 +24,8 @@ const shared = @import("../shared/shared.zig");
 /// Most jobs at once. When all slots are taken, the oldest finished job is forgotten
 /// (its log stays); with eight still running, `start` fails with `error.TooManyJobs`.
 pub const max_jobs = 8;
+/// Most ids tried in one `startInSession` to find one without a log.
+const max_log_tries = 10_000;
 /// Hard cap on one job's log file.
 pub const max_log_bytes: u64 = 8 << 20;
 /// Newest bytes kept when the log reaches the cap.
@@ -31,6 +33,12 @@ pub const rotate_keep_bytes: u64 = 1 << 20;
 /// SIGTERM to SIGKILL.
 pub const stop_grace_ms = 300;
 const poll_ms = 20;
+comptime {
+    // With room for the command in the foreground and the helpers that get credentials.
+    std.debug.assert(shared.process.max_groups >= 2 * max_jobs);
+}
+/// How long `killRunning` waits for its turn; `stop` needs up to about 500 ms.
+const kill_wait_ms = 600;
 /// How long `status` and `join` let the pump copy what an exited job left in the pipe.
 const drain_limit_ms = 200;
 const drain_poll_ms = 5;
@@ -49,8 +57,7 @@ pub const Status = struct {
 
 const Job = struct {
     id: u32,
-    pid: std.posix.pid_t,
-    child: Child,
+    cmd: shared.process.Command,
     log: File,
     log_len: u64 = 0,
     log_mutex: Io.Mutex = .init,
@@ -58,6 +65,8 @@ const Job = struct {
     term: ?Child.Term = null,
     exited: std.atomic.Value(bool) = .init(false),
     drained: std.atomic.Value(bool) = .init(false),
+    /// Set with `drained`.
+    pipe_done: Io.Event = .unset,
     reaper: ?Io.Future(void) = null,
     pump: ?Io.Future(void) = null,
     /// Set once a `status` waited for the pump in full; later ones do not wait again.
@@ -67,18 +76,24 @@ const Job = struct {
     gpa: std.mem.Allocator,
 
     fn reap(job: *Job, io: Io) void {
-        defer job.exited.store(true, .release);
-        job.term = job.child.wait(io) catch null;
+        job.term = job.cmd.waitExit();
+        job.exited.store(true, .release);
+        job.pipe_done.waitUncancelable(io);
+        job.cmd.reap(io);
     }
 
     fn pumpLog(job: *Job, io: Io) void {
-        defer job.drained.store(true, .release);
+        defer {
+            job.drained.store(true, .release);
+            job.pipe_done.set(io);
+        }
         var buf: [pump_chunk]u8 = undefined;
         while (true) {
             const n = job.pipe.readStreaming(io, &.{&buf}) catch return;
             if (n == 0) continue;
             if (builtin.is_test and test_pump_delay_ms > 0) io.sleep(.fromMilliseconds(test_pump_delay_ms), .awake) catch return;
-            job.append(io, buf[0..n]) catch {}; // a full disk loses output, not the job
+            // A full disk loses output, not the job.
+            job.append(io, buf[0..n]) catch |e| if (e == error.Canceled) return;
         }
     }
 
@@ -127,15 +142,19 @@ const Job = struct {
     }
 
     /// Kills what is left, reaps, stops the pump and closes the pipe. The log stays open
-    /// for `status` until `destroy`. Idempotent.
+    /// for `status` until `destroy`. Idempotent. A cancel of the calling task waits until it
+    /// is done: passed on to the reaper, it would leave a zombie.
     fn join(job: *Job, io: Io) void {
         if (job.joined) return;
-        if (job.live()) killGroup(job.pid, .KILL);
-        if (job.reaper) |*f| f.await(io);
+        const was = io.swapCancelProtection(.blocked);
+        defer _ = io.swapCancelProtection(was);
+        if (job.live()) job.cmd.signal(.KILL);
+        while (!job.exited.load(.acquire)) io.sleep(.fromMilliseconds(1), .awake) catch unreachable; // blocked
         // Give the pump a moment to copy what the pipe still holds, then interrupt a
         // read that a process outside the group keeps open.
-        job.awaitDrain(io) catch {};
+        job.awaitDrain(io) catch unreachable; // blocked
         if (job.pump) |*f| f.cancel(io);
+        if (job.reaper) |*f| f.await(io);
         job.pipe.close(io);
         job.joined = true;
     }
@@ -164,31 +183,70 @@ pub const ShellJobs = struct {
         self.jobs.deinit(self.gpa);
     }
 
-    /// Starts `command` (an argv) in `cwd` with its output in `log_path`, which is
-    /// created or truncated. Returns the job id.
+    /// The jobs that `deinit` would have to kill: their shell still runs, or something it
+    /// started holds the log pipe open.
+    pub fn liveCount(self: *const ShellJobs) usize {
+        var n: usize = 0;
+        for (self.jobs.items) |job| n += @intFromBool(job.live());
+        return n;
+    }
+
+    /// Kills every job's process group and does nothing else, for a process that is about to
+    /// end. Waits a moment for a call that still uses the jobs, then gives up.
+    pub fn killRunning(self: *ShellJobs, io: Io) void {
+        const was = io.swapCancelProtection(.blocked);
+        defer _ = io.swapCancelProtection(was);
+        var waited: u32 = 0;
+        while (!self.mutex.tryLock()) : (waited += poll_ms) {
+            if (waited >= kill_wait_ms) return;
+            io.sleep(.fromMilliseconds(poll_ms), .awake) catch unreachable; // blocked
+        }
+        defer self.mutex.unlock(io);
+        for (self.jobs.items) |job| if (job.live()) job.cmd.signal(.KILL);
+    }
+
+    /// Starts `command` (an argv) in `cwd` with its output in `log_path`, a new file:
+    /// `error.PathAlreadyExists` if there is one. Returns the job id.
     pub fn start(self: *ShellJobs, io: Io, env: *const std.process.Environ.Map, cwd: []const u8, command: []const []const u8, log_path: []const u8) !u32 {
         try self.mutex.lock(io);
         defer self.mutex.unlock(io);
-        return self.startLocked(io, env, cwd, command, log_path);
+        try self.makeRoom(io);
+        return self.startLocked(io, env, cwd, command, try createLog(io, log_path));
     }
 
     /// `start` with the log at `<session_dir>/blobs/job-<id>.log`, the id and path picked
-    /// under the lock so concurrent starts never share a log.
+    /// under the lock so concurrent starts never share a log. Ids whose log exists are
+    /// skipped: it belongs to an earlier job of the session, maybe from another cx process.
+    /// `error.TooManyJobLogs` after `max_log_tries` of them; the next call goes on from there.
     pub fn startInSession(self: *ShellJobs, io: Io, env: *const std.process.Environ.Map, cwd: []const u8, command: []const []const u8, session_dir: []const u8) !u32 {
         try self.mutex.lock(io);
         defer self.mutex.unlock(io);
+        try self.makeRoom(io);
         var buf: [std.fs.max_path_bytes]u8 = undefined;
-        const log_path = try std.fmt.bufPrint(&buf, "{s}/blobs/job-{d}.log", .{ session_dir, self.next_id });
-        return self.startLocked(io, env, cwd, command, log_path);
+        for (0..max_log_tries) |_| {
+            const log_path = try std.fmt.bufPrint(&buf, "{s}/blobs/job-{d}.log", .{ session_dir, self.next_id });
+            const log = createLog(io, log_path) catch |e| switch (e) {
+                error.PathAlreadyExists => {
+                    self.next_id += 1;
+                    continue;
+                },
+                else => return e,
+            };
+            return self.startLocked(io, env, cwd, command, log);
+        }
+        return error.TooManyJobLogs;
     }
 
-    fn startLocked(self: *ShellJobs, io: Io, env: *const std.process.Environ.Map, cwd: []const u8, command: []const []const u8, log_path: []const u8) !u32 {
-        try self.makeRoom(io);
+    /// Never opens a file that is there already.
+    fn createLog(io: Io, path: []const u8) !File {
+        return Io.Dir.cwd().createFile(io, path, .{ .read = true, .exclusive = true, .permissions = log_perm });
+    }
+
+    /// Takes over `log`, also on failure. The caller made room for the job.
+    fn startLocked(self: *ShellJobs, io: Io, env: *const std.process.Environ.Map, cwd: []const u8, command: []const []const u8, log: File) !u32 {
+        errdefer log.close(io);
         const gpa = self.gpa;
         try self.jobs.ensureUnusedCapacity(gpa, 1);
-
-        const log = try Io.Dir.cwd().createFile(io, log_path, .{ .read = true, .truncate = true, .permissions = log_perm });
-        errdefer log.close(io);
         const fds = try Io.Threaded.pipe2(.{ .CLOEXEC = true });
         const pipe_r: File = .{ .handle = fds[0], .flags = .{ .nonblocking = false } };
         const pipe_w: File = .{ .handle = fds[1], .flags = .{ .nonblocking = false } };
@@ -198,7 +256,7 @@ pub const ShellJobs = struct {
             return e;
         };
         defer child_env.deinit();
-        const child = std.process.spawn(io, .{
+        const spawned = shared.process.Command.spawn(io, .{
             .argv = command,
             .cwd = .{ .path = cwd },
             .environ_map = &child_env,
@@ -208,23 +266,26 @@ pub const ShellJobs = struct {
             .pgid = 0,
         });
         pipe_w.close(io);
-        const spawned = try child;
+        var cmd = try spawned;
 
+        // From here on a cancel waits: the clean-up below must reap the child.
+        const was = io.swapCancelProtection(.blocked);
+        defer _ = io.swapCancelProtection(was);
         const job = gpa.create(Job) catch |e| {
-            var c = spawned;
-            killGroup(c.id.?, .KILL);
-            _ = c.wait(io) catch {};
+            cmd.signal(.KILL);
+            cmd.reap(io);
             return e;
         };
-        job.* = .{ .id = self.next_id, .pid = spawned.id.?, .child = spawned, .log = log, .pipe = pipe_r, .gpa = gpa };
+        job.* = .{ .id = self.next_id, .cmd = cmd, .log = log, .pipe = pipe_r, .gpa = gpa };
         errdefer gpa.destroy(job);
         job.reaper = io.concurrent(Job.reap, .{ job, io }) catch |e| {
-            killGroup(job.pid, .KILL);
-            _ = job.child.wait(io) catch {};
+            job.cmd.signal(.KILL);
+            job.cmd.reap(io);
             return e;
         };
         job.pump = io.concurrent(Job.pumpLog, .{ job, io }) catch |e| {
-            killGroup(job.pid, .KILL);
+            job.cmd.signal(.KILL);
+            job.pipe_done.set(io);
             job.reaper.?.await(io);
             return e;
         };
@@ -269,27 +330,27 @@ pub const ShellJobs = struct {
     }
 
     /// SIGTERM to the job's group, SIGKILL after `stop_grace_ms`, then reap. Stopping a
-    /// finished job only kills group members that still hold its log open.
+    /// finished job only kills group members that still hold its log open. A cancel of the
+    /// calling task cuts the wait short; the job is ended before that is reported.
     pub fn stop(self: *ShellJobs, io: Io, id: u32) !void {
         try self.mutex.lock(io);
         defer self.mutex.unlock(io);
         const job = try self.find(id);
         if (job.joined) return;
         if (!job.exited.load(.acquire)) {
-            killGroup(job.pid, .TERM);
+            job.cmd.signal(.TERM);
             var waited: u32 = 0;
             while (!job.exited.load(.acquire) and waited < stop_grace_ms) : (waited += poll_ms)
-                try io.sleep(.fromMilliseconds(poll_ms), .awake);
+                io.sleep(.fromMilliseconds(poll_ms), .awake) catch |e| {
+                    job.join(io);
+                    return e;
+                };
         }
         job.join(io);
     }
 };
 
 const log_perm: File.Permissions = if (@hasDecl(File.Permissions, "fromMode")) .fromMode(0o600) else .default_file;
-
-fn killGroup(pid: std.posix.pid_t, sig: std.posix.SIG) void {
-    std.posix.kill(-pid, sig) catch {};
-}
 
 fn testEnv(gpa: std.mem.Allocator) !std.process.Environ.Map {
     var env: std.process.Environ.Map = .init(gpa);
@@ -510,4 +571,120 @@ test "a finished job whose child holds the pipe delays one status only, and a ca
     // 20 full waits would take 4 s.
     try std.testing.expect(Io.Timestamp.now(io, .awake).toMilliseconds() - start < 2000);
     try std.testing.expect(!jobs.jobs.items[0].drained.load(.acquire)); // still held
+}
+
+/// A temporary folder with a job in it, for the tests that cancel `stop`.
+const StopEnv = struct {
+    tmp: std.testing.TmpDir,
+    dir: [:0]u8,
+    env: std.process.Environ.Map,
+    jobs: ShellJobs,
+
+    fn init(script: []const u8) !StopEnv {
+        const gpa = std.testing.allocator;
+        const io = std.testing.io;
+        var s: StopEnv = .{ .tmp = std.testing.tmpDir(.{}), .dir = undefined, .env = undefined, .jobs = .init(gpa) };
+        errdefer s.tmp.cleanup();
+        try s.tmp.dir.createDirPath(io, "blobs");
+        s.dir = try s.tmp.dir.realPathFileAlloc(io, ".", gpa);
+        errdefer gpa.free(s.dir);
+        s.env = try testEnv(gpa);
+        errdefer s.env.deinit();
+        _ = try s.jobs.startInSession(io, &s.env, s.dir, &.{ "/bin/sh", "-c", script }, s.dir);
+        return s;
+    }
+
+    fn deinit(s: *StopEnv) void {
+        s.jobs.deinit(std.testing.io);
+        s.env.deinit();
+        std.testing.allocator.free(s.dir);
+        s.tmp.cleanup();
+    }
+};
+
+test "a cancel while stop waits for a stubborn job still ends and reaps it" {
+    const io = std.testing.io;
+    var s = try StopEnv.init("trap '' TERM; echo up; while :; do sleep 1; done");
+    defer s.deinit();
+    const job = s.jobs.jobs.items[0];
+    while (true) {
+        const st = try s.jobs.status(io, std.testing.allocator, 1, 64);
+        defer std.testing.allocator.free(st.output_tail);
+        if (st.output_tail.len > 0) break;
+        try io.sleep(.fromMilliseconds(10), .awake);
+    }
+    try std.testing.expectError(error.Canceled, @import("registry.zig").runCanceled(ShellJobs.stop, .{ &s.jobs, io, 1 }));
+    try std.testing.expect(job.joined);
+    try expectGone(io, job.cmd.pid);
+}
+
+test "a cancel while stop waits for the last output is not lost" {
+    const io = std.testing.io;
+    test_pump_delay_ms = 600;
+    defer test_pump_delay_ms = 0;
+    var s = try StopEnv.init("echo hi");
+    defer s.deinit();
+    const job = s.jobs.jobs.items[0];
+    while (!job.exited.load(.acquire)) try io.sleep(.fromMilliseconds(1), .awake);
+    const S = struct {
+        fn go(jobs: *ShellJobs) anyerror!void {
+            try jobs.stop(std.testing.io, 1);
+            try std.testing.io.checkCancel();
+        }
+    };
+    try std.testing.expectError(error.Canceled, @import("registry.zig").runCanceled(S.go, .{&s.jobs}));
+    try std.testing.expect(job.joined);
+}
+
+test "a new cx process takes the next free job id and leaves the logs of a resumed session alone" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var env = try testEnv(gpa);
+    defer env.deinit();
+    const dir = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(dir);
+    try tmp.dir.createDirPath(io, "blobs");
+    for ([_][]const u8{ "blobs/job-1.log", "blobs/job-2.log" }) |p| try tmp.dir.writeFile(io, .{ .sub_path = p, .data = "old\n" });
+    var jobs = ShellJobs.init(gpa);
+    defer jobs.deinit(io);
+    const id = try jobs.startInSession(io, &env, dir, &.{ "/bin/sh", "-c", "echo new" }, dir);
+    for ([_][]const u8{ "blobs/job-1.log", "blobs/job-2.log" }) |p| {
+        const text = try tmp.dir.readFileAlloc(io, p, gpa, .limited(64));
+        defer gpa.free(text);
+        try std.testing.expectEqualStrings("old\n", text);
+    }
+    try std.testing.expectEqual(@as(u32, 3), id);
+    try tmp.dir.access(io, "blobs/job-3.log", .{});
+    try std.testing.expectError(error.UnknownJob, jobs.status(io, gpa, 1, 10));
+    try std.testing.expectError(error.UnknownJob, jobs.stop(io, 1));
+}
+
+test "killRunning ends every group without touching the jobs, and waits for a call only a moment" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const base = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(base);
+    var env = try testEnv(gpa);
+    defer env.deinit();
+    var jobs = ShellJobs.init(gpa);
+    defer jobs.deinit(io);
+    for ([_][]const u8{ "a.log", "b.log" }) |name| {
+        const log = try std.fs.path.join(gpa, &.{ base, name });
+        defer gpa.free(log);
+        _ = try jobs.start(io, &env, base, &.{ "/bin/sh", "-c", "trap '' TERM; sleep 300 & wait" }, log);
+    }
+    jobs.mutex.lockUncancelable(io);
+    jobs.killRunning(io); // returns
+    try std.testing.expectEqual(@as(usize, 2), jobs.liveCount());
+    jobs.mutex.unlock(io);
+    jobs.killRunning(io);
+    for (jobs.jobs.items) |job| try expectGone(io, job.cmd.pid);
+    const s = try waitExited(&jobs, io, 1);
+    defer gpa.free(s.output_tail);
+    try std.testing.expectEqual(null, s.exit_code);
+    jobs.killRunning(io); // nothing is left to kill
 }
