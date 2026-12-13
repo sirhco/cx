@@ -1353,6 +1353,14 @@ test "R20: calls of a reply that was cut off report their end" {
     try std.testing.expectEqual(@as(usize, 2), Seen.n);
 }
 
+test "a failed step that reported no usage logs none" {
+    const h = try LoopHarness.init("{\"fail\":{\"status\":400}}\n", 10, &test_tools);
+    defer h.deinit();
+    const r = try runTurn(h.turn(), "go");
+    try std.testing.expectEqual(TurnResult.Status.failed, r.status);
+    try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, try h.sessionLog(), "\"usage\""));
+}
+
 test "R22: usage is reported per step, with the context of its last attempt" {
     const h = try LoopHarness.init("", 10, &test_tools);
     defer h.deinit();

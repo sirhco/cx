@@ -191,6 +191,25 @@ test "ask: usage, missing model, -c without a session, bad config, unknown provi
     try std.testing.expect(std.mem.indexOf(u8, b.err, "max_steps") != null);
 }
 
+test "ask: a resume without any model says so and leaves the log as it is" {
+    const h = try Harness.init(text_script);
+    defer h.deinit();
+    const id = Harness.sessionId(try h.ask_(&.{ "--model", "fake/m", "hi" }, null));
+    {
+        var store = session.Store.init(h.gpa, h.io, h.home);
+        const s = try store.open(h.repo, id);
+        defer s.close();
+        // A call without a result: a replay would repair it in the log.
+        try s.append(.{ .message = .{ .role = .assistant, .tool_calls = &.{.{ .id = "c1", .name = "shell", .args_json = "{}" }} } });
+        try s.writeMeta(.{ .id = s.id, .project_root = h.repo, .created_ms = 1, .updated_ms = 1 });
+    }
+    const before = try h.sessionLog(id);
+    const o = try h.ask_(&.{ "-c", "again" }, null);
+    try std.testing.expectEqual(@as(u8, 1), o.code);
+    try std.testing.expectEqualStrings("cx: " ++ ask.no_model_text ++ "\n", o.err);
+    try std.testing.expectEqualStrings(before, try h.sessionLog(id));
+}
+
 test "ask: stdin is appended to the prompt" {
     const h = try Harness.init(text_script);
     defer h.deinit();

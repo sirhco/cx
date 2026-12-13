@@ -193,6 +193,10 @@ pub fn execute(ctx: Ctx, a: AskArgs, out: *std.Io.Writer, err: *std.Io.Writer) !
         try fail(err, no_model_text);
         return 1;
     };
+    if (resumed) loadConversation(conv, err) catch |e| switch (e) {
+        error.Reported => return 1,
+        else => |x| return x,
+    };
 
     var ui: Ui = if (a.json) .{ .json = .{ .w = out } } else .{ .plain = .{ .out = out, .err = err, .hold = if (ctx.stdout_tty) null else gpa } };
     defer switch (ui) {
@@ -276,12 +280,20 @@ pub fn buildPrompt(gpa: std.mem.Allocator, words: []const u8, stdin_text: ?[]con
     return std.mem.concat(gpa, u8, &.{ words, "\n", piped });
 }
 
-/// Opens the session `a` asks for, or creates one. Errors the user should see are
-/// printed and returned as `error.Reported`.
+/// Opens the session `a` asks for, or creates one. A resumed one still has to be loaded.
+/// Errors the user should see are printed and returned as `error.Reported`.
 fn openConversation(rt: *runtime.Runtime, a: AskArgs, model: []const u8, err: *std.Io.Writer) !*runtime.Conversation {
     var diag: runtime.conversation.Diag = .{};
     const choice: runtime.Conversation.Choice = if (a.cont) .newest else if (a.resume_id) |id| .{ .id = id } else .{ .new = model };
-    return runtime.Conversation.start(&rt.store, rt.root, choice, &diag) catch |e| {
+    return runtime.Conversation.open(&rt.store, rt.root, choice, &diag) catch |e| {
+        if (e == error.Reported) try fail(err, diag.text);
+        return e;
+    };
+}
+
+fn loadConversation(conv: *runtime.Conversation, err: *std.Io.Writer) !void {
+    var diag: runtime.conversation.Diag = .{};
+    conv.load(&diag) catch |e| {
         if (e == error.Reported) try fail(err, diag.text);
         return e;
     };

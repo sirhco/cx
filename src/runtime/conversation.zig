@@ -27,9 +27,19 @@ pub const Conversation = struct {
     /// Which session to open. `new` takes the model to record.
     pub const Choice = union(enum) { new: []const u8, newest, id: []const u8 };
 
-    /// Creates a session, or opens one and loads its history. Calls that a kill left without a
-    /// result get an `interrupted` one, in the log too. On `error.Reported`, `diag` says why.
-    pub fn start(store: *session.Store, root: []const u8, choice: Choice, diag: *Diag) error{ Reported, OutOfMemory }!*Conversation {
+    pub const Error = error{ Reported, Canceled, OutOfMemory };
+
+    /// Creates a session, or opens one and loads its history. On `error.Reported`, `diag` says why.
+    pub fn start(store: *session.Store, root: []const u8, choice: Choice, diag: *Diag) Error!*Conversation {
+        const self = try open(store, root, choice, diag);
+        errdefer self.close();
+        if (choice != .new) try self.load(diag);
+        return self;
+    }
+
+    /// The first half of `start`: `recorded_model` is set, the history is not loaded, and the
+    /// log is untouched. Call `load` before a turn, unless the session is new.
+    pub fn open(store: *session.Store, root: []const u8, choice: Choice, diag: *Diag) Error!*Conversation {
         var newest: ?[]u8 = null;
         defer if (newest) |n| store.gpa.free(n);
         var id: ?[]const u8 = null;
@@ -45,22 +55,24 @@ pub const Conversation = struct {
                 break :got wrap(store, root, store.open(root, x) catch |e| break :got e, true);
             },
         };
-        return got catch |e| {
-            if (e == error.OutOfMemory) return error.OutOfMemory;
-            diag.set(id, e);
-            return error.Reported;
-        };
+        return got catch |e| diag.report(choice, id, e);
+    }
+
+    /// Loads the history and the ledger from the log. Calls that a kill left without a result
+    /// get an `interrupted` one, in the log too. On `error.Reported`, `diag` says why.
+    pub fn load(self: *Conversation, diag: *Diag) Error!void {
+        self.replay() catch |e| return diag.report(.{ .id = self.sess.id }, self.sess.id, e);
     }
 
     /// Takes over `sess`, also on errors.
-    fn wrap(store: *session.Store, root: []const u8, sess: *session.Session, load: bool) !*Conversation {
+    fn wrap(store: *session.Store, root: []const u8, sess: *session.Session, resumed: bool) !*Conversation {
         errdefer sess.close();
         const self = try store.gpa.create(Conversation);
         errdefer store.gpa.destroy(self);
         self.* = .{ .gpa = store.gpa, .io = store.io, .root = root, .sess = sess, .arena = .init(store.gpa), .ledger = .init(store.gpa) };
         errdefer self.arena.deinit();
         errdefer self.ledger.deinit();
-        if (load) try self.replay();
+        if (resumed) try self.readModel();
         return self;
     }
 
@@ -72,9 +84,17 @@ pub const Conversation = struct {
         self.gpa.destroy(self);
     }
 
+    /// A session whose meta data cannot be read still opens, without a recorded model.
+    fn readModel(self: *Conversation) error{ Canceled, OutOfMemory }!void {
+        const meta = readMeta(self.arena.allocator(), self.io, self.sess) catch |e| switch (e) {
+            error.Canceled, error.OutOfMemory => |x| return x,
+            else => return,
+        };
+        if (meta) |m| self.recorded_model = m.model;
+    }
+
     fn replay(self: *Conversation) !void {
         const a = self.arena.allocator();
-        if (readMeta(a, self.io, self.sess)) |m| self.recorded_model = m.model;
         const bytes = try self.sess.logBytes(self.gpa);
         defer self.gpa.free(bytes);
         const h = try session.replay.load(a, bytes);
@@ -86,11 +106,12 @@ pub const Conversation = struct {
     }
 
     /// Records the turn just run in the meta data: time, model, and the title if there is none.
+    /// Writes nothing when the present meta data cannot be read.
     pub fn updateMeta(self: *Conversation, model: []const u8, prompt: []const u8) !void {
         var arena = std.heap.ArenaAllocator.init(self.gpa);
         defer arena.deinit();
         const now = std.Io.Timestamp.now(self.io, .real).toMilliseconds();
-        var meta: session.Meta = readMeta(arena.allocator(), self.io, self.sess) orelse .{ .id = self.sess.id, .project_root = self.root, .created_ms = now, .updated_ms = now };
+        var meta: session.Meta = try readMeta(arena.allocator(), self.io, self.sess) orelse .{ .id = self.sess.id, .project_root = self.root, .created_ms = now, .updated_ms = now };
         meta.updated_ms = now;
         meta.model = model;
         var buf: [title_chars * 4]u8 = undefined;
@@ -99,17 +120,27 @@ pub const Conversation = struct {
     }
 };
 
-/// Why `Conversation.start` failed, for the user.
+/// Why a function of `Conversation` returned `error.Reported`, for the user.
 pub const Diag = struct {
     buf: [160]u8 = undefined,
     text: []const u8 = "",
 
-    fn set(d: *Diag, id: ?[]const u8, err: anyerror) void {
+    /// `id`: the session being opened, if it is known.
+    fn report(d: *Diag, choice: Conversation.Choice, id: ?[]const u8, err: anyerror) Conversation.Error {
+        switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.Canceled => return error.Canceled,
+            else => {},
+        }
         d.text = if (err == error.NoSession) no_session_text else (if (id) |x| switch (err) {
             error.SessionInUse => std.fmt.bufPrint(&d.buf, "session {s} is in use by another cx process", .{printableId(x)}),
             error.SessionNotFound => std.fmt.bufPrint(&d.buf, "session {s} not found in this project", .{printableId(x)}),
             else => std.fmt.bufPrint(&d.buf, "could not open session {s}: {t}", .{ printableId(x), err }),
-        } else std.fmt.bufPrint(&d.buf, "could not create a session: {t}", .{err})) catch "could not open the session";
+        } else if (choice == .newest)
+            std.fmt.bufPrint(&d.buf, "could not read the list of sessions: {t}", .{err})
+        else
+            std.fmt.bufPrint(&d.buf, "could not create a session: {t}", .{err})) catch "could not open the session";
+        return error.Reported;
     }
 };
 
@@ -123,11 +154,17 @@ fn printableId(id: []const u8) []const u8 {
     return id;
 }
 
-/// The session's `meta.json`, or null if it is missing or unreadable. Lives in `ar`.
-fn readMeta(ar: std.mem.Allocator, io: std.Io, sess: *session.Session) ?session.Meta {
-    const path = std.fs.path.join(ar, &.{ sess.dir_path, "meta.json" }) catch return null;
-    const text = std.Io.Dir.cwd().readFileAlloc(io, path, ar, .limited(1 << 20)) catch return null;
-    return std.json.parseFromSliceLeaky(session.Meta, ar, text, .{ .ignore_unknown_fields = true }) catch null;
+/// The session's `meta.json`, or null if it is missing or not valid. Lives in `ar`.
+fn readMeta(ar: std.mem.Allocator, io: std.Io, sess: *session.Session) !?session.Meta {
+    const path = try std.fs.path.join(ar, &.{ sess.dir_path, "meta.json" });
+    const text = std.Io.Dir.cwd().readFileAlloc(io, path, ar, .limited(1 << 20)) catch |e| switch (e) {
+        error.FileNotFound => return null,
+        else => return e,
+    };
+    return std.json.parseFromSliceLeaky(session.Meta, ar, text, .{ .ignore_unknown_fields = true }) catch |e| switch (e) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => null,
+    };
 }
 
 /// The first `title_chars` characters of `prompt` on one line, as valid UTF-8:
@@ -202,6 +239,103 @@ test "R2, R23: a reopened conversation has the history, the model and the same l
     }
     try std.testing.expectError(error.Reported, Conversation.start(&store, "/p", .{ .id = "../x" }, &d));
     try std.testing.expectEqualStrings("session <invalid id> not found in this project", d.text);
+}
+
+/// A session in a temporary home, for the tests of failures.
+const TestHome = struct {
+    tmp: std.testing.TmpDir,
+    home: [:0]u8,
+    store: session.Store,
+
+    fn init(t: *TestHome) !void {
+        t.tmp = std.testing.tmpDir(.{});
+        errdefer t.tmp.cleanup();
+        t.home = try t.tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
+        // In debug builds the testing allocator can swallow a cancel (it takes a lock).
+        t.store = .init(std.heap.smp_allocator, std.testing.io, t.home);
+    }
+
+    fn deinit(t: *TestHome) void {
+        std.testing.allocator.free(t.home);
+        t.tmp.cleanup();
+    }
+};
+
+/// Returns with a cancel of this task pending, to be reported by the next wait.
+fn waitForCancel(io: std.Io) void {
+    io.sleep(.fromSeconds(60), .awake) catch io.recancel();
+}
+
+test "a failed read of meta.json leaves it as it is" {
+    const io = std.testing.io;
+    var t: TestHome = undefined;
+    try t.init();
+    defer t.deinit();
+    var d: Diag = .{};
+    const c = try Conversation.start(&t.store, "/p", .{ .new = "m" }, &d);
+    defer c.close();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const path = try std.fs.path.join(a, &.{ c.sess.dir_path, "meta.json" });
+    const Task = struct {
+        fn update(conv: *Conversation) anyerror!void {
+            waitForCancel(conv.io);
+            return conv.updateMeta("m2", "second prompt");
+        }
+        fn model(conv: *Conversation) anyerror!void {
+            waitForCancel(conv.io);
+            return conv.readModel();
+        }
+    };
+    var read = try io.concurrent(Task.model, .{c});
+    try std.testing.expectError(error.Canceled, read.cancel(io));
+    // Cancelled, then too large to be read.
+    for ([_]usize{ 11, 2 << 20 }, [_]anyerror{ error.Canceled, error.StreamTooLong }) |title_len, want| {
+        const title = try a.alloc(u8, title_len);
+        @memset(title, 't');
+        try c.sess.writeMeta(.{ .id = c.sess.id, .project_root = "/p", .created_ms = 1, .updated_ms = 1, .title = title });
+        const before = try std.Io.Dir.cwd().readFileAlloc(io, path, a, .unlimited);
+        if (want == error.Canceled) {
+            var fut = try io.concurrent(Task.update, .{c});
+            try std.testing.expectError(want, fut.cancel(io));
+        } else try std.testing.expectError(want, c.updateMeta("m2", "second prompt"));
+        try std.testing.expect(std.mem.eql(u8, before, try std.Io.Dir.cwd().readFileAlloc(io, path, a, .unlimited)));
+    }
+}
+
+test "R13: a cancel while a session is opened is a cancel, not a missing session" {
+    const io = std.testing.io;
+    var t: TestHome = undefined;
+    try t.init();
+    defer t.deinit();
+    var d: Diag = .{};
+    const c = try Conversation.start(&t.store, "/p", .{ .new = "m" }, &d);
+    const id = try std.testing.allocator.dupe(u8, c.sess.id);
+    defer std.testing.allocator.free(id);
+    c.close();
+    const Task = struct {
+        fn open(store: *session.Store, choice: Conversation.Choice, diag: *Diag) anyerror!void {
+            waitForCancel(store.io);
+            const conv = try Conversation.start(store, "/p", choice, diag);
+            conv.close();
+        }
+    };
+    for ([_]Conversation.Choice{ .{ .id = id }, .newest, .{ .new = "m" } }) |choice| {
+        var fut = try io.concurrent(Task.open, .{ &t.store, choice, &d });
+        try std.testing.expectError(error.Canceled, fut.cancel(io));
+        try std.testing.expectEqualStrings("", d.text);
+    }
+}
+
+test "an unreadable index is not reported as a failed creation" {
+    var t: TestHome = undefined;
+    try t.init();
+    defer t.deinit();
+    try t.tmp.dir.createDirPath(std.testing.io, "sessions/index.jsonl");
+    var d: Diag = .{};
+    try std.testing.expectError(error.Reported, Conversation.start(&t.store, "/p", .newest, &d));
+    try std.testing.expectEqualStrings("could not read the list of sessions: IsDir", d.text);
 }
 
 test "makeTitle keeps 60 characters on one line as valid UTF-8" {

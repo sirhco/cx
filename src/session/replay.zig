@@ -27,7 +27,10 @@ pub fn load(arena: std.mem.Allocator, log_bytes: []const u8) !History {
     var lines = std.mem.splitScalar(u8, log_bytes[0..complete_end], '\n');
     while (lines.next()) |line| {
         if (line.len == 0) continue;
-        const rec = std.json.parseFromSliceLeaky(Record, arena, line, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch continue;
+        const rec = std.json.parseFromSliceLeaky(Record, arena, line, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch |e| switch (e) {
+            error.OutOfMemory => return e,
+            else => continue,
+        };
         switch (rec) {
             .message => |m| try msgs.append(arena, m),
             .usage => |u| {
