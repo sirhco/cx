@@ -105,7 +105,7 @@ test "R2, R12, R22: a turn, its cost and context, quitting, and going on with th
     try expect(contains(lines.next().?, "\"model\":\"other\""));
 }
 
-/// cx's loading waits until somebody writes to the pipe whose path this returns.
+/// cx's loading waits until somebody opens the pipe whose path this returns for writing.
 fn holdLoading(p: *H.Project) ![]const u8 {
     const fifo = try std.fs.path.join(p.arena.allocator(), &.{ p.base, "hold" });
     try std.testing.expectEqual(@as(u8, 0), (try p.runRaw(&.{ "mkfifo", fifo })).code);
@@ -122,7 +122,8 @@ test "R3, R10: typing and sending while the config is still being read" {
     try t.see("loading…");
     try t.send("early\r");
     try t.see("queued: early");
-    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = fifo, .data = "x", .flags = .{ .truncate = false } });
+    // Opening it is enough, and cx may have closed it before anything could be written.
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = fifo, .data = "", .flags = .{ .truncate = false } });
     try t.see("Done.");
     try idle(t);
     try t.count("> early", 1);

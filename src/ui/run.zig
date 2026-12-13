@@ -84,7 +84,7 @@ pub const Load = struct {
     failure: ?[]const u8 = null,
 
     pub fn task(l: *Load) void {
-        // A pipe to hold loading up in tests: opening it waits until somebody writes to it.
+        // A pipe to hold loading up in tests: opening it waits until somebody opens it for writing.
         if (builtin.mode == .debug) if (l.o.env.get("CX_TEST_LOAD_AFTER")) |pipe| if (std.Io.Dir.cwd().openFile(l.o.io, pipe, .{})) |f| f.close(l.o.io) else |_| {};
         l.o.load(l) catch |e| {
             l.failure = std.fmt.allocPrint(l.arena.allocator(), "could not start: {t}", .{e}) catch "out of memory";
