@@ -77,17 +77,27 @@ pub const Picker = struct {
         return .open;
     }
 
+    /// Ranks all items, unlike `best`: each one must be in reach.
     fn update(p: *Picker) !void {
+        const scores = try p.gpa.alloc(i32, p.items.len);
+        defer p.gpa.free(scores);
+        try p.matches.ensureTotalCapacity(p.gpa, p.items.len);
         p.selected = 0;
-        const labels = try p.gpa.alloc([]const u8, p.items.len);
-        defer p.gpa.free(labels);
-        for (p.items, labels) |i, *l| l.* = i.label;
-        try p.matches.resize(p.gpa, p.items.len);
-        p.matches.items.len = best(p.filter.items, labels, p.matches.items).len;
+        p.matches.clearRetainingCapacity();
+        for (p.items, scores, 0..) |item, *s, i| {
+            s.* = if (p.filter.items.len == 0) 0 else score(p.filter.items, item.label) orelse continue;
+            p.matches.appendAssumeCapacity(@intCast(i));
+        }
+        std.mem.sort(u32, p.matches.items, @as([]const i32, scores), struct {
+            fn better(by: []const i32, a: u32, b: u32) bool {
+                return by[a] > by[b];
+            }
+        }.better);
     }
 
-    /// The title with the filter, then at most `max_rows - 1` items around the chosen one.
+    /// The title with the filter, then items around the chosen one: at most `max_rows` in all.
     pub fn rows(p: *const Picker, arena: std.mem.Allocator, width: usize, max_rows: usize) ![]const Row {
+        if (max_rows == 0) return &.{};
         var out: std.ArrayList(Row) = .empty;
         const typed = if (p.filter.items.len > 0) p.filter.items else "type to filter";
         try out.append(arena, try cut(arena, &.{
@@ -97,8 +107,8 @@ pub const Picker = struct {
         }, width));
         const labels = try arena.alloc(Item, p.matches.items.len);
         for (p.matches.items, labels) |m, *l| l.* = p.items[m];
-        if (labels.len == 0) try out.append(arena, try cut(arena, &.{.{ .text = "  no match", .style = .{ .fg = .gray } }}, width));
-        try out.appendSlice(arena, try listRows(arena, labels, p.selected, width, max_rows -| 1));
+        if (labels.len == 0 and max_rows > 1) try out.append(arena, try cut(arena, &.{.{ .text = "  no match", .style = .{ .fg = .gray } }}, width));
+        try out.appendSlice(arena, try listRows(arena, labels, p.selected, width, max_rows - 1));
         return out.items;
     }
 };
@@ -274,4 +284,32 @@ test "R27: filtering, moving and choosing" {
     try std.testing.expectEqualStrings("b/three", rows[2].spans[1].text);
     for (rows) |r| try std.testing.expect(r.cols <= 10);
     try std.testing.expectEqualStrings("x y", p.items[1].detail);
+}
+
+test "R27: never more rows than asked for" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    for ([_][]const Item{ &.{}, &.{ .{ .label = "a" }, .{ .label = "b" } } }) |items| {
+        var p = try Picker.init(std.testing.allocator, "model", items);
+        defer p.deinit();
+        for (0..3) |n| try std.testing.expectEqual(n, (try p.rows(arena.allocator(), 20, n)).len);
+    }
+}
+
+test "R27: every match can be reached, best first" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var items: [100]Item = undefined;
+    for (&items, 0..) |*item, i| item.* = .{ .label = try std.fmt.allocPrint(arena.allocator(), "{s}/item{d}", .{ if (i == 70) "item" else "x", i }) };
+    items[80].label = "other";
+    var p = try Picker.init(std.testing.allocator, "model", &items);
+    defer p.deinit();
+    for ("item") |c| _ = try p.key(.{ .code = .{ .char = c } });
+    try std.testing.expectEqual(@as(usize, 99), p.matches.items.len);
+    // Equal ones keep their order.
+    try std.testing.expectEqualSlices(u32, &.{ 0, 1, 2 }, p.matches.items[0..3]);
+    for (0..99) |_| _ = try p.key(.{ .code = .down });
+    try std.testing.expectEqual(Outcome{ .chosen = 99 }, try p.key(.{ .code = .enter }));
+    for ("80") |c| _ = try p.key(.{ .code = .{ .char = c } });
+    try std.testing.expectEqual(@as(usize, 0), p.matches.items.len);
 }

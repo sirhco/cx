@@ -19,14 +19,17 @@ pub const Result = enum { handled, ignored, too_long };
 pub const Editor = struct {
     gpa: std.mem.Allocator,
     text: std.ArrayList(u8) = .empty,
-    /// A byte index between two characters.
+    /// A byte index. After a move or a removal it is between two shown characters; after an
+    /// insertion it is right behind the new text, even when that joins what follows: the parts of
+    /// a flag or an emoji are typed one by one.
     cursor: usize = 0,
     /// The column that Up and Down try to keep.
     goal: ?usize = null,
     /// Earlier prompts, oldest first.
     history: std.ArrayList([]u8) = .empty,
     history_bytes: usize = 0,
-    /// The prompt shown instead of the draft, and that draft.
+    /// The prompt shown instead of the draft, and that draft. While one is shown, `history` has
+    /// room for one more entry, so that the draft can always go there.
     browsing: ?usize = null,
     draft: []u8 = &.{},
 
@@ -36,30 +39,31 @@ pub const Editor = struct {
 
     pub fn deinit(e: *Editor) void {
         e.text.deinit(e.gpa);
-        e.gpa.free(e.draft);
         e.clearHistory();
         e.history.deinit(e.gpa);
         e.* = undefined;
     }
 
+    /// Empties the text. A draft behind a recalled prompt goes to the history.
     pub fn clear(e: *Editor) void {
         e.text.clearRetainingCapacity();
         e.cursor = 0;
-        e.goal = null;
-        e.stopBrowsing();
+        e.changed();
     }
 
     /// Replaces the text; the cursor goes to its end.
     pub fn set(e: *Editor, text: []const u8) !void {
         std.debug.assert(text.len <= max_bytes);
+        try e.text.ensureTotalCapacity(e.gpa, text.len);
         e.clear();
-        try e.text.appendSlice(e.gpa, text);
+        e.text.appendSliceAssumeCapacity(text);
         e.cursor = text.len;
     }
 
     /// Puts `text` in at the cursor, all of it or nothing.
     pub fn insert(e: *Editor, text: []const u8) !Result {
         if (text.len > max_bytes -| e.text.items.len) return .too_long;
+        if (text.len == 0) return .handled;
         try e.text.insertSlice(e.gpa, e.cursor, text);
         e.cursor += text.len;
         e.changed();
@@ -69,32 +73,45 @@ pub const Editor = struct {
     /// Replaces the bytes from `start` to the cursor.
     pub fn replace(e: *Editor, start: usize, text: []const u8) !Result {
         if (e.text.items.len - (e.cursor - start) + text.len > max_bytes) return .too_long;
-        e.remove(start, e.cursor);
-        return e.insert(text);
+        try e.text.ensureUnusedCapacity(e.gpa, text.len);
+        e.text.replaceRangeAssumeCapacity(start, e.cursor - start, text);
+        e.cursor = start + text.len;
+        e.changed();
+        return .handled;
     }
 
     /// Remembers a sent prompt, unless the composer could not hold it: one from `cx ask` can be
-    /// longer. The same one twice in a row counts once.
+    /// longer. The same one twice in a row counts once. An earlier prompt that is shown stays, and
+    /// so does the draft behind it; without a draft, Up starts from the newest prompt again.
     pub fn remember(e: *Editor, prompt: []const u8) !void {
         if (e.history.items.len > 0 and std.mem.eql(u8, e.history.items[e.history.items.len - 1], prompt)) return;
         if (prompt.len == 0 or prompt.len > max_bytes) return;
-        while (e.history.items.len == max_history or e.history_bytes + prompt.len > max_history_bytes) {
-            const old = e.history.orderedRemove(0);
+        try e.history.ensureUnusedCapacity(e.gpa, 2); // this one, and later the draft
+        const copy = try e.gpa.dupe(u8, prompt);
+        if (e.draft.len == 0) e.stopBrowsing();
+        e.push(copy);
+    }
+
+    /// Adds `entry`, which the history then owns, and drops the oldest ones beyond the limits, but
+    /// not the one that is shown: the limits have room for that and a new one.
+    fn push(e: *Editor, entry: []u8) void {
+        comptime std.debug.assert(max_history >= 2 and max_history_bytes >= 2 * max_bytes);
+        while (e.history.items.len >= max_history or e.history_bytes + entry.len > max_history_bytes) {
+            const first_shown = if (e.browsing) |b| b == 0 else false;
+            const old = e.history.orderedRemove(@intFromBool(first_shown));
             e.history_bytes -= old.len;
             e.gpa.free(old);
+            if (e.browsing) |*b| b.* -|= 1;
         }
-        const copy = try e.gpa.dupe(u8, prompt);
-        errdefer e.gpa.free(copy);
-        try e.history.append(e.gpa, copy);
-        e.history_bytes += copy.len;
-        e.stopBrowsing();
+        e.history.appendAssumeCapacity(entry);
+        e.history_bytes += entry.len;
     }
 
     pub fn clearHistory(e: *Editor) void {
         for (e.history.items) |h| e.gpa.free(h);
         e.history.clearRetainingCapacity();
         e.history_bytes = 0;
-        e.browsing = null;
+        e.stopBrowsing();
     }
 
     /// Handles an editing key. Enter alone, Esc, Tab, Page Up and Page Down, and the Ctrl keys
@@ -108,7 +125,7 @@ pub const Editor = struct {
                     'a' => e.move(e.lineStart()),
                     'e' => e.move(e.lineEnd()),
                     'b' => e.move(width_mod.unitBefore(t, e.cursor)),
-                    'f' => e.move(e.cursor + width_mod.unitAt(t, e.cursor).len),
+                    'f' => e.move(e.unitAfter()),
                     'j' => return e.insert("\n"),
                     'w' => e.remove(e.blankBefore(), e.cursor),
                     'u' => e.remove(e.lineStart(), e.cursor),
@@ -135,9 +152,9 @@ pub const Editor = struct {
             },
             .enter => return if (k.alt or k.shift or k.ctrl) e.insert("\n") else .ignored,
             .backspace => e.remove(if (word) e.wordBefore() else width_mod.unitBefore(t, e.cursor), e.cursor),
-            .delete => e.remove(e.cursor, if (word) e.wordAfter() else e.cursor + width_mod.unitAt(t, e.cursor).len),
+            .delete => e.remove(e.cursor, if (word) e.wordAfter() else e.unitAfter()),
             .left => e.move(if (word) e.wordBefore() else width_mod.unitBefore(t, e.cursor)),
-            .right => e.move(if (word) e.wordAfter() else e.cursor + width_mod.unitAt(t, e.cursor).len),
+            .right => e.move(if (word) e.wordAfter() else e.unitAfter()),
             .home => e.move(e.lineStart()),
             .end => e.move(e.lineEnd()),
             .up => {
@@ -155,8 +172,18 @@ pub const Editor = struct {
         return .handled;
     }
 
+    /// The text is not the recalled prompt any more: it is the draft now, and the one before it
+    /// becomes the newest entry, unless it is blank or there already.
     fn changed(e: *Editor) void {
         e.goal = null;
+        if (e.browsing != null and std.mem.trim(u8, e.draft, &std.ascii.whitespace).len > 0 and
+            !std.mem.eql(u8, e.draft, e.history.items[e.history.items.len - 1]))
+        {
+            const draft = e.draft;
+            e.draft = &.{};
+            e.browsing = null;
+            e.push(draft);
+        }
         e.stopBrowsing();
     }
 
@@ -174,8 +201,26 @@ pub const Editor = struct {
     fn remove(e: *Editor, from: usize, to: usize) void {
         if (from == to) return;
         e.text.replaceRangeAssumeCapacity(from, to - from, "");
-        e.cursor = from;
+        // What is left on both sides can join.
+        e.cursor = if (from == 0) 0 else unitEnd(e.text.items, width_mod.unitBefore(e.text.items, from));
         e.changed();
+    }
+
+    /// The unit at `i`, as the composer shows it: a tab has one column, so that the cursor can be
+    /// counted.
+    fn unitAt(t: []const u8, i: usize) width_mod.Unit {
+        return if (i < t.len and t[i] == '\t') .{ .len = 1, .cols = 1 } else width_mod.unitAt(t, i);
+    }
+    fn unitEnd(t: []const u8, start: usize) usize {
+        return start + unitAt(t, start).len;
+    }
+    /// The start of the unit that `at` is inside of, or `at` when it is between two.
+    fn unitStart(t: []const u8, at: usize) usize {
+        const before = width_mod.unitBefore(t, at);
+        return if (unitEnd(t, before) == at) at else before;
+    }
+    fn unitAfter(e: *const Editor) usize {
+        return unitEnd(e.text.items, unitStart(e.text.items, e.cursor));
     }
 
     fn lineStartAt(t: []const u8, at: usize) usize {
@@ -191,17 +236,34 @@ pub const Editor = struct {
     /// To the goal column of the line that starts at `start`.
     fn vertical(e: *Editor, start: usize) void {
         const t = e.text.items;
-        const goal = e.goal orelse width_mod.columns(t[e.lineStart()..e.cursor]);
-        const end = std.mem.indexOfScalarPos(u8, t, start, '\n') orelse t.len;
-        e.cursor = start + width_mod.prefix(t[start..end], goal).len;
+        const goal = e.goal orelse goal: {
+            const here = unitStart(t, e.cursor);
+            var cols: usize = 0;
+            var i = e.lineStart();
+            while (i < here) : (i = unitEnd(t, i)) cols += unitAt(t, i).cols;
+            break :goal cols;
+        };
+        var left = goal;
+        var i = start;
+        while (i < t.len and t[i] != '\n') : (i = unitEnd(t, i)) {
+            const cols = unitAt(t, i).cols;
+            if (cols > left) break;
+            left -= cols;
+        }
+        e.cursor = i;
         e.goal = goal;
     }
 
     fn older(e: *Editor) !Result {
         const at = e.browsing orelse e.history.items.len;
         if (at == 0) return .handled;
-        if (e.browsing == null) e.draft = try e.gpa.dupe(u8, e.text.items);
-        try e.show(at - 1, e.history.items[at - 1]);
+        const prompt = e.history.items[at - 1];
+        if (e.browsing == null) {
+            try e.text.ensureTotalCapacity(e.gpa, prompt.len);
+            try e.history.ensureUnusedCapacity(e.gpa, 1);
+            e.draft = try e.gpa.dupe(u8, e.text.items);
+        }
+        try e.show(at - 1, prompt);
         return .handled;
     }
 
@@ -234,7 +296,7 @@ pub const Editor = struct {
         var i = e.cursor;
         while (i > 0 and !inWord(t[i - 1])) i -= 1;
         while (i > 0 and inWord(t[i - 1])) i -= 1;
-        return i;
+        return unitStart(t, i);
     }
     fn wordAfter(e: *const Editor) usize {
         const t = e.text.items;
@@ -248,7 +310,7 @@ pub const Editor = struct {
         var i = e.cursor;
         while (i > 0 and std.ascii.isWhitespace(t[i - 1])) i -= 1;
         while (i > 0 and !std.ascii.isWhitespace(t[i - 1])) i -= 1;
-        return i;
+        return unitStart(t, i);
     }
 
     pub const View = struct { rows: []const Row, cursor: Cursor };
@@ -265,13 +327,14 @@ pub const Editor = struct {
         var col: usize = 0;
         var i: usize = 0;
         while (true) {
-            const unit: width_mod.Unit = if (i < t.len and t[i] == '\t') .{ .len = 1, .cols = 1 } else width_mod.unitAt(t, i);
+            const unit = unitAt(t, i);
             if (i < t.len and t[i] != '\n' and col + unit.cols > room) {
                 try ranges.append(arena, .{ start, i });
                 start = i;
                 col = 0;
             }
-            if (i == e.cursor) cursor = .{ .row = ranges.items.len, .col = mark + col };
+            // Inside a unit it is shown at its start.
+            if (i <= e.cursor) cursor = .{ .row = ranges.items.len, .col = mark + col };
             if (i == t.len) break;
             if (t[i] == '\n') {
                 try ranges.append(arena, .{ start, i });
@@ -290,7 +353,7 @@ pub const Editor = struct {
         const rows = try arena.alloc(Row, shown.len);
         for (rows, shown, top..) |*r, range, n| {
             const text = try arena.dupe(u8, t[range[0]..range[1]]);
-            // One column in the composer, so that the cursor can be counted.
+            // As `unitAt` counts it.
             std.mem.replaceScalar(u8, text, '\t', ' ');
             const spans = try arena.dupe(Span, &.{ .{ .text = if (n == 0) "> " else "  ", .style = .{ .fg = .cyan } }, .{ .text = text } });
             r.* = .{ .spans = spans, .cols = mark + width_mod.columns(text) };
@@ -318,8 +381,10 @@ pub fn cleanPaste(gpa: std.mem.Allocator, raw: []const u8) ![]u8 {
 fn typeBytes(e: *Editor, input: []const u8) !void {
     var d: keys.Decoder = .{};
     var in = input;
-    while (d.next(&in)) |ev| if (ev == .key) {
-        _ = try e.key(ev.key);
+    while (d.next(&in)) |ev| switch (ev) {
+        .key => |k| _ = try e.key(k),
+        .paste => |text| _ = try e.insert(text),
+        else => {},
     };
 }
 
@@ -340,6 +405,16 @@ test "R24: keys and the text and cursor they give" {
         .{ .in = "abcd\nx\x01\x1b[A\x05\x1b[B!", .want = "abcd\nx!|" },
         .{ .in = "\x7f\x17\x15\x0b\x1b[3~" ++ left ++ "\x1b[C", .want = "|" },
         .{ .in = "a\u{202e}b", .want = "ab|" },
+        // A tab has the column that it is shown with.
+        .{ .in = "\x1b[200~\t\tfoo\x1b[201~\nabcdef\x01\x1b[A!", .want = "!|\t\tfoo\nabcdef" },
+        .{ .in = "\x1b[200~\t\tfoo\x1b[201~\nabcdef\x1b[A\x01\x1b[C\x1b[C\x1b[C\x1b[B!", .want = "\t\tfoo\nabc!|def" },
+        // Word moves and removals end between characters.
+        .{ .in = "a (\u{301}x\x1bb!", .want = "a !|(\u{301}x" },
+        .{ .in = "a \u{301}x\x17", .want = "a|" },
+        .{ .in = "🇯a🇵" ++ left ++ "\x7f!", .want = "🇯🇵!|" },
+        .{ .in = "🇯🇵🇸🇪\x01🇺\x1b[C!", .want = "🇺🇯!|🇵🇸🇪" },
+        // Typed text stays together, also when its first part joins what follows.
+        .{ .in = "🇯🇵\x01🇺🇸", .want = "🇺🇸|🇯🇵" },
     };
     for (cases) |c| {
         errdefer std.debug.print("keys: {any}\n", .{c.in});
@@ -472,4 +547,331 @@ test "R7: the cursor is never past the end of its row as painted" {
             if (at == text.len) try std.testing.expectEqual(cols, v.cursor.col);
         }
     };
+}
+
+test "R6: inside a joined character the cursor is shown at its start" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var e = Editor.init(std.testing.allocator);
+    defer e.deinit();
+    for (0..20) |_| _ = try e.insert("line\n");
+    try typeBytes(&e, "ab🇯🇵\x1b[D🇺");
+    const all = try e.view(a, 20, 100);
+    try std.testing.expectEqual(Cursor{ .row = 20, .col = 4 }, all.cursor);
+    const some = try e.view(a, 20, 5);
+    try std.testing.expectEqual(Cursor{ .row = 4, .col = 4 }, some.cursor);
+    try std.testing.expectEqualStrings("ab🇺🇯🇵", some.rows[4].spans[1].text);
+}
+
+test "R24: a draft that an edited prompt displaces is the newest entry" {
+    const up: keys.Key = .{ .code = .up };
+    const down: keys.Key = .{ .code = .down };
+    var e = Editor.init(std.testing.allocator);
+    defer e.deinit();
+    try e.remember("old");
+    try e.set("draft");
+    _ = try e.key(up);
+    try typeBytes(&e, "!");
+    _ = try e.key(down);
+    try std.testing.expectEqualStrings("old!", e.text.items);
+    _ = try e.key(up);
+    try std.testing.expectEqualStrings("draft", e.text.items);
+    _ = try e.key(up);
+    try std.testing.expectEqualStrings("old", e.text.items);
+    // Sending or clearing a recalled prompt displaces the draft too.
+    e.clear();
+    _ = try e.key(up);
+    try std.testing.expectEqualStrings("old!", e.text.items);
+    // Blanks are not worth an entry, and none is there twice in a row.
+    e.clear();
+    for ([_][]const u8{ " \n\t", "", "old!" }) |draft| {
+        const before = e.history.items.len;
+        try e.set(draft);
+        _ = try e.key(up);
+        try typeBytes(&e, "\x7f");
+        try std.testing.expectEqual(before, e.history.items.len);
+    }
+}
+
+test "R24: a prompt remembered while an earlier one is shown keeps the draft" {
+    const up: keys.Key = .{ .code = .up };
+    const down: keys.Key = .{ .code = .down };
+    const gpa = std.testing.allocator;
+    var e = Editor.init(gpa);
+    defer e.deinit();
+    try e.remember("one");
+    try e.remember("two");
+    try e.set("draft");
+    _ = try e.key(up);
+    try e.remember("three");
+    try std.testing.expectEqualStrings("two", e.text.items);
+    for ([_][]const u8{ "three", "draft" }) |want| {
+        _ = try e.key(down);
+        try std.testing.expectEqualStrings(want, e.text.items);
+    }
+    // Entries that are dropped meanwhile do not move the place in the history, and the one shown
+    // is not dropped.
+    for ([_]usize{ 1, 5, max_history }) |ups| {
+        e.clearHistory();
+        var buf: [16]u8 = undefined;
+        for (0..max_history) |i| try e.remember(try std.fmt.bufPrint(&buf, "{d}", .{i}));
+        try e.set("draft");
+        for (0..ups) |_| _ = try e.key(up);
+        for (0..3) |i| try e.remember(try std.fmt.bufPrint(&buf, "new {d}", .{i}));
+        try std.testing.expectEqual(@as(usize, max_history), e.history.items.len);
+        try std.testing.expectEqualStrings(e.text.items, e.history.items[e.browsing.?]);
+        try std.testing.expectEqualStrings(try std.fmt.bufPrint(&buf, "{d}", .{max_history - ups}), e.text.items);
+        _ = try e.key(down);
+        const next = if (ups == 1) "new 0" else try std.fmt.bufPrint(&buf, "{d}", .{if (ups == max_history) 4 else max_history - ups + 1});
+        try std.testing.expectEqualStrings(next, e.text.items);
+        for (0..max_history) |_| _ = try e.key(down);
+        try std.testing.expectEqualStrings("draft", e.text.items);
+    }
+    // By bytes.
+    e.clearHistory();
+    const big = try gpa.alloc(u8, max_bytes);
+    defer gpa.free(big);
+    for (0..4) |i| {
+        @memset(big, @intCast('a' + i));
+        try e.remember(big);
+    }
+    for (0..4) |_| _ = try e.key(up);
+    @memset(big, 'z');
+    try e.remember(big);
+    try std.testing.expect(e.history_bytes <= max_history_bytes);
+    try std.testing.expectEqualStrings(e.text.items, e.history.items[e.browsing.?]);
+    for (0..4) |_| _ = try e.key(down);
+    try std.testing.expectEqualStrings("draft", e.text.items);
+}
+
+test "R24: clearing the history while a prompt of it is shown" {
+    var e = Editor.init(std.testing.allocator);
+    defer e.deinit();
+    try e.remember("one");
+    try e.set("draft");
+    _ = try e.key(.{ .code = .up });
+    e.clearHistory();
+    try std.testing.expectEqual(@as(usize, 0), e.draft.len);
+    try e.remember("two");
+    _ = try e.key(.{ .code = .up });
+    try std.testing.expectEqualStrings("two", e.text.items);
+    _ = try e.key(.{ .code = .down });
+    try std.testing.expectEqualStrings("one", e.text.items);
+}
+
+/// What the editor should do, written for clarity only: every step looks at the whole text.
+const Model = struct {
+    a: std.mem.Allocator,
+    text: []const u8 = "",
+    at: usize = 0,
+    goal: ?usize = null,
+    past: std.ArrayList([]const u8) = .empty,
+    shown: ?usize = null,
+    draft: []const u8 = "",
+
+    /// The last place between two characters up to `at`, and the first one from `at` on.
+    fn around(m: *const Model, at: usize) [2]usize {
+        var i: usize = 0;
+        while (i < m.text.len) {
+            const next = i + width_mod.unitAt(m.text, i).len;
+            if (i == at) return .{ i, i };
+            if (next > at) return .{ i, next };
+            i = next;
+        }
+        return .{ i, i };
+    }
+    fn cols(text: []const u8) usize {
+        return width_mod.columns(text) + std.mem.count(u8, text, "\t");
+    }
+    fn line(m: *const Model, at: usize) [2]usize {
+        var r = [2]usize{ at, at };
+        while (r[0] > 0 and m.text[r[0] - 1] != '\n') r[0] -= 1;
+        while (r[1] < m.text.len and m.text[r[1]] != '\n') r[1] += 1;
+        return r;
+    }
+    fn go(m: *Model, at: usize) void {
+        m.at = at;
+        m.goal = null;
+    }
+    fn displace(m: *Model) !void {
+        if (m.shown == null) return;
+        m.shown = null;
+        const last = if (m.past.items.len > 0) m.past.items[m.past.items.len - 1] else "";
+        if (std.mem.trim(u8, m.draft, " \t\n").len > 0 and !std.mem.eql(u8, m.draft, last)) try m.past.append(m.a, m.draft);
+    }
+    fn put(m: *Model, from: usize, to: usize, new: []const u8) !void {
+        if (from == to and new.len == 0) return;
+        m.text = try std.mem.concat(m.a, u8, &.{ m.text[0..from], new, m.text[to..] });
+        m.go(from + new.len);
+        if (new.len == 0) m.at = m.around(from)[1];
+        try m.displace();
+    }
+    fn show(m: *Model, i: usize) void {
+        const draft = i == m.past.items.len;
+        m.text = if (draft) m.draft else m.past.items[i];
+        m.shown = if (draft) null else i;
+        m.go(m.text.len);
+    }
+    fn vertical(m: *Model, up: bool) void {
+        const here = m.line(m.at);
+        if (up and here[0] == 0) {
+            const i = m.shown orelse m.past.items.len;
+            if (i == 0) return;
+            if (m.shown == null) m.draft = m.text;
+            return m.show(i - 1);
+        }
+        if (!up and here[1] == m.text.len) return if (m.shown) |i| m.show(i + 1);
+        const goal = m.goal orelse cols(m.text[here[0]..m.around(m.at)[0]]);
+        const to = m.line(if (up) here[0] - 1 else here[1] + 1);
+        var i = to[1];
+        while (m.around(i)[0] != i or cols(m.text[to[0]..i]) > goal) i -= 1;
+        m.at = i;
+        m.goal = goal;
+    }
+    fn back(m: *const Model, in: *const fn (u8) bool) usize {
+        var i = m.at;
+        while (i > 0 and !in(m.text[i - 1])) i -= 1;
+        while (i > 0 and in(m.text[i - 1])) i -= 1;
+        return m.around(i)[0];
+    }
+    fn isDark(b: u8) bool {
+        return !std.ascii.isWhitespace(b);
+    }
+    fn forth(m: *const Model) usize {
+        var i = m.at;
+        while (i < m.text.len and !Editor.inWord(m.text[i])) i += 1;
+        while (i < m.text.len and Editor.inWord(m.text[i])) i += 1;
+        return i;
+    }
+    fn after(m: *const Model) usize {
+        return if (m.at == m.text.len) m.at else m.around(m.at + 1)[1];
+    }
+    fn before(m: *const Model) usize {
+        return if (m.at == 0) 0 else m.around(m.at - 1)[0];
+    }
+
+    /// The view at any size has the cursor where the text has it.
+    fn expectView(m: *const Model, a: std.mem.Allocator, e: *const Editor, width: usize, max_rows: usize) !void {
+        const at = m.around(m.at)[0];
+        const wide = try e.view(a, 10_000, 10_000);
+        try std.testing.expectEqual(Cursor{ .row = std.mem.count(u8, m.text[0..at], "\n"), .col = 2 + cols(m.text[m.line(at)[0]..at]) }, wide.cursor);
+
+        const all = try e.view(a, width, 10_000);
+        var left = at - wide.cursor.row; // without line breaks
+        for (all.rows[0..all.cursor.row]) |r| left -= r.spans[1].text.len;
+        const row = all.rows[all.cursor.row].spans[1].text;
+        try std.testing.expectEqual(all.cursor.col, 2 + width_mod.columns(row[0..left]));
+
+        const some = try e.view(a, width, max_rows);
+        try std.testing.expect(some.rows.len == @min(max_rows, all.rows.len) and some.cursor.row < some.rows.len);
+        try std.testing.expectEqual(all.cursor.col, some.cursor.col);
+        try std.testing.expectEqualStrings(row, some.rows[some.cursor.row].spans[1].text);
+    }
+};
+
+test "R24, R6: random keys do what a simple model does" {
+    const pieces = [_][]const u8{
+        "a",        "B_",
+        "日",
+        "\t",       " ",
+        "\n",       "(",
+        "e\u{301}", "\u{301}",
+        "👩‍💻",
+        "👩",
+        "\u{200d}",
+        "💻",
+        "\u{fe0f}", "\u{1f3fd}",
+        "🇯",
+        "🇵",
+        "🇺🇸",
+        "x y\nz",   "\t\tq",
+    };
+    const left_word: keys.Key = .{ .code = .left, .ctrl = true };
+    const right_word: keys.Key = .{ .code = .right, .alt = true };
+    for (0..6) |seed| {
+        var prng: std.Random.DefaultPrng = .init(seed);
+        const r = prng.random();
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        var scratch = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer scratch.deinit();
+        var m: Model = .{ .a = arena.allocator() };
+        var e = Editor.init(std.testing.allocator);
+        defer e.deinit();
+        for (0..1500) |step| {
+            const op = if (m.text.len > 60) 20 else r.uintLessThan(usize, 34);
+            errdefer std.debug.print("seed {d}, step {d}, op {d}: {any} at {d}, want {any} at {d}\n", .{ seed, step, op, e.text.items, e.cursor, m.text, m.at });
+            const ctrl = struct {
+                fn ctrl(c: u21) keys.Key {
+                    return .{ .code = .{ .char = c }, .ctrl = true };
+                }
+            }.ctrl;
+            const line = m.line(m.at);
+            const key: ?keys.Key = switch (op) {
+                0, 1 => .{ .code = .up },
+                2, 3 => .{ .code = .down },
+                4, 5 => .{ .code = .left },
+                6 => .{ .code = .right },
+                7 => .{ .code = .home },
+                8 => .{ .code = .end },
+                9, 10 => .{ .code = .backspace },
+                11, 12 => .{ .code = .delete },
+                13 => left_word,
+                14 => right_word,
+                15 => ctrl('w'),
+                16 => ctrl('u'),
+                17 => ctrl('k'),
+                18 => .{ .code = .{ .char = 'd' }, .alt = true },
+                else => null,
+            };
+            switch (op) {
+                0...3 => m.vertical(op < 2),
+                4, 5 => m.go(m.before()),
+                6 => m.go(m.after()),
+                7 => m.go(line[0]),
+                8 => m.go(line[1]),
+                9, 10 => try m.put(m.before(), m.at, ""),
+                11, 12 => try m.put(m.at, m.after(), ""),
+                13 => m.go(m.back(Editor.inWord)),
+                14 => m.go(m.forth()),
+                15 => try m.put(m.back(Model.isDark), m.at, ""),
+                16 => try m.put(line[0], m.at, ""),
+                17 => try m.put(m.at, if (line[1] == m.at) @min(m.at + 1, m.text.len) else line[1], ""),
+                18 => try m.put(m.at, m.forth(), ""),
+                19, 20 => {
+                    // Sent or cleared.
+                    if (op == 19) try e.remember(m.text);
+                    e.clear();
+                    const last = if (m.past.items.len > 0) m.past.items[m.past.items.len - 1] else "";
+                    if (op == 19 and m.text.len > 0 and !std.mem.eql(u8, m.text, last)) try m.past.append(m.a, m.text);
+                    try m.displace();
+                    m.text = "";
+                    m.go(0);
+                },
+                21 => if (m.past.items.len > 30) {
+                    e.clearHistory();
+                    m.past.clearRetainingCapacity();
+                    m.shown = null;
+                } else {
+                    // From elsewhere, while the text stays.
+                    const prompt = try std.fmt.allocPrint(m.a, "{d}\n\t日", .{step});
+                    try e.remember(prompt);
+                    try m.past.append(m.a, prompt);
+                    if (m.draft.len == 0) m.shown = null;
+                },
+                else => {
+                    const piece = pieces[r.uintLessThan(usize, pieces.len)];
+                    try std.testing.expectEqual(Result.handled, try e.insert(piece));
+                    try m.put(m.at, m.at, piece);
+                },
+            }
+            if (key) |k| try std.testing.expectEqual(Result.handled, try e.key(k));
+            try std.testing.expectEqualStrings(m.text, e.text.items);
+            try std.testing.expectEqual(m.at, e.cursor);
+            try std.testing.expectEqual(m.past.items.len, e.history.items.len);
+            try m.expectView(scratch.allocator(), &e, r.intRangeAtMost(usize, 4, 24), r.intRangeAtMost(usize, 1, 6));
+            _ = scratch.reset(.retain_capacity);
+        }
+    }
 }

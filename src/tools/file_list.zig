@@ -14,7 +14,9 @@ pub fn projectFiles(arena: std.mem.Allocator, gpa: std.mem.Allocator, io: std.Io
     var w = walk.Walker.init(arena, gpa, io, root, "");
     w.guard = &guard;
     w.cancel = cancel;
-    const below = if (std.mem.startsWith(u8, cwd, root)) std.mem.trim(u8, cwd[root.len..], "/") else "";
+    const inside = std.mem.startsWith(u8, cwd, root) and
+        (cwd.len == root.len or cwd[root.len] == '/' or std.mem.endsWith(u8, root, "/"));
+    const below = if (inside) std.mem.trim(u8, cwd[root.len..], "/") else "";
     var up: std.ArrayList(u8) = .empty;
     if (below.len > 0) for (0..std.mem.count(u8, below, "/") + 1) |_| try up.appendSlice(arena, "../");
 
@@ -60,4 +62,25 @@ test "R26: files as seen from the cwd, without ignored and private ones" {
     try std.testing.expect(sub.len == 4 and has(sub, "ui/a.zig") and has(sub, "main.zig") and has(sub, "../top.md"));
     cancel.store(true, .release);
     try std.testing.expectEqual(@as(usize, 0), (try projectFiles(a, gpa, io, &env, root, root, &cancel)).len);
+}
+
+test "R26: a folder whose name starts like the root's is not below it" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    for ([_][]const u8{ "re", "repo" }) |d| try tmp.dir.createDirPath(io, d);
+    try tmp.dir.writeFile(io, .{ .sub_path = "re/f", .data = "" });
+    const base = try tmp.dir.realPathFileAlloc(io, ".", a);
+    var env: std.process.Environ.Map = .init(gpa);
+    defer env.deinit();
+    try env.put("CX_HOME", try std.fs.path.join(a, &.{ base, "home" }));
+    const cancel: std.atomic.Value(bool) = .init(false);
+    const root = try std.fs.path.join(a, &.{ base, "re" });
+    const files = try projectFiles(a, gpa, io, &env, root, try std.fs.path.join(a, &.{ base, "repo" }), &cancel);
+    try std.testing.expectEqual(@as(usize, 1), files.len);
+    try std.testing.expectEqualStrings("f", files[0]);
 }
