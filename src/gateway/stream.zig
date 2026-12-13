@@ -102,6 +102,12 @@ pub const Gateway = struct {
         self.orphans.deinit(self.gpa);
     }
 
+    /// Whether `deinit` would have to wait.
+    pub fn busy(self: *Gateway) bool {
+        self.reapFinishedOrphans();
+        return self.orphans.items.len > 0;
+    }
+
     pub fn run(self: *Gateway, req: event.Request, model_ref: []const u8, sink: event.Sink, cancel: *const std.atomic.Value(bool)) !Outcome {
         self.reapFinishedOrphans();
         const ref = try models.splitRef(model_ref);
@@ -1180,6 +1186,7 @@ test "an attempt that ignores cancellation is left behind, not waited for" {
     try std.testing.expectEqual(Outcome.cancelled, try h.gw.run(empty_req, "anthropic/m", h.acc.sink(), &cancel));
     try std.testing.expect(nowAwake(io) - t0 < 1000);
     try std.testing.expectEqual(@as(usize, 1), h.gw.orphans.items.len);
+    try std.testing.expect(h.gw.busy());
     // Let it go; `deinit` (deferred above) reaps it, and the attempt never reaches the network.
     stuck.release.store(1, .release);
     io.futexWake(u32, &stuck.release.raw, 1);

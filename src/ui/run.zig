@@ -1,0 +1,687 @@
+//! Runs the UI: one loop owns the terminal and the `App`. Loading and each turn run on tasks of
+//! their own, which reach the loop through `Load` and the `Bridge`, and wake it.
+const std = @import("std");
+const builtin = @import("builtin");
+const shared = @import("../shared/shared.zig");
+const config = @import("../config/config.zig");
+const agent = @import("../agent/agent.zig");
+const runtime = @import("../runtime/runtime.zig");
+const app_mod = @import("app.zig");
+const bridge = @import("bridge.zig");
+const keys = @import("keys.zig");
+const picker = @import("picker.zig");
+const App = app_mod.App;
+const Bridge = bridge.Bridge;
+const Live = @import("live.zig").Live;
+const Tty = @import("tty.zig").Tty;
+
+/// At most 60 frames a second; what the user types is shown at once.
+const frame_ms = 16;
+/// How long the exit waits for loading to end.
+const load_grace_ms = 500;
+/// After a pause this long inside a paste, its end may never come.
+const paste_stall_ms = 1000;
+
+pub const Options = struct {
+    /// Must be thread-safe.
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    env: *const std.process.Environ.Map,
+    cont: bool = false,
+    resume_id: ?[]const u8 = null,
+    model: ?[]const u8 = null,
+    in: std.posix.fd_t = 0,
+    out: std.posix.fd_t = 1,
+    /// Null: the process's.
+    cwd: ?[]const u8 = null,
+    /// Does what needs the disk, after the first frame. Tests replace it.
+    load: *const fn (*Load) anyerror!void = Load.run,
+};
+
+/// Opens the UI and returns the exit code. Messages for after the UI go to `err`.
+pub fn run(o: Options, err: *std.Io.Writer) !u8 {
+    const ui = try o.gpa.create(Ui);
+    defer o.gpa.destroy(ui);
+    ui.init(o) catch |e| {
+        try err.print("cx: could not set up the terminal: {t}\n", .{e});
+        return 1;
+    };
+    ui.main() catch |e| {
+        ui.code = 1;
+        if (e != error.TerminalGone) ui.failed = e;
+    };
+    return ui.leave(err);
+}
+
+/// Builds the runtime and opens a session if one was asked for.
+pub const Load = struct {
+    o: *const Options,
+    arena: std.heap.ArenaAllocator,
+    tty: ?*const Tty = null,
+    done: std.atomic.Value(bool) = .init(false),
+    // Valid once `done` is set:
+    rt: ?*runtime.Runtime = null,
+    conv: ?*runtime.Conversation = null,
+    /// Empty when none is set.
+    model: []const u8 = "",
+    /// Lines for the transcript.
+    warnings: []const u8 = "",
+    /// Why cx cannot start.
+    failure: ?[]const u8 = null,
+
+    fn task(l: *Load) void {
+        l.o.load(l) catch |e| {
+            l.failure = std.fmt.allocPrint(l.arena.allocator(), "could not start: {t}", .{e}) catch "out of memory";
+        };
+        l.done.store(true, .release);
+        l.tty.?.wakeUp();
+    }
+
+    pub fn run(l: *Load) anyerror!void {
+        const o = l.o;
+        const a = l.arena.allocator();
+        const cwd = o.cwd orelse try shared.paths.cwdAlloc(a, o.io);
+        var warn: std.Io.Writer.Allocating = .init(a);
+        const rt = runtime.Runtime.initWith(o.gpa, o.io, o.env, cwd, &warn.writer) catch |e| {
+            if (e != error.ConfigInvalid) return e;
+            // `lastError` belongs to this thread.
+            l.failure = try a.dupe(u8, config.lastError());
+            return;
+        };
+        l.rt = rt;
+        l.warnings = warn.written();
+        var diag: runtime.conversation.Diag = .{};
+        const choice: ?runtime.Conversation.Choice = if (o.cont) .newest else if (o.resume_id) |id| .{ .id = id } else null;
+        if (choice) |c| l.conv = runtime.Conversation.start(&rt.store, rt.root, c, &diag) catch |e| {
+            if (e != error.Reported) return e;
+            l.failure = try a.dupe(u8, diag.text);
+            return;
+        };
+        // As in `cx ask`: the option, the session's model, the config, the environment.
+        const recorded = if (l.conv) |c| c.recorded_model else "";
+        l.model = try a.dupe(u8, o.model orelse if (recorded.len > 0) recorded else rt.cfg.model orelse o.env.get("CX_MODEL") orelse "");
+    }
+};
+
+const Ui = struct {
+    o: Options,
+    tty: Tty,
+    app: App,
+    live: Live,
+    frame_arena: std.heap.ArenaAllocator,
+    decoder: keys.Decoder = .{},
+    /// When the last byte of input came.
+    input_at: i64 = 0,
+    painted_at: i64 = std.math.minInt(i64) / 2,
+    quitting: bool = false,
+    code: u8 = 0,
+    failed: ?anyerror = null,
+
+    load: Load,
+    loading: ?std.Io.Future(void) = null,
+    loaded: bool = false,
+
+    /// Both set once loaded.
+    rt: ?*runtime.Runtime = null,
+    bridge: ?Bridge = null,
+    /// The open session. While a turn runs, its task may set it before its first report.
+    conv: ?*runtime.Conversation = null,
+    turn: ?std.Io.Future(void) = null,
+
+    fn init(ui: *Ui, o: Options) !void {
+        ui.* = .{
+            .o = o,
+            .tty = try Tty.open(o.in, o.out),
+            .app = undefined,
+            .live = .init(o.gpa, if (o.env.get("NO_COLOR")) |v| v.len == 0 else true),
+            .frame_arena = .init(o.gpa),
+            .load = .{ .o = &ui.o, .arena = .init(o.gpa) },
+        };
+        ui.app = .init(o.gpa, ui.tty.size());
+    }
+
+    fn now(ui: *const Ui) i64 {
+        return std.Io.Timestamp.now(ui.o.io, .awake).toMilliseconds();
+    }
+
+    fn main(ui: *Ui) !void {
+        try ui.paint();
+        if (builtin.mode == .debug and ui.o.env.get("CX_TEST_PANIC") != null) @panic("test");
+        ui.load.tty = &ui.tty;
+        ui.loading = ui.o.io.concurrent(Load.task, .{&ui.load}) catch none: {
+            Load.task(&ui.load);
+            break :none null;
+        };
+        var typed = false;
+        var dirty = false;
+        while (!ui.quitting) {
+            const ready = try ui.tty.poll(ui.timeout(dirty));
+            if (ui.tty.stopRequested()) {
+                ui.code = 1;
+                return;
+            }
+            if (ready.closed) return error.TerminalGone;
+            if (ready.input) {
+                try ui.readInput(ui.now());
+                typed = true;
+            }
+            if (ui.decoder.escPending() and ui.now() - ui.input_at >= keys.esc_wait_ms) {
+                try ui.flushKeys();
+                typed = true;
+            }
+            if (ui.tty.takeResized()) {
+                ui.app.size = ui.tty.size();
+                ui.live.invalidate();
+                typed = true;
+            }
+            if (!ui.loaded and ui.load.done.load(.acquire)) try ui.finishLoading();
+            if (ui.bridge != null) try ui.drain();
+            try ui.act();
+            // The rest of a paste comes first.
+            const pasting = ui.decoder.pasting() and ui.now() - ui.input_at < paste_stall_ms;
+            dirty = pasting or (!typed and ui.now() - ui.painted_at < frame_ms);
+            if (dirty) continue;
+            typed = false;
+            try ui.paint();
+        }
+        try ui.paint();
+    }
+
+    /// How long nothing happens without input.
+    fn timeout(ui: *Ui, dirty: bool) ?u32 {
+        const t = ui.now();
+        var ms = ui.app.nextChange(t);
+        if (ui.decoder.escPending()) ms = @min(ms orelse keys.esc_wait_ms, keys.esc_wait_ms);
+        if (dirty) ms = @min(ms orelse frame_ms, frame_ms);
+        return ms;
+    }
+
+    /// `t` is when the input counts as typed.
+    fn readInput(ui: *Ui, t: i64) !void {
+        var buf: [16 << 10]u8 = undefined;
+        const n = ui.tty.read(&buf) catch |e| switch (e) {
+            error.WouldBlock => return,
+        };
+        if (n == 0) return error.TerminalGone;
+        const pause = t - ui.input_at;
+        ui.input_at = t;
+        // Ctrl-C ends a paste whose end got lost. What came of it stays.
+        if (ui.decoder.pasting() and pause >= paste_stall_ms and n == 1 and buf[0] == 0x03) {
+            if (ui.decoder.abandonPaste()) |ev| try ui.app.input(ev, t);
+            return ui.app.input(.paste_end, t);
+        }
+        var left: []const u8 = buf[0..n];
+        while (ui.decoder.next(&left)) |ev| try ui.app.input(ev, t);
+    }
+
+    /// Nothing came after an `ESC`: all that waits for more was typed.
+    fn flushKeys(ui: *Ui) !void {
+        while (ui.decoder.escPending()) if (ui.decoder.flush()) |ev| try ui.app.input(ev, ui.now());
+    }
+
+    fn paint(ui: *Ui) !void {
+        errdefer ui.live.invalidate(); // the screen may not have the frame
+        ui.painted_at = ui.now();
+        defer _ = ui.frame_arena.reset(.retain_capacity);
+        const f = try ui.app.frame(ui.frame_arena.allocator(), ui.painted_at);
+        if (try ui.live.frame(f.finished, f.rows, f.cursor, ui.app.size)) |bytes| try ui.tty.write(bytes);
+        if (f.finished.len > 0) ui.app.wroteFinished();
+    }
+
+    fn finishLoading(ui: *Ui) !void {
+        ui.loaded = true;
+        if (ui.loading) |*f| f.await(ui.o.io);
+        const l = &ui.load;
+        ui.rt = l.rt;
+        ui.conv = l.conv;
+        if (l.failure != null) {
+            ui.code = 1;
+            ui.quitting = true;
+            return;
+        }
+        ui.bridge = .init(ui.o.gpa, ui.o.io, .{ .ctx = &ui.tty, .f = wake }, &l.rt.?.cancel);
+        var lines = std.mem.tokenizeScalar(u8, l.warnings, '\n');
+        while (lines.next()) |line| try ui.app.note(line, .{ .fg = .yellow });
+        if (ui.conv) |c| try ui.app.resumed(c);
+        try ui.app.loaded(l.model, ui.now());
+    }
+
+    fn wake(ctx: *anyopaque) void {
+        const t: *const Tty = @ptrCast(@alignCast(ctx));
+        t.wakeUp();
+    }
+
+    fn drain(ui: *Ui) !void {
+        var items: std.ArrayList(bridge.Item) = .empty;
+        defer {
+            for (items.items) |*i| i.deinit();
+            items.deinit(ui.o.gpa);
+        }
+        const ended = try ui.bridge.?.drain(&items);
+        // First, because the bridge says it only once, and leaving waits for a turn that runs.
+        if (ended != null) {
+            ui.turn.?.await(ui.o.io);
+            ui.turn = null;
+        }
+        for (items.items) |*i| {
+            if (ui.conv) |c| ui.app.ledger = &c.ledger;
+            try ui.app.report(i, ui.now());
+        }
+        if (ended) |o| {
+            try ui.app.turnEnded(o, ui.now());
+        }
+    }
+
+    fn act(ui: *Ui) !void {
+        while (ui.app.actions.items.len > 0) switch (ui.app.actions.orderedRemove(0)) {
+            .send => |prompt| try ui.startTurn(prompt),
+            .cancel => ui.rt.?.cancel.store(true, .release),
+            .quit => ui.quitting = true,
+            .answer => |a| _ = try ui.bridge.?.answer(a.seq, a.answer),
+        };
+    }
+
+    /// Takes over `prompt`.
+    fn startTurn(ui: *Ui, prompt: []u8) !void {
+        errdefer ui.o.gpa.free(prompt);
+        const model = try ui.o.gpa.dupe(u8, ui.app.model.?);
+        errdefer ui.o.gpa.free(model);
+        ui.rt.?.cancel.store(false, .release);
+        ui.turn = ui.o.io.concurrent(turnTask, .{ ui, prompt, model }) catch |e| {
+            try ui.app.turnEnded(.{ .err = e }, ui.now());
+            ui.o.gpa.free(prompt);
+            ui.o.gpa.free(model);
+            return;
+        };
+    }
+
+    fn turnTask(ui: *Ui, prompt: []u8, model: []u8) void {
+        defer ui.o.gpa.free(prompt);
+        defer ui.o.gpa.free(model);
+        const b = &ui.bridge.?;
+        b.turnEnded(ui.runTurn(b, prompt, model) catch |e| switch (e) {
+            error.Canceled => .{ .status = .cancelled },
+            else => .{ .err = e },
+        });
+    }
+
+    fn runTurn(ui: *Ui, b: *Bridge, prompt: []const u8, model: []const u8) !bridge.Outcome {
+        const rt = ui.rt.?;
+        const surface = b.surface();
+        if (ui.conv == null) {
+            var diag: runtime.conversation.Diag = .{};
+            ui.conv = runtime.Conversation.start(&rt.store, rt.root, .{ .new = model }, &diag) catch |e| switch (e) {
+                error.Canceled, error.OutOfMemory => |x| return x, // `diag` has no text
+                error.Reported => {
+                    try surface.onEvent(.{ .failure = .{ .kind = .internal, .message = diag.text } });
+                    return .{ .status = .failed };
+                },
+            };
+        }
+        const conv = ui.conv.?;
+        var turn: agent.Turn = .{
+            .gpa = ui.o.gpa,
+            .io = ui.o.io,
+            .env = ui.o.env,
+            .cfg = &rt.cfg,
+            .gw = &rt.gw,
+            .registry = &rt.registry,
+            .session = conv.sess,
+            .history = &conv.history,
+            .history_arena = conv.arena.allocator(),
+            .surface = surface,
+            .cancel = &rt.cancel,
+            .model_ref = model,
+            .root = rt.root,
+            .cwd = rt.cwd,
+            .yes = false,
+            .tool_state = &rt.tool_state,
+            .net = &rt.net,
+        };
+        const r = agent.runTurn(&turn, prompt);
+        try updateMeta(conv, surface, model, prompt);
+        return .{ .status = (try r).status };
+    }
+
+    /// Without it the turn is still good, so a failure is only reported.
+    fn updateMeta(conv: *runtime.Conversation, surface: agent.Surface, model: []const u8, prompt: []const u8) !void {
+        conv.updateMeta(model, prompt) catch |e| {
+            if (e == error.Canceled) return e;
+            var buf: [160]u8 = undefined;
+            const text = std.fmt.bufPrint(&buf, "could not update the session's title and time: {t}", .{e}) catch "could not update the session's title and time";
+            try surface.onEvent(.{ .failure = .{ .kind = .internal, .message = text } });
+        };
+    }
+
+    /// Stops what runs, puts the terminal back and frees everything. Returns the exit code.
+    fn leave(ui: *Ui, err: *std.Io.Writer) u8 {
+        if (!ui.waitForLoad()) {
+            // It may hang on the disk for good. It wrote nothing that must be completed, and its
+            // session lock ends with the process.
+            ui.closeTty(null);
+            err.flush() catch {}; // or this would wait for the task that hangs
+            std.process.exit(ui.code);
+        }
+        if (ui.rt) |rt| rt.cancel.store(true, .release);
+        if (ui.turn) |*t| {
+            ui.waitForTurn();
+            t.await(ui.o.io);
+        }
+        var id_buf: [32]u8 = undefined;
+        var id: ?[]const u8 = null;
+        if (ui.conv) |c| {
+            if (ui.load.failure == null) id = std.fmt.bufPrint(&id_buf, "{s}", .{c.sess.id}) catch null;
+            c.close();
+        }
+        ui.closeTty(id);
+        // Nobody can be told when stderr fails, and everything below must still happen.
+        if (ui.load.failure) |text| message(ui.o.gpa, err, text) catch {};
+        if (ui.failed) |e| err.print("cx: the UI stopped: {t}\n", .{e}) catch {};
+        err.flush() catch {};
+
+        if (ui.bridge) |*b| b.deinit();
+        ui.app.deinit();
+        ui.live.deinit();
+        ui.frame_arena.deinit();
+        ui.load.arena.deinit();
+        if (ui.rt) |rt| {
+            _ = rt.tool_state.resetSession(ui.o.io);
+            if (rt.busy()) std.process.exit(ui.code);
+            rt.deinit();
+        }
+        return ui.code;
+    }
+
+    fn closeTty(ui: *Ui, session_id: ?[]const u8) void {
+        if (ui.live.erase(ui.tty.size())) |bytes| ui.tty.write(bytes) catch {} else |_| {}
+        if (session_id) |id| {
+            var buf: [64]u8 = undefined;
+            ui.tty.write(std.fmt.bufPrint(&buf, "session: {s}\r\n", .{id}) catch "") catch {};
+        }
+        ui.tty.close();
+    }
+
+    /// False when loading does not end in time.
+    fn waitForLoad(ui: *Ui) bool {
+        if (ui.loaded or ui.load.tty == null) return true;
+        const end = ui.now() + load_grace_ms;
+        while (!ui.load.done.load(.acquire)) {
+            const left = end - ui.now();
+            if (left <= 0) return false;
+            _ = ui.tty.poll(@intCast(@min(left, 20))) catch {};
+        }
+        if (ui.loading) |*f| f.await(ui.o.io);
+        ui.rt = ui.load.rt;
+        ui.conv = ui.load.conv;
+        return true;
+    }
+
+    /// The turn's task can wait for room in the queue, so this goes on draining.
+    fn waitForTurn(ui: *Ui) void {
+        while (true) {
+            var items: std.ArrayList(bridge.Item) = .empty;
+            const ended = ui.bridge.?.drain(&items) catch null;
+            for (items.items) |*i| i.deinit();
+            items.deinit(ui.o.gpa);
+            if (ended != null) return;
+            ui.o.io.sleep(.fromMilliseconds(5), .awake) catch {};
+        }
+    }
+};
+
+/// `text` may quote a config file.
+fn message(gpa: std.mem.Allocator, err: *std.Io.Writer, text: []const u8) !void {
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    try err.print("cx: {s}\n", .{try picker.oneLine(arena.allocator(), text)});
+}
+
+// ---------------------------------------------------------------- tests
+
+const Pty = @import("pty").Pty;
+
+test "R8: a message about the config has no control or direction characters" {
+    var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer out.deinit();
+    try message(std.testing.allocator, &out.writer, "provider a\u{9b}31mRED\u{202e}b\x1b[2J:\nbad");
+    try std.testing.expectEqualStrings("cx: provider aREDb: bad\n", out.written());
+}
+
+test "R3: the first frame is on the terminal before anything is loaded" {
+    const Fake = struct {
+        var pty: Pty = undefined;
+        var seen: bool = false;
+        fn load(l: *Load) anyerror!void {
+            var buf: [4096]u8 = undefined;
+            seen = std.mem.indexOf(u8, try pty.read(&buf), "loading") != null;
+            l.failure = "stop here";
+        }
+    };
+    const pty = try Pty.open(80, 24);
+    defer pty.close();
+    Fake.pty = pty;
+    var env: std.process.Environ.Map = .init(std.testing.allocator);
+    defer env.deinit();
+    var buf: [200]u8 = undefined;
+    var err: std.Io.Writer = .fixed(&buf);
+    const code = try run(.{ .gpa = std.testing.allocator, .io = std.testing.io, .env = &env, .in = pty.slave, .out = pty.slave, .load = Fake.load }, &err);
+    try std.testing.expectEqual(@as(u8, 1), code);
+    try std.testing.expect(Fake.seen);
+    try std.testing.expectEqualStrings("cx: stop here\n", err.buffered());
+}
+
+/// A `Ui` on a pseudo-terminal in a throwaway project with the fake provider, without its loop.
+const TestUi = struct {
+    tmp: std.testing.TmpDir,
+    arena: std.heap.ArenaAllocator,
+    env: std.process.Environ.Map,
+    pty: Pty,
+    ui: Ui,
+    left: bool = false,
+
+    /// Loads with one turn's `script`.
+    fn init(script: []const u8) !*TestUi {
+        const gpa = std.testing.allocator;
+        const io = std.testing.io;
+        const t = try gpa.create(TestUi);
+        errdefer gpa.destroy(t);
+        t.* = .{ .tmp = std.testing.tmpDir(.{}), .arena = .init(gpa), .env = .init(gpa), .pty = undefined, .ui = undefined };
+        errdefer t.tmp.cleanup();
+        errdefer t.arena.deinit();
+        errdefer t.env.deinit();
+        const a = t.arena.allocator();
+        try t.tmp.dir.createDirPath(io, "repo/.git");
+        try t.tmp.dir.createDirPath(io, "home");
+        try t.tmp.dir.writeFile(io, .{ .sub_path = "script.jsonl", .data = script });
+        const base = try t.tmp.dir.realPathFileAlloc(io, ".", a);
+        for ([_][2][]const u8{
+            .{ "HOME", base },
+            .{ "CX_HOME", try std.fs.path.join(a, &.{ base, "home" }) },
+            .{ "CX_NO_KEYCHAIN", "1" },
+            .{ "CX_FAKE_SCRIPT", try std.fs.path.join(a, &.{ base, "script.jsonl" }) },
+            .{ "CX_CONFIG_CONTENT", "{\"model\":\"fake/m\"}" },
+        }) |v| try t.env.put(v[0], v[1]);
+        t.pty = try Pty.open(80, 24);
+        errdefer t.pty.close();
+        try t.ui.init(.{ .gpa = gpa, .io = io, .env = &t.env, .in = t.pty.slave, .out = t.pty.slave, .cwd = try std.fs.path.join(a, &.{ base, "repo" }) });
+        errdefer _ = t.leave();
+        t.ui.load.tty = &t.ui.tty;
+        Load.task(&t.ui.load);
+        try t.ui.finishLoading();
+        // A request left behind on a busy machine would make `leave` end the test program.
+        t.ui.rt.?.gw.abandon_grace_ms = 60_000;
+        return t;
+    }
+
+    fn leave(t: *TestUi) u8 {
+        if (t.left) return t.ui.code;
+        t.left = true;
+        var none: std.Io.Writer.Discarding = .init(&.{});
+        return t.ui.leave(&none.writer);
+    }
+
+    fn deinit(t: *TestUi) void {
+        _ = t.leave();
+        t.pty.close();
+        t.env.deinit();
+        t.arena.deinit();
+        t.tmp.cleanup();
+        std.testing.allocator.destroy(t);
+    }
+
+    /// What cx wrote since the last call.
+    fn written(t: *TestUi) ![]const u8 {
+        const buf = try t.arena.allocator().alloc(u8, 16 << 10);
+        return t.pty.read(buf);
+    }
+
+    fn typed(t: *TestUi, bytes: []const u8, at: i64) !void {
+        try t.pty.write(bytes);
+        while ((try t.ui.tty.poll(0)).input) try t.ui.readInput(at);
+    }
+
+    /// Drains until the turn has ended, and returns how.
+    fn end(t: *TestUi, items: *std.ArrayList(bridge.Item)) !bridge.Outcome {
+        for (0..2000) |_| {
+            if (try t.ui.bridge.?.drain(items)) |o| return o;
+            try std.testing.io.sleep(.fromMilliseconds(5), .awake);
+        }
+        return error.TurnNeverEnded;
+    }
+};
+
+test "keys that were held back come out together" {
+    const t = try TestUi.init("");
+    defer t.deinit();
+    try t.typed("\x1b]abc", 0); // Alt-] and three keys, or the start of a reply
+    try std.testing.expectEqualStrings("", t.ui.app.editor.text.items);
+    try t.ui.flushKeys();
+    try std.testing.expectEqualStrings("abc", t.ui.app.editor.text.items);
+}
+
+test "input that another program took is not the end of the terminal" {
+    const t = try TestUi.init("");
+    defer t.deinit();
+    const posix = std.posix;
+    const flags = posix.system.fcntl(t.pty.slave, posix.F.GETFL, @as(usize, 0));
+    _ = posix.system.fcntl(t.pty.slave, posix.F.SETFL, @as(usize, @intCast(flags)) | @as(u32, @bitCast(posix.O{ .NONBLOCK = true })));
+    try t.ui.readInput(0);
+    try t.typed("x", 1);
+    try std.testing.expectEqualStrings("x", t.ui.app.editor.text.items);
+}
+
+test "R25: Ctrl-C after a pause ends a paste whose end got lost, and keeps its text" {
+    const t = try TestUi.init("");
+    defer t.deinit();
+    const text = &t.ui.app.editor.text;
+    try t.typed("\x1b[200~one", 5000);
+    try t.typed("\x03", 5999); // too early: a part of the paste
+    try t.typed("\x03\x03", 7000); // more than that key
+    try std.testing.expect(t.ui.decoder.pasting());
+    try t.typed(" two\x1b[20", 9000);
+    try t.typed("\x03", 10_000);
+    try std.testing.expect(!t.ui.decoder.pasting());
+    try std.testing.expectEqualStrings("one two", text.items);
+    // Everything works as before.
+    try t.typed("!", 10_001);
+    try std.testing.expectEqualStrings("one two!", text.items);
+    try t.typed("\x1b[200~ a\rb\x1b[201~", 10_002);
+    try std.testing.expectEqualStrings("one two! a\nb", text.items);
+    try t.typed("\x03", 20_000);
+    try std.testing.expectEqualStrings("", text.items);
+}
+
+test "R5: a frame that could not be built is painted again" {
+    const t = try TestUi.init("");
+    defer t.deinit();
+    try t.ui.paint();
+    try std.testing.expect(std.mem.indexOf(u8, try t.written(), "fake/m") != null);
+    try t.ui.paint();
+    try std.testing.expectEqualStrings("", try t.written()); // nothing changed
+    const good = t.ui.frame_arena;
+    t.ui.frame_arena = .init(std.testing.failing_allocator);
+    const failed = t.ui.paint();
+    t.ui.frame_arena = good;
+    try std.testing.expectError(error.OutOfMemory, failed);
+    try t.ui.paint();
+    try std.testing.expect(std.mem.indexOf(u8, try t.written(), "fake/m") != null);
+}
+
+/// Runs `f` on a task whose next wait says that it was cancelled.
+fn cancelled(comptime f: anytype, args: anytype) !void {
+    const Task = struct {
+        fn run(a: @TypeOf(args)) void {
+            std.testing.io.sleep(.fromSeconds(60), .awake) catch std.testing.io.recancel();
+            @call(.auto, f, a);
+        }
+    };
+    var future = try std.testing.io.concurrent(Task.run, .{args});
+    future.cancel(std.testing.io);
+}
+
+test "R13: a turn whose task is cancelled before its session exists is cancelled, not failed" {
+    const gpa = std.testing.allocator;
+    const t = try TestUi.init("{\"text\":\"never\"}\n");
+    defer t.deinit();
+    try cancelled(Ui.turnTask, .{ &t.ui, try gpa.dupe(u8, "go"), try gpa.dupe(u8, "fake/m") });
+    var items: std.ArrayList(bridge.Item) = .empty;
+    defer items.deinit(gpa);
+    defer for (items.items) |*i| i.deinit();
+    try std.testing.expectEqual(bridge.Outcome{ .status = .cancelled }, try t.end(&items));
+    try std.testing.expectEqual(null, t.ui.conv);
+    try std.testing.expectEqual(@as(usize, 0), items.items.len); // no message about it
+}
+
+test "R13: a cancel while the session's title is written is passed on" {
+    const t = try TestUi.init("");
+    defer t.deinit();
+    const ui = &t.ui;
+    var diag: runtime.conversation.Diag = .{};
+    ui.conv = try runtime.Conversation.start(&ui.rt.?.store, ui.rt.?.root, .{ .new = "fake/m" }, &diag);
+    const Task = struct {
+        var got: anyerror!void = {};
+        fn run(u: *Ui) void {
+            got = Ui.updateMeta(u.conv.?, u.bridge.?.surface(), "fake/m", "go");
+        }
+    };
+    try cancelled(Task.run, .{ui});
+    try std.testing.expectError(error.Canceled, Task.got);
+    var items: std.ArrayList(bridge.Item) = .empty;
+    defer items.deinit(std.testing.allocator);
+    try std.testing.expectEqual(null, try ui.bridge.?.drain(&items));
+    try std.testing.expectEqual(@as(usize, 0), items.items.len);
+}
+
+test "the turn's task has ended before the bridge and the terminal go" {
+    const Slow = struct {
+        var started: std.atomic.Value(u32) = .init(0);
+        var ended: std.atomic.Value(u32) = .init(0);
+        fn wake(_: *anyopaque) void {
+            _ = started.fetchAdd(1, .acq_rel);
+            std.testing.io.sleep(.fromMilliseconds(50), .awake) catch {};
+            _ = ended.fetchAdd(1, .acq_rel);
+        }
+    };
+    // Left while the turn runs, and after it ended.
+    for ([_]bool{ true, false }) |early| {
+        const t = try TestUi.init(if (early) "{\"sleep_ms\":60000}\n" else "{\"text\":\"Done.\"}\n");
+        defer t.deinit();
+        const ui = &t.ui;
+        ui.bridge.?.wake.f = Slow.wake;
+        const before = Slow.started.load(.acquire);
+        try t.typed("go\r", 0);
+        try ui.act();
+        try std.testing.expect(ui.turn != null);
+        if (early) {
+            _ = t.leave();
+        } else while (ui.turn != null) {
+            try ui.drain();
+            try std.testing.io.sleep(.fromMilliseconds(1), .awake);
+        }
+        const n = Slow.started.load(.acquire);
+        try std.testing.expect(n > before);
+        try std.testing.expectEqual(n, Slow.ended.load(.acquire));
+        try std.testing.io.sleep(.fromMilliseconds(100), .awake);
+        try std.testing.expectEqual(n, Slow.started.load(.acquire));
+    }
+}

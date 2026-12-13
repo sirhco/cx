@@ -89,6 +89,11 @@ pub const Runtime = struct {
         return rt;
     }
 
+    /// Whether a request that was stopped has not ended yet, so that `deinit` would wait.
+    pub fn busy(self: *Runtime) bool {
+        return self.gw.busy() or self.tool_state.fetches.busy(self.io);
+    }
+
     /// Kills background shell jobs, waits for abandoned model attempts, then frees
     /// everything. Close any session first: tools that use it have ended by then.
     pub fn deinit(self: *Runtime) void {
@@ -144,6 +149,7 @@ test "initWith loads project config, finds the root, and deinit frees everything
     try std.testing.expectEqualStrings(sub, rt.cwd);
     try std.testing.expectEqualStrings(home, rt.home);
     try std.testing.expect(rt.registry.find("read") != null);
+    try std.testing.expect(!rt.busy());
     try std.testing.expect(!rt.cancel.load(.acquire));
     try std.testing.expect(std.mem.indexOf(u8, warn.buffered(), "cx: warning: ") != null);
     try std.testing.expect(std.mem.indexOf(u8, warn.buffered(), "sk-secret-value") == null);

@@ -1,0 +1,769 @@
+//! The UI's state: what keys, the turn's reports and the clock do to it, and how it looks.
+//! Does no I/O and starts nothing: the loop in `run.zig` carries out `actions` and writes frames.
+//! Times are milliseconds of a clock that only runs forward.
+const std = @import("std");
+const shared = @import("../shared/shared.zig");
+const runtime = @import("../runtime/runtime.zig");
+const bridge = @import("bridge.zig");
+const cards = @import("cards.zig");
+const editor_mod = @import("editor.zig");
+const footer = @import("footer.zig");
+const keys = @import("keys.zig");
+const markdown = @import("markdown.zig");
+const picker = @import("picker.zig");
+const style = @import("style.zig");
+const view = @import("view.zig");
+const wrap_mod = @import("wrap.zig");
+const Complete = @import("complete.zig").Complete;
+const Cursor = @import("live.zig").Cursor;
+const Row = wrap_mod.Row;
+const Size = @import("tty.zig").Size;
+const Span = style.Span;
+
+pub const no_model_text = "no model is set: choose one with /model, or set \"model\" in the config";
+const min_size: Size = .{ .cols = 20, .rows = 6 };
+const max_composer_rows = 10;
+const notice_ms = 4000;
+const quit_window_ms = 2000;
+/// Raw bytes of one paste; with more it cannot fit the composer.
+const max_paste_bytes = 2 * editor_mod.max_bytes;
+/// Finished rows kept back while the terminal is too small.
+const max_held_rows = 10_000;
+
+const faint: style.Style = .{ .fg = .gray };
+const blank: Row = .{ .spans = &.{}, .cols = 0 };
+
+pub const Action = union(enum) {
+    /// Run a turn. The text belongs to whoever takes the action.
+    send: []u8,
+    cancel,
+    quit,
+    answer: struct { seq: u64, answer: bridge.Answer },
+};
+
+pub const Frame = struct { finished: []const Row, rows: []const Row, cursor: ?Cursor };
+
+pub const App = struct {
+    gpa: std.mem.Allocator,
+    size: Size,
+    phase: enum { loading, idle, running } = .loading,
+    /// Taken by the loop after every call.
+    actions: std.ArrayList(Action) = .empty,
+
+    // The transcript: rows that the next frame writes for good.
+    out: std.heap.ArenaAllocator,
+    finished: std.ArrayList(Row) = .empty,
+    /// What the last finished row belongs to, for the empty rows between parts.
+    last: Kind = .none,
+
+    // The reply that arrives.
+    md: markdown.Stream,
+    clean: shared.sanitize.Stream = .{},
+    /// A block of this step is in the transcript.
+    step_written: bool = false,
+
+    // What runs.
+    tools: std.ArrayList(Running) = .empty,
+    doing: enum { waiting, thinking, writing } = .waiting,
+    since: i64 = 0,
+    /// Why and how the model request is tried again; owned.
+    retry: ?[]u8 = null,
+
+    editor: editor_mod.Editor,
+    complete: Complete = .{},
+    paste: std.ArrayList(u8) = .empty,
+    paste_too_long: bool = false,
+    /// Sent when the turn, or loading, ends; owned.
+    queued: ?[]u8 = null,
+    /// The user stopped the turn that runs. It can still end as `done`.
+    stopping: bool = false,
+    notice: ?Notice = null,
+    /// Until then a second Ctrl-C quits.
+    quit_until: i64 = std.math.minInt(i64),
+
+    /// Null while loading; owned.
+    model: ?[]u8 = null,
+    /// The open session's; borrowed.
+    ledger: ?*runtime.Ledger = null,
+
+    const Kind = enum { none, user, reply, card, note };
+    const Running = struct { id: []u8, label: []u8, since: i64 };
+    const Notice = struct { text: []const u8, until: i64 };
+
+    pub fn init(gpa: std.mem.Allocator, size: Size) App {
+        return .{ .gpa = gpa, .size = size, .out = .init(gpa), .md = .init(gpa), .editor = .init(gpa) };
+    }
+
+    pub fn deinit(app: *App) void {
+        for (app.actions.items) |a| if (a == .send) app.gpa.free(a.send);
+        app.actions.deinit(app.gpa);
+        app.out.deinit();
+        app.md.deinit();
+        app.clearTools();
+        app.tools.deinit(app.gpa);
+        app.setRetry(null);
+        app.editor.deinit();
+        app.paste.deinit(app.gpa);
+        if (app.queued) |q| app.gpa.free(q);
+        if (app.model) |m| app.gpa.free(m);
+        app.* = undefined;
+    }
+
+    // ------------------------------------------------------------ input
+
+    pub fn input(app: *App, ev: keys.Event, now: i64) !void {
+        switch (ev) {
+            .key => |k| try app.key(k, now),
+            .paste_start => {
+                app.paste.clearRetainingCapacity();
+                app.paste_too_long = false;
+            },
+            .paste => |bytes| {
+                if (app.paste.items.len + bytes.len > max_paste_bytes) app.paste_too_long = true;
+                if (!app.paste_too_long) try app.paste.appendSlice(app.gpa, bytes);
+            },
+            .paste_end => {
+                defer app.paste.clearAndFree(app.gpa);
+                if (app.paste_too_long) return app.say(too_long_text, now);
+                const text = try editor_mod.cleanPaste(app.gpa, app.paste.items);
+                defer app.gpa.free(text);
+                try app.edited(try app.editor.insert(text), now);
+            },
+        }
+    }
+
+    fn key(app: *App, k: keys.Key, now: i64) !void {
+        if (try app.complete.key(&app.editor, k)) return;
+        if (k.code == .esc) return app.stop();
+        if (k.isCtrl('c')) return app.interrupt(now);
+        if (k.isCtrl('d') and app.editor.text.items.len == 0) {
+            if (app.phase != .running) try app.actions.append(app.gpa, .quit);
+            return;
+        }
+        if (k.code == .enter and k.plain()) return app.submit(now);
+        try app.edited(try app.editor.key(k), now);
+    }
+
+    const too_long_text = "that does not fit: the composer holds 256 KiB";
+
+    fn edited(app: *App, r: editor_mod.Result, now: i64) !void {
+        if (r == .too_long) app.say(too_long_text, now);
+        app.complete.update(&app.editor);
+    }
+
+    /// Esc: ends the turn. Before cx has loaded, takes the waiting message back.
+    fn stop(app: *App) !void {
+        switch (app.phase) {
+            .running => {
+                app.stopping = true;
+                try app.actions.append(app.gpa, .cancel);
+            },
+            .loading => try app.takeBack(),
+            .idle => {},
+        }
+    }
+
+    fn interrupt(app: *App, now: i64) !void {
+        if (app.phase == .running or app.queued != null) return app.stop();
+        if (app.editor.text.items.len > 0) {
+            app.editor.clear();
+            app.complete.update(&app.editor);
+            return;
+        }
+        if (now < app.quit_until) return app.actions.append(app.gpa, .quit);
+        app.quit_until = now + quit_window_ms;
+        app.notice = .{ .text = "press Ctrl-C again to quit", .until = app.quit_until };
+    }
+
+    fn submit(app: *App, now: i64) !void {
+        const text = app.editor.text.items;
+        if (shared.chat.isBlank(text)) return;
+        if (app.phase != .idle) {
+            if (app.queued != null) return app.say("a message is already queued", now);
+            app.queued = try app.gpa.dupe(u8, text);
+        } else {
+            if (app.model.?.len == 0) return app.say(no_model_text, now);
+            try app.start(text, now);
+        }
+        try app.editor.remember(text);
+        app.editor.clear();
+        app.complete.update(&app.editor);
+    }
+
+    /// Starts a turn with a copy of `text`.
+    fn start(app: *App, text: []const u8, now: i64) !void {
+        const own = try app.gpa.dupe(u8, text);
+        errdefer app.gpa.free(own);
+        try app.actions.append(app.gpa, .{ .send = own });
+        try app.user(text);
+        app.phase = .running;
+        app.stopping = false;
+        app.step_written = false;
+        app.working(.waiting, now);
+    }
+
+    /// The queued message goes back into the composer, before what was typed since.
+    fn takeBack(app: *App) !void {
+        const q = app.queued orelse return;
+        app.queued = null;
+        defer app.gpa.free(q);
+        const draft = app.editor.text.items;
+        if (q.len + 1 + draft.len > editor_mod.max_bytes)
+            return app.note("the queued message was not sent; the Up key brings it back", .{ .fg = .yellow });
+        const both = try std.mem.concat(app.gpa, u8, if (draft.len > 0) &.{ q, "\n", draft } else &.{q});
+        defer app.gpa.free(both);
+        try app.editor.set(both);
+        app.complete.update(&app.editor);
+    }
+
+    /// `text` is static.
+    fn say(app: *App, text: []const u8, now: i64) void {
+        app.notice = .{ .text = text, .until = now + notice_ms };
+    }
+
+    // ------------------------------------------------------------ what happened
+
+    /// cx has loaded; `model` is empty when none is set.
+    pub fn loaded(app: *App, model: []const u8, now: i64) !void {
+        app.model = try app.gpa.dupe(u8, model);
+        app.phase = .idle;
+        if (app.queued == null) return;
+        if (model.len == 0) {
+            try app.takeBack();
+            return app.say(no_model_text, now);
+        }
+        try app.sendQueued(now);
+    }
+
+    /// For the Up key: a message of an earlier run, as it would be typed.
+    fn recall(app: *App, text: []const u8) !void {
+        const t = try shared.sanitize.strip(app.gpa, text);
+        defer app.gpa.free(t);
+        if (!std.mem.startsWith(u8, t, "/")) return app.editor.remember(t);
+        const typed = try std.mem.concat(app.gpa, u8, &.{ "/", t });
+        defer app.gpa.free(typed);
+        try app.editor.remember(typed);
+    }
+
+    /// Shows where a session that was opened again stands. The model gets all of its history.
+    pub fn resumed(app: *App, conv: *runtime.Conversation) !void {
+        app.ledger = &conv.ledger;
+        const all = conv.history.items;
+        var last_user: ?usize = null;
+        for (all, 0..) |m, i| if (m.role == .user) {
+            last_user = i;
+            try app.recall(m.text);
+        };
+        const at = last_user orelse return app.note("the session is empty", faint);
+        if (at > 0) try app.noteFmt("{d} earlier messages", .{at}, faint);
+        const prompt = try shared.sanitize.strip(app.gpa, all[at].text);
+        defer app.gpa.free(prompt);
+        try app.user(prompt);
+        var i = all.len;
+        while (i > at) : (i -= 1) if (all[i - 1].role == .assistant and !shared.chat.isBlank(all[i - 1].text)) {
+            var rows: std.ArrayList(Row) = .empty;
+            const text = try shared.sanitize.strip(app.gpa, all[i - 1].text);
+            defer app.gpa.free(text);
+            try app.md.feed(app.out.allocator(), text, app.width(), &rows);
+            try app.md.finish(app.out.allocator(), app.width(), &rows);
+            return app.add(.reply, rows.items);
+        };
+    }
+
+    fn sendQueued(app: *App, now: i64) !void {
+        const q = app.queued orelse return;
+        app.queued = null;
+        defer app.gpa.free(q);
+        try app.start(q, now);
+    }
+
+    /// Something the turn reported. The caller frees `item` afterwards.
+    pub fn report(app: *App, item: *const bridge.Item, now: i64) !void {
+        switch (item.what) {
+            .thinking => app.working(.thinking, now),
+            .text => |t| {
+                app.working(.writing, now);
+                var text: std.ArrayList(u8) = .empty;
+                defer text.deinit(app.gpa);
+                try app.clean.feed(app.gpa, &text, t.items);
+                var rows: std.ArrayList(Row) = .empty;
+                try app.md.feed(app.out.allocator(), text.items, app.width(), &rows);
+                try app.replyRows(rows.items);
+            },
+            .reply_end => |why| {
+                try app.endReply();
+                if (why) |w| try app.noteFmt("the reply is incomplete: {s}", .{w}, .{ .fg = .yellow });
+                app.working(.waiting, now);
+            },
+            .retry => |r| {
+                app.md.reset();
+                app.clean = .{};
+                if (app.step_written) try app.note("the reply starts over", .{ .fg = .yellow });
+                app.step_written = false;
+                app.working(.waiting, now);
+                var arena = std.heap.ArenaAllocator.init(app.gpa);
+                defer arena.deinit();
+                const a = arena.allocator();
+                app.setRetry(try std.fmt.allocPrint(app.gpa, "retry {d} in {s}: {s}", .{ r.attempt, try cards.duration(a, r.delay_ms), try picker.oneLine(a, r.reason) }));
+            },
+            .failure => |text| {
+                try app.endReply();
+                try app.noteFmt("error: {s}", .{text}, .{ .fg = .red });
+            },
+            .tool_start => |t| {
+                var arena = std.heap.ArenaAllocator.init(app.gpa);
+                defer arena.deinit();
+                const name = try picker.oneLine(arena.allocator(), t.name);
+                const id = try app.gpa.dupe(u8, t.id);
+                errdefer app.gpa.free(id);
+                const label = try std.fmt.allocPrint(app.gpa, "{s}  {s}", .{ name, t.arg });
+                errdefer app.gpa.free(label);
+                try app.tools.append(app.gpa, .{ .id = id, .label = label, .since = now });
+            },
+            .tool_end => |t| {
+                for (app.tools.items, 0..) |r, i| if (std.mem.eql(u8, r.id, t.id)) {
+                    app.gpa.free(r.id);
+                    app.gpa.free(r.label);
+                    _ = app.tools.orderedRemove(i);
+                    break;
+                };
+                if (app.tools.items.len == 0) app.working(.waiting, now);
+                try app.add(.card, try cards.card(app.out.allocator(), t.card, app.width()));
+            },
+            .usage => |u| if (app.ledger) |l| try l.add(app.model.?, u.record, u.context_tokens),
+            .permission => |p| try app.actions.append(app.gpa, .{ .answer = .{ .seq = p.seq, .answer = .deny } }),
+            .question => |q| try app.actions.append(app.gpa, .{ .answer = .{ .seq = q.seq, .answer = .{ .text = "" } } }),
+        }
+    }
+
+    pub fn turnEnded(app: *App, o: bridge.Outcome, now: i64) !void {
+        try app.endReply();
+        app.clearTools();
+        app.setRetry(null);
+        app.phase = .idle;
+        switch (o) {
+            .status => |s| switch (s) {
+                .done => if (!app.stopping) return app.sendQueued(now),
+                .cancelled => try app.note("cancelled", .{ .fg = .yellow }),
+                .failed, .denied_noninteractive => {},
+            },
+            .err => |e| try app.noteFmt("error: the turn stopped: {t}", .{e}, .{ .fg = .red }),
+        }
+        try app.takeBack();
+    }
+
+    fn working(app: *App, doing: @TypeOf(app.doing), now: i64) void {
+        app.setRetry(null);
+        if (app.doing == doing and doing != .waiting) return;
+        app.doing = doing;
+        app.since = now;
+    }
+
+    fn setRetry(app: *App, text: ?[]u8) void {
+        if (app.retry) |r| app.gpa.free(r);
+        app.retry = text;
+    }
+
+    fn clearTools(app: *App) void {
+        for (app.tools.items) |t| {
+            app.gpa.free(t.id);
+            app.gpa.free(t.label);
+        }
+        app.tools.clearRetainingCapacity();
+    }
+
+    // ------------------------------------------------------------ transcript
+
+    fn add(app: *App, kind: Kind, rows: []const Row) !void {
+        if (rows.len == 0) return;
+        const a = app.out.allocator();
+        if (app.last != .none and (app.last != kind or kind == .user)) try app.finished.append(a, blank);
+        try app.finished.appendSlice(a, rows);
+        app.last = kind;
+    }
+
+    fn replyRows(app: *App, rows: []const Row) !void {
+        try app.add(.reply, rows);
+        if (rows.len > 0) app.step_written = true;
+    }
+
+    /// The step's text is complete, or as complete as it gets.
+    fn endReply(app: *App) !void {
+        var text: std.ArrayList(u8) = .empty;
+        defer text.deinit(app.gpa);
+        try app.clean.finish(app.gpa, &text);
+        app.clean = .{};
+        var rows: std.ArrayList(Row) = .empty;
+        const a = app.out.allocator();
+        try app.md.feed(a, text.items, app.width(), &rows);
+        try app.md.finish(a, app.width(), &rows);
+        try app.replyRows(rows.items);
+        app.step_written = false;
+    }
+
+    fn user(app: *App, text: []const u8) !void {
+        const a = app.out.allocator();
+        try app.add(.user, try wrap_mod.wrap(a, &.{.{ .text = try a.dupe(u8, text), .style = .{ .bold = true } }}, .{
+            .width = app.width(),
+            .first = &.{.{ .text = "> ", .style = .{ .fg = .cyan } }},
+            .rest = &.{.{ .text = "  " }},
+        }));
+    }
+
+    /// A line from cx itself. `text` may hold anything.
+    pub fn note(app: *App, text: []const u8, s: style.Style) !void {
+        const a = app.out.allocator();
+        try app.add(.note, try wrap_mod.wrap(a, &.{.{ .text = try shared.sanitize.strip(a, text), .style = s }}, .{ .width = app.width() }));
+    }
+
+    fn noteFmt(app: *App, comptime fmt: []const u8, args: anytype, s: style.Style) !void {
+        const text = try std.fmt.allocPrint(app.gpa, fmt, args);
+        defer app.gpa.free(text);
+        try app.note(text, s);
+    }
+
+    // ------------------------------------------------------------ drawing
+
+    /// One column stays free, so that the terminal never wraps a row.
+    fn width(app: *const App) usize {
+        return @max(app.size.cols, min_size.cols) - 1;
+    }
+
+    /// What to show now. Rows live in `arena` or until `wroteFinished`.
+    pub fn frame(app: *App, arena: std.mem.Allocator, now: i64) !Frame {
+        if (app.size.cols < min_size.cols or app.size.rows < min_size.rows) {
+            const rows = try wrap_mod.wrap(arena, &.{.{ .text = "cx: terminal too small" }}, .{ .width = app.size.cols -| 1 });
+            return .{ .finished = if (app.finished.items.len > max_held_rows) app.finished.items else &.{}, .rows = rows[0..@min(rows.len, @max(app.size.rows, 2) - 1)], .cursor = null };
+        }
+        const w = app.width();
+        const max_rows = app.size.rows - 1;
+        var reply: []const Row = &.{};
+        if (app.phase == .running) {
+            reply = try app.md.open(arena, w);
+            if (reply.len > 0 and app.last != .none and app.last != .reply) reply = try std.mem.concat(arena, Row, &.{ &.{blank}, reply });
+        }
+        const tools = try arena.alloc(Row, app.tools.items.len);
+        for (tools, app.tools.items) |*r, t| r.* = try progress(arena, t.label, t.since, now, w);
+        const composer = try app.editor.view(arena, w, max_composer_rows);
+        const notice = if (app.notice) |n| n.until > now else false;
+
+        const h = view.fit(.{
+            .reply = @min(reply.len, app.size.rows / 2),
+            .space = @intFromBool(app.last != .none or reply.len > 0),
+            .tools = tools.len,
+            .status = @intFromBool(app.phase == .running and (tools.len == 0 or app.retry != null)),
+            .queued = @intFromBool(app.queued != null),
+            .notice = @intFromBool(notice),
+            .composer = composer.rows.len,
+            .list = app.complete.len,
+            .footer = 1,
+        }, max_rows);
+
+        var rows: std.ArrayList(Row) = .empty;
+        try rows.appendSlice(arena, reply[reply.len - h.reply ..]);
+        if (h.space > 0) try rows.append(arena, blank);
+        try rows.appendSlice(arena, tools[0..h.tools]);
+        if (h.status > 0) try rows.append(arena, try progress(arena, app.retry orelse switch (app.doing) {
+            .waiting => "waiting for the model",
+            .thinking => "thinking",
+            .writing => "writing",
+        }, app.since, now, w));
+        if (h.queued > 0) try rows.append(arena, try picker.cut(arena, &.{ .{ .text = "queued: ", .style = .{ .fg = .yellow } }, .{ .text = try picker.oneLine(arena, app.queued.?), .style = faint } }, w));
+        if (h.notice > 0) try rows.append(arena, try picker.cut(arena, &.{.{ .text = app.notice.?.text, .style = .{ .fg = .yellow } }}, w));
+        const shown = if (h.composer < composer.rows.len) try app.editor.view(arena, w, h.composer) else composer;
+        const cursor: Cursor = .{ .row = rows.items.len + shown.cursor.row, .col = shown.cursor.col };
+        try rows.appendSlice(arena, shown.rows);
+        if (h.list > 0) try rows.appendSlice(arena, try app.complete.rows(arena, w, h.list));
+        if (h.footer > 0) try rows.append(arena, try footer.row(arena, app.model, app.ledger, w));
+        return .{ .finished = app.finished.items, .rows = rows.items, .cursor = cursor };
+    }
+
+    /// The `finished` rows of the last frame are on the terminal.
+    pub fn wroteFinished(app: *App) void {
+        app.finished = .empty;
+        _ = app.out.reset(.{ .retain_with_limit = 1 << 20 });
+    }
+
+    /// When the frame changes without any input: milliseconds from `now`, or null.
+    pub fn nextChange(app: *const App, now: i64) ?u32 {
+        var at: ?i64 = null;
+        if (app.notice) |n| if (n.until > now) {
+            at = n.until;
+        };
+        if (app.phase == .running) {
+            at = @min(at orelse std.math.maxInt(i64), nextSecond(app.since, now));
+            for (app.tools.items) |t| at = @min(at.?, nextSecond(t.since, now));
+        }
+        return if (at) |t| std.math.lossyCast(u32, t - now) else null;
+    }
+};
+
+fn nextSecond(since: i64, now: i64) i64 {
+    return since + (@divFloor(now - since, 1000) + 1) * 1000;
+}
+
+/// `label` and the whole seconds since `since`; the seconds are never cut off.
+fn progress(arena: std.mem.Allocator, label: []const u8, since: i64, now: i64, width: usize) !Row {
+    const time = try std.fmt.allocPrint(arena, "  {d} s", .{@divFloor(@max(now - since, 0), 1000)});
+    const left = try picker.cut(arena, &.{ .{ .text = "• ", .style = .{ .fg = .cyan } }, .{ .text = label, .style = faint } }, width - time.len);
+    return picker.cut(arena, try std.mem.concat(arena, Span, &.{ left.spans, &.{.{ .text = time, .style = faint }} }), width);
+}
+
+// ---------------------------------------------------------------- tests
+
+pub const Harness = struct {
+    app: App,
+    arena: std.heap.ArenaAllocator,
+    now: i64 = 1_000_000,
+    /// Everything that was finished, one line per row.
+    transcript: std.ArrayList(u8) = .empty,
+
+    pub fn init() Harness {
+        return .{ .app = .init(std.testing.allocator, .{ .cols = 60, .rows = 20 }), .arena = .init(std.testing.allocator) };
+    }
+    pub fn deinit(h: *Harness) void {
+        h.app.deinit();
+        h.arena.deinit();
+    }
+    pub fn typed(h: *Harness, input: []const u8) !void {
+        var d: keys.Decoder = .{};
+        var left = input;
+        while (d.next(&left)) |ev| try h.app.input(ev, h.now);
+        while (d.escPending()) if (d.flush()) |ev| try h.app.input(ev, h.now);
+    }
+    pub fn event(h: *Harness, what: bridge.What) !void {
+        var item: bridge.Item = .{ .arena = .init(std.testing.allocator), .what = what };
+        defer item.deinit();
+        // As from the bridge: nothing of the item may be used after it is freed.
+        if (what == .tool_end) {
+            const c = &item.what.tool_end.card;
+            c.arg = try item.arena.allocator().dupe(u8, c.arg);
+            c.content = try item.arena.allocator().dupe(u8, c.content);
+        }
+        try h.app.report(&item, h.now);
+    }
+    pub fn text(h: *Harness, t: []const u8) !void {
+        var list: std.ArrayList(u8) = .empty;
+        try list.appendSlice(h.arena.allocator(), t);
+        try h.event(.{ .text = list });
+    }
+    /// The live region, after moving finished rows to `transcript`.
+    pub fn screen(h: *Harness) ![]const u8 {
+        const a = h.arena.allocator();
+        const f = try h.app.frame(a, h.now);
+        for (f.finished) |r| try line(a, &h.transcript, r);
+        if (f.finished.len > 0) h.app.wroteFinished();
+        var out: std.ArrayList(u8) = .empty;
+        for (f.rows) |r| try line(a, &out, r);
+        for (f.rows) |r| try std.testing.expect(r.cols < h.app.size.cols);
+        try std.testing.expect(f.rows.len < h.app.size.rows);
+        if (f.cursor) |c| try std.testing.expect(c.col <= f.rows[c.row].cols);
+        return out.items;
+    }
+    fn line(a: std.mem.Allocator, out: *std.ArrayList(u8), r: Row) !void {
+        for (r.spans) |s| try out.appendSlice(a, s.text);
+        try out.append(a, '\n');
+    }
+    pub fn has(h: *Harness, text_: []const u8) !void {
+        const s = try h.screen();
+        if (std.mem.indexOf(u8, s, text_) != null) return;
+        std.debug.print("not on screen: {s}\n{s}", .{ text_, s });
+        return error.NotOnScreen;
+    }
+    pub fn action(h: *Harness) ?Action {
+        return if (h.app.actions.items.len > 0) h.app.actions.orderedRemove(0) else null;
+    }
+    pub fn sent(h: *Harness, want: []const u8) !void {
+        const a = h.action() orelse return error.NothingSent;
+        defer std.testing.allocator.free(a.send);
+        try std.testing.expectEqualStrings(want, a.send);
+    }
+};
+
+test "R3, R10, R29: messages wait for loading and for the turn" {
+    var h = Harness.init();
+    defer h.deinit();
+    try h.typed("one\r");
+    try h.has("queued: one");
+    try h.has("loading…");
+    try std.testing.expectEqual(null, h.action());
+    try h.app.loaded("fake/m", h.now);
+    try h.sent("one");
+    try h.typed("two\rthree\r");
+    try h.has("a message is already queued\n> three\n");
+    try h.app.turnEnded(.{ .status = .done }, h.now);
+    try h.sent("two");
+    try h.typed("\x7f\x7f\x7f\x7f\x7ffour\rdraft");
+    try h.app.turnEnded(.{ .status = .cancelled }, h.now);
+    try std.testing.expectEqualStrings("four\ndraft", h.app.editor.text.items);
+    _ = try h.screen();
+    try std.testing.expectEqualStrings("> one\n\n> two\n\ncancelled\n", h.transcript.items);
+
+    var none = Harness.init();
+    defer none.deinit();
+    try none.typed("hi\r");
+    try none.app.loaded("", none.now);
+    try none.has(no_model_text[0..20]);
+    try std.testing.expectEqualStrings("hi", none.app.editor.text.items);
+    try none.typed("\r");
+    try std.testing.expectEqual(null, none.action());
+}
+
+test "R12: Ctrl-C clears, then quits within two seconds; Ctrl-D quits; Esc stops a turn" {
+    var h = Harness.init();
+    defer h.deinit();
+    try h.app.loaded("fake/m", h.now);
+    try h.typed("x\x03");
+    try std.testing.expectEqual(@as(usize, 0), h.app.editor.text.items.len);
+    try h.typed("\x03");
+    try h.has("press Ctrl-C again to quit");
+    h.now += 2001;
+    try h.typed("\x03");
+    try std.testing.expectEqual(null, h.action());
+    h.now += 100;
+    try h.typed("\x03");
+    try std.testing.expect(h.action().? == .quit);
+    try h.typed("\x04");
+    try std.testing.expect(h.action().? == .quit);
+    try h.typed("a\x04"); // not empty
+    try std.testing.expectEqual(null, h.action());
+    try h.typed("\r");
+    try h.sent("a");
+    try h.typed("\x1b");
+    try std.testing.expect(h.action().? == .cancel);
+    try h.typed("\x04");
+    try std.testing.expectEqual(null, h.action());
+}
+
+test "R21: progress counts whole seconds; a reply that starts over says so" {
+    var h = Harness.init();
+    defer h.deinit();
+    try h.app.loaded("fake/m", h.now);
+    try h.typed("go\r");
+    try h.sent("go");
+    try h.has("waiting for the model  0 s");
+    try std.testing.expectEqual(@as(?u32, 1000), h.app.nextChange(h.now));
+    h.now += 999;
+    try h.has("waiting for the model  0 s");
+    try std.testing.expectEqual(@as(?u32, 1), h.app.nextChange(h.now));
+    h.now += 1;
+    try h.has("waiting for the model  1 s");
+    try h.event(.thinking);
+    try h.has("thinking  0 s");
+    try h.text("First block.\n\nSecond");
+    try h.has("Second\n\n• writing  0 s");
+    try h.event(.{ .retry = .{ .attempt = 1, .delay_ms = 1500, .reason = "transport" } });
+    try h.has("• retry 1 in 1.5 s: transport  0 s");
+    try h.text("All of it.");
+    try h.event(.{ .reply_end = null });
+    try h.event(.{ .tool_start = .{ .id = "1", .name = "shell", .arg = "sleep 9" } });
+    h.now += 3000;
+    try h.has("• shell  sleep 9  3 s");
+    try h.event(.{ .tool_end = .{ .id = "1", .handle = null, .card = .{ .name = "shell", .arg = "sleep 9", .status = .ok, .elapsed_ms = 3000, .content = "" } } });
+    try h.event(.{ .failure = "no\x1b[2J more" });
+    try h.app.turnEnded(.{ .status = .failed }, h.now);
+    try std.testing.expectEqual(null, h.app.nextChange(h.now));
+    _ = try h.screen();
+    try std.testing.expectEqualStrings("> go\n\nFirst block.\n\nthe reply starts over\n\nAll of it.\n\n✓ shell  sleep 9  (3.0 s)\n\nerror: no more\n", h.transcript.items);
+}
+
+test "R10, R11: Esc keeps the queued message back, also when the turn was done by then" {
+    var h = Harness.init();
+    defer h.deinit();
+    try h.app.loaded("fake/m", h.now);
+    try h.typed("one\r");
+    try h.sent("one");
+    try h.typed("two\r\x1b");
+    try std.testing.expect(h.action().? == .cancel);
+    try h.app.turnEnded(.{ .status = .done }, h.now);
+    try std.testing.expectEqual(null, h.action());
+    try std.testing.expectEqualStrings("two", h.app.editor.text.items);
+    // Only that turn was stopped.
+    try h.typed("\r");
+    try h.sent("two");
+    try h.typed("three\r");
+    try h.app.turnEnded(.{ .status = .done }, h.now);
+    try h.sent("three");
+}
+
+test "R8: pieces of one reply are one text, and cut messages are made whole" {
+    var h = Harness.init();
+    defer h.deinit();
+    try h.app.loaded("fake/m", h.now);
+    try h.typed("go\r");
+    try h.sent("go");
+    for ([_][]const u8{ "One caf\xc3", "\xa9, \x1b[3", "1mno colour", ", one\n", "block.\n\nNext" }) |piece| try h.text(piece);
+    try h.has("Next\n\n• writing");
+    try h.event(.{ .retry = .{ .attempt = 2, .delay_ms = 61_000, .reason = "a\nb\x1b[2J caf\xc3" } });
+    try h.has("• retry 2 in 1 min 01 s: a b caf\u{fffd}  0 s\n");
+    try h.event(.{ .failure = "no caf\xc3" });
+    _ = try h.screen();
+    try std.testing.expectEqualStrings("> go\n\nOne café, no colour, one block.\n\nthe reply starts over\nerror: no caf\u{fffd}\n", h.transcript.items);
+}
+
+test "R28: prompts of an earlier run come back without what could steer the terminal" {
+    const gpa = std.testing.allocator;
+    var h = Harness.init();
+    defer h.deinit();
+    // `resumed` uses only these two.
+    var conv: runtime.Conversation = undefined;
+    conv.ledger = .init(gpa);
+    defer conv.ledger.deinit();
+    conv.history = .empty;
+    defer conv.history.deinit(gpa);
+    for ([_][]const u8{ "\x1b]0;title\x07first\u{202e}", "\x1b[31m/second\x9b" }) |text| try conv.history.append(gpa, .{ .role = .user, .text = text });
+    try h.app.resumed(&conv);
+    try h.app.loaded("fake/m", h.now);
+    _ = try h.screen();
+    try std.testing.expectEqualStrings("1 earlier messages\n\n> /second\u{fffd}\n", h.transcript.items);
+    try h.typed("\x1b[A");
+    try std.testing.expectEqualStrings("//second\u{fffd}", h.app.editor.text.items);
+    try h.typed("\x1b[A");
+    try std.testing.expectEqualStrings("first", h.app.editor.text.items);
+}
+
+test "R16: until there are prompts, calls are denied and questions get an empty answer" {
+    var h = Harness.init();
+    defer h.deinit();
+    try h.app.loaded("fake/m", h.now);
+    try h.event(.{ .permission = .{ .seq = 3, .call = .{ .id = "1", .name = "shell", .args_json = "{}" }, .preview = null } });
+    const denied = h.action().?.answer;
+    try std.testing.expect(denied.seq == 3 and denied.answer == .deny); // a `.text` would leave the turn waiting
+    try h.event(.{ .question = .{ .seq = 4, .text = "Which?", .options = &.{} } });
+    const answered = h.action().?.answer;
+    try std.testing.expectEqual(@as(u64, 4), answered.seq);
+    try std.testing.expectEqualStrings("", answered.answer.text);
+}
+
+test "the cursor is never past the end of its row's text" {
+    var h = Harness.init();
+    defer h.deinit();
+    try h.app.loaded("fake/m", h.now);
+    try h.typed("\x1b[200~ab \t界界界 e\u{301}\r\r👩‍👩‍👧 long words that wrap around the edge\t\r界\x1b[201~");
+    for ([_]u16{ 20, 21, 22, 23, 60 }) |cols| for ([_]u16{ 6, 20 }) |rows| {
+        h.app.size = .{ .cols = cols, .rows = rows };
+        for (0..80) |_| {
+            _ = try h.screen(); // checks the cursor
+            try h.typed("\x1b[D");
+        }
+        try h.typed(shared.text.repeat("\x1b[B", 12) ++ "\x05");
+        _ = try h.screen();
+    };
+}
+
+test "R7, R24: small terminals, and a composer of many lines" {
+    var h = Harness.init();
+    defer h.deinit();
+    try h.app.loaded("fake/m", h.now);
+    try h.app.note("kept", .{});
+    h.app.size = .{ .cols = 15, .rows = 20 };
+    try std.testing.expectEqualStrings("cx: terminal \ntoo small\n", try h.screen());
+    try std.testing.expectEqual(@as(usize, 0), h.transcript.items.len);
+    h.app.size = .{ .cols = 30, .rows = 8 };
+    try h.typed("\x1b[200~" ++ shared.text.repeat("line\r", 100) ++ "\x1b[201~");
+    _ = try h.screen(); // checks the height
+    try std.testing.expectEqualStrings("kept\n", h.transcript.items);
+    try std.testing.expectEqual(null, h.action());
+    try h.typed("\x1b[200~" ++ shared.text.repeat("x", editor_mod.max_bytes) ++ "\x1b[201~");
+    try h.has("that does not fit");
+}

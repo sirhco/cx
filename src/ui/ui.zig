@@ -1,5 +1,10 @@
 //! The inline terminal UI behind `cx` without a subcommand.
 const std = @import("std");
+const run_mod = @import("run.zig");
+pub const tty = @import("tty.zig");
+
+pub const Options = run_mod.Options;
+pub const run = run_mod.run;
 
 test {
     _ = @import("width.zig");
@@ -18,4 +23,8 @@ test {
     _ = @import("diff.zig");
     _ = @import("cards.zig");
     _ = @import("bridge.zig");
+    _ = @import("footer.zig");
+    _ = @import("view.zig");
+    _ = @import("app.zig");
+    _ = @import("run.zig");
 }

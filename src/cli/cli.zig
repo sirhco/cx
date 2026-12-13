@@ -3,6 +3,7 @@ pub const help = @import("help.zig");
 pub const auth_cmd = @import("auth_cmd.zig");
 pub const ask_cmd = @import("ask_cmd.zig");
 pub const sinks = @import("sinks.zig");
+pub const ui_cmd = @import("ui_cmd.zig");
 
 /// Most arguments any subcommand but `ask` takes; more is a usage error.
 const max_args = 64;
@@ -28,7 +29,7 @@ pub fn run(init: std.process.Init) !u8 {
     const io = init.io;
     var it = init.minimal.args.iterate();
     _ = it.next(); // argv[0]
-    const first = it.next() orelse return printOut(io, help.text, 0);
+    const first = it.next() orelse return if (ui_cmd.usable(init)) ui_cmd.run(init, .{}) else printOut(io, help.text, 0);
     if (std.mem.eql(u8, first, "--version") or std.mem.eql(u8, first, "-V")) {
         return printOut(io, help.version ++ "\n", 0);
     }
@@ -58,6 +59,23 @@ pub fn run(init: std.process.Init) !u8 {
         out.interface.flush() catch {};
         try w.interface.flush();
         return code;
+    }
+    if (first.len > 1 and first[0] == '-') {
+        const rest = collectArgs(init.gpa, &it, max_args) catch |e| {
+            try w.interface.writeAll(if (e == error.TooManyArgs) "cx: too many arguments\n" else "cx: out of memory\n");
+            try w.interface.flush();
+            return 1;
+        };
+        defer init.gpa.free(rest);
+        const a = ui_cmd.parse(first, rest) catch |e| {
+            try w.interface.print("cx: {s}\n", .{ui_cmd.errorText(e)});
+            try w.interface.flush();
+            return 1;
+        };
+        if (ui_cmd.usable(init)) return ui_cmd.run(init, a);
+        try w.interface.writeAll("cx: the interactive UI needs a terminal; use cx ask\n");
+        try w.interface.flush();
+        return 1;
     }
     try w.interface.print("cx: unknown command '{s}'. Run cx --help.\n", .{first});
     try w.interface.flush();
@@ -109,4 +127,5 @@ test {
     _ = @import("auth_cmd.zig");
     _ = @import("ask_cmd.zig");
     _ = @import("sinks.zig");
+    _ = @import("ui_cmd.zig");
 }

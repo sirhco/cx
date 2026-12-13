@@ -106,6 +106,9 @@ pub fn build(b: *std.Build) void {
     const e2e_step = b.step("e2e", "End-to-end tests against the built binary");
     if (fileExists(b, "tests/e2e/e2e.zig")) {
         const e2e_mod = b.createModule(.{ .root_source_file = b.path("tests/e2e/e2e.zig"), .target = target, .optimize = optimize });
+        e2e_mod.addImport("pty", pty);
+        e2e_mod.addImport("vt", vt);
+        e2e_mod.addImport("width", b.createModule(.{ .root_source_file = b.path("src/ui/width.zig"), .target = target, .optimize = optimize }));
         const e2e_tests = b.addTest(.{ .root_module = e2e_mod });
         const run_e2e = b.addRunArtifact(e2e_tests);
         run_e2e.step.dependOn(b.getInstallStep());
