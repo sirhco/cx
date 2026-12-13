@@ -20,3 +20,5 @@ Each ported file starts with `// Ported from vercel-labs/fx <path> (Apache-2.0).
 | `src/tools/search/ignore.zig` | `src/core/indexer/ignore.zig` (adds `decideCounted` work metering, a sorted plain-name lookup and a suffix shortcut) |
 | `src/tools/search/search_fuzz.zig` | `regex_compile` target from `src/core/regex/regex_fuzz.zig` (adapted as `regex_compile_match`; adds `gitignore_parse`) |
 | `src/ui/width_data.zig` | `src/core/shared/unicode_display_data.zig` (wide and emoji-presentation ranges merged; emoji sequences dropped; `zero` and `pictographic` are cx-only) |
+| `src/ui/block_parse.zig` | `src/core/agent/presentation/block_parse.zig` (footnotes, definitions, setext headings and indented code dropped; one list parser; helpers from `text_util.zig` replaced) |
+| `src/ui/highlight.zig` | keyword lists from `src/core/agent/presentation/code_highlight_languages.zig` (some words added; the tokenizer is cx-only) |

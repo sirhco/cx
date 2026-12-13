@@ -21,5 +21,6 @@
   {"name": "html_to_markdown", "module": "cx", "test": "fuzz: html_to_markdown", "iterations": 300000},
   {"name": "sse_frames", "module": "cx", "test": "fuzz: sse_frames", "iterations": 500000},
   {"name": "sanitize_terminal", "module": "cx", "test": "fuzz: sanitize_terminal", "iterations": 300000},
-  {"name": "key_decode", "module": "cx", "test": "fuzz: key_decode", "iterations": 300000}
+  {"name": "key_decode", "module": "cx", "test": "fuzz: key_decode", "iterations": 300000},
+  {"name": "markdown_render", "module": "cx", "test": "fuzz: markdown_render", "iterations": 200000}
 ] }

@@ -23,4 +23,5 @@ test {
     _ = @import("tools/html_md.zig");
     _ = @import("shared/sanitize.zig");
     _ = @import("ui/keys.zig");
+    _ = @import("ui/markdown.zig");
 }

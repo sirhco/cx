@@ -8,4 +8,7 @@ test {
     _ = @import("keys.zig");
     _ = @import("tty.zig");
     _ = @import("live.zig");
+    _ = @import("block_parse.zig");
+    _ = @import("highlight.zig");
+    _ = @import("markdown.zig");
 }
