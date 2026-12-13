@@ -39,6 +39,10 @@ var shared_settings: posix.termios = undefined;
 var shared_open_flags: usize = undefined;
 /// What `restoreFlags` sets the flags of `shared_out` back to; -1 when they are as they were.
 var shared_flags: std.atomic.Value(i64) = .init(-1);
+/// Who sets the flags of `shared_out` back at this moment. If `restoreFlags` did it while
+/// `emergencyRestore` writes, that write could wait for good.
+const Restorer = enum(u8) { none, normal, emergency };
+var restorer: std.atomic.Value(Restorer) = .init(.none);
 var stop_requested: std.atomic.Value(bool) = .init(false);
 var resized: std.atomic.Value(bool) = .init(false);
 
@@ -253,12 +257,28 @@ pub fn usable(io: std.Io, env: *const std.process.Environ.Map) bool {
 pub fn emergencyRestore() void {
     if (state.load(.seq_cst) == .closed) return;
     restoreSettings();
-    // Room for one byte makes it writable, but these are more. Not with `stopBlocking` and
-    // `restoreFlags`: another thread may be in one of them, and what they share would mix.
-    setFlags(shared_out, shared_open_flags | nonblock);
-    if (writableNow(shared_out)) _ = posix.system.write(shared_out, "\r\n" ++ leave_text, leave_text.len + 2);
+    // Not with `stopBlocking` and `restoreFlags`: another thread may be in one of them, and what
+    // they share would mix.
+    const other = restorer.cmpxchgStrong(.none, .emergency, .seq_cst, .seq_cst) orelse .none;
+    // `restoreFlags` runs, or the signal interrupted it: `leave_text` is written by then.
+    if (other != .normal) {
+        setFlags(shared_out, shared_open_flags | nonblock);
+        // Not asked first whether it is writable: macOS says no while earlier output is unread.
+        if (!writeLast()) {
+            dropOutput(shared_out); // full: makes room, as `recover` does
+            _ = writeLast();
+        }
+    }
     setFlags(shared_out, shared_open_flags);
+    if (other == .none) restorer.store(.none, .seq_cst);
     state.store(.closed, .seq_cst);
+}
+
+/// Whether the terminal took all of it.
+fn writeLast() bool {
+    const text = "\r\n" ++ leave_text;
+    const rc = posix.system.write(shared_out, text, text.len);
+    return posix.errno(rc) == .SUCCESS and rc == text.len;
 }
 
 fn restoreSettings() void {
@@ -288,6 +308,9 @@ fn stopBlocking(fd: posix.fd_t) void {
 fn restoreFlags() void {
     const flags = shared_flags.load(.seq_cst);
     if (flags < 0) return;
+    // Never long: what `emergencyRestore` does meanwhile on another thread does not block.
+    while (restorer.cmpxchgWeak(.none, .normal, .seq_cst, .monotonic) != null) std.Thread.yield() catch {};
+    defer restorer.store(.none, .seq_cst);
     setFlags(shared_out, @intCast(flags));
     shared_flags.store(-1, .seq_cst);
 }
@@ -478,6 +501,43 @@ test "emergencyRestore works once, and does nothing without a terminal" {
     // What `close` does after it has put the terminal back.
     t.restoreSignals();
     for (t.wake) |fd| _ = posix.system.close(fd);
+}
+
+test "R4: emergencyRestore reaches a terminal that reads late" {
+    const gpa = std.testing.allocator;
+    const p = try Pty.open(80, 24);
+    defer p.close();
+    var t = try Tty.open(p.slave, p.slave);
+    defer t.close();
+    // macOS calls the terminal not writable as long as this is unread. It has room all the same.
+    const frame: [512]u8 = @splat('x');
+    try t.write(&frame);
+    if (builtin.os.tag.isDarwin()) try std.testing.expect(!writableNow(p.slave));
+    emergencyRestore();
+    const out = try p.output(gpa);
+    defer gpa.free(out);
+    try std.testing.expectEqualStrings(enter_text ++ frame ++ "\r\r\n" ++ leave_text, out); // line mode adds a \r
+}
+
+test "R4: emergencyRestore does not wait for a terminal that never reads" {
+    const child = struct {
+        fn run(p: Pty) !void {
+            _ = try Tty.open(p.slave, p.slave);
+            try p.fill();
+            emergencyRestore(); // must not hang here
+        }
+    };
+    const gpa = std.testing.allocator;
+    const p = try Pty.open(80, 24);
+    defer p.close();
+    const before = try p.settings();
+    try std.testing.expectEqual(pty.End{ .exit = 0 }, try pty.wait(try pty.fork(child.run, .{p})));
+    try std.testing.expectEqual(before, try p.settings());
+    try std.testing.expect(p.blocking());
+    // It finds its settings when it reads after all.
+    const out = try p.output(gpa);
+    defer gpa.free(out);
+    try std.testing.expect(std.mem.endsWith(u8, out, leave_text));
 }
 
 /// At least `want` bytes of what was written to the terminal, when they come.
@@ -891,6 +951,44 @@ test "R4: the terminal blocks again when two threads put it back at once" {
     }
     state.store(.open, .seq_cst); // for `close`
     try std.testing.expectEqual(0, bad);
+}
+
+test "R4: emergencyRestore does not hang when another thread makes a full terminal block" {
+    // In a process of its own, which can be stopped when it hangs.
+    const child = struct {
+        var round: std.atomic.Value(u32) = .init(0);
+        var done: std.atomic.Value(u32) = .init(0);
+
+        fn run(p: Pty) !void {
+            _ = try Tty.open(p.slave, p.slave);
+            (try std.Thread.spawn(.{}, other, .{})).detach();
+            const x: [1024]u8 = @splat('x');
+            // Fewer rounds on a slow machine. One that hangs never ends.
+            const end = nowMs() + 3000;
+            for (1..5001) |i| {
+                if (nowMs() > end) break;
+                state.store(.open, .seq_cst);
+                stopBlocking(p.slave);
+                for ([_]usize{ x.len, 1 }) |n| while (posix.errno(posix.system.write(p.slave, &x, n)) == .SUCCESS) {};
+                round.store(@intCast(i), .release);
+                // Both begin at about the same time, at a slightly different one in each round.
+                for (0..i % 200 * 10) |_| std.atomic.spinLoopHint();
+                restoreFlags();
+                while (done.load(.acquire) != i) std.atomic.spinLoopHint();
+            }
+        }
+        fn other() void {
+            for (1..5001) |i| {
+                while (round.load(.acquire) != i) std.atomic.spinLoopHint();
+                emergencyRestore();
+                done.store(@intCast(i), .release);
+            }
+        }
+    };
+    const p = try Pty.open(80, 24);
+    defer p.close();
+    try std.testing.expectEqual(pty.End{ .exit = 0 }, try pty.wait(try pty.fork(child.run, .{p})));
+    try std.testing.expect(p.blocking());
 }
 
 test "tests wait for output that comes late" {
