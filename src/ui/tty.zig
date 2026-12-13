@@ -15,8 +15,11 @@ const leave_text = "\x1b[?2026l\x1b[?2004l\x1b[0m\x1b[?25h";
 
 const stop_signals = [_]posix.SIG{ .INT, .TERM, .HUP };
 
-/// What the handlers need. `active` is set last and cleared first.
-var active: std.atomic.Value(bool) = .init(false);
+/// What the handlers need, valid unless `state` is `closed`. Signals can land on any thread, so
+/// the terminal is always put back before `state` says so: doing it twice does no harm.
+/// `opening`: raw mode may come at any moment, so that a second signal must not exit yet.
+const State = enum(u8) { closed, opening, open };
+var state: std.atomic.Value(State) = .init(.closed);
 var shared_in: posix.fd_t = undefined;
 var shared_out: posix.fd_t = undefined;
 var shared_wake: posix.fd_t = undefined;
@@ -33,7 +36,7 @@ pub const Tty = struct {
 
     /// Switches the terminal to raw mode and pastes on.
     pub fn open(in: posix.fd_t, out: posix.fd_t) !Tty {
-        std.debug.assert(!active.load(.acquire));
+        std.debug.assert(state.load(.acquire) == .closed);
         shared_settings = try posix.tcgetattr(in);
         var t: Tty = .{ .in = in, .out = out, .wake = try wakePipe(), .old_actions = undefined };
         errdefer for (t.wake) |fd| {
@@ -44,16 +47,20 @@ pub const Tty = struct {
         shared_wake = t.wake[1];
         stop_count.store(0, .monotonic);
         resized.store(false, .monotonic);
-        active.store(true, .release);
-        errdefer active.store(false, .release);
+        state.store(.opening, .seq_cst);
+        errdefer state.store(.closed, .seq_cst);
         const stop: posix.Sigaction = .{ .handler = .{ .handler = onStop }, .mask = posix.sigemptyset(), .flags = 0 };
         for (stop_signals, t.old_actions[0..stop_signals.len]) |sig, *old| posix.sigaction(sig, &stop, old);
         const winch: posix.Sigaction = .{ .handler = .{ .handler = onResize }, .mask = posix.sigemptyset(), .flags = posix.SA.RESTART };
         posix.sigaction(.WINCH, &winch, &t.old_actions[stop_signals.len]);
         errdefer t.restoreSignals();
         try posix.tcsetattr(in, .NOW, raw(shared_settings));
-        errdefer posix.tcsetattr(in, .NOW, shared_settings) catch {};
-        try t.write(enter_text);
+        errdefer restoreSettings();
+        // Before a signal may put the terminal back, unless that could block.
+        const early = writableNow(out);
+        if (early) try t.write(enter_text);
+        state.store(.open, .seq_cst);
+        if (!early) try t.write(enter_text);
         return t;
     }
 
@@ -61,10 +68,10 @@ pub const Tty = struct {
     /// that the rest of a paste does not reach the shell.
     pub fn close(t: *Tty) void {
         t.write(leave_text) catch {};
-        active.store(false, .release);
         // Not `.FLUSH`: it waits until the terminal has read all output, which may be never.
         dropInput(t.in);
-        posix.tcsetattr(t.in, .NOW, shared_settings) catch {};
+        restoreSettings();
+        state.store(.closed, .seq_cst);
         t.restoreSignals();
         for (t.wake) |fd| _ = posix.system.close(fd);
         t.* = undefined;
@@ -81,7 +88,10 @@ pub const Tty = struct {
             .{ .fd = t.in, .events = posix.POLL.IN, .revents = 0 },
             .{ .fd = t.wake[0], .events = posix.POLL.IN, .revents = 0 },
         };
-        _ = try posix.poll(&fds, if (timeout_ms) |ms| std.math.lossyCast(i32, ms) else -1);
+        wait(&fds, if (timeout_ms) |ms| std.math.lossyCast(i32, ms) else -1) catch |e| switch (e) {
+            error.Interrupted => return .{}, // the next call sees what the signal's handler did
+            error.WaitFailed => return error.SystemResources,
+        };
         if (fds[1].revents != 0) {
             var buf: [64]u8 = undefined;
             while ((posix.read(t.wake[0], &buf) catch 0) == buf.len) {}
@@ -91,9 +101,18 @@ pub const Tty = struct {
         return .{ .input = input, .closed = !input and r & (posix.POLL.HUP | posix.POLL.ERR | posix.POLL.NVAL) != 0 };
     }
 
-    /// Only after `poll` reported input. 0: the terminal is gone.
-    pub fn read(t: *Tty, buf: []u8) usize {
-        return posix.read(t.in, buf) catch 0;
+    /// Only after `poll` reported input. 0: the terminal is gone. `WouldBlock`: a non-blocking
+    /// terminal has nothing now, for example because another program was faster.
+    pub fn read(t: *Tty, buf: []u8) error{WouldBlock}!usize {
+        while (true) {
+            const rc = posix.system.read(t.in, buf.ptr, buf.len);
+            switch (posix.errno(rc)) {
+                .SUCCESS => return @intCast(rc),
+                .INTR => {},
+                .AGAIN => return error.WouldBlock,
+                else => return 0,
+            }
+        }
     }
 
     pub fn write(t: *Tty, bytes: []const u8) error{TerminalGone}!void {
@@ -135,17 +154,23 @@ pub fn usable(io: std.Io, env: *const std.process.Environ.Map) bool {
     return in and (std.Io.File.stdout().isTty(io) catch false);
 }
 
-/// For the panic hook and the second signal: never blocks, allocates or fails.
+/// For the panic hook and the second signal: never blocks, allocates or fails, and makes only
+/// calls that are allowed in a signal handler.
 pub fn emergencyRestore() void {
-    if (!active.swap(false, .acq_rel)) return;
-    _ = posix.system.tcsetattr(shared_in, .NOW, &shared_settings);
-    var fds = [_]posix.pollfd{.{ .fd = shared_out, .events = posix.POLL.OUT, .revents = 0 }};
-    if (posix.errno(posix.system.poll(&fds, fds.len, 0)) == .SUCCESS and fds[0].revents & posix.POLL.OUT != 0)
-        _ = posix.system.write(shared_out, "\r\n" ++ leave_text, leave_text.len + 2);
+    if (state.load(.seq_cst) == .closed) return;
+    restoreSettings();
+    if (writableNow(shared_out)) _ = posix.system.write(shared_out, "\r\n" ++ leave_text, leave_text.len + 2);
+    state.store(.closed, .seq_cst);
+}
+
+fn restoreSettings() void {
+    while (posix.errno(posix.system.tcsetattr(shared_in, .NOW, &shared_settings)) == .INTR) {}
 }
 
 fn onStop(_: posix.SIG) callconv(.c) void {
-    if (stop_count.fetchAdd(1, .acq_rel) > 0) {
+    const saved = getErrno();
+    defer setErrno(saved);
+    if (stop_count.fetchAdd(1, .seq_cst) > 0 and state.load(.seq_cst) != .opening) {
         emergencyRestore();
         if (builtin.link_libc) std.c._exit(1);
         std.process.exit(1);
@@ -154,8 +179,18 @@ fn onStop(_: posix.SIG) callconv(.c) void {
 }
 
 fn onResize(_: posix.SIG) callconv(.c) void {
+    const saved = getErrno();
+    defer setErrno(saved);
     resized.store(true, .release);
     wakeFd(shared_wake);
+}
+
+/// Without libc there is no `errno` that a handler could spoil.
+fn getErrno() c_int {
+    return if (builtin.link_libc) std.c._errno().* else 0;
+}
+fn setErrno(v: c_int) void {
+    if (builtin.link_libc) std.c._errno().* = v;
 }
 
 fn wakeFd(fd: posix.fd_t) void {
@@ -203,6 +238,60 @@ fn wakePipe() ![2]posix.fd_t {
     return fds;
 }
 
+fn writableNow(fd: posix.fd_t) bool {
+    var fds = [_]posix.pollfd{.{ .fd = fd, .events = posix.POLL.OUT, .revents = 0 }};
+    wait(&fds, 0) catch return false;
+    return fds[0].revents & posix.POLL.OUT != 0;
+}
+
+/// `poll`, also for `/dev/tty` on macOS, where `poll` calls it invalid and only `select` works.
+/// Makes only calls that are allowed in a signal handler.
+fn wait(fds: []posix.pollfd, timeout_ms: i32) error{ Interrupted, WaitFailed }!void {
+    switch (posix.errno(posix.system.poll(fds.ptr, @intCast(fds.len), timeout_ms))) {
+        .SUCCESS => {},
+        .INTR => return error.Interrupted,
+        else => return error.WaitFailed,
+    }
+    if (!builtin.os.tag.isDarwin()) return;
+    for (fds) |f| {
+        if (f.revents & posix.POLL.NVAL != 0) return selectWait(fds, timeout_ms);
+    }
+}
+
+/// Files with a higher number stay invalid.
+const max_select_files = 1 << 16;
+const FileSet = [max_select_files / 32]u32;
+/// The variant of `select` that is not limited to 1,024 files.
+const select = @extern(*const fn (c_int, ?*FileSet, ?*FileSet, ?*FileSet, ?*posix.timeval) callconv(.c) c_int, .{ .name = "select$DARWIN_EXTSN" });
+
+fn selectWait(fds: []posix.pollfd, timeout_ms: i32) error{ Interrupted, WaitFailed }!void {
+    var readable: FileSet = @splat(0);
+    var writable: FileSet = @splat(0);
+    var count: c_int = 0;
+    for (fds) |f| {
+        if (f.fd < 0 or f.fd >= max_select_files) return;
+        const bit = @as(u32, 1) << @intCast(@mod(f.fd, 32));
+        const word: usize = @intCast(@divFloor(f.fd, 32));
+        if (f.events & posix.POLL.IN != 0) readable[word] |= bit;
+        if (f.events & posix.POLL.OUT != 0) writable[word] |= bit;
+        count = @max(count, f.fd + 1);
+    }
+    var limit: posix.timeval = .{ .sec = @divFloor(timeout_ms, 1000), .usec = @mod(timeout_ms, 1000) * 1000 };
+    switch (posix.errno(select(count, &readable, &writable, null, if (timeout_ms < 0) null else &limit))) {
+        .SUCCESS => {},
+        .INTR => return error.Interrupted,
+        .BADF => return, // really invalid, as `poll` said
+        else => return error.WaitFailed,
+    }
+    for (fds) |*f| {
+        const bit = @as(u32, 1) << @intCast(@mod(f.fd, 32));
+        const word: usize = @intCast(@divFloor(f.fd, 32));
+        f.revents = 0;
+        if (readable[word] & bit != 0) f.revents |= posix.POLL.IN;
+        if (writable[word] & bit != 0) f.revents |= posix.POLL.OUT;
+    }
+}
+
 fn writeAll(fd: posix.fd_t, bytes: []const u8) error{TerminalGone}!void {
     var left = bytes;
     while (left.len > 0) {
@@ -212,7 +301,7 @@ fn writeAll(fd: posix.fd_t, bytes: []const u8) error{TerminalGone}!void {
             .INTR => {},
             .AGAIN => {
                 var fds = [_]posix.pollfd{.{ .fd = fd, .events = posix.POLL.OUT, .revents = 0 }};
-                _ = posix.poll(&fds, -1) catch return error.TerminalGone;
+                wait(&fds, -1) catch |e| if (e == error.WaitFailed) return error.TerminalGone;
             },
             else => return error.TerminalGone,
         }
@@ -221,7 +310,8 @@ fn writeAll(fd: posix.fd_t, bytes: []const u8) error{TerminalGone}!void {
 
 // ---------------------------------------------------------------- tests
 
-const Pty = @import("pty").Pty;
+const pty = @import("pty");
+const Pty = pty.Pty;
 
 test "R4: raw mode, size, wake-ups and signals; close puts everything back" {
     const p = try Pty.open(100, 30);
@@ -239,7 +329,7 @@ test "R4: raw mode, size, wake-ups and signals; close puts everything back" {
     try p.write("\x03x");
     try std.testing.expect((try t.poll(10_000)).input);
     var buf: [64]u8 = undefined;
-    try std.testing.expectEqualStrings("\x03x", buf[0..t.read(&buf)]);
+    try std.testing.expectEqualStrings("\x03x", buf[0..try t.read(&buf)]);
 
     t.wakeUp();
     try std.testing.expect(!(try t.poll(null)).input);
@@ -254,13 +344,7 @@ test "R4: raw mode, size, wake-ups and signals; close puts everything back" {
     t.close();
     var screen: [128]u8 = undefined;
     const want = enter_text ++ leave_text;
-    var n: usize = 0;
-    while (n < want.len) { // Linux may give one write at a time
-        var fds = [_]posix.pollfd{.{ .fd = p.master, .events = posix.POLL.IN, .revents = 0 }};
-        if (try posix.poll(&fds, 10_000) == 0) break;
-        n += (try p.read(screen[n..])).len;
-    }
-    try std.testing.expectEqualStrings(want, screen[0..n]);
+    try std.testing.expectEqualStrings(want, try readScreen(p, &screen, want.len));
     try std.testing.expectEqual(before, try p.settings());
     posix.sigaction(.TERM, null, &handlers[1]);
     try std.testing.expectEqual(handlers[0].handler.handler, handlers[1].handler.handler);
@@ -274,8 +358,278 @@ test "emergencyRestore works once, and does nothing without a terminal" {
     var t = try Tty.open(p.slave, p.slave);
     emergencyRestore();
     try std.testing.expectEqual(before, try p.settings());
+    var screen: [128]u8 = undefined;
+    const want = enter_text ++ "\r\r\n" ++ leave_text; // line mode adds a \r
+    try std.testing.expectEqualStrings(want, try readScreen(p, &screen, want.len));
+    emergencyRestore();
+    var fds = [_]posix.pollfd{.{ .fd = p.master, .events = posix.POLL.IN, .revents = 0 }};
+    try std.testing.expectEqual(0, try posix.poll(&fds, 20));
+    // What `close` does after it has put the terminal back.
     t.restoreSignals();
     for (t.wake) |fd| _ = posix.system.close(fd);
+}
+
+/// At least `want` bytes of what was written to the terminal, when they come.
+fn readScreen(p: Pty, buf: []u8, want: usize) ![]u8 {
+    var n: usize = 0;
+    while (n < want) {
+        var fds = [_]posix.pollfd{.{ .fd = p.master, .events = posix.POLL.IN, .revents = 0 }};
+        if (try posix.poll(&fds, 10_000) == 0) break;
+        n += (try p.read(buf[n..])).len;
+    }
+    return buf[0..n];
+}
+
+test "every stop signal is a request to stop, and gets its old handler back" {
+    const p = try Pty.open(0, 0);
+    defer p.close();
+    for (stop_signals) |sig| {
+        var old: posix.Sigaction = undefined;
+        posix.sigaction(sig, null, &old);
+        var t = try Tty.open(p.slave, p.slave);
+        // The terminal does not say its size.
+        try std.testing.expectEqual(Size{ .cols = 80, .rows = 24 }, t.size());
+        try std.testing.expect(!t.stopRequested());
+        try posix.raise(sig);
+        _ = try t.poll(null);
+        try std.testing.expect(t.stopRequested());
+        t.close();
+        var now: posix.Sigaction = undefined;
+        posix.sigaction(sig, null, &now);
+        try std.testing.expectEqual(old.handler.handler, now.handler.handler);
+    }
+}
+
+test "a closed terminal is gone for poll, read and write" {
+    const p = try Pty.open(80, 24);
+    var t = try Tty.open(p.slave, p.slave);
+    _ = posix.system.close(p.master);
+    const r = try t.poll(10_000);
+    var buf: [8]u8 = undefined;
+    try std.testing.expect(r.closed or (r.input and try t.read(&buf) == 0));
+    try std.testing.expectError(error.TerminalGone, t.write("x"));
+    t.close();
+    _ = posix.system.close(p.slave);
+}
+
+test "read tells nothing to read now from a terminal that is gone" {
+    const p = try Pty.open(80, 24);
+    defer p.close();
+    const fl = posix.system.fcntl(p.slave, posix.F.GETFL, @as(usize, 0));
+    _ = posix.system.fcntl(p.slave, posix.F.SETFL, @as(usize, @intCast(fl)) | @as(u32, @bitCast(posix.O{ .NONBLOCK = true })));
+    var t = try Tty.open(p.slave, p.slave);
+    defer t.close();
+    var buf: [8]u8 = undefined;
+    try std.testing.expectError(error.WouldBlock, t.read(&buf));
+    try p.write("x");
+    try std.testing.expect((try t.poll(10_000)).input);
+    try std.testing.expectEqualStrings("x", buf[0..try t.read(&buf)]);
+}
+
+test "signal handlers leave errno alone" {
+    if (!builtin.link_libc) return; // no errno
+    const p = try Pty.open(80, 24);
+    defer p.close();
+    var t = try Tty.open(p.slave, p.slave);
+    defer t.close();
+    // A full pipe makes the handlers' write fail.
+    while (posix.errno(posix.system.write(t.wake[1], "w", 1)) == .SUCCESS) {}
+    for ([_]posix.SIG{ .WINCH, .TERM }) |sig| {
+        std.c._errno().* = @backingInt(posix.E.DOM);
+        _ = std.c.raise(sig);
+        try std.testing.expectEqual(@backingInt(posix.E.DOM), std.c._errno().*);
+    }
+}
+
+/// Runs `child` many times on one terminal, sends it stop signals at a slightly later moment
+/// each time, and counts the runs that left the terminal's settings changed.
+fn spoiled(runs: usize, spins: usize, signals: []const posix.SIG, comptime child: anytype) !usize {
+    const p = try Pty.open(80, 24);
+    defer p.close();
+    const flag = try pty.Flag.init();
+    defer flag.deinit();
+    const before = try p.settings();
+    var bad: usize = 0;
+    for (0..runs) |i| {
+        flag.set(0);
+        const pid = try pty.fork(child, .{ p, flag });
+        flag.waitFor(1) catch |e| {
+            _ = pty.wait(pid) catch {};
+            return e;
+        };
+        for (0..i % 100 * spins) |_| std.atomic.spinLoopHint();
+        for (signals) |sig| try posix.kill(pid, sig);
+        try expectStopped(try pty.wait(pid), signals);
+        if (!std.meta.eql(before, try p.settings())) bad += 1;
+        try posix.tcsetattr(p.slave, .NOW, before);
+        var buf: [256]u8 = undefined;
+        while ((try p.read(&buf)).len > 0) {}
+    }
+    return bad;
+}
+
+/// The child closed its terminal, exited because of a second signal, or got one of `signals` when
+/// its handlers were not there: before `open` or after `close`.
+fn expectStopped(end: pty.End, signals: []const posix.SIG) !void {
+    switch (end) {
+        .exit => |code| if (code <= 1) return,
+        .signal => |n| for (signals) |sig| if (n == @backingInt(sig)) return,
+    }
+    std.debug.print("the child ended with {any}\n", .{end});
+    return error.ChildFailed;
+}
+
+test "R4: a second signal during close leaves the terminal as it was" {
+    const child = struct {
+        fn run(p: Pty, flag: pty.Flag) !void {
+            var t = try Tty.open(p.slave, p.slave);
+            try posix.raise(.TERM);
+            flag.set(1);
+            t.close();
+        }
+    };
+    try std.testing.expectEqual(0, try spoiled(400, 20, &.{.TERM}, child.run));
+    // A third one while the second restores.
+    try std.testing.expectEqual(0, try spoiled(400, 20, &.{ .TERM, .INT, .HUP }, child.run));
+}
+
+test "R4: the terminal is put back before anything says it is" {
+    // Another thread looks at the first moment when a signal would find nothing to restore.
+    const Look = struct {
+        p: Pty,
+        ready: std.atomic.Value(bool) = .init(false),
+        raw_mode: bool = false,
+
+        fn run(l: *@This()) void {
+            l.ready.store(true, .release);
+            while (state.load(.acquire) != .closed) std.atomic.spinLoopHint();
+            const now = l.p.settings() catch return;
+            l.raw_mode = !now.lflag.ICANON;
+        }
+    };
+    const p = try Pty.open(80, 24);
+    defer p.close();
+    var bad: usize = 0;
+    for (0..400) |i| {
+        var t = try Tty.open(p.slave, p.slave);
+        var look: Look = .{ .p = p };
+        const thread = try std.Thread.spawn(.{}, Look.run, .{&look});
+        while (!look.ready.load(.acquire)) std.atomic.spinLoopHint();
+        if (i % 2 == 0) emergencyRestore();
+        t.close();
+        thread.join();
+        if (look.raw_mode) bad += 1;
+        var buf: [256]u8 = undefined;
+        while ((try p.read(&buf)).len > 0) {}
+    }
+    try std.testing.expectEqual(0, bad);
+}
+
+test "R4: two signals on another thread during open leave the terminal as it was" {
+    const child = struct {
+        fn run(p: Pty, flag: pty.Flag) !void {
+            const delay = flag.load();
+            var ready: std.atomic.Value(bool) = .init(false);
+            (try std.Thread.spawn(.{}, sendSignals, .{ &ready, delay })).detach();
+            while (!ready.load(.acquire)) pty.pause();
+            var t = try Tty.open(p.slave, p.slave);
+            // The signals must not be lost either.
+            for (0..10_000) |_| {
+                // `raise` signals the thread that calls it, so this one goes on.
+                if (t.stopRequested()) break;
+                pty.pause();
+            } else return error.SignalLost;
+            t.close();
+        }
+        fn sendSignals(ready: *std.atomic.Value(bool), delay: u32) void {
+            ready.store(true, .release);
+            // As soon as `open` has begun and the handlers are there.
+            while (state.load(.acquire) == .closed) std.atomic.spinLoopHint();
+            var now: posix.Sigaction = undefined;
+            while (true) {
+                posix.sigaction(.INT, null, &now);
+                if (now.handler.handler == onStop) break;
+            }
+            for (0..delay) |_| std.atomic.spinLoopHint();
+            for ([_]posix.SIG{ .INT, .INT }) |sig| posix.raise(sig) catch {};
+            while (true) pty.pause();
+        }
+    };
+    const p = try Pty.open(80, 24);
+    defer p.close();
+    const flag = try pty.Flag.init();
+    defer flag.deinit();
+    const before = try p.settings();
+    var bad: usize = 0;
+    for (0..400) |i| {
+        flag.set(@intCast(i));
+        try expectStopped(try pty.wait(try pty.fork(child.run, .{ p, flag })), &.{.INT});
+        if (!std.meta.eql(before, try p.settings())) bad += 1;
+        try posix.tcsetattr(p.slave, .NOW, before);
+        var buf: [256]u8 = undefined;
+        while ((try p.read(&buf)).len > 0) {}
+    }
+    try std.testing.expectEqual(0, bad);
+}
+
+test "R1: /dev/tty works as the terminal" {
+    const child = struct {
+        fn run(p: Pty, flag: pty.Flag) !void {
+            const low = try pty.takeTerminal(p);
+            // A file number that does not fit into a standard `fd_set`.
+            var limit = try posix.getrlimit(.NOFILE);
+            limit.cur = @max(limit.cur, @min(limit.max, 4096));
+            try posix.setrlimit(.NOFILE, limit);
+            const rc = posix.system.fcntl(low, posix.F.DUPFD, @as(usize, 1500));
+            if (posix.errno(rc) != .SUCCESS) return error.NoHighFile;
+            const high: posix.fd_t = @intCast(rc);
+            var buf: [128]u8 = undefined;
+            for ([_]posix.fd_t{ low, high }) |fd| {
+                var t = try Tty.open(fd, fd);
+                try expect(std.meta.eql(t.size(), Size{ .cols = 100, .rows = 30 }), error.Size);
+                for ([_]?u32{ 0, 20 }) |ms| try expect(std.meta.eql(try t.poll(ms), Ready{}), error.IdlePoll);
+                try p.write("x");
+                try expect(std.meta.eql(try t.poll(10_000), Ready{ .input = true }), error.InputPoll);
+                try expect(try t.read(&buf) == 1 and buf[0] == 'x', error.Input);
+                t.wakeUp();
+                try expect(std.meta.eql(try t.poll(null), Ready{}), error.WakePoll);
+                try expect(std.meta.eql(try t.poll(0), Ready{}), error.WakeTwice);
+                try posix.raise(.WINCH);
+                _ = try t.poll(null);
+                try expect(t.takeResized(), error.Resize);
+                emergencyRestore();
+                const want = enter_text ++ "\r\r\n" ++ leave_text; // line mode adds a \r
+                try expect(std.mem.eql(u8, want, try readScreen(p, &buf, want.len)), error.EmergencyText);
+                t.close();
+                _ = try readScreen(p, &buf, leave_text.len);
+            }
+            // The terminal goes away: SIGHUP, and nothing more to read.
+            var t = try Tty.open(low, low);
+            _ = posix.system.close(p.master);
+            _ = posix.system.close(p.slave);
+            flag.set(1);
+            for (0..100) |_| {
+                const r = try t.poll(10_000);
+                if (r.closed or (r.input and try t.read(&buf) == 0)) break;
+            } else return error.HangUpUnseen;
+            // The signal can come a little after the end of the input.
+            for (0..10_000) |_| {
+                if (t.stopRequested()) break;
+                pty.pause();
+            } else return error.NoHangUpSignal;
+            t.close();
+        }
+        fn expect(ok: bool, e: anyerror) !void {
+            if (!ok) return e;
+        }
+    };
+    const p = try Pty.open(100, 30);
+    const flag = try pty.Flag.init();
+    defer flag.deinit();
+    const pid = try pty.fork(child.run, .{ p, flag });
+    flag.waitFor(1) catch {};
+    p.close();
+    try std.testing.expectEqual(pty.End{ .exit = 0 }, try pty.wait(pid));
 }
 
 test "R4: close does not wait for the terminal to read, and drops input nobody read" {

@@ -87,3 +87,91 @@ pub const Pty = struct {
         return t;
     }
 };
+
+/// Runs `child(args)` in a forked process, which then exits with 0, or 99 when it failed. The
+/// child may take signals and terminals that the test program itself must not.
+pub fn fork(comptime child: anytype, args: anytype) !posix.pid_t {
+    const rc = if (builtin.os.tag == .linux) std.os.linux.fork() else std.c.fork();
+    if (posix.errno(rc) != .SUCCESS) return error.ForkFailed;
+    if (rc != 0) return @intCast(rc);
+    @call(.auto, child, args) catch |e| {
+        std.debug.print("child process: {t}\n", .{e});
+        exit(99);
+    };
+    exit(0);
+}
+
+fn exit(code: u8) noreturn {
+    if (builtin.link_libc) std.c._exit(code);
+    std.process.exit(code);
+}
+
+pub const End = union(enum) { exit: u8, signal: u32 };
+
+/// How the child ended. One that still runs after 20 seconds is stopped, and an error.
+pub fn wait(pid: posix.pid_t) !End {
+    for (0..20_000) |_| {
+        var status: if (builtin.os.tag == .linux) i32 else c_int = 0;
+        const rc = posix.system.waitpid(pid, &status, posix.W.NOHANG);
+        if (posix.errno(rc) != .SUCCESS) return error.WaitFailed;
+        if (rc != 0) {
+            const s: u32 = @bitCast(status);
+            return if (s & 0x7f == 0) .{ .exit = @truncate(s >> 8) } else .{ .signal = s & 0x7f };
+        }
+        pause();
+    }
+    _ = posix.system.kill(pid, .KILL);
+    var status: if (builtin.os.tag == .linux) i32 else c_int = 0;
+    _ = posix.system.waitpid(pid, &status, 0);
+    return error.ChildHangs;
+}
+
+/// A millisecond.
+pub fn pause() void {
+    var none: [0]posix.pollfd = .{};
+    _ = posix.system.poll(&none, 0, 1);
+}
+
+/// A number that a test and its child processes share.
+pub const Flag = struct {
+    page: []align(std.heap.page_size_min) u8,
+
+    pub fn init() !Flag {
+        return .{ .page = try posix.mmap(null, std.heap.page_size_min, .{ .READ = true, .WRITE = true }, .{ .TYPE = .SHARED, .ANONYMOUS = true }, -1, 0) };
+    }
+    pub fn deinit(f: Flag) void {
+        posix.munmap(f.page);
+    }
+    pub fn set(f: Flag, v: u32) void {
+        f.value().store(v, .release);
+    }
+    pub fn load(f: Flag) u32 {
+        return f.value().load(.acquire);
+    }
+    /// Spins at first, so that the caller goes on within a microsecond.
+    pub fn waitFor(f: Flag, v: u32) !void {
+        for (0..1_000_000) |_| {
+            if (f.load() == v) return;
+            std.atomic.spinLoopHint();
+        }
+        for (0..10_000) |_| {
+            if (f.load() == v) return;
+            pause();
+        }
+        return error.FlagNeverSet;
+    }
+    fn value(f: Flag) *std.atomic.Value(u32) {
+        return @ptrCast(f.page.ptr);
+    }
+};
+
+/// For a child process: makes `p` its controlling terminal and returns a new `/dev/tty`.
+pub fn takeTerminal(p: Pty) !posix.fd_t {
+    if (posix.errno(posix.system.setsid()) != .SUCCESS) return error.PtyUnavailable;
+    const rc = if (builtin.os.tag == .linux)
+        std.os.linux.ioctl(p.slave, std.os.linux.T.IOCSCTTY, 0)
+    else
+        std.c.ioctl(p.slave, 0x20007461, @as(c_int, 0));
+    if (posix.errno(rc) != .SUCCESS) return error.PtyUnavailable;
+    return posix.openatZ(posix.AT.FDCWD, "/dev/tty", .{ .ACCMODE = .RDWR }, 0);
+}
