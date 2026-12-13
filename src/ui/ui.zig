@@ -7,4 +7,5 @@ test {
     _ = @import("wrap.zig");
     _ = @import("keys.zig");
     _ = @import("tty.zig");
+    _ = @import("live.zig");
 }

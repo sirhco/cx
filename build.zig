@@ -59,11 +59,13 @@ pub fn build(b: *std.Build) void {
     const fuzz_seed = b.createModule(.{ .root_source_file = b.path("src/fuzz_seed.zig"), .target = target, .optimize = optimize });
     const fixtures = b.createModule(.{ .root_source_file = b.path("tests/fixtures/fixtures.zig"), .target = target, .optimize = optimize });
     const pty = b.createModule(.{ .root_source_file = b.path("tests/e2e/pty.zig"), .target = target, .optimize = optimize });
+    const vt = b.createModule(.{ .root_source_file = b.path("tests/e2e/vt.zig"), .target = target, .optimize = optimize });
     for ([_]*std.Build.Module{ exe_mod, test_mod }) |m| {
         m.addImport("fuzz_corpus", fuzz_corpus);
         m.addImport("fuzz_seed", fuzz_seed);
         m.addImport("fixtures", fixtures);
         m.addImport("pty", pty);
+        m.addImport("vt", vt);
     }
 
     const schema_mod = b.createModule(.{ .root_source_file = b.path("src/config/schema_main.zig"), .target = b.graph.host, .optimize = .debug });
@@ -81,6 +83,7 @@ pub fn build(b: *std.Build) void {
     run_unit.has_side_effects = test_filter != null;
     test_step.dependOn(&run_unit.step);
     test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .name = "fuzz_seed", .root_module = fuzz_seed })).step);
+    test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .name = "vt", .root_module = vt })).step);
 
     const fuzz_mod = b.createModule(.{ .root_source_file = b.path("src/fuzz_targets.zig"), .target = target, .optimize = optimize });
     fuzz_mod.addOptions("build_options", options);
