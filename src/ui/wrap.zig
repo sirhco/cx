@@ -67,7 +67,10 @@ pub fn wrapSome(arena: std.mem.Allocator, spans: []const Span, opts: Options, ma
             continue;
         }
         if (text[i] == '\t') {
-            const n = @min(tab_columns - (b.cols - b.prefix_cols) % tab_columns, b.room());
+            var n = @min(tab_columns - (b.cols - b.prefix_cols) % tab_columns, b.room());
+            // Only in the mode `exact` does it go to the next row. Here it ends the row, or the
+            // next word would stick to the one before.
+            if (opts.mode == .words and b.cols < width) n = @min(n, width - b.cols);
             if (b.cols + n > width and b.rows.items.len + 1 == max) break;
             try b.put("    "[0..n], s, n, true);
             i += 1;
@@ -357,23 +360,50 @@ test "expandTabs shows what wrap shows" {
     }
 }
 
+/// `rows`, joined by line breaks, has all of `text` that is not blank, in order, and still
+/// something between any two words.
+fn expectSameText(text: []const u8, rows: []const u8) !void {
+    var i: usize = 0;
+    var r: usize = 0;
+    while (i < text.len) {
+        const word = std.mem.indexOfAnyPos(u8, text, i, " \t") orelse text.len;
+        for (text[i..word]) |b| {
+            while (r < rows.len and rows[r] == '\n') r += 1; // a word over two rows
+            try std.testing.expect(r < rows.len);
+            try std.testing.expectEqual(b, rows[r]);
+            r += 1;
+        }
+        i = std.mem.indexOfNonePos(u8, text, word, " \t") orelse text.len;
+        if (i == text.len) break;
+        const next = std.mem.indexOfNonePos(u8, rows, r, " \n") orelse rows.len;
+        try std.testing.expect(next > r);
+        r = next;
+    }
+    try std.testing.expectEqual(null, std.mem.indexOfNonePos(u8, rows, r, " \n"));
+}
+
 test "R6: no row is wider than asked, and no character is lost" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const text = "日本語 e\u{301}e\u{301} 👩‍💻👨‍👩‍👧‍👦 🇯🇵🇩🇪 averyveryverylongword\tx ❤️ 1️⃣ ✌🏽 日\u{200d}本 end of it 한국어";
-    for ([_][]const u8{ text, "a" ++ text }) |t| for (1..120) |w| for ([_]@FieldType(Options, "mode"){ .words, .exact }) |mode| for ([_]bool{ false, true }) |split| {
+    for ([_][]const u8{ text, "a" ++ text, "aaaaa\tb cc\tdddd\te\t\tff 日本\tg" }) |t| for (1..120) |w| for ([_]@FieldType(Options, "mode"){ .words, .exact }) |mode| for ([_]bool{ false, true }) |split| {
         const spans: []const Span = if (split) try splitSpans(a, t) else &.{ .{ .text = t[0..10] }, .{ .text = t[10..], .style = .{ .bold = true } } };
         const rows = try wrap(a, spans, .{ .width = w, .mode = mode, .rest = &.{.{ .text = "> " }} });
         var marks: usize = 0;
-        for (rows) |r| {
+        var shown: std.ArrayList(u8) = .empty;
+        for (rows, 0..) |r, n| {
             var all: std.ArrayList(u8) = .empty;
             for (r.spans) |s| try all.appendSlice(a, s.text);
+            const prefixed = n > 0 and std.mem.eql(u8, r.spans[0].text, "> ");
+            try shown.print(a, "{s}{s}", .{ if (n > 0) "\n" else "", all.items[if (prefixed) 2 else 0..] });
             marks += std.mem.count(u8, all.items, "e\u{301}");
             try std.testing.expectEqual(r.cols, width_mod.columns(all.items));
             try std.testing.expect(r.cols <= w);
         }
-        try std.testing.expectEqual(@as(usize, 2), marks);
+        try std.testing.expectEqual(@as(usize, std.mem.count(u8, t, "e\u{301}")), marks);
+        errdefer std.debug.print("width {d}, {t}:\n{s}\n", .{ w, mode, shown.items });
+        if (w > 1) try expectSameText(t, shown.items); // else wide ones are `?`
         _ = arena.reset(.retain_capacity);
     };
 }

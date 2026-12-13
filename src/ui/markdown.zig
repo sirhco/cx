@@ -554,6 +554,8 @@ const Inline = struct {
         const t = p.text;
         // Run lengths that have no closing run in the rest of the text.
         var unclosed: [max_ticks + 1]bool = @splat(false);
+        // A `**` or `~~` is open here.
+        var open: [2]bool = @splat(false);
         var i: usize = 0;
         while (i < t.len) {
             if (t[i] == '\\' and i + 1 < t.len and isPunctuation(t[i + 1])) {
@@ -571,18 +573,33 @@ const Inline = struct {
                 }
                 i += n;
             } else if (std.mem.startsWith(u8, t[i..], "http://") or std.mem.startsWith(u8, t[i..], "https://")) {
-                const end = addressEnd(t, i);
+                const end = addressEnd(t, i, open);
                 p.mark[i] = @intCast(end);
                 i = end;
+            } else if (t[i] == '*' or t[i] == '~') {
+                const n = run(t, i);
+                const o = &open[@intFromBool(t[i] == '~')];
+                if (if (t[i] == '*') n >= 2 else n == 2) {
+                    if (!o.*) o.* = opens(t, i, n, t.len) else if (!std.ascii.isWhitespace(t[i - 1])) o.* = false;
+                }
+                i += n;
             } else i += 1;
         }
     }
 
-    /// Marks at its end and the punctuation of the sentence are not part of an address.
-    fn addressEnd(t: []const u8, at: usize) usize {
+    /// Marks at its end and the punctuation of the sentence are not part of an address. `**` and
+    /// `~~` end it when they are `open`, or when it does not go on after them as in `/**/x`.
+    fn addressEnd(t: []const u8, at: usize, open: [2]bool) usize {
         var end = at;
-        while (end < t.len and std.mem.indexOfScalar(u8, " \n\t<>)]`\"", t[end]) == null) : (end += 1) {
-            if ((t[end] == '*' or t[end] == '~') and end + 1 < t.len and t[end + 1] == t[end]) break;
+        while (end < t.len and std.mem.indexOfScalar(u8, " \n\t<>)]`\"", t[end]) == null) {
+            if (t[end] != '*' and t[end] != '~') {
+                end += 1;
+                continue;
+            }
+            const n = run(t, end);
+            const next = if (end + n < t.len) t[end + n] else ' ';
+            if (n >= 2 and (open[@intFromBool(t[end] == '~')] or (next != '/' and !std.ascii.isAlphanumeric(next)))) break;
+            end += n;
         }
         // Ends at the `/` after the scheme at the latest.
         while (std.mem.indexOfScalar(u8, "*_~.,;:!?'", t[end - 1]) != null) end -= 1;
@@ -862,6 +879,11 @@ const fixtures = [_][2][]const u8{
     // Marks and punctuation after an address are not part of it.
     .{ "**https://example.com** **more: https://a.b/c**, _https://a.b/c_d_ ~~http://x.~~ https://a.b/c_d_e.", "{b:https://example.com} {b:more: https://a.b/c}, {i:https://a.b/c_d} {s:http://x.} https://a.b/c_d_e.\n" },
     .{ "**https://a.b/c**。", "{b:https://a.b/c}。\n" },
+    // Unless they go on in it.
+    .{ "https://a.com/**/x.js and https://b.com/**/y.js", "https://a.com/**/x.js and https://b.com/**/y.js\n" },
+    .{ "https://a.com/~~b and https://b.com/~~c, **https://a.b/**", "https://a.com/~~b and https://b.com/~~c, {b:https://a.b/}\n" },
+    .{ "**see https://a.b/c**d and ~~https://a.b/c~~d", "{b:see https://a.b/c}d and {s:https://a.b/c}d\n" },
+    .{ "**a** 2 ** 3 https://a.b/**c, https://a.b/**d", "{b:a} 2 ** 3 https://a.b/**c, https://a.b/**d\n" },
     .{ "| a |\n|---|\n| `x \\| y` |", "{b:a}\n{gra:─────}\n{cya:x | y}\n" },
     .{ "| a |\n|---|\n| x\ty |", "{b:a}\n{gra:─────}\nx   y\n" },
     .{ "| a | b |\n|---|---|\n| 1 | 2 |\n- c | d\n> e | f\n# g | h", "{b:a}  {b:b}\n{gra:────}\n1  2\n\n{gra:• }c | d\n{gra:│ }e | f\n\n{bu:g | h}\n" },

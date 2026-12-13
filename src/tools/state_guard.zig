@@ -269,6 +269,10 @@ test "no tool reads or changes the user's config, also behind links" {
         if (config == .missing) try t.tmp.dir.deleteFile(io, "dots/cx.jsonc");
         try t.tmp.dir.writeFile(io, .{ .sub_path = "home/config.jsonc.bak", .data = secret });
         const paths: []const []const u8 = if (config == .file) &.{ "../home/config.jsonc", "../home/config.jsonc.bak", "conf" } else &.{ "../home/config.jsonc", "conf", "../dots/cx.jsonc", "../dots/step" };
+        // A macOS volume usually takes a name in any case.
+        const any_case = if (t.tmp.dir.access(io, "DOTS", .{})) |_| true else |_| false;
+        if (config == .link and any_case) for ([_][]const u8{ "../DOTS/cx.jsonc", "../dots/CX.jsonc", "../HOME/CONFIG.jsonc" }) |path|
+            try expectDenied(call(t, "read", try std.fmt.allocPrint(a, "{{\"path\":\"{s}\"}}", .{path})));
         for (paths) |path| {
             for ([_][]const u8{ "read", "grep", "write", "edit", "apply_patch" }) |tool| {
                 const args = if (std.mem.eql(u8, tool, "read"))

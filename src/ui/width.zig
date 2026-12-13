@@ -34,18 +34,21 @@ pub fn unitAt(text: []const u8, index: usize) Unit {
     }
     var emoji: usize = @intFromBool(isPictographic(first.cp));
     var previous = first.cp;
+    var joiners: usize = 0; // since the last emoji
     while (end < text.len) {
         const next = decode(text, end);
         if (inRanges(next.cp, &data.zero)) {
             if (next.cp == 0xfe0f and inRanges(first.cp, &data.variation_bases)) cols = 2;
             if (next.cp == 0x20e3 and isKeycapBase(first.cp)) cols = 2;
+            joiners += @intFromBool(next.cp == 0x200d);
         } else if (isSkinTone(next.cp)) {
             // Only right after an emoji; any other is an emoji of its own.
             if (!isPictographic(previous)) break;
             cols = 2;
         } else {
-            if (previous != 0x200d or emoji == 0 or emoji == max_joined or !isPictographic(next.cp)) break;
+            if (previous != 0x200d or joiners != 1 or emoji == 0 or emoji == max_joined or !isPictographic(next.cp)) break;
             emoji += 1;
+            joiners = 0;
             cols = 2;
         }
         previous = next.cp;
@@ -207,6 +210,11 @@ test "R6: only emoji join over a zero width joiner, and only so many" {
         .{ .text = "👩🏽🏽", .units = 2, .cols = 4 },
         .{ .text = "a🏽", .units = 2, .cols = 3 },
         // Four joined emoji are one unit, the fifth starts another.
+        // One joiner joins, and marks may stand before it, but no second joiner.
+        .{ .text = "👩\u{200d}\u{200d}👩", .units = 2, .cols = 4 },
+        .{ .text = "👩\u{200d}\u{fe0f}\u{200d}👩", .units = 2, .cols = 4 },
+        .{ .text = "👩🏽\u{fe0f}\u{200d}👩", .units = 1, .cols = 2 },
+        .{ .text = "👩\u{200d}👩\u{200d}\u{200d}👩", .units = 2, .cols = 4 },
         .{ .text = repeat("👩\u{200d}", 4), .units = 1, .cols = 2 },
         .{ .text = repeat("👩\u{200d}", 5), .units = 2, .cols = 4 },
         .{ .text = repeat("👩\u{200d}", 100), .units = 25, .cols = 50 },
