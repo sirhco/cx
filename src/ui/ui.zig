@@ -14,4 +14,6 @@ test {
     _ = @import("editor.zig");
     _ = @import("picker.zig");
     _ = @import("complete.zig");
+    _ = @import("diff.zig");
+    _ = @import("cards.zig");
 }

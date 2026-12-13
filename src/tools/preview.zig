@@ -28,8 +28,8 @@ pub const File = struct {
     real_to: []const u8 = "",
     /// A moved file overwrites the file that is at `to` now, whose text is not shown here.
     replaces: bool = false,
-    /// `path` is a symlink and the delete removes only that: the file it leads to, in `real`,
-    /// stays. `old` is empty.
+    /// `path` is a symlink, and the delete or move removes only that: the file it leads to, in
+    /// `real`, stays. `old` is empty for a delete; for a move it is the text of that file.
     link_only: bool = false,
     old: []const u8,
     new: []const u8,
@@ -148,15 +148,20 @@ fn ofStep(ctx: *Context, s: patch.Step) !File {
     switch (s.op) {
         .add => |x| return .{ .kind = if (s.replaces) .changed else .created, .path = x.path, .real = try redirected(ctx, s.abs, true), .old = "", .new = s.content },
         .delete => |path| {
-            // A file that goes away is removed itself, not what it links to.
-            const link = (try std.Io.Dir.cwd().statFile(ctx.io, s.abs, .{ .follow_symlinks = false })).kind == .sym_link;
+            const link = try isLink(ctx, s.abs);
             return .{ .kind = .deleted, .path = path, .real = try redirected(ctx, s.abs, link), .link_only = link, .old = if (link) "" else s.old, .new = "" };
         },
         .update => |x| {
             const dest = x.move_to orelse return .{ .kind = .changed, .path = x.path, .real = try redirected(ctx, s.abs, true), .old = s.old, .new = s.content };
-            return .{ .kind = .moved, .path = x.path, .to = dest, .real = try redirected(ctx, s.abs, false), .real_to = try redirected(ctx, s.abs_dest, true), .replaces = s.replaces, .old = s.old, .new = s.content };
+            const link = try isLink(ctx, s.abs);
+            return .{ .kind = .moved, .path = x.path, .to = dest, .real = try redirected(ctx, s.abs, link), .real_to = try redirected(ctx, s.abs_dest, true), .link_only = link, .replaces = s.replaces, .old = s.old, .new = s.content };
         },
     }
+}
+
+/// A file that goes away is removed itself, not what it links to.
+fn isLink(ctx: *Context, abs: []const u8) !bool {
+    return (try std.Io.Dir.cwd().statFile(ctx.io, abs, .{ .follow_symlinks = false })).kind == .sym_link;
 }
 
 /// The real path behind `abs` when a symlink below the project's root, or anywhere in a path
@@ -266,8 +271,18 @@ test "R14: a preview names the file that a symlink leads to" {
     try std.testing.expectEqualStrings(target, gone.files[0].real);
     try std.testing.expectEqualStrings("", gone.files[0].old);
     const moved = preview(&t.ctx, .{ .id = "1", .name = "apply_patch", .args_json = "{\"patch\":\"*** Begin Patch\\n*** Update File: notes.md\\n*** Move to: up/m.txt\\n@@\\n-one\\n+2\\n*** End Patch\"}" }).?;
-    try std.testing.expectEqualStrings("", moved.files[0].real);
     try std.testing.expectEqualStrings(try std.fs.path.join(a, &.{ outside, "m.txt" }), moved.files[0].real_to);
+    // Moving a link removes the link too; the text is the linked file's.
+    try std.testing.expect(moved.files[0].link_only);
+    try std.testing.expectEqualStrings(target, moved.files[0].real);
+    try std.testing.expectEqualStrings("one\n", moved.files[0].old);
+    try std.testing.expectEqualStrings("2\n", moved.files[0].new);
+    // And this is what the tool does.
+    const move: chat.ToolCall = .{ .id = "1", .name = "apply_patch", .args_json = "{\"patch\":\"*** Begin Patch\\n*** Update File: notes.md\\n*** Move to: m.txt\\n@@\\n-one\\n+2\\n*** End Patch\"}" };
+    try std.testing.expectEqual(chat.ToolStatus.ok, reg.execute(&t.ctx, move).status);
+    try std.testing.expectError(error.FileNotFound, dir.statFile(t.ctx.io, "notes.md", .{ .follow_symlinks = false }));
+    try std.testing.expectEqualStrings("one\n", try dir.readFileAlloc(t.ctx.io, "../outside.txt", a, .limited(64)));
+    try std.testing.expectEqualStrings("2\n", try dir.readFileAlloc(t.ctx.io, "m.txt", a, .limited(64)));
 }
 
 test "R14: no preview for private files, other tools and bad arguments, and no texts of large files" {
@@ -313,6 +328,7 @@ test "R14: a preview of a move says when it overwrites a file" {
         try std.testing.expectEqual(File.Kind.moved, p.files[0].kind);
         try std.testing.expectEqualStrings(c[0], p.files[0].to);
         try std.testing.expectEqual(c[1], p.files[0].replaces);
+        try std.testing.expect(!p.files[0].link_only);
     }
 }
 
