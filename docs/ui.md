@@ -1,0 +1,71 @@
+# The interactive UI
+
+`cx` in a terminal opens it. It needs a model: set `model` in `~/.cx/config.jsonc`, start with `--model provider/model`, or choose one with `/model`. `cx -c` continues the newest session of the project and `cx -r <id>` a given one. cx prints the id of the session when you leave.
+
+cx does not take over the screen. Finished replies and tool results are ordinary terminal output, so scrolling, searching and copying work as always. Only the last lines change: what the model does now, the text you type, and a footer with the model, the permission mode, how full the context is, and the estimated cost, or the tokens when there is no price.
+
+The window needs at least 20 columns and 6 rows. A few terminals, such as xterm and the Linux console, do not re-wrap their lines when the window gets narrower. There, some finished lines can disappear from the screen. The session still has them.
+
+Without a terminal, or with `TERM=dumb`, `cx` prints its help, and with `-c`, `-r` or `--model` an error. Use `cx ask` in scripts.
+
+## Keys
+
+| Key | What it does |
+|---|---|
+| Enter | sends the message. While a turn runs, one message can wait for its end. |
+| Alt-Enter, Ctrl-J, Shift-Enter | starts a new line. Not every terminal reports Shift-Enter. |
+| `@` | completes the names of project files. Tab or Enter chooses, Esc closes the list. |
+| Up, Down | at the first and last line, earlier messages of this session |
+| Ctrl-A, Ctrl-E | start of the line, end of the line |
+| Ctrl-W, Ctrl-U, Ctrl-K | delete a word, delete to the start of the line, delete to its end |
+| Esc | stops the turn. A waiting message comes back into the composer. |
+| Ctrl-C | stops the turn; without one, it clears the text; twice within 2 seconds with no text, it quits |
+| Ctrl-D | quits when the composer is empty and no turn runs |
+| Ctrl-O | prints the whole output of the last tool, up to 8 MiB |
+
+A paste never sends a message. If the end of a paste gets lost, cx says so, and Ctrl-C ends the paste and keeps its text.
+
+## Commands
+
+| Command | What it does |
+|---|---|
+| `/model` | a list of models; `/model provider/model` takes any model, also one that is not in the list |
+| `/clear` | starts a new session |
+| `/resume` | a list of the project's other sessions, the newest 50 |
+| `/cost` | tokens and estimated cost per model |
+| `/help` | commands and keys |
+| `/quit` | quits |
+
+To send a message that starts with `/`, type `//`.
+
+In the lists of `/model` and `/resume`, type to filter, and choose with the arrow keys and Enter or Tab. Enter and Tab choose only a row that you have seen: when you press them before the list is on the screen, nothing is chosen. Esc closes the list. A paste goes into your draft, not into the list.
+
+`/model`, `/clear` and `/resume` do not work while a turn runs. `/clear`, and choosing a session with `/resume`, stop background jobs. Files that the model has read count as not read, so it must read them again before it can change them. Text that you typed and did not send is kept: in the composer, or with the Up key.
+
+Costs are estimates from list prices that are part of cx. Models without a price, and subscriptions, show tokens only.
+
+## Permission prompts
+
+Before a tool writes a file, runs a command or fetches a web page, cx shows what it would do: the diff, the whole command, or the address. `y` allows it once, `n` denies it, Esc stops the turn. When it does not fit on the screen, cx says how many lines are missing, and Ctrl-O prints them all, up to 20,000 lines.
+
+`y` and `n` answer only when the prompt has been on the screen for 300 ms and you have typed nothing for one second. A `y` or `n` that comes too early goes into your draft, and cx tells you to wait a second and press it again. Any other letter goes into your draft too, and so does a paste, which never answers a prompt.
+
+Take care when you pause while you type a message. If a prompt is open and you go on after a second with a word that begins with `y`, that `y` allows the call. An `n` denies it.
+
+When the window shows too little of the call, `y` does not allow it, and cx says `window too small`. Make the window larger, or press `n` or Esc.
+
+Control characters, and characters that you could not see, are written out in what cx shows, for example `\x1b` or `\u{200b}`.
+
+## Questions
+
+The model can ask you something. Type the number of an answer, choose one with the arrow keys, or type your own answer. Enter sends it, and Esc stops the turn. What you type in the first 300 ms goes into your draft, which comes back after the question.
+
+## When a turn does not stop
+
+Esc and Ctrl-C normally stop a turn at once. When it still runs after 1.5 seconds, cx says `still stopping · press Ctrl-C to quit`. Ctrl-C then quits without waiting for the turn. In every case, leaving takes at most about 2 seconds more. The session is kept, and `cx -c` goes on with it.
+
+The tools for files refuse everything that is not a regular file, such as named pipes and devices, because reading one may never end.
+
+## Colours
+
+`NO_COLOR=1` turns colours off.

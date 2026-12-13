@@ -3,7 +3,7 @@
 > [!WARNING]
 > **cx is in active development and is not ready for use yet.** Features are missing, some providers have not been tested against the real service, and commands, config and session files can change without notice. There are no releases.
 
-cx is a lightweight, zero-dependency agentic coding harness written in Zig 0.17.1. It runs headless turns against configured model providers from the command line, with sessions, permission prompts, and credentials kept local under `~/.cx/`. It sends no telemetry.
+cx is a lightweight, zero-dependency agentic coding harness written in Zig 0.17.1. It works in your terminal, interactively or one headless turn at a time, with the model providers you configure, and with sessions, permission prompts, and credentials kept local under `~/.cx/`. It sends no telemetry.
 
 ## Quick start
 
@@ -36,7 +36,13 @@ cx auth list
 
 `cx auth login google-cloud` needs `CX_GOOGLE_CLOUD_CLIENT_ID` and `CX_GOOGLE_CLOUD_CLIENT_SECRET`. Google Cloud also works without it: cx falls back to the Application Default Credentials file from `gcloud auth application-default login`, then to `gcloud auth print-access-token`.
 
-Run a turn:
+Open the interactive UI in your project ([docs/ui.md](docs/ui.md) has its keys and commands):
+
+```sh
+cx --model anthropic/claude-sonnet-5-5
+```
+
+Or run one turn without it:
 
 ```sh
 cx ask --model anthropic/claude-sonnet-5-5 "explain src/main.zig"
@@ -61,7 +67,7 @@ Piped stdin is appended to the prompt:
 git diff | cx ask --model anthropic/claude-haiku-5-5 "review this diff"
 ```
 
-Without `--yes`, a tool call that needs permission is denied, because nobody can answer the prompt. Exit codes: `0` done, `2` a tool was denied for want of `--yes`, `1` anything else.
+Without `--yes`, `cx ask` denies a tool call that needs permission, because nobody can answer the prompt. Exit codes: `0` done, `2` a tool was denied for want of `--yes`, `1` anything else.
 
 Set a default model in `~/.cx/config.jsonc` (`{"model": "anthropic/claude-sonnet-5-5"}`) to drop `--model`. Project config goes in `cx.jsonc` or `.cx/config.jsonc`. It cannot set credentials, provider endpoints or Google Cloud projects, or `full-access` mode.
 

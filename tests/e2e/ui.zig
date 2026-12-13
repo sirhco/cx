@@ -1018,3 +1018,57 @@ test "R11, R26: a y right before Esc allows nothing while the draft has an open 
     try t.gone("> draft");
     try quit(t);
 }
+
+test "R24, R25: lines, pastes and earlier prompts in the composer" {
+    const p = try H.Project.init("{\"text\":\"One.\"}\n{\"text\":\"Two.\"}\n");
+    defer p.deinit();
+    const t = try open(p, &.{});
+    defer t.deinit();
+    try t.send("first\x1b\rsecond");
+    try t.see("> first\n  second\n");
+    try t.send("\r");
+    try t.see("One.");
+    try idle(t);
+    try t.send("\x1b[200~a\ny\n\x1b[201~");
+    try t.see("> a\n  y\n");
+    // Had the paste sent anything, this would be a draft of its own.
+    try t.send("b");
+    try t.see("> a\n  y\n  b\n");
+    const before = try p.fakeLog();
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, before, "\n"));
+    try expect(contains(before, "\"first\\nsecond\""));
+    try t.send("\x03");
+    try t.gone("> a");
+    // The transcript has the prompt as it was sent, so only the `!` tells the composer's.
+    try t.send("\x1b[A!");
+    try t.see("> first\n  second!\n");
+    try t.send("\r");
+    try t.see("Two.");
+    const after = try p.fakeLog();
+    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, after, "\n"));
+    try expect(contains(after, "\"first\\nsecond!\""));
+    try quit(t);
+}
+
+test "R29: an unknown session ends cx, a missing key does not" {
+    const p = try H.Project.init("");
+    defer p.deinit();
+    for ([_][]const u8{ "nope", "0123456789abcdef0123" }) |id| {
+        const t = try Term.start(p, &.{ "-r", id });
+        defer t.deinit();
+        try std.testing.expectEqual(@as(u8, 1), try t.exit());
+        try restored(t);
+        try t.see(if (id.len == 20) "cx: session 0123456789abcdef0123 not found in this project" else "cx: session <invalid id> not found in this project");
+    }
+    // The machine's own credentials are out of reach: the harness gives cx an environment with
+    // only `PATH` from outside, its own `HOME` and `CX_HOME`, and no Keychain.
+    try expect(p.env.get("ANTHROPIC_API_KEY") == null);
+    try std.testing.expectEqualStrings("1", p.env.get("CX_NO_KEYCHAIN").?);
+    for ([_][]const u8{ "HOME", "CX_HOME" }) |k| try expect(std.mem.startsWith(u8, p.env.get(k).?, p.base));
+    const t = try Term.start(p, &.{ "--model", "anthropic/claude-sonnet-5-5" });
+    defer t.deinit();
+    try t.see("anthropic/claude-sonnet-5-5 · ask");
+    try t.send("go\r");
+    try t.see("ANTHROPIC_API_KEY, run `cx auth login");
+    try quit(t);
+}
