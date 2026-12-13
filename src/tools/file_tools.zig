@@ -42,7 +42,7 @@ pub fn resolve(ctx: *Context, path: []const u8) ![]const u8 {
         return tool.invalid(ctx, "invalid arguments: path is longer than {d} bytes", .{std.Io.Dir.max_path_bytes});
     const guard = try state_guard.Guard.init(ctx.arena, ctx.io, ctx.env);
     if (try guard.covers(ctx.arena, ctx.io, out))
-        return tool.denied(ctx, "denied: {s} is " ++ state_guard.private_state ++ " (credentials and session logs under CX_HOME); tools cannot read or change it", .{tool.sanitized(ctx.arena, path, 512)});
+        return tool.denied(ctx, "denied: {s} is " ++ state_guard.explained ++ "; tools cannot read or change it", .{tool.sanitized(ctx.arena, path, 512)});
     return out;
 }
 

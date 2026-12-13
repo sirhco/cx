@@ -181,7 +181,7 @@ fn walkNotes(wr: *std.Io.Writer, w: *const walk.Walker) !void {
 
 /// Why a walk ended early or left entries out, if it did.
 fn limitNotes(wr: *std.Io.Writer, w: *const walk.Walker) !void {
-    if (w.skipped_private) try wr.writeAll("[skipped " ++ state_guard.private_state ++ " under CX_HOME: credentials and session logs]\n");
+    if (w.skipped_private) try wr.writeAll("[skipped " ++ state_guard.explained ++ "]\n");
     if (w.ignore_limit) {
         try wr.writeAll("[stopped: .gitignore matching limit reached; narrow the path]\n");
     } else if (w.truncated) {

@@ -46,7 +46,7 @@ Costs are estimates from list prices that are part of cx. Models without a price
 
 ## Permission prompts
 
-Some tools run without asking. `read`, `glob` and `grep` read and search files, also outside the project. Only the stored sign-ins (`auth.json`) and the sessions in `~/.cx` are closed to them. Everything else that you can read is open to them, also an API key in `~/.cx/config.jsonc` or in a `.env` file. `todo` keeps the model's task list, `question` asks you something, and `read_tool_result` reads the rest of a long tool output. What these tools return goes to the model provider.
+Some tools run without asking. `read`, `glob` and `grep` read and search files, also outside the project. Some files are closed to them, and to the tools that change files: in `~/.cx` the stored sign-ins (`auth.json`), the sessions and your config (`config.jsonc`, also when it is a link, and copies of it whose name starts with `config.json`), and on Linux the environment of processes (`/proc/<pid>/environ`). Everything else that you can read is open to them, also the project's own config and an API key in a `.env` file. Commands that you allow can read every file that you can read. `todo` keeps the model's task list, `question` asks you something, and `read_tool_result` reads the rest of a long tool output. What these tools return goes to the model provider.
 
 Before a tool writes a file, runs a command or fetches a web page, cx shows what it would do: the diff, the whole command, or the address. `y` allows it once, `n` denies it, Esc stops the turn. When it does not fit on the screen, cx says how many lines are missing, and Ctrl-O prints them all, up to 20,000 lines.
 

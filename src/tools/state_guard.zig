@@ -1,6 +1,9 @@
 //! Keeps tools out of cx's own private state under CX_HOME: the credential store
-//! (`auth.json`, its temp siblings, and `auth.lock`) and every session's logs and blobs
-//! (`sessions/`). Replacing `auth.lock` while a cx process holds it would let a second
+//! (`auth.json`, its temp siblings, and `auth.lock`), the user's config, which can hold API
+//! keys (`config.jsonc`, every other name that starts with `config.json`, and the file that
+//! `config.jsonc` links to), and every session's logs and blobs (`sessions/`). Also out of
+//! the environment of processes (`/proc/<pid>/environ` on Linux), which holds API keys too.
+//! A project's own config (`cx.jsonc`, `.cx/config.jsonc`) is open. Replacing `auth.lock` while a cx process holds it would let a second
 //! one take the lock too, and a ChatGPT refresh by both ends the sign-in.
 //! `read` is auto-allowed, so without this an instruction planted in a repo could pull
 //! secrets or other sessions' prompts into the conversation (AGENTS.md: secrets never
@@ -16,6 +19,7 @@ const shared = @import("../shared/shared.zig");
 
 /// Every denial and walk note names this, so the model learns why.
 pub const private_state = "cx's private state";
+pub const explained = private_state ++ " (credentials, config and session logs under CX_HOME, and the environment of processes)";
 
 /// Most symlink hops `realish` follows through dangling links.
 const max_link_hops = 40;
@@ -25,6 +29,8 @@ pub const Guard = struct {
     lexical: []const u8,
     /// `lexical` with symlinks resolved (as far as it exists).
     real: []const u8,
+    /// Where `config.jsonc` in CX_HOME leads: cx loads it also when it is a link.
+    config: []const u8 = "",
 
     /// Everything lives in `arena`.
     pub fn init(arena: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.Map) !Guard {
@@ -36,25 +42,40 @@ pub const Guard = struct {
             try std.fs.path.resolvePosix(arena, &.{raw})
         else
             try std.fs.path.resolvePosix(arena, &.{ try shared.paths.cwdAlloc(arena, io), raw });
-        return .{ .lexical = lexical, .real = try realish(arena, io, lexical) };
+        const config = try std.fs.path.join(arena, &.{ lexical, "config.jsonc" });
+        return .{ .lexical = lexical, .real = try realish(arena, io, lexical), .config = try realish(arena, io, config) };
     }
 
     /// Whether the absolute, lexically normalized `abs` names private state, directly
     /// or through symlinks.
     pub fn covers(self: Guard, arena: std.mem.Allocator, io: std.Io, abs: []const u8) !bool {
-        if (self.lexical.len == 0) return false;
         if (self.coversReal(abs)) return true;
         return self.coversReal(try realish(arena, io, abs));
     }
 
     /// Like `covers` for a path known to contain no symlinks (the search walker's).
     pub fn coversReal(self: Guard, path: []const u8) bool {
+        if (isEnviron(path)) return true;
         if (self.lexical.len == 0) return false;
-        return privateUnder(self.lexical, path) or privateUnder(self.real, path);
+        return privateUnder(self.lexical, path) or privateUnder(self.real, path) or std.mem.eql(u8, path, self.config);
     }
 };
 
-/// True when `path` is `<home>/sessions[/...]`, `<home>/auth.json*` or `<home>/auth.lock*`.
+/// True for `/proc/<pid>/environ` and `/proc/<pid>/task/<tid>/environ`.
+fn isEnviron(path: []const u8) bool {
+    var parts = std.mem.splitScalar(u8, path, '/');
+    if (parts.next().?.len != 0 or !std.mem.eql(u8, parts.next() orelse return false, "proc")) return false;
+    _ = parts.next() orelse return false; // the process
+    var name = parts.next() orelse return false;
+    if (std.mem.eql(u8, name, "task")) {
+        _ = parts.next() orelse return false;
+        name = parts.next() orelse return false;
+    }
+    return std.mem.eql(u8, name, "environ") and parts.next() == null;
+}
+
+/// True when `path` is `<home>/sessions[/...]`, `<home>/auth.json*`, `<home>/auth.lock*` or
+/// `<home>/config.json*`.
 /// Names compare ASCII case-insensitively (macOS volumes usually are).
 fn privateUnder(home: []const u8, path: []const u8) bool {
     const h = std.mem.trimEnd(u8, home, "/");
@@ -64,7 +85,8 @@ fn privateUnder(home: []const u8, path: []const u8) bool {
     const first = rest[0..end];
     if (std.ascii.eqlIgnoreCase(first, "sessions")) return true;
     if (end != rest.len) return false;
-    return std.ascii.startsWithIgnoreCase(first, "auth.json") or std.ascii.startsWithIgnoreCase(first, "auth.lock");
+    for ([_][]const u8{ "auth.json", "auth.lock", "config.json" }) |name| if (std.ascii.startsWithIgnoreCase(first, name)) return true;
+    return false;
 }
 
 /// The real path of the absolute `abs`: symlinks resolved for the part that exists, the
@@ -94,7 +116,7 @@ pub fn realish(arena: std.mem.Allocator, io: std.Io, abs: []const u8) ![]const u
     }
 }
 
-test "privateUnder matches sessions, auth.json siblings and auth.lock only" {
+test "privateUnder matches sessions, auth.json siblings, auth.lock and the config only" {
     try std.testing.expect(privateUnder("/h/.cx", "/h/.cx/auth.json"));
     try std.testing.expect(privateUnder("/h/.cx/", "/h/.cx/auth.json.12ab.tmp"));
     try std.testing.expect(privateUnder("/h/.cx", "/h/.cx/auth.lock"));
@@ -103,10 +125,22 @@ test "privateUnder matches sessions, auth.json siblings and auth.lock only" {
     try std.testing.expect(privateUnder("/h/.cx", "/h/.cx/sessions"));
     try std.testing.expect(privateUnder("/h/.cx", "/h/.cx/Sessions/x/log.jsonl"));
     try std.testing.expect(!privateUnder("/h/.cx", "/h/.cx"));
-    try std.testing.expect(!privateUnder("/h/.cx", "/h/.cx/config.jsonc"));
+    for ([_][]const u8{ "config.jsonc", "Config.JSONC", "config.json", "config.jsonc.bak", "config.jsonc~" }) |name| {
+        var buf: [64]u8 = undefined;
+        try std.testing.expect(privateUnder("/h/.cx", try std.fmt.bufPrint(&buf, "/h/.cx/{s}", .{name})));
+    }
+    try std.testing.expect(!privateUnder("/h", "/h/.cx/config.jsonc")); // a project's
+    try std.testing.expect(!privateUnder("/h/.cx", "/h/.cx/AGENTS.md"));
+    try std.testing.expect(!privateUnder("/h/.cx", "/h/cx.jsonc"));
     try std.testing.expect(!privateUnder("/h/.cx", "/h/.cxx/auth.json"));
     try std.testing.expect(!privateUnder("/h/.cx", "/h/.cx/sub/auth.json"));
     try std.testing.expect(!privateUnder("/h/.cx", "/h/.cx/sessionsx"));
+}
+
+test "the environment of processes is private, whatever CX_HOME is" {
+    const none: Guard = .{ .lexical = "", .real = "" };
+    for ([_][]const u8{ "/proc/1/environ", "/proc/self/environ", "/proc/thread-self/environ", "/proc/1/task/2/environ" }) |p| try std.testing.expect(none.coversReal(p));
+    for ([_][]const u8{ "/proc/1/status", "/proc/environ", "/proc/1/environ/x", "/proc/1/task/environ", "/x/proc/1/environ", "proc/1/environ", "/proc", "/" }) |p| try std.testing.expect(!none.coversReal(p));
 }
 
 // ---------------------------------------------------------------- tests
@@ -128,7 +162,7 @@ fn plantState(t: *TestEnv) !void {
     try t.tmp.dir.writeFile(io, .{ .sub_path = "home/auth.lock", .data = "" });
     try t.tmp.dir.createDirPath(io, "home/sessions/abcd/other");
     try t.tmp.dir.writeFile(io, .{ .sub_path = "home/sessions/abcd/other/log.jsonl", .data = "SECRET-PROMPT\n" });
-    try t.tmp.dir.writeFile(io, .{ .sub_path = "home/config.jsonc", .data = "{}" });
+    try t.tmp.dir.writeFile(io, .{ .sub_path = "home/config.jsonc", .data = "{\"provider\":{\"x\":{\"apiKey\":\"SECRET-KEY\"}}}" });
 }
 
 fn call(t: *TestEnv, name: []const u8, args_json: []const u8) chat.ToolResult {
@@ -157,8 +191,9 @@ test "read, write, edit and grep on a path into CX_HOME's credentials or session
     try expectDenied(call(t, "glob", "{\"pattern\":\"**\",\"path\":\"../home/sessions/abcd\"}"));
     try expectDenied(call(t, "write", "{\"path\":\"../home/sessions/abcd/other/new.txt\",\"content\":\"x\"}"));
     try expectDenied(call(t, "write", "{\"path\":\"../home/auth.json\",\"content\":\"{}\"}"));
-    // CX_HOME itself and its config stay readable.
-    try std.testing.expectEqual(chat.ToolStatus.ok, call(t, "read", "{\"path\":\"../home/config.jsonc\"}").status);
+    // CX_HOME itself stays open.
+    try t.tmp.dir.writeFile(std.testing.io, .{ .sub_path = "home/AGENTS.md", .data = "be kind" });
+    try std.testing.expectEqual(chat.ToolStatus.ok, call(t, "read", "{\"path\":\"../home/AGENTS.md\"}").status);
 }
 
 test "no tool replaces the credential store's lock file" {
@@ -209,5 +244,96 @@ test "a search from above CX_HOME skips its credentials and sessions" {
     const gl = call(t, "glob", "{\"pattern\":\"**\",\"path\":\"..\"}");
     try std.testing.expect(std.mem.indexOf(u8, gl.content, "auth.") == null);
     try std.testing.expect(std.mem.indexOf(u8, gl.content, "sessions") == null);
-    try std.testing.expect(std.mem.indexOf(u8, gl.content, "config.jsonc") != null);
+    try std.testing.expect(std.mem.indexOf(u8, gl.content, "config.jsonc") == null);
+}
+
+test "no tool reads or changes the user's config, also behind links" {
+    const t = try TestEnv.init(32768);
+    defer t.deinit();
+    const io = std.testing.io;
+    const a = t.ctx.arena;
+    try plantState(t);
+    try t.tmp.dir.createDirPath(io, "dots");
+    const secret = "{\"provider\":{\"x\":{\"apiKey\":\"SECRET-KEY\"}}}";
+    const target = try std.fs.path.join(a, &.{ t.base, "dots/cx.jsonc" });
+    try t.tmp.dir.symLink(io, try std.fs.path.join(a, &.{ t.base, "home/config.jsonc" }), "repo/conf", .{});
+    // A plain file, then a link of a link to a file elsewhere, then to one that is not there yet.
+    for ([_]enum { file, link, missing }{ .file, .link, .missing }) |config| {
+        errdefer std.debug.print("config.jsonc: {t}\n", .{config});
+        if (config == .link) {
+            try t.tmp.dir.writeFile(io, .{ .sub_path = "dots/cx.jsonc", .data = secret });
+            try t.tmp.dir.symLink(io, target, "dots/step", .{});
+            try t.tmp.dir.deleteFile(io, "home/config.jsonc");
+            try t.tmp.dir.symLink(io, "../dots/step", "home/config.jsonc", .{});
+        }
+        if (config == .missing) try t.tmp.dir.deleteFile(io, "dots/cx.jsonc");
+        try t.tmp.dir.writeFile(io, .{ .sub_path = "home/config.jsonc.bak", .data = secret });
+        const paths: []const []const u8 = if (config == .file) &.{ "../home/config.jsonc", "../home/config.jsonc.bak", "conf" } else &.{ "../home/config.jsonc", "conf", "../dots/cx.jsonc", "../dots/step" };
+        for (paths) |path| {
+            for ([_][]const u8{ "read", "grep", "write", "edit", "apply_patch" }) |tool| {
+                const args = if (std.mem.eql(u8, tool, "read"))
+                    "{{\"path\":\"{s}\"}}"
+                else if (std.mem.eql(u8, tool, "grep"))
+                    "{{\"path\":\"{s}\",\"pattern\":\"apiKey\"}}"
+                else if (std.mem.eql(u8, tool, "write"))
+                    "{{\"path\":\"{s}\",\"content\":\"x\"}}"
+                else if (std.mem.eql(u8, tool, "edit"))
+                    "{{\"path\":\"{s}\",\"old_string\":\"apiKey\",\"new_string\":\"x\"}}"
+                else
+                    "{{\"patch\":\"*** Begin Patch\\n*** Delete File: {s}\\n*** End Patch\"}}";
+                errdefer std.debug.print("{s} {s}\n", .{ tool, path });
+                try expectDenied(call(t, tool, try std.mem.replaceOwned(u8, a, try std.mem.replaceOwned(u8, a, try std.mem.replaceOwned(u8, a, args, "{{", "{"), "}}", "}"), "{s}", path)));
+            }
+        }
+        // And nothing finds it.
+        for ([_][]const u8{ "..", "../home", "../dots" }) |from| {
+            const g = call(t, "grep", try std.fmt.allocPrint(a, "{{\"pattern\":\"apiKey\",\"path\":\"{s}\"}}", .{from}));
+            try std.testing.expect(std.mem.indexOf(u8, g.content, "SECRET-") == null);
+            const gl = call(t, "glob", try std.fmt.allocPrint(a, "{{\"pattern\":\"**\",\"path\":\"{s}\"}}", .{from}));
+            try std.testing.expect(std.mem.indexOf(u8, gl.content, "config.json") == null);
+            try std.testing.expect(std.mem.indexOf(u8, gl.content, "cx.jsonc") == null);
+        }
+    }
+    // The preview of a change would show the file too.
+    const preview = @import("preview.zig").preview(&t.ctx, .{ .id = "1", .name = "write", .args_json = "{\"path\":\"conf\",\"content\":\"x\"}" });
+    if (preview) |p| try std.testing.expect(std.mem.indexOf(u8, try std.fmt.allocPrint(a, "{any}", .{p}), "SECRET-") == null);
+}
+
+test "a project's own config stays open, also around and above CX_HOME" {
+    const t = try TestEnv.init(32768);
+    defer t.deinit();
+    try plantState(t);
+    // `t.base` as the project: CX_HOME, `home`, lies inside it.
+    t.ctx.root = t.base;
+    try t.tmp.dir.createDirPath(std.testing.io, ".cx");
+    for ([_][]const u8{ "cx.jsonc", ".cx/config.jsonc" }) |path| {
+        try t.tmp.dir.writeFile(std.testing.io, .{ .sub_path = path, .data = "{\"model\":\"a/b\"}" });
+        const r = call(t, "read", try std.fmt.allocPrint(t.ctx.arena, "{{\"path\":\"{s}\"}}", .{path}));
+        try std.testing.expectEqual(chat.ToolStatus.ok, r.status);
+        const w = call(t, "write", try std.fmt.allocPrint(t.ctx.arena, "{{\"path\":\"{s}\",\"content\":\"{{}}\"}}", .{path}));
+        try std.testing.expectEqual(chat.ToolStatus.ok, w.status);
+    }
+    const gl = call(t, "glob", "{\"pattern\":\"**/*.jsonc\"}");
+    try std.testing.expect(std.mem.indexOf(u8, gl.content, "cx.jsonc") != null and std.mem.indexOf(u8, gl.content, ".cx/config.jsonc") != null);
+    try std.testing.expect(std.mem.indexOf(u8, gl.content, "home/config.jsonc") == null);
+    try expectDenied(call(t, "read", "{\"path\":\"home/config.jsonc\"}"));
+}
+
+test "the environment of cx is not read on Linux, whatever name leads to it" {
+    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+    const t = try TestEnv.init(32768);
+    defer t.deinit();
+    const io = std.testing.io;
+    const a = t.ctx.arena;
+    try t.tmp.dir.symLink(io, "/proc/self/environ", "repo/env", .{});
+    try t.tmp.dir.symLink(io, "/proc/self", "repo/me", .{ .is_directory = true });
+    const pid = std.os.linux.getpid();
+    for ([_][]const u8{ "/proc/self/environ", "/proc/thread-self/environ", "/proc/self/task/../environ", "env", "me/environ", "/proc/self/root/proc/self/environ", try std.fmt.allocPrint(a, "/proc/{d}/environ", .{pid}), try std.fmt.allocPrint(a, "/proc/self/task/{d}/environ", .{pid}) }) |path| {
+        errdefer std.debug.print("{s}\n", .{path});
+        for ([_][]const u8{ "read", "grep" }) |tool| try expectDenied(call(t, tool, try std.fmt.allocPrint(a, "{{\"path\":\"{s}\",\"pattern\":\"PATH\"}}", .{path})));
+    }
+    for ([_][]const u8{ "/proc/self", "me" }) |dir| {
+        const g = call(t, "grep", try std.fmt.allocPrint(a, "{{\"pattern\":\"PATH=\",\"path\":\"{s}\",\"glob\":\"environ\"}}", .{dir}));
+        try std.testing.expect(std.mem.indexOf(u8, g.content, "PATH=/") == null);
+    }
 }

@@ -20,7 +20,7 @@ cx takes the first key it finds:
 
 1. The environment variable: the provider id in capitals, with `-` as `_`, then `_API_KEY`. For `my-llm` that is `MY_LLM_API_KEY`.
 2. The key stored by `cx auth login <provider>`, which reads it from stdin.
-3. `provider.<id>.apiKey` in `~/.cx/config.jsonc`.
+3. `provider.<id>.apiKey` in `~/.cx/config.jsonc`. cx's file tools do not open this file, so the key does not get to the model through them.
 
 `google-cloud`, `chatgpt` and `copilot` take no API key. `cx auth login google-cloud` needs an OAuth client of your own; [smoke.md](smoke.md#google-cloud-vertex-ai) lists that and the gcloud alternatives.
 
