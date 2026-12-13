@@ -58,6 +58,7 @@ pub fn run(init: std.process.Init, a: Args) !u8 {
         .gpa = init.gpa,
         .io = init.io,
         .env = init.environ_map,
+        .err_is_terminal = std.Io.File.stderr().isTty(init.io) catch false,
         .cont = a.cont,
         .resume_id = a.resume_id,
         .model = a.model,

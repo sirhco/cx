@@ -32,6 +32,9 @@ pub const Options = struct {
     model: ?[]const u8 = null,
     in: std.posix.fd_t = 0,
     out: std.posix.fd_t = 1,
+    /// `err` is a terminal, so as good as always the one of `out`. Messages then go to `out`,
+    /// because only there the exit does not wait for a terminal that takes nothing.
+    err_is_terminal: bool = false,
     /// Null: the process's.
     cwd: ?[]const u8 = null,
     /// Does what needs the disk, after the first frame. Tests replace it.
@@ -48,7 +51,11 @@ pub fn run(o: Options, err: *std.Io.Writer) !u8 {
     };
     ui.main() catch |e| {
         ui.code = 1;
-        if (e == error.TerminalGone) ui.terminal_gone = true else ui.failed = e;
+        switch (e) {
+            error.TerminalGone => ui.terminal_gone = true,
+            error.TerminalBusy => {}, // a signal came while a write waited
+            else => ui.failed = e,
+        }
     };
     return ui.leave(err);
 }
@@ -162,7 +169,7 @@ const Ui = struct {
         };
         var typed = false;
         var dirty = false;
-        while (!ui.quitting) {
+        while (true) {
             const ready = try ui.tty.poll(ui.timeout(dirty));
             if (ui.tty.stopRequested()) {
                 ui.code = 1;
@@ -185,6 +192,8 @@ const Ui = struct {
             if (!ui.loaded and ui.load.done.load(.acquire)) try ui.finishLoading();
             if (ui.bridge != null) try ui.drain();
             try ui.act();
+            // `leave` paints, and does not wait for a terminal that takes nothing.
+            if (ui.quitting) return;
             // The rest of a paste comes first.
             const said = ui.app.paste_stalled;
             ui.notePaste(ui.now());
@@ -193,7 +202,6 @@ const Ui = struct {
             typed = false;
             try ui.paint();
         }
-        try ui.paint();
     }
 
     fn notePaste(ui: *Ui, t: i64) void {
@@ -445,9 +453,25 @@ const Ui = struct {
 
     /// Nobody can be told when stderr fails, and the exit goes on.
     fn lastWords(ui: *Ui, err: *std.Io.Writer) void {
-        if (ui.load.failure) |text| message(ui.o.gpa, err, text) catch {};
-        if (ui.failed) |e| err.print("cx: the UI stopped: {t}\n", .{e}) catch {};
+        if (!ui.o.err_is_terminal) ui.messages(err) catch {};
         err.flush() catch {};
+    }
+
+    fn messages(ui: *Ui, w: *std.Io.Writer) !void {
+        // Until it is done, its task may write `failure`.
+        if (ui.load.done.load(.acquire)) if (ui.load.failure) |text| try message(ui.o.gpa, w, text);
+        if (ui.failed) |e| try w.print("cx: the UI stopped: {t}\n", .{e});
+    }
+
+    fn messagesToTerminal(ui: *Ui) !void {
+        var text: std.Io.Writer.Allocating = .init(ui.o.gpa);
+        defer text.deinit();
+        try ui.messages(&text.writer);
+        var lines = std.mem.tokenizeScalar(u8, text.written(), '\n');
+        while (lines.next()) |line| {
+            try ui.tty.write(line);
+            try ui.tty.write("\r\n");
+        }
     }
 
     /// `process_ends`: a task that can still wake the loop runs on until the process ends.
@@ -459,6 +483,7 @@ const Ui = struct {
             var buf: [64]u8 = undefined;
             ui.tty.write(std.fmt.bufPrint(&buf, "session: {s}\r\n", .{id}) catch "") catch {};
         }
+        if (ui.o.err_is_terminal) ui.messagesToTerminal() catch {};
         switch (tasks) {
             .all_ended => ui.tty.close(),
             .process_ends => ui.tty.restore(),
@@ -520,8 +545,8 @@ test "R3: the first frame is on the terminal before anything is loaded" {
         var pty: Pty = undefined;
         var seen: bool = false;
         fn load(l: *Load) anyerror!void {
-            var buf: [4096]u8 = undefined;
-            seen = std.mem.indexOf(u8, try pty.read(&buf), "loading") != null;
+            std.testing.allocator.free(try pty.until(std.testing.allocator, "loading"));
+            seen = true;
             l.failure = "stop here";
         }
     };
@@ -598,10 +623,9 @@ const TestUi = struct {
         std.testing.allocator.destroy(t);
     }
 
-    /// What cx wrote since the last call.
+    /// All that cx wrote since the last call.
     fn written(t: *TestUi) ![]const u8 {
-        const buf = try t.arena.allocator().alloc(u8, 16 << 10);
-        return t.pty.read(buf);
+        return t.pty.output(t.arena.allocator());
     }
 
     fn typed(t: *TestUi, bytes: []const u8, at: i64) !void {
@@ -809,57 +833,111 @@ test "R11: leaving a stuck turn does not wait for it" {
     ui.cancelled_at = null;
 }
 
-/// Writes until the terminal has no room left. Linux makes new room a moment after it was full.
-fn fill(fd: std.posix.fd_t) !void {
-    const posix = std.posix;
-    const flags = posix.system.fcntl(fd, posix.F.GETFL, @as(usize, 0));
-    _ = posix.system.fcntl(fd, posix.F.SETFL, @as(usize, @intCast(flags)) | @as(u32, @bitCast(posix.O{ .NONBLOCK = true })));
-    defer _ = posix.system.fcntl(fd, posix.F.SETFL, @as(usize, @intCast(flags)));
-    const x: [1024]u8 = @splat('x');
-    var full: usize = 0;
-    for (0..100_000) |_| {
-        if (posix.errno(posix.system.write(fd, &x, x.len)) == .SUCCESS or posix.errno(posix.system.write(fd, &x, 1)) == .SUCCESS) {
-            full = 0;
-            continue;
-        }
-        full += 1;
-        if (full == 30) return;
-        try std.testing.io.sleep(.fromMilliseconds(1), .awake);
-    }
-    return error.NeverFull;
-}
-
 test "R4: a terminal that takes no output, or only a little, does not hold up the exit and is put back" {
-    const posix = std.posix;
     for ([_]enum { none, few_bytes, part }{ .none, .few_bytes, .part }) |room| {
         const t = try TestUi.init("");
         defer t.deinit();
         const ui = &t.ui;
-        const flags = posix.system.fcntl(t.pty.slave, posix.F.GETFL, @as(usize, 0));
         // Far more than any terminal buffers.
         for (0..4000) |_| try ui.app.note("a row of the last frame, which is long", .{ .fg = .red });
-        if (room != .part) try fill(t.pty.slave);
+        if (room != .part) try t.pty.fill();
         if (room == .few_bytes) {
             var few: [40]u8 = undefined;
-            try std.testing.expect((try t.pty.read(&few)).len > 0);
+            while ((try t.pty.read(&few)).len == 0) try std.testing.io.sleep(.fromMilliseconds(1), .awake);
         }
         const began = ui.now();
         _ = t.leave(); // nobody reads
         try std.testing.expect(ui.now() - began < 1500);
         const s = try t.pty.settings();
         try std.testing.expect(s.lflag.ICANON and s.lflag.ECHO and s.oflag.OPOST);
-        try std.testing.expectEqual(flags, posix.system.fcntl(t.pty.slave, posix.F.GETFL, @as(usize, 0)));
+        try std.testing.expect(t.pty.blocking());
         // When the terminal reads again, it is put back as well.
-        var tail: std.ArrayList(u8) = .empty;
-        var empty: usize = 0;
-        while (empty < 50) {
-            const got = try t.written();
-            try tail.appendSlice(t.arena.allocator(), got);
-            empty = if (got.len > 0) 0 else empty + 1;
-            if (got.len == 0) try std.testing.io.sleep(.fromMilliseconds(1), .awake);
-        }
-        try std.testing.expect(std.mem.endsWith(u8, tail.items, "\x1b[?2026l\x1b[?2004l\x1b[0m\x1b[?25h"));
+        try std.testing.expect(std.mem.endsWith(u8, try t.written(), "\x1b[?2026l\x1b[?2004l\x1b[0m\x1b[?25h"));
     }
+}
+
+test "R4: the loop ends within a short time while the terminal takes nothing, whatever ends it" {
+    const io = std.testing.io;
+    const Case = struct {
+        t: *TestUi,
+        bytes_free: bool,
+        way: enum { quit, signal, failure },
+        began: std.atomic.Value(i64) = .init(0),
+        ended: std.atomic.Value(bool) = .init(false),
+        failed: ?anyerror = null,
+
+        /// More than fits, also after output was dropped.
+        const too_long: [5000]u8 = @splat('w');
+        var fail_now: std.atomic.Value(bool) = .init(false);
+        fn loadFails(l: *Load) anyerror!void {
+            while (!fail_now.load(.acquire)) try l.o.io.sleep(.fromMilliseconds(1), .awake);
+            l.failure = &too_long;
+        }
+        /// The user, the terminal, and who sends the signal.
+        fn act(c: *@This()) void {
+            c.steps() catch |e| {
+                c.failed = e;
+                c.t.pty.write("\x03\x03") catch {};
+            };
+            fail_now.store(true, .release);
+            // A loop that hangs fails the test instead of holding it up.
+            for (0..5000) |_| {
+                if (c.ended.load(.acquire)) return;
+                io.sleep(.fromMilliseconds(1), .awake) catch {};
+            }
+            var buf: [4096]u8 = undefined;
+            while (!c.ended.load(.acquire)) _ = c.t.pty.read(&buf) catch {};
+        }
+        fn steps(c: *@This()) !void {
+            const p = c.t.pty;
+            _ = try p.until(c.t.arena.allocator(), if (c.way == .failure) "loading" else "ask");
+            try io.sleep(.fromMilliseconds(100), .awake); // the loop waits for input now
+            try p.fill();
+            if (c.bytes_free) {
+                var left: [100]u8 = undefined;
+                while ((try p.read(&left)).len == 0) try io.sleep(.fromMilliseconds(1), .awake);
+            }
+            c.began.store(std.Io.Timestamp.now(io, .awake).toMilliseconds(), .release);
+            switch (c.way) {
+                .quit => try p.write("\x03\x03"),
+                .signal => {
+                    try p.write("x"); // a frame that the terminal does not take
+                    try io.sleep(.fromMilliseconds(100), .awake);
+                    // The main thread gets it, which runs the loop here as in cx.
+                    try std.posix.kill(std.posix.system.getpid(), .TERM);
+                },
+                .failure => {},
+            }
+        }
+    };
+    for ([_]bool{ false, true }) |bytes_free| for ([_]@FieldType(Case, "way"){ .quit, .signal, .failure }) |way| {
+        const t = try TestUi.init("");
+        defer t.deinit();
+        _ = t.leave(); // only its project and terminal are used
+        _ = try t.written();
+        var o = t.ui.o;
+        o.err_is_terminal = true;
+        Case.fail_now.store(false, .release);
+        if (way == .failure) o.load = Case.loadFails;
+        var err_buf: [256]u8 = undefined;
+        // As when cx starts in a terminal.
+        var err = (std.Io.File{ .handle = t.pty.slave, .flags = .{ .nonblocking = false } }).writerStreaming(io, &err_buf);
+        var c: Case = .{ .t = t, .bytes_free = bytes_free, .way = way };
+        var other = try io.concurrent(Case.act, .{&c});
+        const code = run(o, &err.interface);
+        const ended = std.Io.Timestamp.now(io, .awake).toMilliseconds();
+        c.ended.store(true, .release);
+        other.await(io);
+        if (c.failed) |e| return e;
+        try std.testing.expectEqual(@as(u8, if (way == .quit) 0 else 1), try code);
+        try std.testing.expect(ended - c.began.load(.acquire) < 1500);
+        const s = try t.pty.settings();
+        try std.testing.expect(s.lflag.ICANON and s.lflag.ECHO and s.oflag.OPOST);
+        try std.testing.expect(t.pty.blocking());
+        const out = try t.written();
+        try std.testing.expect(std.mem.indexOf(u8, out, "the UI stopped") == null);
+        try std.testing.expect(std.mem.endsWith(u8, out, "\x1b[?2026l\x1b[?2004l\x1b[0m\x1b[?25h"));
+    };
 }
 
 test "R11: Ctrl-C that was pressed before the notice was on screen does not leave" {

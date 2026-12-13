@@ -69,7 +69,10 @@ pub const Tty = struct {
         posix.sigaction(.WINCH, &winch, &t.old_actions[stop_signals.len]);
         errdefer t.restoreSignals();
         try posix.tcsetattr(in, .NOW, raw(shared_settings));
-        errdefer restoreSettings();
+        errdefer {
+            restoreFlags();
+            restoreSettings();
+        }
         // Before a signal may put the terminal back, unless that could block.
         const early = writableNow(out);
         if (early) try t.write(enter_text);
@@ -160,10 +163,10 @@ pub const Tty = struct {
         }
     }
 
-    /// `TerminalBusy` only after `limitOutput`: the time is up, and perhaps only a part is
-    /// written. Then nothing more is until `recover`.
+    /// `TerminalBusy`: the time of `limitOutput` is up, and perhaps only a part is written.
+    /// Then nothing more is until `recover`. A signal that asks cx to end sets the limit too,
+    /// for a write that a full terminal holds up.
     pub fn write(t: *Tty, bytes: []const u8) error{ TerminalGone, TerminalBusy }!void {
-        const end = t.deadline orelse return writeAll(t.out, bytes);
         if (t.cut) return error.TerminalBusy;
         var left = bytes;
         while (left.len > 0) {
@@ -177,8 +180,10 @@ pub const Tty = struct {
                 .AGAIN => true,
                 else => return error.TerminalGone,
             };
-            const ms = end - nowMs();
-            if (left.len > 0 and ms <= 0) {
+            if (left.len == 0) return;
+            if (t.stopRequested()) t.limitOutput();
+            const ms = if (t.deadline) |end| end - nowMs() else -1;
+            if (t.deadline != null and ms <= 0) {
                 t.cut = true;
                 return error.TerminalBusy;
             }
@@ -255,10 +260,13 @@ fn stopBlocking(fd: posix.fd_t) void {
     _ = posix.system.fcntl(fd, posix.F.SETFL, nonblocking);
 }
 
-/// Other programs share them: the shell, above all.
+/// Other programs share them: the shell, above all. Forgets them last, because a second signal
+/// may come at any moment and end the process: doing it twice does no harm.
 fn restoreFlags() void {
-    const flags = shared_flags.swap(-1, .seq_cst);
-    if (flags >= 0) _ = posix.system.fcntl(shared_out, posix.F.SETFL, @as(usize, @intCast(flags)));
+    const flags = shared_flags.load(.seq_cst);
+    if (flags < 0) return;
+    _ = posix.system.fcntl(shared_out, posix.F.SETFL, @as(usize, @intCast(flags)));
+    shared_flags.store(-1, .seq_cst);
 }
 
 fn nowMs() i64 {
@@ -396,22 +404,6 @@ fn selectWait(fds: []posix.pollfd, timeout_ms: i32) error{ Interrupted, WaitFail
         f.revents = 0;
         if (readable[word] & bit != 0) f.revents |= posix.POLL.IN;
         if (writable[word] & bit != 0) f.revents |= posix.POLL.OUT;
-    }
-}
-
-fn writeAll(fd: posix.fd_t, bytes: []const u8) error{TerminalGone}!void {
-    var left = bytes;
-    while (left.len > 0) {
-        const rc = posix.system.write(fd, left.ptr, left.len);
-        switch (posix.errno(rc)) {
-            .SUCCESS => left = left[@intCast(rc)..],
-            .INTR => {},
-            .AGAIN => {
-                var fds = [_]posix.pollfd{.{ .fd = fd, .events = posix.POLL.OUT, .revents = 0 }};
-                wait(&fds, -1) catch |e| if (e == error.WaitFailed) return error.TerminalGone;
-            },
-            else => return error.TerminalGone,
-        }
     }
 }
 
@@ -556,6 +548,7 @@ fn spoiled(runs: usize, spins: usize, signals: []const posix.SIG, comptime child
     const flag = try pty.Flag.init();
     defer flag.deinit();
     const before = try p.settings();
+    const flags = posix.system.fcntl(p.slave, posix.F.GETFL, @as(usize, 0));
     var bad: usize = 0;
     for (0..runs) |i| {
         flag.set(0);
@@ -567,8 +560,9 @@ fn spoiled(runs: usize, spins: usize, signals: []const posix.SIG, comptime child
         for (0..i % 100 * spins) |_| std.atomic.spinLoopHint();
         for (signals) |sig| try posix.kill(pid, sig);
         try expectStopped(try pty.wait(pid), signals);
-        if (!std.meta.eql(before, try p.settings())) bad += 1;
+        if (!std.meta.eql(before, try p.settings()) or !p.blocking()) bad += 1;
         try posix.tcsetattr(p.slave, .NOW, before);
+        _ = posix.system.fcntl(p.slave, posix.F.SETFL, @as(usize, @intCast(flags)));
         var buf: [256]u8 = undefined;
         while ((try p.read(&buf)).len > 0) {}
     }
@@ -628,6 +622,36 @@ test "R4: the terminal is put back before anything says it is" {
         if (look.raw_mode) bad += 1;
         var buf: [256]u8 = undefined;
         while ((try p.read(&buf)).len > 0) {}
+    }
+    try std.testing.expectEqual(0, bad);
+}
+
+test "R4: the terminal blocks again before the flags to set back are forgotten" {
+    // At that moment a second signal may end the process.
+    const Look = struct {
+        p: Pty,
+        ready: std.atomic.Value(bool) = .init(false),
+        too_soon: bool = false,
+
+        fn run(l: *@This()) void {
+            l.ready.store(true, .release);
+            while (shared_flags.load(.acquire) >= 0) std.atomic.spinLoopHint();
+            l.too_soon = !l.p.blocking();
+        }
+    };
+    const p = try Pty.open(80, 24);
+    defer p.close();
+    var bad: usize = 0;
+    for (0..400) |_| {
+        stopBlocking(p.slave);
+        shared_out = p.slave;
+        var look: Look = .{ .p = p };
+        const thread = try std.Thread.spawn(.{}, Look.run, .{&look});
+        while (!look.ready.load(.acquire)) std.atomic.spinLoopHint();
+        restoreFlags();
+        thread.join();
+        if (look.too_soon) bad += 1;
+        try std.testing.expect(p.blocking());
     }
     try std.testing.expectEqual(0, bad);
 }
@@ -780,16 +804,9 @@ test "R4: output that was cut off ends its sequence and says so to later writes"
     t.recover();
     try t.write("session\r\n");
     t.close();
-    var tail: std.ArrayList(u8) = .empty;
-    defer tail.deinit(std.testing.allocator);
-    var fds = [_]posix.pollfd{.{ .fd = p.master, .events = posix.POLL.IN, .revents = 0 }};
-    while (try posix.poll(&fds, 100) > 0) {
-        var buf: [4096]u8 = undefined;
-        const got = try p.read(&buf);
-        if (got.len == 0) break;
-        try tail.appendSlice(std.testing.allocator, got);
-    }
-    try std.testing.expect(std.mem.endsWith(u8, tail.items, recover_text ++ "session\r\n" ++ leave_text));
+    const out = try p.output(std.testing.allocator);
+    defer std.testing.allocator.free(out);
+    try std.testing.expect(std.mem.endsWith(u8, out, recover_text ++ "session\r\n" ++ leave_text));
 }
 
 test "R4: close alone does not wait for a full terminal" {
@@ -797,15 +814,57 @@ test "R4: close alone does not wait for a full terminal" {
     defer p.close();
     const before = try p.settings();
     var t = try Tty.open(p.slave, p.slave);
-    stopBlocking(p.slave);
-    const x: [1024]u8 = @splat('x');
-    for (0..20) |_| { // Linux makes room again a moment later
-        while (posix.errno(posix.system.write(p.slave, &x, x.len)) == .SUCCESS) {}
-        pty.pause();
-    }
-    restoreFlags();
+    try p.fill();
     const began = nowMs();
     t.close(); // would hang here
     try std.testing.expect(nowMs() - began < 1500);
     try std.testing.expectEqual(before, try p.settings());
+}
+
+test "R4: a signal ends an open that a full terminal holds up, and everything is put back" {
+    const p = try Pty.open(80, 24);
+    defer p.close();
+    const before = try p.settings();
+    try p.fill();
+    const other = struct {
+        fn run() void {
+            while (state.load(.acquire) != .open) pty.pause();
+            for (0..50) |_| pty.pause();
+            posix.kill(posix.system.getpid(), .TERM) catch {}; // for the main thread, unlike `raise`
+        }
+    };
+    const thread = try std.Thread.spawn(.{}, other.run, .{});
+    defer thread.join();
+    try std.testing.expectError(error.TerminalBusy, Tty.open(p.slave, p.slave));
+    try std.testing.expectEqual(before, try p.settings());
+    try std.testing.expect(p.blocking());
+}
+
+test "tests wait for output that comes late" {
+    const gpa = std.testing.allocator;
+    const p = try Pty.open(80, 24);
+    defer p.close();
+    const late = struct {
+        fn run(fd: posix.fd_t, pieces: []const []const u8) void {
+            for (pieces) |piece| {
+                for (0..20) |_| pty.pause();
+                _ = posix.system.write(fd, piece.ptr, piece.len);
+            }
+        }
+    }.run;
+    for ([_][]const []const u8{ &.{ "one, tw", "o" }, &.{ "one, two[end of", " output]" } }, 0..) |pieces, i| {
+        const thread = try std.Thread.spawn(.{}, late, .{ p.slave, pieces });
+        defer thread.join();
+        const got = try p.until(gpa, if (i == 0) "two" else "output]");
+        defer gpa.free(got);
+        try std.testing.expect(std.mem.startsWith(u8, got, "one, two"));
+    }
+    // All of it and nothing else, also more than the terminal holds at once.
+    try p.fill();
+    const full = try p.output(gpa);
+    defer gpa.free(full);
+    try std.testing.expect(full.len > 100 and std.mem.allEqual(u8, full, 'x'));
+    const nothing = try p.output(gpa);
+    defer gpa.free(nothing);
+    try std.testing.expectEqualStrings("", nothing);
 }

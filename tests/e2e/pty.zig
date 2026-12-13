@@ -11,6 +11,10 @@ const darwin = struct {
 };
 const set_size: c_ulong = if (builtin.os.tag == .linux) 0x5414 else 0x80087467;
 
+/// About this many milliseconds, `until` and `output` wait.
+const wait_ms = 10_000;
+const nonblock: u32 = @bitCast(posix.O{ .NONBLOCK = true });
+
 pub const Pty = struct {
     /// The test's end. Non-blocking.
     master: posix.fd_t,
@@ -60,6 +64,81 @@ pub const Pty = struct {
             else => return e,
         };
         return buf[0..n];
+    }
+
+    const end_mark = "[end of output]";
+
+    /// All that the program wrote and nobody read yet. For when it writes nothing now. Linux
+    /// hands output over a moment after it was written, so this writes a mark after it and
+    /// reads until that has come. `gpa` owns the result.
+    pub fn output(p: Pty, gpa: std.mem.Allocator) ![]u8 {
+        var all: std.ArrayList(u8) = .empty;
+        errdefer all.deinit(gpa);
+        var mark: []const u8 = end_mark;
+        for (0..wait_ms) |_| {
+            // Byte by byte, because a full terminal gets room only by the reading below.
+            var fds = [_]posix.pollfd{.{ .fd = p.slave, .events = posix.POLL.OUT, .revents = 0 }};
+            while (mark.len > 0 and try posix.poll(&fds, 0) > 0) {
+                if (posix.system.write(p.slave, mark.ptr, 1) == 1) mark = mark[1..];
+            }
+            try p.readAll(gpa, &all);
+            if (std.mem.endsWith(u8, all.items, end_mark)) {
+                all.shrinkRetainingCapacity(all.items.len - end_mark.len);
+                return all.toOwnedSlice(gpa);
+            }
+            pause();
+        }
+        return error.OutputMissing;
+    }
+
+    /// What the program wrote, once `text` has come. `gpa` owns the result.
+    pub fn until(p: Pty, gpa: std.mem.Allocator, text: []const u8) ![]u8 {
+        var all: std.ArrayList(u8) = .empty;
+        errdefer all.deinit(gpa);
+        for (0..wait_ms) |_| {
+            try p.readAll(gpa, &all);
+            if (std.mem.indexOf(u8, all.items, text) != null) return all.toOwnedSlice(gpa);
+            pause();
+        }
+        std.debug.print("never written: {s}\n", .{text});
+        return error.OutputMissing;
+    }
+
+    fn readAll(p: Pty, gpa: std.mem.Allocator, all: *std.ArrayList(u8)) !void {
+        while (true) {
+            const got = try p.read(try all.addManyAsSlice(gpa, 4096));
+            all.shrinkRetainingCapacity(all.items.len - 4096 + got.len);
+            if (got.len == 0) return;
+        }
+    }
+
+    /// Writes until the terminal has had no room for a while: Linux makes some a moment later.
+    pub fn fill(p: Pty) !void {
+        const before = p.slaveFlags();
+        _ = posix.system.fcntl(p.slave, posix.F.SETFL, before | nonblock);
+        defer _ = posix.system.fcntl(p.slave, posix.F.SETFL, before);
+        const x: [1024]u8 = @splat('x');
+        var full: usize = 0;
+        for (0..100_000) |_| {
+            if (posix.errno(posix.system.write(p.slave, &x, x.len)) == .SUCCESS or posix.errno(posix.system.write(p.slave, &x, 1)) == .SUCCESS) {
+                full = 0;
+                continue;
+            }
+            full += 1;
+            if (full == 30) return;
+            pause();
+        }
+        return error.NeverFull;
+    }
+
+    /// Whether the program's end blocks, which everyone who has it open shares. (Not all flags:
+    /// macOS also says there whether anything was written.)
+    pub fn blocking(p: Pty) bool {
+        return p.slaveFlags() & nonblock == 0;
+    }
+
+    fn slaveFlags(p: Pty) usize {
+        return @intCast(posix.system.fcntl(p.slave, posix.F.GETFL, @as(usize, 0)));
     }
 
     /// Types `bytes`.
