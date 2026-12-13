@@ -11,4 +11,7 @@ test {
     _ = @import("block_parse.zig");
     _ = @import("highlight.zig");
     _ = @import("markdown.zig");
+    _ = @import("editor.zig");
+    _ = @import("picker.zig");
+    _ = @import("complete.zig");
 }

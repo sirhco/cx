@@ -17,6 +17,7 @@ pub const search_tools = @import("search_tools.zig");
 pub const shell_tool = @import("shell_tool.zig");
 pub const web_tools = @import("web_tools.zig");
 pub const html_md = @import("html_md.zig");
+pub const projectFiles = @import("file_list.zig").projectFiles;
 
 pub const Context = tool.Context;
 pub const Asker = tool.Asker;
@@ -169,6 +170,7 @@ test {
     _ = @import("edit_apply.zig");
     _ = @import("file_tools.zig");
     _ = @import("state_guard.zig");
+    _ = @import("file_list.zig");
     _ = @import("patch.zig");
     _ = @import("preview.zig");
     _ = @import("shell_jobs.zig");
