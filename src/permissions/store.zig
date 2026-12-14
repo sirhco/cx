@@ -27,7 +27,7 @@ const Entry = struct {
 const File = struct { projects: std.json.ArrayHashMap([]const Entry) = .{} };
 
 /// The approvals in the bytes of the file for the project `root`. All of it in `arena`.
-pub fn parse(arena: std.mem.Allocator, bytes: []const u8, root: []const u8) error{ OutOfMemory, Corrupt }![]const Approval {
+pub fn parse(arena: std.mem.Allocator, bytes: []const u8, root: []const u8) error{ OutOfMemory, Corrupt }![]Approval {
     const f = try decode(arena, bytes);
     return approvals(arena, f.projects.map.get(root) orelse return &.{});
 }
@@ -37,7 +37,7 @@ fn decode(arena: std.mem.Allocator, bytes: []const u8) error{ OutOfMemory, Corru
     return std.json.parseFromSliceLeaky(File, arena, bytes, .{ .allocate = .alloc_always }) catch |e| if (e == error.OutOfMemory) error.OutOfMemory else error.Corrupt;
 }
 
-fn approvals(arena: std.mem.Allocator, list: []const Entry) error{ OutOfMemory, Corrupt }![]const Approval {
+fn approvals(arena: std.mem.Allocator, list: []const Entry) error{ OutOfMemory, Corrupt }![]Approval {
     if (list.len > max_per_project) return error.Corrupt;
     var out: std.ArrayList(Approval) = try .initCapacity(arena, list.len);
     for (list) |e| if (try fromEntry(e)) |a| out.appendAssumeCapacity(a);
@@ -84,7 +84,7 @@ pub const Store = struct {
     /// The project's root with symlinks resolved.
     root: []const u8,
 
-    pub fn load(s: Store, arena: std.mem.Allocator) ![]const Approval {
+    pub fn load(s: Store, arena: std.mem.Allocator) ![]Approval {
         return approvals(arena, (try s.read(arena)).projects.map.get(s.root) orelse return &.{});
     }
 
@@ -99,7 +99,7 @@ pub const Store = struct {
 
     /// Returns the approvals of the project after the change.
     /// Nothing of the result points into `c`, whose memory may end with the call it is about.
-    pub fn change(s: Store, arena: std.mem.Allocator, c: Change) ![]const Approval {
+    pub fn change(s: Store, arena: std.mem.Allocator, c: Change) ![]Approval {
         // As a name in JSON it would make the file unreadable for every project.
         if (!std.unicode.utf8ValidateSlice(s.root)) return error.UnusableRoot;
         const cwd = std.Io.Dir.cwd();

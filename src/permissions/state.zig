@@ -29,7 +29,7 @@ pub const State = struct {
     mode: types.Mode,
     session: std.ArrayList(Approval) = .empty,
     session_arena: std.heap.ArenaAllocator,
-    project: []const Approval = &.{},
+    project: []Approval = &.{},
     project_arena: std.heap.ArenaAllocator,
 
     pub const Options = struct {
@@ -63,6 +63,7 @@ pub const State = struct {
 
     /// Reads the project's approvals. On an error there are none.
     pub fn load(s: *State) !void {
+        errdefer s.setProject(.init(s.gpa), &.{});
         try s.changing.lock(s.io);
         defer s.changing.unlock(s.io);
         var arena = std.heap.ArenaAllocator.init(s.gpa);
@@ -72,7 +73,7 @@ pub const State = struct {
     }
 
     /// `arena` as it is after `list` was made in it.
-    fn setProject(s: *State, arena: std.heap.ArenaAllocator, list: []const Approval) void {
+    fn setProject(s: *State, arena: std.heap.ArenaAllocator, list: []Approval) void {
         s.mutex.lockUncancelable(s.io);
         defer s.mutex.unlock(s.io);
         s.project_arena.deinit();
@@ -132,13 +133,30 @@ pub const State = struct {
         };
     }
 
+    /// An approval to remove stops counting here even when the file cannot be changed. The next
+    /// list that comes from the file has it again if it is still there.
     fn change(s: *State, c: store_mod.Change) !void {
         try s.changing.lock(s.io);
         defer s.changing.unlock(s.io);
         var arena = std.heap.ArenaAllocator.init(s.gpa);
         errdefer arena.deinit();
-        const list = try s.store.change(arena.allocator(), c);
+        const list = s.store.change(arena.allocator(), c) catch |e| {
+            // A cancel comes before the file is replaced: nothing was done.
+            if (c == .remove and e != error.Canceled) s.drop(c.remove);
+            return e;
+        };
         s.setProject(arena, list);
+    }
+
+    fn drop(s: *State, a: Approval) void {
+        s.mutex.lockUncancelable(s.io);
+        defer s.mutex.unlock(s.io);
+        var n: usize = 0;
+        for (s.project) |x| if (!x.eql(a)) {
+            s.project[n] = x;
+            n += 1;
+        };
+        s.project = s.project[0..n];
     }
 
     /// `/clear` and `/resume`.
@@ -298,7 +316,104 @@ test "R18, R20: changes at the same time end with what the file has" {
         try std.testing.expect(!failed.load(.acquire));
         var arena = std.heap.ArenaAllocator.init(gpa);
         defer arena.deinit();
-        const in_file = try s.store.load(arena.allocator());
+        const in_file: []const Approval = try s.store.load(arena.allocator());
         try std.testing.expectEqualDeep(in_file, (try s.policy(arena.allocator())).project_approvals);
     }
+}
+
+test "R18: no other change starts before the list of the last one is in place" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(home);
+    var s: State = .init(gpa, io, .{ .home = home, .places = .{ .root = "/p", .real_root = "/p", .home = null } });
+    defer s.deinit();
+    const S = struct {
+        fn go(state: *State) anyerror!void {
+            return state.remember(.project, .{ .site = "a.com" });
+        }
+    };
+    // The change can write the file, but not put its list in place.
+    s.mutex.lockUncancelable(io);
+    var task = io.concurrent(S.go, .{&s}) catch |e| {
+        s.mutex.unlock(io);
+        return e;
+    };
+    const free = free: {
+        defer s.mutex.unlock(io);
+        for (0..1000) |_| {
+            if (tmp.dir.access(io, store_mod.file_name, .{})) |_| break else |_| {}
+            io.sleep(.fromMilliseconds(10), .awake) catch {};
+        }
+        io.sleep(.fromMilliseconds(50), .awake) catch {};
+        const got = s.changing.tryLock();
+        if (got) s.changing.unlock(io);
+        break :free got;
+    };
+    try task.await(io);
+    try std.testing.expect(!free);
+    try std.testing.expect(s.changing.tryLock());
+    s.changing.unlock(io);
+}
+
+test "R20: a removed approval stops counting even when its file cannot change" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(home);
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var s: State = .init(gpa, io, .{ .home = home, .places = .{ .root = "/p", .real_root = "/p", .home = null } });
+    defer s.deinit();
+    for ([_][]const u8{ "a", "b", "c" }) |x| try s.remember(.project, .{ .site = x });
+
+    // A cancel that comes before anything was done changes nothing.
+    const S = struct {
+        fn go(state: *State) anyerror!void {
+            return state.forget(.project, .{ .site = "b" });
+        }
+    };
+    s.changing.lockUncancelable(io);
+    var task = io.concurrent(S.go, .{&s}) catch |e| {
+        s.changing.unlock(io);
+        return e;
+    };
+    const canceled = task.cancel(io);
+    s.changing.unlock(io);
+    try std.testing.expectError(error.Canceled, canceled);
+    try std.testing.expectEqual(@as(usize, 3), (try s.policy(a)).project_approvals.len);
+
+    try tmp.dir.writeFile(io, .{ .sub_path = store_mod.file_name, .data = "{broken" });
+    try std.testing.expectError(error.Corrupt, s.forget(.project, .{ .site = "b" }));
+    try std.testing.expectError(error.Corrupt, s.forget(.project, .{ .site = "none" }));
+    try std.testing.expectError(error.Corrupt, s.remember(.project, .{ .site = "d" }));
+    const left = (try s.policy(a)).project_approvals;
+    try std.testing.expectEqual(@as(usize, 2), left.len);
+    try std.testing.expectEqualStrings("a", left[0].site);
+    try std.testing.expectEqualStrings("c", left[1].site);
+    try std.testing.expectEqualStrings("{broken", try tmp.dir.readFileAlloc(io, store_mod.file_name, a, .limited(1000)));
+}
+
+test "R18: after a load that fails there are no approvals of the project" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(home);
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    var s: State = .init(gpa, io, .{ .home = home, .places = .{ .root = "/p", .real_root = "/p", .home = null } });
+    defer s.deinit();
+    for ([_]Scope{ .session, .project }) |scope| try s.remember(scope, .{ .site = "a" });
+    try tmp.dir.writeFile(io, .{ .sub_path = store_mod.file_name, .data = "{broken" });
+    try std.testing.expectError(error.Corrupt, s.load());
+    const p = try s.policy(arena.allocator());
+    try std.testing.expectEqual(@as(usize, 0), p.project_approvals.len);
+    try std.testing.expectEqual(@as(usize, 1), p.session_approvals.len);
 }
