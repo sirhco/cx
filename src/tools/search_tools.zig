@@ -234,7 +234,7 @@ const Search = struct {
     fn file(s: *Search, abs: []const u8, shown: []const u8) !void {
         const gpa = s.ctx.gpa;
         const bytes = (walk.readFileNoFollow(s.ctx.io, abs, gpa, max_grep_file_bytes, s.guard) catch |e| switch (e) {
-            error.OutOfMemory, error.Canceled, error.PrivateState, error.Undecided => return e,
+            error.OutOfMemory, error.Canceled, error.PrivateState, error.Undecided, error.OwnFolder => return e,
             else => return,
         }) orelse return;
         defer gpa.free(bytes);
@@ -366,7 +366,7 @@ fn grepWith(ctx: *Context, args: std.json.Value, limits: Limits) anyerror!Output
             };
             s.file(e.abs, display(base, e)) catch |err| switch (err) {
                 error.PrivateState => w.?.skipped_private = true,
-                error.Undecided => w.?.skipped_unknown = true,
+                error.Undecided, error.OwnFolder => w.?.skipped_unknown = true,
                 else => return err,
             };
             if (s.done()) break;
@@ -376,7 +376,7 @@ fn grepWith(ctx: *Context, args: std.json.Value, limits: Limits) anyerror!Output
         return file_tools.notRegular(ctx, shown_path);
     } else {
         const shown = if (baseOf(ctx, abs).in_root) baseOf(ctx, abs).sub else abs;
-        s.file(abs, shown) catch |e| return file_tools.refusePrivate(ctx, shown_path, e);
+        s.file(abs, shown) catch |e| return file_tools.refusePrivate(ctx, &guard, shown_path, e);
     }
 
     if (gm.over) try out.writer.writeAll(glob_limit_note);

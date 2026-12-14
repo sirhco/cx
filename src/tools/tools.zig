@@ -17,6 +17,7 @@ pub const search_tools = @import("search_tools.zig");
 pub const shell_tool = @import("shell_tool.zig");
 pub const web_tools = @import("web_tools.zig");
 pub const html_md = @import("html_md.zig");
+pub const Mounts = tool.Mounts;
 pub const projectFiles = @import("file_list.zig").projectFiles;
 
 pub const Context = tool.Context;

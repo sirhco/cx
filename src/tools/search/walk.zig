@@ -206,8 +206,8 @@ pub const Walker = struct {
             };
             defer dir.close(self.io);
             const in = if (self.guard) |g| g.folder(dir) catch |e| switch (e) {
-                error.OutOfMemory, error.Canceled => return e,
-                error.Undecided => {
+                error.OutOfMemory, error.Canceled, error.Cancelled => return e,
+                error.Undecided, error.OwnFolder => {
                     self.skipped_unknown = true;
                     self.lists.shrinkRetainingCapacity(ignore_len);
                     return false;
@@ -245,8 +245,8 @@ pub const Walker = struct {
                     else => continue, // symlinks, devices, pipes, sockets
                 };
                 const private = if (self.guard) |g| g.hides(dir, in, e, kind == .file) catch |err| switch (err) {
-                    error.OutOfMemory, error.Canceled => return err,
-                    error.Undecided => {
+                    error.OutOfMemory, error.Canceled, error.Cancelled => return err,
+                    error.Undecided, error.OwnFolder => {
                         self.skipped_unknown = true;
                         continue;
                     },

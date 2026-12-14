@@ -8,10 +8,11 @@ pub const max_files = 50_000;
 pub const max_path_bytes = 8 << 20;
 
 /// Paths as a tool call from `cwd` would name them, in the order of the walk, at most
-/// `max_files` and `max_path_bytes`. Ends early when `cancel` is set. All memory is `arena`'s.
-pub fn projectFiles(arena: std.mem.Allocator, gpa: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.Map, root: []const u8, cwd: []const u8, cancel: *const std.atomic.Value(bool)) ![]const []const u8 {
-    var mounts: state_guard.Mounts = .{};
-    var guard = try state_guard.Guard.init(arena, io, env, &mounts);
+/// `max_files` and `max_path_bytes`. Ends early when `cancel` is set. All memory is `arena`'s, but `mounts`,
+/// which is kept from one list to the next.
+pub fn projectFiles(arena: std.mem.Allocator, gpa: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.Map, root: []const u8, cwd: []const u8, mounts: *state_guard.Mounts, cancel: *const std.atomic.Value(bool)) ![]const []const u8 {
+    var guard = try state_guard.Guard.init(arena, io, env, mounts);
+    guard.cancel = cancel;
     var w = walk.Walker.init(arena, gpa, io, root, "");
     w.guard = &guard;
     w.cancel = cancel;
@@ -23,7 +24,7 @@ pub fn projectFiles(arena: std.mem.Allocator, gpa: std.mem.Allocator, io: std.Io
 
     var files: std.ArrayList([]const u8) = .empty;
     var bytes: usize = 0;
-    while (try w.next()) |e| {
+    while (w.next() catch |e| if (e == error.Cancelled) null else return e) |e| {
         if (e.kind != .file) continue;
         const here = below.len == 0 or (std.mem.startsWith(u8, e.rel, below) and e.rel.len > below.len and e.rel[below.len] == '/');
         const path = if (below.len == 0) try arena.dupe(u8, e.rel) else if (here) try arena.dupe(u8, e.rel[below.len + 1 ..]) else try std.mem.concat(arena, u8, &.{ up.items, e.rel });
@@ -57,12 +58,13 @@ test "R26: files as seen from the cwd, without ignored and private ones" {
             return false;
         }
     }.has;
-    const all = try projectFiles(a, gpa, io, &env, root, root, &cancel);
+    var mounts: state_guard.Mounts = .{};
+    const all = try projectFiles(a, gpa, io, &env, root, root, &mounts, &cancel);
     try std.testing.expect(all.len == 4 and has(all, "src/ui/a.zig") and has(all, "top.md") and has(all, ".gitignore"));
-    const sub = try projectFiles(a, gpa, io, &env, root, try std.fs.path.join(a, &.{ root, "src" }), &cancel);
+    const sub = try projectFiles(a, gpa, io, &env, root, try std.fs.path.join(a, &.{ root, "src" }), &mounts, &cancel);
     try std.testing.expect(sub.len == 4 and has(sub, "ui/a.zig") and has(sub, "main.zig") and has(sub, "../top.md"));
     cancel.store(true, .release);
-    try std.testing.expectEqual(@as(usize, 0), (try projectFiles(a, gpa, io, &env, root, root, &cancel)).len);
+    try std.testing.expectEqual(@as(usize, 0), (try projectFiles(a, gpa, io, &env, root, root, &mounts, &cancel)).len);
 }
 
 test "R26: a folder whose name starts like the root's is not below it" {
@@ -81,7 +83,8 @@ test "R26: a folder whose name starts like the root's is not below it" {
     try env.put("CX_HOME", try std.fs.path.join(a, &.{ base, "home" }));
     const cancel: std.atomic.Value(bool) = .init(false);
     const root = try std.fs.path.join(a, &.{ base, "re" });
-    const files = try projectFiles(a, gpa, io, &env, root, try std.fs.path.join(a, &.{ base, "repo" }), &cancel);
+    var mounts: state_guard.Mounts = .{};
+    const files = try projectFiles(a, gpa, io, &env, root, try std.fs.path.join(a, &.{ base, "repo" }), &mounts, &cancel);
     try std.testing.expectEqual(@as(usize, 1), files.len);
     try std.testing.expectEqualStrings("f", files[0]);
 }

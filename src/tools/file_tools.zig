@@ -41,16 +41,17 @@ pub fn resolve(ctx: *Context, path: []const u8) ![]const u8 {
     if (out.len > std.Io.Dir.max_path_bytes)
         return tool.invalid(ctx, "invalid arguments: path is longer than {d} bytes", .{std.Io.Dir.max_path_bytes});
     var guard = try state_guard.Guard.init(ctx.arena, ctx.io, ctx.env, ctx.mounts);
-    if (guard.covers(out) catch |e| return refusePrivate(ctx, path, e)) return refusePrivate(ctx, path, error.PrivateState);
+    if (guard.covers(out) catch |e| return refusePrivate(ctx, &guard, path, e)) return refusePrivate(ctx, &guard, path, error.PrivateState);
     return out;
 }
 
-/// The refusal for an error of `state_guard`; other errors as they are.
-pub fn refusePrivate(ctx: *Context, path: []const u8, e: anyerror) anyerror {
+/// The refusal for an error of `guard`; other errors as they are.
+pub fn refusePrivate(ctx: *Context, guard: *const state_guard.Guard, path: []const u8, e: anyerror) anyerror {
     const shown = tool.sanitized(ctx.arena, path, 512);
     return switch (e) {
         error.PrivateState => tool.denied(ctx, "denied: {s} is " ++ state_guard.explained ++ "; tools cannot read or change it", .{shown}),
         error.Undecided => tool.denied(ctx, "denied: cannot tell whether {s} is " ++ state_guard.explained ++ "; use the plain path of the file", .{shown}),
+        error.OwnFolder => tool.denied(ctx, "denied: cx cannot check its own folder ({t})", .{guard.reason}),
         else => e,
     };
 }
@@ -61,7 +62,7 @@ pub fn open(ctx: *Context, abs: []const u8, path: []const u8) !std.Io.File {
     const file = try regular_file.open(ctx.io, abs, .{});
     errdefer file.close(ctx.io);
     var guard = try state_guard.Guard.init(ctx.arena, ctx.io, ctx.env, ctx.mounts);
-    guard.checkOpened(file) catch |e| return refusePrivate(ctx, path, e);
+    guard.checkOpened(file) catch |e| return refusePrivate(ctx, &guard, path, e);
     return file;
 }
 
@@ -147,7 +148,7 @@ fn openTarget(ctx: *Context, dir_path: []const u8, base: []const u8, path: []con
     const dir = try state_guard.openFolder(dir_path);
     errdefer dir.close(ctx.io);
     var guard = try state_guard.Guard.init(ctx.arena, ctx.io, ctx.env, ctx.mounts);
-    guard.checkTarget(dir, base) catch |e| return refusePrivate(ctx, path, e);
+    guard.checkTarget(dir, base) catch |e| return refusePrivate(ctx, &guard, path, e);
     return dir;
 }
 

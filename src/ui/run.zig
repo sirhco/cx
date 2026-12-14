@@ -16,6 +16,7 @@ const Bridge = bridge.Bridge;
 const Live = @import("live.zig").Live;
 const tty_mod = @import("tty.zig");
 const Tty = tty_mod.Tty;
+const tools = @import("../tools/tools.zig");
 const Walk = @import("walk.zig").Walk;
 
 /// At most 60 frames a second; what the user types is shown at once.
@@ -161,6 +162,9 @@ pub const Ui = struct {
     turn_grace_ms: i64 = 2000,
 
     walk: ?*Walk = null,
+    /// What the lists found out about mounts. Here and not in the runtime: while a walk hangs,
+    /// `ui` is not freed, because the process ends instead.
+    mounts: tools.Mounts = .{},
     /// A turn has ended since it began.
     walk_again: bool = false,
     /// How long the exit in all may have taken while it still waits for the walk.
@@ -341,7 +345,7 @@ pub const Ui = struct {
         ui.walk_again = ui.walk != null;
         if (ui.walk_again) return;
         const rt = ui.rt.?;
-        ui.walk = Walk.start(.{ .gpa = ui.o.gpa, .io = ui.o.io, .env = ui.o.env, .root = rt.root, .cwd = rt.cwd, .tty = &ui.tty, .run = ui.o.walk orelse return });
+        ui.walk = Walk.start(.{ .gpa = ui.o.gpa, .io = ui.o.io, .env = ui.o.env, .root = rt.root, .cwd = rt.cwd, .mounts = &ui.mounts, .tty = &ui.tty, .run = ui.o.walk orelse return });
     }
 
     /// Right before a frame that shows them, and not while keys wait that were typed for the
