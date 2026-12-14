@@ -229,9 +229,11 @@ pub const Ui = struct {
                 try ui.readInput(ui.now(), ui.typed_from);
                 typed = true;
             }
-            // More that came meanwhile is read first.
+            // More that came meanwhile is read first. The time is from before the look, or what
+            // comes between the two would be too late.
+            const looked_at = ui.now();
             if (ui.held_len > 0 and !ui.tty.hasInput()) {
-                try ui.releaseAfter(ui.now());
+                try ui.releaseAfter(looked_at);
                 typed = typed or ui.held_len == 0;
             }
             if (ui.decoder.escPending() and ui.now() - ui.input_at >= keys.esc_wait_ms) {

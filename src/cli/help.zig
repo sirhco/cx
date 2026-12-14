@@ -10,7 +10,8 @@ pub const text =
     \\  cx [-c | -r <id>] [--model <p/m>] [--mode <mode>]
     \\                                Open the interactive UI
     \\  cx ask [options] "<prompt>"   Run one headless turn
-    \\  cx auth login <provider>      Sign in (chatgpt, copilot, google-cloud) or store an API key
+    \\  cx auth login <provider>      Sign in (chatgpt, copilot, google-cloud)
+    \\                                or store an API key
     \\  cx auth list                  List stored credentials
     \\  cx auth logout <provider>     Remove a stored credential
     \\  cx --version                  Print the version
@@ -19,7 +20,8 @@ pub const text =
     \\ask options (--model, --mode, -c and -r also without ask):
     \\  --json            Emit NDJSON events
     \\  --model <p/m>     provider/model, e.g. anthropic/claude-sonnet-5-5
-    \\  --mode <mode>     What runs without asking: ask, accept-edits, auto or full-access
+    \\  --mode <mode>     What runs without asking: ask, accept-edits, auto or
+    \\                    full-access
     \\  --yes             Run what would ask, but nothing dangerous and no named
     \\                    secret file, and nothing a deny rule may cover
     \\  -c, --continue    Continue the newest session in this project
@@ -33,6 +35,14 @@ test "help names every M1a subcommand" {
     for ([_][]const u8{ "cx ask", "cx auth login", "cx auth list", "cx auth logout", "--yes", "--mode", "/mode", "/permissions", "--json", "--continue", "--resume" }) |needle| {
         try std.testing.expect(std.mem.indexOf(u8, text, needle) != null);
     }
+}
+
+test "the help fits into 80 columns" {
+    var lines = std.mem.splitScalar(u8, text, '\n');
+    while (lines.next()) |l| if (l.len > 80) {
+        std.debug.print("{d} columns: {s}\n", .{ l.len, l });
+        return error.TooWide;
+    };
 }
 
 test "version is semver" {

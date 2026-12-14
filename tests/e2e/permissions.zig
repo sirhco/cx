@@ -202,6 +202,14 @@ test "R18: two processes that store at once keep both approvals" {
 }
 
 test "R14: keys that are fast, held down or pasted remember nothing and run nothing" {
+    // A run in which the two pieces of a paste came too far apart shows nothing.
+    for (0..20) |_| if (try keysThatAnswerNothing()) return;
+    return error.MachineTooSlow;
+}
+
+/// False when this process was held up between the two pieces: then cx may take the first one for
+/// an answer, and rightly so.
+fn keysThatAnswerNothing() !bool {
     const p = try H.Project.init(call("shell", "{\"command\":\"touch made\"}") ++ done);
     defer p.deinit();
     const store = try std.fs.path.join(p.arena.allocator(), &.{ p.home, "permissions.json" });
@@ -219,8 +227,12 @@ test "R14: keys that are fast, held down or pasted remember nothing and run noth
         try t.see("the paste went to your draft");
         // A paste without marks that comes in pieces.
         try ui.quiet();
+        // cx waits 50 ms after it has read the `y`, which is not before `sent_at`. The rest is for
+        // the system to pass the second piece on.
+        const sent_at = term.nowMs();
         try t.send("y");
         try t.send("es");
+        if (term.nowMs() - sent_at >= 40) return false;
         try t.see(question);
         // Held down: a pause, then 30 times a second. In the question it opens the second step.
         try ui.quiet();
@@ -247,6 +259,7 @@ test "R14: keys that are fast, held down or pasted remember nothing and run noth
     try t.send("\x03");
     try t.gone("> payy");
     try ui.quit(t);
+    return true;
 }
 
 test "R10: the UI tells that the project's AGENTS.md leads to a secret file" {

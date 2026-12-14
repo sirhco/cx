@@ -483,6 +483,7 @@ test "R14: a preview shows nothing of a file that was swapped after the decision
 }
 
 test "what a tool refuses after the decision is denied, with the reason" {
+    if (std.posix.system.geteuid() == 0) return error.SkipZigTest; // root lists every folder
     const h = try LoopHarness.init(toolCall("read", "{\"path\":\"../home/auth.json\"}") ++ toolCall("read", "{\"path\":\"a\"}") ++ done_line, 10, tools.builtin(&.{}));
     defer h.deinit();
     try h.tmp.dir.writeFile(h.io, .{ .sub_path = "home/auth.json", .data = "KEY" });
@@ -601,6 +602,7 @@ test "R14, R19: a deny rule and a headless turn say of cx's own files what they 
 }
 
 test "R14, R19: a path that cx cannot judge asks as before, and the tool refuses it" {
+    if (std.posix.system.geteuid() == 0) return error.SkipZigTest; // root lists every folder
     const h = try LoopHarness.init(toolCall("read", "{\"path\":\"../home/config.jsonc\"}") ++ done_line, 10, tools.builtin(&.{}));
     defer h.deinit();
     try privateFiles(h);

@@ -143,6 +143,8 @@ Without a `pattern`, a rule covers everything of its tool. A file may have 500 r
 
 `cx.jsonc` and `.cx/config.jsonc` may have "ask" and "deny" rules, and they hold in every mode, within what a rule can see (see above). "allow" and `permission_mode` are ignored there, with a warning: a project that you have just cloned must not decide what runs. When cx does not understand a project's rule, it asks before every call that the rule could deny.
 
+Patterns count from the root of the project, also in a `cx.jsonc` in a subfolder: a rule for `gen/x` in `sub/cx.jsonc` is about `gen/x` in the root, not about `sub/gen/x`. To cover that one, write `sub/gen/x`.
+
 ## Without a terminal
 
 `cx ask` cannot ask, so it refuses what would ask, and ends with exit code 2. That includes reading outside the project. A call that a "deny" rule refuses does not change the exit code.
@@ -165,4 +167,5 @@ cx refuses `https` through a proxy (`HTTPS_PROXY` or `ALL_PROXY`, also in lower 
 - Other linked worktrees of a repository, and a link made with `npm link`, are not looked for in `PATH`.
 - `git diff`, `git show` and `git log -p` print a tracked secret file, such as a changed `.env`, without a question when they do not name it.
 - Your own start-up files, such as `~/.zshenv`, can change `PATH` after cx has looked at it.
+- A "deny" rule for `web` stops cx's own `web_fetch`, not a command: `curl` of the same site asks, or runs where commands run. A "deny" rule for `shell`, such as `curl *`, stops `curl`, but no other program.
 - cx does not know which files an arbitrary command touches. A "deny" rule for `read` does not stop the cases listed under Rules; a "deny" rule for `shell` can, for each command you name, such as `git diff *`.
