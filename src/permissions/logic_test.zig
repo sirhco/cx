@@ -336,17 +336,21 @@ test "R21: patterns that cx can compare" {
 
 /// One target for each row of the table in R1, and what the modes decide about it, in the
 /// order `ask`, `accept_edits`, `auto`, `full_access`.
-const rows = [_]struct { target: t.Target, runs: [4]bool }{
-    .{ .target = file(false, "/p/a"), .runs = .{ true, true, true, true } },
-    .{ .target = file(true, "/p/a"), .runs = .{ false, true, true, true } },
-    .{ .target = command_("ls", true), .runs = .{ false, false, true, true } },
-    .{ .target = command_("make", false), .runs = .{ false, false, false, true } },
-    .{ .target = .{ .text = "", .subject = .{ .web = "a.com" } }, .runs = .{ false, false, false, true } },
-    .{ .target = .{ .text = "", .subject = .other }, .runs = .{ false, false, false, true } },
-    .{ .target = file(false, "/q/a"), .runs = .{ false, false, false, true } },
-    .{ .target = file(true, "/q/a"), .runs = .{ false, false, false, true } },
-    .{ .target = file(true, "/p/.git/config"), .runs = .{ false, false, false, true } },
-    .{ .target = file(false, "/p/.env"), .runs = .{ false, false, false, true } },
+const Row = struct { target: t.Target, runs: [4]bool };
+const rows = rows: {
+    @setEvalBranchQuota(20_000);
+    break :rows [_]Row{
+        .{ .target = file(false, "/p/a"), .runs = .{ true, true, true, true } },
+        .{ .target = file(true, "/p/a"), .runs = .{ false, true, true, true } },
+        .{ .target = command_("ls", true), .runs = .{ false, false, true, true } },
+        .{ .target = command_("make", false), .runs = .{ false, false, false, true } },
+        .{ .target = .{ .text = "", .subject = .{ .web = "a.com" } }, .runs = .{ false, false, false, true } },
+        .{ .target = .{ .text = "", .subject = .other }, .runs = .{ false, false, false, true } },
+        .{ .target = file(false, "/q/a"), .runs = .{ false, false, false, true } },
+        .{ .target = file(true, "/q/a"), .runs = .{ false, false, false, true } },
+        .{ .target = file(true, "/p/.git/config"), .runs = .{ false, false, false, true } },
+        .{ .target = file(false, "/p/.env"), .runs = .{ false, false, false, true } },
+    };
 };
 
 fn command_(comptime word: []const u8, read_only: bool) t.Target {
@@ -512,4 +516,9 @@ test "R21: a star glued to the last word of a command is seen, and how to set it
         errdefer std.debug.print("{s}\n", .{p});
         try std.testing.expect(try patterns.starApart(a, p) == null);
     }
+}
+
+test "R2: names that a file system takes for guarded ones" {
+    for ([_][]const u8{ "cx.j\u{17f}onc", "a/CX.JSONC", ".GIT/x", "x/.cx" }) |p| try expect(patterns.guarded(p));
+    for ([_][]const u8{ "cx.json", "cx.jsoncx", ".gitignore", "a.cx", "c\u{e9}x.jsonc" }) |p| try expect(!patterns.guarded(p));
 }

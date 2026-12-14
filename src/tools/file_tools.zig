@@ -79,6 +79,7 @@ fn sameAsDecided(ctx: *Context, abs: []const u8, path: []const u8, comptime as: 
         if (@field(d, as)) |then| if (std.mem.eql(u8, then, now)) return;
         return tool.denied(ctx, "denied: {s} leads to another file than when this call was allowed; try again", .{tool.sanitized(ctx.arena, path, 512)});
     };
+    return tool.denied(ctx, "denied: {s} is not what this call was allowed for", .{tool.sanitized(ctx.arena, path, 512)});
 }
 
 /// Like `regular_file.readAlloc`, with the check of `open`.

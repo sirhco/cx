@@ -176,6 +176,7 @@ test {
     _ = @import("file_tools.zig");
     _ = @import("state_guard.zig");
     _ = @import("targets.zig");
+    _ = @import("command_reads.zig");
     _ = @import("git_files.zig");
     _ = @import("real_shell_test.zig");
     _ = @import("file_list.zig");

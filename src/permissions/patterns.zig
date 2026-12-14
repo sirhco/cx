@@ -4,6 +4,8 @@ const command = @import("command.zig");
 const danger = @import("danger.zig");
 const lex = @import("command_lex.zig");
 const types = @import("types.zig");
+const globs = @import("globs.zig");
+const fold = @import("../shared/shared.zig").fold;
 const wildmatch = @import("../shared/shared.zig").wildmatch;
 const Target = types.Target;
 
@@ -48,33 +50,26 @@ fn ofReads(r: types.Rule, c: Target.Command, at: Places) Match {
 
 fn ofRead(r: types.Rule, x: Target.Read, at: Places) Match {
     const pattern = r.pattern orelse return .yes;
-    if (x.what == .unknown) return .maybe;
     const m = ofPath(r, x.path, at);
-    if (m != .no or x.what == .file) return m;
-    return if (mayBeBelow(pattern, x.path.given, at) or mayBeBelow(pattern, x.path.real, at)) .maybe else .no;
-}
-
-/// Whether a path that `pattern` names can be in `folder`. A pattern that is only a name is in any
-/// folder, so that cx would always ask; it does not count.
-fn mayBeBelow(pattern: []const u8, folder: []const u8, at: Places) bool {
-    const body = std.mem.trimEnd(u8, pattern, "/");
-    if (std.mem.indexOfScalar(u8, body, '/') == null) return false;
-    const cut = std.mem.indexOfAny(u8, body, "*?[\\") orelse body.len;
-    const fixed = if (cut == body.len) body else body[0 .. std.mem.lastIndexOfScalar(u8, body[0..cut], '/') orelse 0];
-    if (pattern[0] == '/') return related(folder, fixed);
+    if (m != .no) return m;
+    const tail = x.tail orelse return .no;
     const home = std.mem.startsWith(u8, pattern, "~/");
-    const bases = if (home) [_]?[]const u8{ at.home, at.real_home } else [_]?[]const u8{ at.root, at.real_root };
-    for (bases) |b| if (b) |base| {
-        if (below(base, folder) != null) return true;
-        const rel = below(folder, base) orelse continue;
-        if (related(rel[@min(1, rel.len)..], if (home) fixed[@min(2, fixed.len)..] else fixed)) return true;
+    const whole = pattern[0] == '/';
+    const body = std.mem.trim(u8, if (home) pattern[2..] else pattern, "/");
+    const bases = [_]?[]const u8{ if (whole) "/" else if (home) at.home else at.root, if (whole) null else if (home) at.real_home else at.real_root };
+    const folders = [_][]const u8{ x.path.given, x.path.real };
+    for (bases, 0..) |b, i| for (folders, 0..) |folder, k| {
+        const base = b orelse continue;
+        if (i == 1 and bases[0] != null and std.mem.eql(u8, base, bases[0].?)) continue;
+        if (k == 1 and std.mem.eql(u8, folder, folders[0])) continue;
+        if (globs.mayMatch(.{ .folder = folder, .tail = tail }, .{
+            .base = base,
+            .body = body,
+            .anchored = whole or home or std.mem.indexOfScalar(u8, body, '/') != null,
+            .only_folders = pattern[pattern.len - 1] == '/',
+        })) return .maybe;
     };
-    return false;
-}
-
-/// One is the other or above it.
-fn related(a: []const u8, b: []const u8) bool {
-    return a.len == 0 or b.len == 0 or below(a, b) != null or below(b, a) != null;
+    return .no;
 }
 
 fn ofSubject(r_: types.Rule, t: Target, at: Places) Match {
@@ -215,8 +210,7 @@ fn glob(pattern_: []const u8, path: []const u8, anchored: bool, p: Target.Path, 
 pub fn guarded(path: []const u8) bool {
     var it = std.mem.tokenizeScalar(u8, path, '/');
     while (it.next()) |p| {
-        if (std.ascii.eqlIgnoreCase(p, ".git") or std.ascii.eqlIgnoreCase(p, ".cx")) return true;
-        if (std.ascii.eqlIgnoreCase(p, "cx.jsonc")) return true;
+        for ([_][]const u8{ ".git", ".cx", "cx.jsonc" }) |name| if (fold.eql(p, name)) return true;
     }
     return false;
 }

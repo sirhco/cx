@@ -119,9 +119,9 @@ pub const Target = struct {
     };
     pub const Read = struct {
         path: Path,
-        /// `below`: something in the folder `path`, as in `cat gen/*`. `unknown`: any file.
-        what: enum { file, below, unknown } = .file,
-        /// The line could not be parsed, and the command is a guess.
+        /// What follows below the folder `path`, with glob characters in its first part: `b*/c`.
+        tail: ?[]const u8 = null,
+        /// The command is a guess, or it may run in another folder.
         guessed: bool = false,
     };
     pub const Command = struct {

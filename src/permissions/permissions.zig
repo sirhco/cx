@@ -32,6 +32,7 @@ test {
     std.testing.refAllDecls(@This());
     _ = @import("command_lex.zig");
     _ = @import("store.zig");
+    _ = @import("globs.zig");
     _ = @import("logic_test.zig");
     _ = @import("permissions_fuzz.zig");
 }
