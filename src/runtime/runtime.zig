@@ -111,7 +111,6 @@ pub const Runtime = struct {
     }
 };
 
-/// Warnings quote repo-sourced text (keys, instruction paths): control bytes become '?'.
 /// `text` may quote a repository.
 fn writeWarning(gpa: std.mem.Allocator, w: *std.Io.Writer, text: []const u8) !void {
     const safe = try shared.sanitize.line(gpa, text);

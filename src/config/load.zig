@@ -156,7 +156,7 @@ fn mergeText(a: std.mem.Allocator, merged: *std.json.Value, path: []const u8, te
         },
     }
     try validateTypes(a, path, json, v);
-    try validateLocations(path, json, v);
+    try validateLocations(a, path, json, v);
     try keys.collect(a, v, path, if (layer == .project) &rules.project_unknown else &rules.user_unknown);
     switch (layer) {
         .project => try sanitizeProject(a, &v, path, warnings),
@@ -266,11 +266,11 @@ pub fn sanitizeProject(a: std.mem.Allocator, v: *std.json.Value, path: []const u
         var it = prov.object.iterator();
         while (it.next()) |e| if (e.value_ptr.* == .object) {
             for ([_][]const u8{ "apiKey", "headers" }) |key| if (e.value_ptr.object.orderedRemove(key)) {
-                try warnings.append(a, try std.fmt.allocPrint(a, "{s}: ignored provider.{s}.{s} (credentials are not allowed in project config)", .{ path, e.key_ptr.*, key }));
+                try warnings.append(a, try std.fmt.allocPrint(a, "{s}: ignored provider.{s}.{s} (credentials are not allowed in project config)", .{ path, try keys.shown(a, e.key_ptr.*), key }));
             };
             // `project` picks the GCP project the user's bearer token and prompts go to.
             for ([_][]const u8{ "baseURL", "location", "project" }) |key| if (e.value_ptr.object.orderedRemove(key)) {
-                try warnings.append(a, try std.fmt.allocPrint(a, "{s}: ignored provider.{s}.{s} (endpoints can only be set in ~/.cx/config.jsonc or CX_CONFIG_CONTENT)", .{ path, e.key_ptr.*, key }));
+                try warnings.append(a, try std.fmt.allocPrint(a, "{s}: ignored provider.{s}.{s} (endpoints can only be set in ~/.cx/config.jsonc or CX_CONFIG_CONTENT)", .{ path, try keys.shown(a, e.key_ptr.*), key }));
             };
         };
     };
@@ -281,7 +281,7 @@ pub fn sanitizeProject(a: std.mem.Allocator, v: *std.json.Value, path: []const u
         var keep: usize = 0;
         for (ins.array.items) |item| {
             if (item == .string and !staysInside(item.string)) {
-                try warnings.append(a, try std.fmt.allocPrint(a, "{s}: ignored instructions entry \"{s}\" (project instructions must be relative paths inside the project)", .{ path, item.string }));
+                try warnings.append(a, try std.fmt.allocPrint(a, "{s}: ignored instructions entry \"{s}\" (project instructions must be relative paths inside the project)", .{ path, try keys.shown(a, item.string) }));
                 continue;
             }
             ins.array.items[keep] = item;
@@ -304,7 +304,7 @@ fn absoluteUserInstructions(a: std.mem.Allocator, v: *std.json.Value, path: []co
         var out = item;
         if (item == .string and !std.fs.path.isAbsolutePosix(item.string)) {
             const h = home orelse {
-                try warnings.append(a, try std.fmt.allocPrint(a, "{s}: ignored instructions entry \"{s}\" (relative to HOME, which is not set)", .{ path, item.string }));
+                try warnings.append(a, try std.fmt.allocPrint(a, "{s}: ignored instructions entry \"{s}\" (relative to HOME, which is not set)", .{ path, try keys.shown(a, item.string) }));
                 continue;
             };
             const s = item.string;
@@ -335,7 +335,7 @@ fn staysInside(p: []const u8) bool {
 
 /// `provider.<id>.location` becomes part of a provider hostname, so in every layer it must
 /// match `^[a-z0-9-]{1,63}$`.
-fn validateLocations(path: []const u8, json: []const u8, v: std.json.Value) !void {
+fn validateLocations(a: std.mem.Allocator, path: []const u8, json: []const u8, v: std.json.Value) !void {
     const prov = v.object.get("provider") orelse return;
     if (prov != .object) return;
     var it = prov.object.iterator();
@@ -345,7 +345,7 @@ fn validateLocations(path: []const u8, json: []const u8, v: std.json.Value) !voi
         if (loc == .null) continue;
         if (loc == .string and validLocation(loc.string)) continue;
         const pos = keyPosition(json, "location");
-        setError("{s}:{d}:{d} provider.{s}.location: must match ^[a-z0-9-]+$ (1-63 chars)", .{ path, pos.line, pos.col, e.key_ptr.* });
+        setError("{s}:{d}:{d} provider.{s}.location: must match ^[a-z0-9-]+$ (1-63 chars)", .{ path, pos.line, pos.col, try keys.shown(a, e.key_ptr.*) });
         return error.ConfigInvalid;
     }
 }
@@ -944,6 +944,32 @@ test "R21: patterns in warnings are cut" {
     try std.testing.expect(std.mem.indexOf(u8, l.warnings[0], "in the permission \"" ++ start ++ "…\" the last") != null);
     // What is shown hides nothing of the rest of the line.
     try std.testing.expect(hasWarning(l, "if any words may follow"));
+}
+
+test "a name from the file cannot hide the reason after it" {
+    {
+        var t = try TestLayers.init("{\"instructions\":[\"u\\u001b]x\"]}",
+            \\{"provider":{"a\u001b]b":{"apiKey":"k","baseURL":"http://h"}},"instructions":["/p\u001b]x"]}
+        );
+        defer t.deinit();
+        var l = try t.load();
+        defer l.deinit();
+        errdefer for (l.warnings) |w| std.debug.print("{s}\n", .{w});
+        try std.testing.expectEqual(@as(usize, 4), l.warnings.len);
+        for (l.warnings) |w| try std.testing.expect(std.mem.indexOfScalar(u8, w, 0x1b) == null);
+        for ([_][]const u8{
+            "(relative to HOME, which is not set)",
+            ".apiKey (credentials are not allowed in project config)",
+            ".baseURL (endpoints can only be set in ~/.cx/config.jsonc or CX_CONFIG_CONTENT)",
+            "(project instructions must be relative paths inside the project)",
+        }) |want| try std.testing.expect(hasWarning(l, want));
+    }
+    var t = try TestLayers.init("", "{\"provider\":{\"a\\u001b]b\":{\"location\":\"?\"}}}");
+    defer t.deinit();
+    try std.testing.expectError(error.ConfigInvalid, t.load());
+    errdefer std.debug.print("{s}\n", .{lastError()});
+    try std.testing.expect(std.mem.indexOfScalar(u8, lastError(), 0x1b) == null);
+    try std.testing.expect(std.mem.endsWith(u8, lastError(), ".location: must match ^[a-z0-9-]+$ (1-63 chars)"));
 }
 
 test "an error names the place of the key, not of a value or an inner key with the same text" {
