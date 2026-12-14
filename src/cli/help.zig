@@ -20,7 +20,7 @@ pub const text =
     \\  --json            Emit NDJSON events
     \\  --model <p/m>     provider/model, e.g. anthropic/claude-sonnet-5-5
     \\  --mode <mode>     What runs without asking: ask, accept-edits, auto or full-access
-    \\  --yes             Run what would ask, but nothing dangerous and no secret files
+    \\  --yes             Run what would ask, but not what is dangerous, secret or maybe denied
     \\  -c, --continue    Continue the newest session in this project
     \\  -r, --resume <id> Continue the given session
     \\
@@ -48,4 +48,37 @@ test "the --model example is in the built-in model table" {
         if (std.mem.eql(u8, m.provider, ref.provider) and std.mem.eql(u8, m.id, ref.model)) return;
     }
     return error.ExampleModelNotInTable;
+}
+
+test "R29: the documentation names the modes, programs, secret files and commands" {
+    const permissions = @import("../permissions/permissions.zig");
+    const gpa = std.testing.allocator;
+    const read = struct {
+        fn f(path: []const u8) ![]const u8 {
+            return std.Io.Dir.cwd().readFileAlloc(std.testing.io, path, std.testing.allocator, .limited(1 << 20));
+        }
+    }.f;
+    const doc = try read("docs/permissions.md");
+    defer gpa.free(doc);
+    const has = struct {
+        fn f(hay: []const u8, word: []const u8) !void {
+            var buf: [64]u8 = undefined;
+            if (std.mem.indexOf(u8, hay, try std.fmt.bufPrint(&buf, "`{s}`", .{word})) != null) return;
+            std.debug.print("docs/permissions.md does not name {s}\n", .{word});
+            return error.NotDocumented;
+        }
+    }.f;
+    for (permissions.Mode.names) |m| try has(doc, m);
+    for (permissions.read_only.programs) |p| try has(doc, p.name);
+    for ([_][]const u8{ "status", "diff", "show", "log", "rev-parse", "branch" }) |g| try has(doc, g);
+    const secret = permissions.danger.secret;
+    for (secret.names ++ secret.examples) |n| try has(doc, n);
+    inline for (secret.endings) |n| try has(doc, "*" ++ n);
+    inline for (secret.keys) |n| try has(doc, n ++ "*");
+    inline for (secret.in_home) |n| try has(doc, "~/" ++ n);
+    for ([_][]const u8{ "docs/ui.md", "README.md" }) |path| {
+        const text_ = try read(path);
+        defer gpa.free(text_);
+        try std.testing.expect(std.mem.indexOf(u8, text_, "permissions.md)") != null);
+    }
 }

@@ -18,6 +18,7 @@ Without a terminal, or with `TERM=dumb`, `cx` prints its help, and with `-c`, `-
 | Up, Down | at the first and last line, earlier messages of this session |
 | Ctrl-A, Ctrl-E | start of the line, end of the line |
 | Ctrl-W, Ctrl-U, Ctrl-K | delete a word, delete to the start of the line, delete to its end |
+| Shift-Tab | goes to the next permission mode: `ask`, `accept-edits`, `auto`, and back to `ask`. It never leads to `full-access`, and does nothing while a prompt or a list is open. |
 | Esc | stops the turn. A waiting message comes back into the composer. While an `@` list is open, the first Esc only closes the list, and the second one stops the turn. |
 | Ctrl-C | stops the turn; without one, it clears the text; twice within 2 seconds with no text, it quits |
 | Ctrl-D | quits when the composer is empty and no turn runs |
@@ -30,6 +31,8 @@ A paste never sends a message. If the end of a paste gets lost, cx says so, and 
 | Command | What it does |
 |---|---|
 | `/model` | a list of models; `/model provider/model` takes any model, also one that is not in the list |
+| `/mode` | a list of permission modes; `/mode auto` sets one, see [Permissions](permissions.md) |
+| `/permissions` | shows the mode, rules and approvals, and removes an approval |
 | `/clear` | starts a new session |
 | `/resume` | a list of the project's other sessions, at most the 50 used last |
 | `/cost` | tokens and estimated cost per model |
@@ -38,23 +41,23 @@ A paste never sends a message. If the end of a paste gets lost, cx says so, and 
 
 To send a message that starts with `/`, type `//`.
 
-In the lists of `/model` and `/resume`, type to filter, and choose with the arrow keys and Enter or Tab. Enter and Tab choose only a row that you have seen: when you press them before the list is on the screen, nothing is chosen. Esc closes the list. A paste goes into your draft, not into the list.
+In the lists, type to filter, and choose with the arrow keys and Enter or Tab. Enter and Tab choose only a row that you have seen: when you press them before the list is on the screen, nothing is chosen. Esc closes the list. A paste goes into your draft, not into the list.
 
-`/model`, `/clear` and `/resume` do not work while a turn runs. `/clear`, and choosing a session with `/resume`, stop background jobs. Files that the model has read count as not read, so it must read them again before it can change them. Text that you typed and did not send is kept: in the composer, or with the Up key.
+`/model`, `/clear` and `/resume` do not work while a turn runs. `/clear`, and choosing a session with `/resume`, stop background jobs and end the approvals of the session. The mode stays. Files that the model has read count as not read, so it must read them again before it can change them. Text that you typed and did not send is kept: in the composer, or with the Up key.
 
 Costs are estimates from list prices that are part of cx. Models without a price, and subscriptions, show tokens only.
 
 ## Permission prompts
 
-Some tools run without asking. `read`, `glob` and `grep` read and search files, also outside the project. Some files are closed to them, and to the tools that change files: in `~/.cx` the stored sign-ins (`auth.json`), the sessions and your config (`config.jsonc`, also when it is a link, and copies of it whose name starts with `config.json`), and on Linux the environment of processes (`/proc/<pid>/environ`). They are closed under every name that the system has for them, such as a symlink, `/System/Volumes/Data/...` on macOS or a bind mount, and the sign-ins and the config also as hard links. A hard link that you make to a session log, and a copy elsewhere, such as a backup, are not recognised. When cx cannot tell whether a path leads to one of these files, it refuses it too. Everything else that you can read is open to them, also the project's own config and an API key in a `.env` file. Commands that you allow can read every file that you can read. `todo` keeps the model's task list, `question` asks you something, and `read_tool_result` reads the rest of a long tool output. What these tools return goes to the model provider.
+What runs without a question depends on the mode, your rules and your approvals: see [Permissions](permissions.md). In the mode `ask`, reading and searching in the project does. Some files are closed to the file tools in every mode, without a question: in `~/.cx` the stored sign-ins (`auth.json`), the sessions, `permissions.json` and your config (`config.jsonc`, also when it is a link, and copies of it whose name starts with `config.json`), and on Linux the environment of processes (`/proc/<pid>/environ`). They are closed under every name that the system has for them, such as a symlink, `/System/Volumes/Data/...` on macOS or a bind mount, and the sign-ins and the config also as hard links. A hard link that you make to a session log, and a copy elsewhere, such as a backup, are not recognised. When cx cannot tell whether a path leads to one of these files, it refuses it too. A command can still read them: `cat` of one asks and then runs. Commands that run can read every file that you can read. `todo` keeps the model's task list, `question` asks you something, and `read_tool_result` reads the rest of a long tool output. What these tools return goes to the model provider.
 
-Before a tool writes a file, runs a command or fetches a web page, cx shows what it would do: the diff, the whole command, or the address. `y` allows it once, `n` denies it, Esc stops the turn. When it does not fit on the screen, cx says how many lines are missing, and Ctrl-O prints them all, up to 20,000 lines.
+When a tool needs your permission, cx shows what it would do: the diff, the whole command, or the address, and why it asks when that is not just the mode. `y` allows it once, `n` denies it, Esc stops the turn. `a` and `p` allow calls like this one in the session or in the project, where that is possible: cx first shows what it will remember, `y` confirms that, `n` or Esc goes back, and Ctrl-C stops the turn. When it does not fit on the screen, cx says how many lines are missing, and Ctrl-O prints them all, up to 20,000 lines.
 
-`y` and `n` answer only when the prompt has been on the screen for 300 ms and you have typed nothing for one second. A `y` or `n` that comes too early goes into your draft, and cx tells you to wait a second and press it again. Any other letter goes into your draft too, and so does a paste, which never answers a prompt. Enter does nothing for 300 ms after your answer, so that it does not send a draft that you have not finished.
+`y`, `a`, `p` and `n` answer only when the prompt has been on the screen for 300 ms and you have typed nothing for one second, also the `y` that confirms `a` or `p`. One that comes too early goes into your draft, and cx tells you to wait a second and press it again. Any other letter goes into your draft too, and so does a paste, which never answers a prompt. So does a letter that arrives together with more text, such as the `y` of "yes" typed or pasted in one go: it is text, and answers nothing. Enter does nothing for 300 ms after your answer, so that it does not send a draft that you have not finished.
 
 Take care when you pause while you type a message. If a prompt is open and you go on after a second, the next letter counts, also in the middle of a word: if the next letter you type is `y`, it allows the call, and `n` denies it.
 
-When the window shows too little of the call, `y` does not allow it, and cx says `window too small`. Make the window larger, or press `n` or Esc.
+When the window shows too little of the call, `y`, `a` and `p` do not answer, and cx says `window too small`. Make the window larger, or press `n` or Esc.
 
 Control characters, and characters that you could not see, are written out in what cx shows, for example `\x1b` or `\u{200b}`.
 

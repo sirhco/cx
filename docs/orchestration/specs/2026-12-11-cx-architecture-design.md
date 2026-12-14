@@ -85,7 +85,7 @@ This is the umbrella architecture spec. Each milestone (M1–M4, see Design §11
 - No network or blocking disk I/O before first paint.
 - Allocators are passed explicitly. Every queue, buffer, and log has a hard byte or count cap.
 - Secrets never reach logs, sessions, or error messages (redaction through `src/shared/secret.zig`).
-- Repo-sourced text (AGENTS.md, project config, tool output) is data, never authority. Project config cannot set credentials or `full-access` mode.
+- Repo-sourced text (AGENTS.md, project config, tool output) is data, never authority. Project config cannot set credentials, a permission mode, or an "allow" rule.
 - Code ported from fx keeps its Apache-2.0 header and is listed in `THIRD_PARTY_NOTICES.md` with its source path.
 - State directory `~/.cx/` (overridable by `CX_HOME`). Project config: `cx.jsonc` or `.cx/config.jsonc`. Env prefix `CX_`.
 - Child processes get the env var `AI_AGENT=cx`.
@@ -130,12 +130,9 @@ This is the umbrella architecture spec. Each milestone (M1–M4, see Design §11
 - R21. `glob` and `grep` run in-process (no subprocess) and respect `.gitignore`.
 
 **Permissions, hooks, skills, compaction (M2)**
-- R22. Permission rules are `{tool, pattern, action}`. They are evaluated in one pass over a single ordered list made of these layers, lowest to highest: mode rules, agent rules, config rules, session grants, danger rules. The last matching rule wins, and no match means `ask`.
-  - Modes are `ask`, `accept-edits`, `auto`, and `full-access`. Mode switching (`/mode`, shift-tab, `--mode`) also arrives in M2.
-  - Mode `full-access` contributes an allow-all mode rule and omits the danger layer from the list. This is the only way to bypass danger rules.
-  - Agent-level `deny` rules are enforced separately, after evaluation, as a ceiling that no later layer can lift (used by R35 and R36).
-- R23. In `auto` mode, shell commands that `command_effect` classifies as read-only, and new-file creation inside the project root, run without prompting. Danger patterns (`rm -rf`, `sudo`, `git push --force`/`-f`, pipe-to-shell such as `curl … | sh`, paths matching `.env*`, `~/.ssh/**`, `*.pem`, `*.key`) always ask unless the mode is `full-access` (R22).
-- R24. Accessing a path outside the project root asks with permission `external_directory`, unless allowed by a rule.
+- R22. Permission rules, approvals and modes decide whether a call runs, asks or is denied, as `2026-12-13-cx-m2a-permissions-design.md` (R6) says: any "deny" wins; then a "deny" that may match but cannot be checked, danger, the project's "ask", the last match of the user's rules and the approvals, and the mode. From M3 on, an agent's rules can only make this stricter (R36).
+- R23. In `auto` mode, edits in the project and commands that cx knows as read-only run without a prompt. Dangerous commands and secret files always ask unless the mode is `full-access`. Both lists are in `2026-12-13-cx-m2a-permissions-design.md` (R10–R13).
+- R24. Reading or editing a path outside the project root asks, unless a rule or an approval allows it (`2026-12-13-cx-m2a-permissions-design.md`, R1, R16, R21).
 - R25. Hooks for events SessionStart, UserPromptSubmit, PreToolUse, PostToolUse, PreCompact, Stop, SubagentStop, and Notification run as external commands: JSON on stdin, JSON on stdout, default timeout 60 s. The JSON field names and exit-code meanings match Claude Code's hook format:
   - exit 0 with optional JSON output: proceed, unless the JSON gives a `deny` or `ask` decision;
   - exit 2: block, with stderr fed back to the model as the reason;
@@ -152,8 +149,8 @@ This is the umbrella architecture spec. Each milestone (M1–M4, see Design §11
 - R28. `cx` (no subcommand) starts the inline UI. Finished transcript blocks are written to normal terminal scrollback; only the live region is redrawn.
 - R29. The inline UI supports markdown rendering, diffs for edits, short tool cards (Ctrl-O prints the full output), `@file` completion, slash commands (`/model`, `/clear`, `/resume`, `/cost` in M1; `/mode`, shift-tab mode cycling, and `/compact` added in M2; `/agents` and `/mcp` added in M3), and a footer showing model, mode, context %, and session cost.
 - R30. All external text is stripped of terminal control sequences before rendering.
-- R31. `cx ask "<prompt>" [--json] [--model M] [--yes]` runs one turn headlessly (`--mode X` added in M2).
-  - `--yes` answers every permission `ask` with allow for that run. In M2 and later, danger-rule asks still deny under `--yes` unless the mode is `full-access`.
+- R31. `cx ask "<prompt>" [--json] [--model M] [--yes]` runs one turn headlessly, in the mode `--mode` names.
+  - `--yes` runs every call that would ask, except dangerous commands, secret files and calls that a "deny" rule may cover (`2026-12-13-cx-m2a-permissions-design.md`, R23).
   - M1a e2e tests that need write, edit, or shell use `--yes`. and appends piped stdin to the prompt. `--json` emits one NDJSON object per agent event. Exit code is 0 on success, 1 on error, and 2 when a required permission was denied because no one could answer the prompt.
 - R32. `cx acp` implements the Agent Client Protocol over stdio: initialize, new/load session, prompt with streamed session updates, cancel, and `request_permission` for approvals.
 
@@ -170,7 +167,7 @@ This is the umbrella architecture spec. Each milestone (M1–M4, see Design §11
 
 **Config and privacy**
 - R40. Config layers merge deeply in this order: `~/.cx/config.jsonc` → project files from the git root down to the cwd (`cx.jsonc`, then `.cx/config.jsonc`) → `CX_CONFIG_CONTENT`. `instructions` arrays are concatenated and deduplicated. `schema/config.json` (JSON Schema draft-07) is generated by `task schema`, and CI fails if it is stale.
-- R41. Project-level config that sets credentials, `permission_mode: "full-access"`, or hook commands outside the project is ignored with a warning. Hooks defined in project config require a one-time trust prompt per project.
+- R41. Project-level config that sets credentials, `permission_mode`, "allow" rules, or hook commands outside the project is ignored with a warning (`2026-12-13-cx-m2a-permissions-design.md`, R22). Hooks defined in project config require a one-time trust prompt per project.
 - R42. cx makes no outbound network connection except to the destinations listed in Global Constraints. It has no telemetry, analytics, crash reporting, or update-check code.
 
 ## Design
@@ -206,7 +203,7 @@ tests/
 | `gateway/` | Provider table, protocol codecs (gemini, anthropic_messages, openai_chat, openai_responses), SSE (fx), deadlines (fx), retry planner (fx `recovery`), model table, `fake` provider | `Gateway.stream(req, sink) !void` emits `Event` | shared, auth |
 | `session/` | JSONL log, blobs, meta, index, lockfile, replay/repair | `SessionStore.open/append/replay` | shared |
 | `tools/` | `Tool` vtable plus built-ins, output capping and blob handles, read-tracking | `ToolRegistry.run(ctx, call) Result` | shared, session, permissions (via ctx) |
-| `permissions/` | Pure rule evaluator, `command_effect` (fx), danger rules | `evaluate(rules, request) Decision` (pure) | shared |
+| `permissions/` | Pure decision of rules, approvals and mode; danger rules; read-only commands | `decide(policy, targets) Verdict` (pure) | shared |
 | `hooks/` | Spawn hook commands, JSON I/O, timeouts | `Hooks.fire(event, payload) Verdict` | shared, config |
 | `skills/` | Discover and index SKILL.md | `Skills.index()`, `Skills.load(name)` | shared |
 | `compactor/` | Pure selection of what to summarize or prune; summary call through gateway | `plan(history, budget) CompactionPlan` (pure) | gateway, session |
@@ -238,7 +235,7 @@ surface → agent.runTurn
   loop step = 1..cap:
     req = prompt.assemble(session, tools_visible)
     gateway.stream(req) ─Event→ session.append + sink.onEvent
-    on tool_call_end: hooks.PreToolUse → permissions.evaluate → (ask via sink) → admitted
+    on tool_call_end: hooks.PreToolUse → permissions.decide → (ask via sink) → admitted
     batch: read-effect calls in parallel (std.Io group), others sequential
     each result: cap → blob → session.append → hooks.PostToolUse → sink.onToolResult
     if finish != tool_calls: hooks.Stop (deny ⇒ synthesize follow-up) → break
@@ -281,11 +278,8 @@ Config: `provider.google-cloud.{project, location}` (default `location: "global"
 
 ### 6. Permissions
 
-- **`permissions.evaluate`:** a pure function `(layers, request{tool, pattern, path, effect, command_effect}) → allow|deny|ask{reason}`. Evaluation follows R22 exactly:
-  1. Concatenate the layers in order: mode, agent, config, session, danger (danger omitted in `full-access`).
-  2. Take the last matching rule; default `ask`.
-  3. Apply the agent deny ceiling.
-- **Session grants:** "Always allow" adds a session-layer rule, and the user can choose to persist it to `~/.cx/config.jsonc` (never to project config).
+- `2026-12-13-cx-m2a-permissions-design.md` has the design. `permissions.decide` is a pure function of rules, approvals, mode and the facts about a call; `tools/targets.zig` collects the facts, and `agent/gate.zig` asks the user.
+- **Agents (M3):** the deny ceiling of R36 is one more list of rules that is looked at before everything else.
 - **M1 default:** before M2, allow `read`-effect calls and ask for everything else. Interactive surfaces prompt; `cx ask --yes` approves all asks (R31).
 
 ### 7. Sessions
@@ -378,7 +372,7 @@ M1a and M1b are separate milestone specs and plans. M1a is fully usable headless
 
 ### 13. Testing
 
-- **Unit tests:** inline per file (`task test`). Pure modules (recovery, permissions.evaluate, command_effect, compactor.plan) use table-driven tests.
+- **Unit tests:** inline per file (`task test`). Pure modules (recovery, permissions.decide, compactor.plan) use table-driven tests.
 - **Protocol tests:** recorded SSE fixtures in `tests/fixtures/<protocol>/`.
 - **Fake provider:** `--provider fake --fake-script <file>` replays scripted events for deterministic loop, permission, resume, and cancel tests.
 - **E2E:** `tests/e2e/` drives the built binary (headless and pty).
@@ -408,14 +402,9 @@ M1a and M1b are separate milestone specs and plans. M1a is fully usable headless
 - R19 → An e2e test edits without a prior read and gets an error; read, modify externally, then edit, and gets an error.
 - R20 → A tool producing 100 KB returns a ≤ 32 KiB preview plus handle, and `read_tool_result` returns the remaining bytes.
 - R21 → A test asserts no child process spawns during `grep`/`glob`, and an ignored file is not returned.
-- R22 → Table tests over `permissions.evaluate`:
-  - a session grant overrides a config deny;
-  - a danger rule overrides a session allow;
-  - `full-access` bypasses danger;
-  - the agent deny ceiling holds against a session allow;
-  - no match gives `ask`.
+- R22 → The acceptance criteria of R6 in `2026-12-13-cx-m2a-permissions-design.md`; in M3, the agent deny ceiling holds against an approval.
 - R23 → In `auto`, `git status` runs unprompted, `rm -rf build` asks, and `cat .env` asks. In `full-access`, none ask.
-- R24 → Reading `/etc/hosts` asks `external_directory`. An allow rule suppresses the ask.
+- R24 → Reading `/etc/hosts` asks. An "allow" rule for it suppresses the question.
 - R25 → A Claude Code-format PreToolUse hook script that returns deny blocks a `shell` call. A hook exiting 2 blocks and its stderr reaches the model. A hook exiting 1, or sleeping past its timeout, lets the call proceed with a logged warning.
 - R26 → The system prompt contains the skill name/description but not the body. The `skill` tool returns the body.
 - R27 → A unit test of the estimator (reported usage + bytes÷4) passes. A fake-provider session pushed past 80% triggers compaction. User messages are unchanged and pruned outputs are retrievable via handle.
@@ -432,7 +421,7 @@ M1a and M1b are separate milestone specs and plans. M1a is fully usable headless
 - R38 → `cx worktree create x` creates branch `cx/x`, `list` shows it, and `remove` deletes it.
 - R39 → `cx workflow sdd fixture.md --dry-run` lists 3 tasks. A conflicting fixture stops with the branch kept.
 - R40 → Merge tests over layered fixtures. `task lint` fails when `schema/config.json` is stale.
-- R41 → A project config with `permission_mode: "full-access"` logs a warning and has no effect. A project hook is not run before the trust prompt.
+- R41 → A project config with `permission_mode` or an "allow" rule logs a warning and has no effect. A project hook is not run before the trust prompt.
 - R42 → `scripts/check-network-egress.sh` passes. An e2e test running a full fake-provider session under a network-deny harness (Linux: unshare `-n` with loopback only; fake provider on loopback) completes with no other connection attempts. `grep -ri "telemetry\|analytics"` in `src/` finds only the no-telemetry statement.
 
 ## Risks
@@ -443,4 +432,4 @@ M1a and M1b are separate milestone specs and plans. M1a is fully usable headless
 - **Zig 0.17 std API churn:** a future Zig version may break builds. Mitigation: pin 0.17.1 in `build.zig.zon` and CI; upgrade deliberately.
 - **Size of M1:** 7 providers plus 5 auth flows. Mitigation: the split into M1a (headless core, 3 providers) and M1b (remaining providers and UI) is mandatory.
 - **Ported code inheriting fx coupling:** fx modules may import fx internals. Mitigation: each port is adapted to cx's front-door boundaries and gets its own tests and fuzz target before merge.
-- **Neither fx nor otto has an OS-level sandbox:** cx relies on permission rules and worktrees. Mitigation: danger rules always ask outside `full-access` mode, and `full-access` cannot be set from project config.
+- **Neither fx nor otto has an OS-level sandbox:** cx relies on permission rules and worktrees. Mitigation: dangerous commands and secret files ask outside `full-access` mode, and a project cannot set the mode or allow anything.
