@@ -5,11 +5,13 @@ const builtin = @import("builtin");
 const shared = @import("../shared/shared.zig");
 const config = @import("../config/config.zig");
 const agent = @import("../agent/agent.zig");
+const permissions = @import("../permissions/permissions.zig");
 const runtime = @import("../runtime/runtime.zig");
 const session = @import("../session/session.zig");
 const app_mod = @import("app.zig");
 const bridge = @import("bridge.zig");
 const keys = @import("keys.zig");
+const permission_commands = @import("permission_commands.zig");
 const picker = @import("picker.zig");
 const App = app_mod.App;
 const Bridge = bridge.Bridge;
@@ -34,6 +36,7 @@ pub const Options = struct {
     cont: bool = false,
     resume_id: ?[]const u8 = null,
     model: ?[]const u8 = null,
+    mode: ?permissions.Mode = null,
     in: std.posix.fd_t = 0,
     out: std.posix.fd_t = 1,
     /// `err` is a terminal, so as good as always the one of `out`. Messages then go to `out`,
@@ -106,6 +109,7 @@ pub const Load = struct {
             return;
         };
         l.rt = rt;
+        if (o.mode) |m| rt.permissions.setMode(m);
         l.warnings = warn.written();
         var diag: runtime.conversation.Diag = .{};
         const choice: ?runtime.Conversation.Choice = if (o.cont) .newest else if (o.resume_id) |id| .{ .id = id } else null;
@@ -337,6 +341,7 @@ pub const Ui = struct {
         var lines = std.mem.tokenizeScalar(u8, l.warnings, '\n');
         while (lines.next()) |line| try ui.app.note(line, .{ .fg = .yellow });
         if (ui.conv) |c| try ui.app.resumed(c);
+        ui.app.mode = l.rt.?.permissions.getMode();
         try ui.app.loaded(l.model, ui.now());
         ui.startWalk();
     }
@@ -445,13 +450,34 @@ pub const Ui = struct {
                 defer ui.o.gpa.free(id);
                 if (ui.turn == null) try ui.openSession(id);
             },
+            .set_mode => |m| ui.rt.?.permissions.setMode(m),
+            .list_permissions => {
+                var arena = std.heap.ArenaAllocator.init(ui.o.gpa);
+                defer arena.deinit();
+                try ui.app.showPermissions(try ui.rt.?.permissions.policy(arena.allocator()));
+            },
+            .forget => |f| {
+                defer f.deinit();
+                try ui.forget(f);
+            },
         }
+    }
+
+    fn forget(ui: *Ui, f: permission_commands.Forget) !void {
+        const state = &ui.rt.?.permissions;
+        state.forget(f.entry.scope, f.entry.approval) catch |e| {
+            if (e == error.Canceled) return e;
+            const what = if (try permission_commands.isStored(ui.o.gpa, state, f.entry.approval)) "it is still in permissions.json" else "permissions.json could not be changed";
+            return ui.app.noteFmt("cx asks again for now, but {s}: {s}", .{ what, agent.storeErrorText(e) }, .{ .fg = .red });
+        };
+        try ui.app.note("removed; cx asks again", .{ .fg = .gray });
     }
 
     /// Ends the open session with its jobs and all that tools remember of it. Takes over `next`.
     fn replaceSession(ui: *Ui, next: ?*runtime.Conversation) !void {
         const jobs = ui.rt.?.tool_state.resetSession(ui.o.io); // they write into its folder
         if (ui.conv) |c| c.close();
+        ui.rt.?.permissions.endSession();
         ui.conv = next;
         try ui.app.sessionClosed(jobs);
     }

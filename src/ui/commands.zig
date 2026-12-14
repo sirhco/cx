@@ -17,6 +17,9 @@ pub const Command = union(enum) {
     cost,
     help,
     quit,
+    /// The mode named after it; null opens the list.
+    mode: ?[]const u8,
+    permissions,
     /// Looks like a command and is none.
     unknown,
 };
@@ -31,8 +34,9 @@ pub fn parse(text: []const u8) ?Command {
     const arg = words.next();
     if (words.next() != null) return .unknown;
     if (std.mem.eql(u8, name, "model")) return .{ .model = arg };
+    if (std.mem.eql(u8, name, "mode")) return .{ .mode = arg };
     if (arg != null) return .unknown;
-    inline for (.{ "clear", "resume", "cost", "help", "quit" }) |n| if (std.mem.eql(u8, name, n)) return @field(Command, n);
+    inline for (.{ "clear", "resume", "cost", "help", "quit", "permissions" }) |n| if (std.mem.eql(u8, name, n)) return @field(Command, n);
     return .unknown;
 }
 
@@ -43,6 +47,8 @@ pub fn message(text: []const u8) []const u8 {
 
 pub const help_text =
     \\/model [provider/model]  choose the model for the next turns
+    \\/mode [mode]             choose what runs without asking: ask, accept-edits, auto, full-access
+    \\/permissions             show rules and remembered approvals, and remove an approval
     \\/clear                   start a new session
     \\/resume                  go on with another session of this project
     \\/cost                    tokens and estimated cost of this session
@@ -52,6 +58,7 @@ pub const help_text =
     \\Enter sends. Alt-Enter, Shift-Enter or Ctrl-J starts a new line.
     \\@ completes the names of project files.
     \\Up and Down at the first and last line bring back earlier messages.
+    \\Shift-Tab goes to the next mode.
     \\Esc, Ctrl-C: stop the turn. Esc closes a list. Ctrl-C clears text; twice quits.
     \\Ctrl-D quits when there is no text and no turn runs.
     \\Ctrl-O prints the whole output of the last tool, or all of a permission prompt.
@@ -299,7 +306,7 @@ test "R27: the chosen row stays on the screen in any window, and a prompt comes 
         try h.has(want);
         if (notice) try h.has("something\n");
     };
-    // No turn runs while a list is open. If one did, its prompt could not be hidden.
+    // As with the lists of `/mode` and `/permissions` while a turn runs.
     h.app.phase = .running;
     try h.event(.{ .permission = .{ .seq = 1, .call = .{ .id = "1", .name = "shell", .args_json = "{\"command\":\"ls\"}" }, .preview = null } });
     try h.has("Allow shell?\n  ls\ny allow");
@@ -541,8 +548,8 @@ test "R27, R29: a session that cannot be opened changes nothing of the open one"
         }
         try t.typed("/resume\r", 0);
         try ui.act();
-        try std.testing.expectEqual(@as(usize, 1), ui.app.list.?.ids.?.len); // not the open one
-        try std.testing.expectEqualStrings(id, ui.app.list.?.ids.?[0]);
+        try std.testing.expectEqual(@as(usize, 1), ui.app.list.?.of.sessions.len); // not the open one
+        try std.testing.expectEqualStrings(id, ui.app.list.?.of.sessions[0]);
         try see(t, "Session");
         try t.typed("\r", 0);
         try ui.act();

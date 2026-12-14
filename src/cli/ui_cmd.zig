@@ -1,14 +1,16 @@
 //! `cx` without a subcommand: its options and the check for a terminal.
 const std = @import("std");
+const permissions = @import("../permissions/permissions.zig");
 const ui = @import("../ui/ui.zig");
 
 pub const Args = struct {
     cont: bool = false,
     resume_id: ?[]const u8 = null,
     model: ?[]const u8 = null,
+    mode: ?permissions.Mode = null,
 };
 
-pub const ParseError = error{ MissingValue, UnknownOption, ConflictingOptions };
+pub const ParseError = error{ MissingValue, UnknownOption, ConflictingOptions, UnknownMode };
 
 /// `first` and `rest` are the whole command line after `cx`.
 pub fn parse(first: []const u8, rest: []const []const u8) ParseError!Args {
@@ -22,6 +24,8 @@ pub fn parse(first: []const u8, rest: []const []const u8) ParseError!Args {
             a.resume_id = next(rest, &i) orelse return error.MissingValue;
         } else if (is(x, "--model", "--model")) {
             a.model = next(rest, &i) orelse return error.MissingValue;
+        } else if (is(x, "--mode", "--mode")) {
+            a.mode = permissions.Mode.parse(next(rest, &i) orelse return error.MissingValue) orelse return error.UnknownMode;
         } else return error.UnknownOption;
     }
     if (a.cont and a.resume_id != null) return error.ConflictingOptions;
@@ -30,8 +34,9 @@ pub fn parse(first: []const u8, rest: []const []const u8) ParseError!Args {
 
 pub fn errorText(e: ParseError) []const u8 {
     return switch (e) {
-        error.MissingValue => "--model and --resume need a value",
+        error.MissingValue => "--model, --mode and --resume need a value",
         error.UnknownOption => "unknown option. Run cx --help.",
+        error.UnknownMode => "--mode must be ask, accept-edits, auto or full-access",
         error.ConflictingOptions => "use --continue or --resume, not both",
     };
 }
@@ -62,6 +67,7 @@ pub fn run(init: std.process.Init, a: Args) !u8 {
         .cont = a.cont,
         .resume_id = a.resume_id,
         .model = a.model,
+        .mode = a.mode,
     }, &err.interface);
 }
 
@@ -74,4 +80,12 @@ test "R2: options of the UI" {
     try std.testing.expectError(error.ConflictingOptions, parse("-c", &.{ "-r", "x" }));
     try std.testing.expectError(error.UnknownOption, parse("--yes", &.{}));
     try std.testing.expectError(error.UnknownOption, parse("-c", &.{"hello"}));
+}
+
+test "R3: --mode of the UI" {
+    for (permissions.Mode.names) |n| try std.testing.expectEqualStrings(n, (try parse("--mode", &.{ n, "-c" })).mode.?.name());
+    try std.testing.expectEqual(null, (try parse("-c", &.{})).mode);
+    for ([_][]const u8{ "", "nope", "full_access", "Auto", "-c" }) |n| try std.testing.expectError(error.UnknownMode, parse("--mode", &.{n}));
+    try std.testing.expectError(error.MissingValue, parse("-c", &.{"--mode"}));
+    for (permissions.Mode.names) |n| try std.testing.expect(std.mem.indexOf(u8, errorText(error.UnknownMode), n) != null);
 }

@@ -1,6 +1,7 @@
 //! The last row: model, mode, context use and cost. Also how tokens and money are written.
 const std = @import("std");
 const gateway = @import("../gateway/gateway.zig");
+const permissions = @import("../permissions/permissions.zig");
 const runtime = @import("../runtime/runtime.zig");
 const picker = @import("picker.zig");
 const style = @import("style.zig");
@@ -9,8 +10,8 @@ const Span = style.Span;
 
 const faint: style.Style = .{ .fg = .gray };
 
-/// `model` is empty while there is none, null while cx still loads.
-pub fn row(arena: std.mem.Allocator, model: ?[]const u8, ledger: ?*const runtime.Ledger, width: usize) !Row {
+/// `model` is empty while there is none. It and `mode` are null while cx still loads.
+pub fn row(arena: std.mem.Allocator, model: ?[]const u8, mode: ?permissions.Mode, ledger: ?*const runtime.Ledger, width: usize) !Row {
     const name = if (model) |m| (if (m.len > 0) m else "no model") else "loading…";
     const used = if (ledger) |l| l.context_tokens else null;
     const context = if (used != null and model != null and model.?.len > 0)
@@ -19,7 +20,13 @@ pub fn row(arena: std.mem.Allocator, model: ?[]const u8, ledger: ?*const runtime
         "context –";
     return picker.cut(arena, &.{
         .{ .text = try picker.oneLine(arena, name), .style = .{ .fg = .cyan } },
-        .{ .text = " · ask · ", .style = faint },
+        .{ .text = " · ", .style = faint },
+        .{ .text = if (mode) |m| m.name() else "", .style = switch (mode orelse .ask) {
+            .ask => faint,
+            .accept_edits, .auto => .{ .fg = .yellow },
+            .full_access => .{ .fg = .red, .bold = true },
+        } },
+        .{ .text = if (mode != null) " · " else "", .style = faint },
         .{ .text = context, .style = faint },
         .{ .text = " · ", .style = faint },
         .{ .text = try cost(arena, model orelse "", ledger), .style = faint },
@@ -68,11 +75,11 @@ test "R22, R23: the footer" {
     const expect = struct {
         fn f(al: std.mem.Allocator, model: ?[]const u8, ledger: *const runtime.Ledger, want: []const u8) !void {
             var out: std.ArrayList(u8) = .empty;
-            for ((try row(al, model, ledger, 100)).spans) |s| try out.appendSlice(al, s.text);
+            for ((try row(al, model, if (model != null) .ask else null, ledger, 100)).spans) |s| try out.appendSlice(al, s.text);
             try std.testing.expectEqualStrings(want, out.items);
         }
     }.f;
-    try expect(a, null, &l, "loading… · ask · context – · 0 tokens");
+    try expect(a, null, &l, "loading… · context – · 0 tokens");
     try expect(a, "", &l, "no model · ask · context – · 0 tokens");
     try expect(a, "anthropic/claude-sonnet-5-5", &l, "anthropic/claude-sonnet-5-5 · ask · context – · $0.00");
     try l.add("fake/m", .{ .input_tokens = 60_000, .output_tokens = 4_000 }, 64_000);
@@ -83,5 +90,5 @@ test "R22, R23: the footer" {
     try std.testing.expectEqualStrings("$0.0012", try money(a, 1_200_000_000));
     try std.testing.expectEqualStrings("$12.35", try money(a, 12_345_000_000_000));
     try std.testing.expectEqualStrings("4.5M", try tokens(a, 4_540_000));
-    try std.testing.expectEqual(@as(usize, 10), (try row(a, "fake/m", &l, 10)).cols);
+    try std.testing.expectEqual(@as(usize, 10), (try row(a, "fake/m", .full_access, &l, 10)).cols);
 }

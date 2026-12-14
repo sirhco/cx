@@ -15,7 +15,7 @@ const permissions = @import("../permissions/permissions.zig");
 const sinks = @import("sinks.zig");
 const chat = shared.chat;
 
-pub const usage_text = "usage: cx ask [flags] <prompt>";
+pub const usage_text = "usage: cx ask [--json] [--model <p/m>] [--mode <mode>] [--yes] [-c | -r <id>] <prompt>";
 pub const no_model_text = "no model configured: pass --model provider/model or set \"model\" in ~/.cx/config.jsonc";
 /// Most bytes of the prompt words joined with spaces.
 pub const max_prompt_words_bytes = 64 * 1024;
@@ -470,4 +470,11 @@ test "an error is one line without controls of the terminal" {
     var w: std.Io.Writer = .fixed(&buf);
     try fail(std.testing.allocator, &w, "a\u{9b}2Jb\u{202e}c\nd\te");
     try std.testing.expectEqualStrings("cx: abc d e\n", w.buffered());
+}
+
+test "R3, R29: the usage line names every option that the help names" {
+    for ([_][]const u8{ "--json", "--model <p/m>", "--mode <mode>", "--yes", "-c", "-r <id>", "<prompt>" }) |o| {
+        try std.testing.expect(std.mem.indexOf(u8, usage_text, o) != null);
+        if (o[0] == '-') try std.testing.expect(std.mem.indexOf(u8, @import("help.zig").text, o) != null);
+    }
 }

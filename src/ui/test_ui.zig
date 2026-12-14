@@ -92,6 +92,11 @@ pub const TestUi = struct {
 
     /// Loads with one turn's `script`.
     pub fn init(script: []const u8) !*TestUi {
+        return initWith(script, "{\"model\":\"fake/m\"}", null);
+    }
+
+    /// The same with another config and `--mode`.
+    pub fn initWith(script: []const u8, config: []const u8, mode: @FieldType(run.Options, "mode")) !*TestUi {
         const gpa = std.testing.allocator;
         const io = std.testing.io;
         const t = try gpa.create(TestUi);
@@ -110,11 +115,11 @@ pub const TestUi = struct {
             .{ "CX_HOME", try std.fs.path.join(a, &.{ base, "home" }) },
             .{ "CX_NO_KEYCHAIN", "1" },
             .{ "CX_FAKE_SCRIPT", try std.fs.path.join(a, &.{ base, "script.jsonl" }) },
-            .{ "CX_CONFIG_CONTENT", "{\"model\":\"fake/m\"}" },
+            .{ "CX_CONFIG_CONTENT", config },
         }) |v| try t.env.put(v[0], v[1]);
         t.pty = try Pty.open(80, 24);
         errdefer t.pty.close();
-        try t.ui.init(.{ .gpa = gpa, .io = io, .env = &t.env, .in = t.pty.slave, .out = t.pty.slave, .cwd = try std.fs.path.join(a, &.{ base, "repo" }), .walk = null });
+        try t.ui.init(.{ .gpa = gpa, .io = io, .env = &t.env, .in = t.pty.slave, .out = t.pty.slave, .cwd = try std.fs.path.join(a, &.{ base, "repo" }), .walk = null, .mode = mode });
         errdefer _ = t.leave();
         t.ui.load.tty = &t.ui.tty;
         run.Load.task(&t.ui.load);

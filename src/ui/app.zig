@@ -4,6 +4,7 @@
 const std = @import("std");
 const shared = @import("../shared/shared.zig");
 const gateway = @import("../gateway/gateway.zig");
+const permissions = @import("../permissions/permissions.zig");
 const runtime = @import("../runtime/runtime.zig");
 const session = @import("../session/session.zig");
 const bridge = @import("bridge.zig");
@@ -13,6 +14,7 @@ const editor_mod = @import("editor.zig");
 const footer = @import("footer.zig");
 const keys = @import("keys.zig");
 const markdown = @import("markdown.zig");
+const permission_commands = @import("permission_commands.zig");
 const picker = @import("picker.zig");
 const prompt_mod = @import("prompt.zig");
 const style = @import("style.zig");
@@ -59,12 +61,18 @@ pub const Action = union(enum) {
     list_sessions,
     /// Open this one instead of the current one. Owned.
     open_session: []u8,
+    set_mode: permissions.Mode,
+    /// Pass the permissions to `App.showPermissions`.
+    list_permissions,
+    /// Remove this approval. Owned.
+    forget: permission_commands.Forget,
 
     fn deinit(a: Action, gpa: std.mem.Allocator) void {
         switch (a) {
             .send, .read_output, .open_session => |t| gpa.free(t),
             .answer => |x| if (x.answer == .text) gpa.free(x.answer.text),
-            .cancel, .quit, .abandon, .clear, .list_sessions => {},
+            .forget => |f| f.deinit(),
+            .cancel, .quit, .abandon, .clear, .list_sessions, .set_mode, .list_permissions => {},
         }
     }
 };
@@ -144,6 +152,8 @@ pub const App = struct {
 
     /// Null while loading; owned.
     model: ?[]u8 = null,
+    /// Null while loading.
+    mode: ?permissions.Mode = null,
     /// The open session's; borrowed.
     ledger: ?*runtime.Ledger = null,
 
@@ -157,8 +167,8 @@ pub const App = struct {
     };
     const List = struct {
         picker: picker.Picker,
-        /// Of the sessions, in the order of the items; null for models.
-        ids: ?[]const []const u8,
+        /// Lists in the order of the items.
+        of: union(enum) { models, sessions: []const []const u8, modes, full_access, approvals: []const permission_commands.Entry },
         /// The user has seen the row that is chosen now.
         seen: bool = false,
     };
@@ -229,10 +239,14 @@ pub const App = struct {
         if (app.prompt != null) return app.promptKey(k, t, quiet, now);
         // It was meant to confirm the answer. The draft that came back may be half a sentence.
         if (k.code == .enter and k.plain() and t - app.answered_at < prompt_mod.guard_ms) return;
+        // It takes back an answer that is not given yet, whatever has the prompt's place by now.
+        if ((k.code == .esc or k.isCtrl('c')) and app.hasAnswer()) return app.stop(now);
         if (app.list != null) return app.listKey(k);
-        // It takes back an answer that is not given yet, whatever the composer shows by now.
-        if (k.code == .esc and app.hasAnswer()) return app.stop(now);
         if (try app.completeKey(k)) return;
+        if (k.code == .tab and k.shift and !k.ctrl and !k.alt) {
+            if (app.mode) |m| if (!app.complete.isOpen()) try app.setMode(m.next());
+            return;
+        }
         if (k.code == .esc) return app.stop(now);
         if (k.isCtrl('c')) return app.interrupt(now);
         if (k.isCtrl('o')) return app.showOutput(now);
@@ -265,7 +279,10 @@ pub const App = struct {
     /// after any other.
     fn promptKey(app: *App, k: keys.Key, t: i64, quiet: bool, now: i64) !void {
         const p = &app.prompt.?;
-        if (k.code == .esc or k.isCtrl('c')) return app.stop(now);
+        if (k.code == .esc or k.isCtrl('c')) {
+            // Too early for the prompt, so it was meant for the list that was there before.
+            return if (app.list != null and !p.armed(t)) app.closeList() else app.stop(now);
+        }
         if (!p.takes(k, t, quiet)) {
             p.early_at = now;
             if (!prompt_mod.isPrintable(k)) return;
@@ -291,7 +308,7 @@ pub const App = struct {
         errdefer if (answer == .text) app.gpa.free(answer.text);
         if (answer == .text) try app.user(answer.text);
         try app.actions.append(app.gpa, .{ .answer = .{ .seq = p.seq, .answer = answer } });
-        if (answer != .text) app.answered_at = now;
+        if (answer != .text or app.list != null) app.answered_at = now;
         app.closePrompt();
         if (app.notice) |n| if (n.early) {
             app.notice = null;
@@ -410,6 +427,7 @@ pub const App = struct {
                 if (app.phase == .loading) return app.say("cx is still loading", now);
                 if (app.phase == .running) return app.say(turn_runs_text, now);
             },
+            .mode, .permissions => if (app.phase == .loading) return app.say("cx is still loading", now),
             .cost, .help, .quit => {},
         }
         var arena = std.heap.ArenaAllocator.init(app.gpa);
@@ -423,8 +441,15 @@ pub const App = struct {
                 try app.setModel(n);
             } else {
                 const p = try picker.Picker.init(app.gpa, "Model", try commands.modelItems(a));
-                app.list = .{ .picker = p, .ids = null };
+                app.list = .{ .picker = p, .of = .models };
             },
+            .mode => |name| if (name) |n| {
+                const m = permissions.Mode.parse(n) orelse return app.say(permission_commands.unknown_mode_text, now);
+                try app.chooseMode(m);
+            } else {
+                app.list = .{ .picker = try .init(app.gpa, "Mode", try permission_commands.modeItems(a, app.mode.?)), .of = .modes };
+            },
+            .permissions => try app.actions.append(app.gpa, .list_permissions),
             .clear => try app.actions.append(app.gpa, .clear),
             .@"resume" => try app.actions.append(app.gpa, .list_sessions),
             .cost => try app.note(try commands.costText(a, app.ledger), .{}),
@@ -443,6 +468,35 @@ pub const App = struct {
         try app.noteFmt("model: {s}", .{name}, faint);
     }
 
+    /// `full_access` only after a second question.
+    fn chooseMode(app: *App, m: permissions.Mode) !void {
+        if (m != .full_access or app.mode.? == .full_access) return app.setMode(m);
+        const p = try picker.Picker.init(app.gpa, "Run everything without asking?", &permission_commands.confirm_items);
+        app.closeList();
+        app.list = .{ .picker = p, .of = .full_access };
+    }
+
+    fn setMode(app: *App, m: permissions.Mode) !void {
+        try app.actions.append(app.gpa, .{ .set_mode = m });
+        app.mode = m;
+    }
+
+    /// What `/permissions` shows; the approvals also as a list to remove one.
+    pub fn showPermissions(app: *App, p: permissions.decide.Policy) !void {
+        var arena = std.heap.ArenaAllocator.init(app.gpa);
+        defer arena.deinit();
+        const a = arena.allocator();
+        try app.add(.note, try permission_commands.rows(app.out.allocator(), p, app.width()));
+        const list = try permission_commands.entries(a, p);
+        if (list.len == 0) return;
+        var pick = try picker.Picker.init(app.gpa, "Remove an approval (Esc keeps all)", try permission_commands.entryItems(a, list));
+        errdefer pick.deinit();
+        const own = try pick.arena.allocator().alloc(permission_commands.Entry, list.len);
+        for (own, list) |*to, e| to.* = .{ .scope = e.scope, .approval = try e.approval.dupe(pick.arena.allocator()) };
+        app.closeList();
+        app.list = .{ .picker = pick, .of = .{ .approvals = own } };
+    }
+
     /// Opens the list of `/resume`. `now_ms` is wall clock time.
     pub fn chooseSession(app: *App, list: []const session.Summary, now_ms: i64, now: i64) !void {
         // A message that came right behind the command has started a turn, which uses the session.
@@ -455,24 +509,42 @@ pub const App = struct {
         const ids = try p.arena.allocator().alloc([]const u8, list.len);
         for (ids, list) |*id, s| id.* = try p.arena.allocator().dupe(u8, s.id);
         app.closeList(); // `/model` can have come right behind as well
-        app.list = .{ .picker = p, .ids = ids };
+        app.list = .{ .picker = p, .of = .{ .sessions = ids } };
     }
 
     /// Enter and Tab take only a row that the user has seen as the chosen one.
     fn listKey(app: *App, k: keys.Key) !void {
         const l = &app.list.?;
         if (k.isCtrl('c')) return app.closeList();
+        if (k.code == .tab and !k.plain()) return; // Shift-Tab is for the mode
         if ((k.code == .enter or k.code == .tab) and !l.seen) return;
         switch (try l.picker.key(k)) {
             .open => l.seen = false, // another row may be the chosen one now
             .ignored => {},
             .closed => app.closeList(),
             .chosen => |i| {
+                // Choosing a mode may open another list in its place.
+                if (l.of == .modes) {
+                    const m: permissions.Mode = @fromBackingInt(@intCast(i));
+                    app.closeList();
+                    return app.chooseMode(m);
+                }
                 defer app.closeList();
-                const ids = l.ids orelse return app.setModel(l.picker.items[i].label);
-                const own = try app.gpa.dupe(u8, ids[i]);
-                errdefer app.gpa.free(own);
-                try app.actions.append(app.gpa, .{ .open_session = own });
+                switch (l.of) {
+                    .modes => unreachable,
+                    .models => try app.setModel(l.picker.items[i].label),
+                    .full_access => if (i == 1) try app.setMode(.full_access),
+                    .sessions => |ids| {
+                        const own = try app.gpa.dupe(u8, ids[i]);
+                        errdefer app.gpa.free(own);
+                        try app.actions.append(app.gpa, .{ .open_session = own });
+                    },
+                    .approvals => |list| {
+                        const f = try permission_commands.Forget.init(app.gpa, list[i]);
+                        errdefer f.deinit();
+                        try app.actions.append(app.gpa, .{ .forget = f });
+                    },
+                }
             },
         }
     }
@@ -552,6 +624,7 @@ pub const App = struct {
     /// cx has loaded; `model` is empty when none is set.
     pub fn loaded(app: *App, model: []const u8, now: i64) !void {
         app.model = try app.gpa.dupe(u8, model);
+        app.mode = app.mode orelse .ask;
         app.phase = .idle;
         if (app.queued == null) return;
         if (model.len == 0) {
@@ -771,7 +844,7 @@ pub const App = struct {
         try app.add(.note, try wrap_mod.wrap(a, &.{.{ .text = try shared.sanitize.strip(a, text), .style = s }}, .{ .width = app.width() }));
     }
 
-    fn noteFmt(app: *App, comptime fmt: []const u8, args: anytype, s: style.Style) !void {
+    pub fn noteFmt(app: *App, comptime fmt: []const u8, args: anytype, s: style.Style) !void {
         const text = try std.fmt.allocPrint(app.gpa, fmt, args);
         defer app.gpa.free(text);
         try app.note(text, s);
@@ -844,20 +917,20 @@ pub const App = struct {
             try rows.append(arena, if (notice) |text|
                 try picker.cut(arena, &.{.{ .text = text, .style = .{ .fg = .yellow } }}, w)
             else
-                try footer.row(arena, app.model, app.ledger, w));
+                try footer.row(arena, app.model, app.mode, app.ledger, w));
             return .{ .finished = app.finished.items, .rows = rows.items, .cursor = at, .prompt = true };
         }
         if (app.list) |*l| {
             try rows.appendSlice(arena, try l.picker.rows(arena, w, h.list));
             app.shows_list = h.list > 1; // the first one is the title
-            if (h.footer > 0) try rows.append(arena, try footer.row(arena, app.model, app.ledger, w));
+            if (h.footer > 0) try rows.append(arena, try footer.row(arena, app.model, app.mode, app.ledger, w));
             return .{ .finished = app.finished.items, .rows = rows.items, .cursor = null };
         }
         const shown = if (h.composer < composer.rows.len) try app.editor.view(arena, w, h.composer) else composer;
         const cursor: Cursor = .{ .row = rows.items.len + shown.cursor.row, .col = shown.cursor.col };
         try rows.appendSlice(arena, shown.rows);
         if (h.list > 0) try rows.appendSlice(arena, try app.complete.rows(arena, w, h.list));
-        if (h.footer > 0) try rows.append(arena, try footer.row(arena, app.model, app.ledger, w));
+        if (h.footer > 0) try rows.append(arena, try footer.row(arena, app.model, app.mode, app.ledger, w));
         return .{ .finished = app.finished.items, .rows = rows.items, .cursor = cursor };
     }
 
