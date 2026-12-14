@@ -340,7 +340,7 @@ MCP (R33–R34), hooks (R25), skills (R26), agents/subagents (R35–R36), LSP (R
   - `edit_apply`, `patch_apply`
   - `markdown_render`
   - `sanitize_terminal`
-- Later targets: M2 `command_effect`, `permission_globs`, `hook_output`; M3 `jsonrpc_acp`, `mcp_messages`; M4 `lsp_messages`, `sdd_spec_parse`.
+- Later targets: M2 `permission_command`, `permission_patterns`, `permission_rules`, `permission_store`, `git_config`, `git_index`, `hook_output`; M3 `jsonrpc_acp`, `mcp_messages`; M4 `lsp_messages`, `sdd_spec_parse`.
 - Each target asserts properties, not just "no crash":
   - decode→encode round-trips where a codec has both directions;
   - session replay always yields valid history;

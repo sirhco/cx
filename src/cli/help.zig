@@ -20,7 +20,7 @@ pub const text =
     \\  --json            Emit NDJSON events
     \\  --model <p/m>     provider/model, e.g. anthropic/claude-sonnet-5-5
     \\  --mode <mode>     What runs without asking: ask, accept-edits, auto or full-access
-    \\  --yes             Run what would ask, but not what is dangerous, secret or maybe denied
+    \\  --yes             Run what would ask, but not dangerous calls, secret files or what a deny rule may cover
     \\  -c, --continue    Continue the newest session in this project
     \\  -r, --resume <id> Continue the given session
     \\

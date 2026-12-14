@@ -14,6 +14,8 @@ cx has no sandbox. A command that runs can do everything that you can do.
 | Other commands, web pages | asks | asks | asks | runs |
 | Read or edit outside the project | asks | asks | asks | runs |
 
+Secret files and cx's own files are exceptions to the table: see below.
+
 `ask` is the mode at the start, unless you choose another one:
 
 - `cx --mode auto` or `cx ask --mode auto`, for this run;
@@ -26,15 +28,22 @@ If your project is your home folder, a folder above it, or `/`, every edit count
 
 ## What asks in every mode
 
-These ask in every mode but `full-access`, whatever you have approved or allowed before. `cx ask --yes` runs none of the first two, but it does run the edits of the third.
+These ask in every mode but `full-access`, whatever you have approved or allowed before. `cx ask --yes` does not run them.
 
-- **Secret files:** `.env` and `.env.*` (but not `.env.example`, `.env.sample` and `.env.template`), `*.pem`, `*.key`, `id_rsa*`, `id_ecdsa*` and `id_ed25519*` (but not `*.pub`), `.netrc`, `.git-credentials`, `.pypirc`, `~/.npmrc`, and everything in `~/.ssh`, `~/.aws`, `~/.gnupg`, `~/.kube`, `~/.docker`, `~/.config/gcloud` and `~/.config/gh`. This counts for the tools that read and edit files, and for commands that name such a file. A word that is only a search pattern is no file: `grep event.key a.c` is fine. `grep` leaves secret files out of a search and says so, and `glob` lists their names.
+- **Secret files:** `.env` and `.env.*` (but not `.env.example`, `.env.sample` and `.env.template`), `*.pem`, `*.key`, `id_rsa*`, `id_ecdsa*` and `id_ed25519*` (but not `*.pub`), `.netrc`, `.git-credentials`, `.pypirc`, `~/.npmrc`, and everything in `~/.ssh`, `~/.aws`, `~/.gnupg`, `~/.kube`, `~/.docker`, `~/.config/gcloud` and `~/.config/gh`.
+  - This counts for the tools that read and edit files, and for commands that have the file's name written out (`cat .env`).
+  - A name that the shell makes does not count: `cat .env*`, `cat .e?v` and `grep -rn SECRET .` print `.env`, even with `--yes`. Only cx's own `grep` tool leaves secret files out of a search, and says so; the command `grep` does not. `glob` lists their names.
+  - A word that is only a search pattern is no file: `grep event.key a.c` is fine.
 - **Dangerous commands:** `rm` with both a recursive and a force option; `sudo`, `doas`, `su`; a `git push` that overwrites or deletes (`--force`, `-f`, `--delete`, `+branch`, `:branch`); a shell that reads a pipe, such as `curl … | sh`; `mkfs`; `dd` to a device (but not `/dev/null`); `chmod` with `777`, `a+w` or `o+w`. cx also looks inside `$(…)`, `bash -c '…'`, `env`, `xargs`, `time`, `nohup`, `find -exec` and the like.
-- **Edits of `.git`, `.cx` and `cx.jsonc`**, in any folder, also with an approval for edits: they change what git and cx do.
 
 This is there for accidents, not for attacks. A script, or another program, can do the same things without cx noticing, and `find -delete` is not on the list.
 
-cx's own sign-ins, sessions and config are closed to the file tools in every mode, without a question: see [the UI guide](ui.md#permission-prompts). A command such as `cat ~/.cx/auth.json` is not refused; it asks, and runs in `full-access`.
+**Edits of `.git`, `.cx` and `cx.jsonc`**, in any folder, ask in every mode but `full-access`, also when you approved edits: they change what git and cx do. This holds for the tools that edit files only, and less than the list above:
+
+- an `allow` rule for `edit` that names the path lifts it, and `--yes` runs it;
+- commands are not looked at: `touch .git/hooks/x` or `cp a .cx/z` run when a rule such as `allow shell touch *` or an approval of `touch …` covers them.
+
+cx's own sign-ins, sessions and config are closed to the file tools in every mode, without a question: see [the UI guide](ui.md#permission-prompts). This is about the file tools. A command such as `cat ~/.cx/auth.json` is not refused; it asks, and runs in `full-access`.
 
 ## Commands that only read
 
@@ -42,7 +51,7 @@ In `auto`, these run without a question, with their usual options, and only on f
 
 They may be joined with `|`, `&&` and `;`. A line with anything else in it asks: variables, `*`, redirections to a file, `cd`, `grep -r`, `tail -f`, `git -C`. cx asks too when it is not sure: with fish as your shell, or when the program that would run is inside the project.
 
-`git` can start other programs through its settings. Before it runs, cx reads the repository's settings and index, and asks when it finds something it does not know: a key outside a short list, submodules, partial clones, sparse checkouts, a repository that shares objects (`--shared`, `--reference`), the `reftable` format, or an index written with `index.threads` or `index.recordEndOfIndexEntries`. git then runs without hooks and helper programs of the project, with its own `medium` log format, and without the project's folders in `PATH` (a `git-lfs` that is only in `node_modules` is not found).
+`git` can start other programs through its settings, so before it runs cx looks at the repository, and asks when it finds settings it does not know, submodules, partial or sparse clones, or other unusual things (see Limits). git then runs without the hooks and helper programs of the project.
 
 Builds and tests ask in `auto`, because they run code that the model may just have written. You can approve them once for the project.
 
@@ -59,7 +68,7 @@ The prompt offers up to four keys:
 
 Esc stops the turn. After `a` or `p`, cx first shows exactly what it will remember. `y` remembers it and runs the call. `n` and Esc go back, and Ctrl-C stops the turn. If you stop the turn while cx is storing an approval, nothing is stored.
 
-All these keys count only when the prompt has been on the screen for 300 ms and you have typed nothing for a second, also the `y` of the second step. Letters that arrive together with a `y` (a paste, or typing that runs on) are text and answer nothing. See [the UI guide](ui.md#permission-prompts).
+All these keys count only when the prompt has been on the screen for 300 ms and you have typed nothing for a second, also the `y` of the second step. Letters that follow a `y` within about 50 ms, in practice a paste, are text and answer nothing. A `y` that you type by hand after a pause of a second answers, also in the middle of a word: take care when you pause while you type a message. See [the UI guide](ui.md#permission-prompts).
 
 | For | cx remembers |
 |---|---|
@@ -69,7 +78,10 @@ All these keys count only when the prompt has been on the screen for 300 ms and 
 | a well-known command | its beginning, shown as `zig build test …`: any words may follow |
 | any other command | exactly these words |
 
-Well-known commands are the usual subcommands of `git`, `npm`, `cargo`, `go`, `zig` and similar tools, test runners and formatters, and a few plain commands such as `ls`, `mkdir` or `touch`. A remembered beginning also covers arguments that you have not seen. `a` and `p` are missing when one approval cannot describe the call: a line with several commands, `$`, `*`, redirections and the like, anything that always asks, and a folder that is `/`, your home folder or above it. For a site, cx remembers the host in lower case, with its port when that is not the usual one. Another spelling of the same address counts as another site.
+- Well-known commands are the usual subcommands of `git`, `npm`, `cargo`, `go`, `zig` and similar tools, test runners and formatters, and a few plain commands such as `ls`, `cat`, `mkdir` or `touch`.
+- A remembered beginning also covers arguments that you have not seen. For `cat`, `ls`, `touch` and the like it covers only files in the project, but it does not look at `.git`, `.cx` or `cx.jsonc`: after `a` for `touch made`, `touch .git/hooks/x` runs without a question.
+- `a` and `p` are missing when one approval cannot describe the call: a line with several commands, `$`, `*`, redirections and the like, a command that names a file outside the project (`cat /etc/hosts`), anything that always asks, and a folder that is `/`, your home folder or above it.
+- For a site, cx remembers the host in lower case, with its port when that is not the usual one.
 
 `/clear`, `/resume` and leaving end the approvals of a session. Those of a project are in `~/.cx/permissions.json`, at most 1,000 per project, kept under the project's folder: if another project later takes the same folder, it gets them too. Commands are stored as plain text, also a token that you typed into one. A `permissions.json` that is a link is replaced by a file, and a broken one is not used and not overwritten. When cx cannot store an approval (another cx holds the file for more than a second, or the file is broken), the call still runs and cx says that it was not remembered.
 
@@ -101,39 +113,45 @@ In `~/.cx/config.jsonc`:
 
 Without a `pattern`, a rule covers everything of its tool. A file may have 500 rules.
 
-- "deny" always wins, in every mode, with `--yes` and in `full-access`.
+- "deny" always wins where it matches, in every mode, with `--yes` and in `full-access`. What a rule can see is limited, see below.
 - Of the other rules, the last one that matches decides. An approval that you gave in a prompt comes after your rules.
 - "ask" and "deny" match when any part of a command line matches. "allow" matches only a line that is one simple command, so `allow touch *` does not cover `touch a && echo b`.
-- "allow" does not lift what always asks, and covers `.git`, `.cx` and `cx.jsonc` only when the pattern names them without `*`: `allow edit src` does not cover `src/.git`.
-- A site without a port covers only the usual port of its scheme, so `deny example.com` does not stop `example.com:8080`. `*.example.com` in "ask" and "deny" covers every port, in "allow" only the usual one.
-- A "deny" or "ask" rule for `read` also counts for the commands in the list above when they name a file: `deny read .env` stops `cat .env` in every mode. Globs (`cat gen/*`), `cd gen && cat b.txt` and input redirections (`wc < gen/b.txt`) are looked at too. When cx cannot tell whether a rule covers a file, it asks. It does not see through `cat $x`, `python x.py`, or `echo a | xargs cat`.
+- "allow" does not lift what always asks, except the edit tools' ask for `.git`, `.cx` and `cx.jsonc` when the pattern names them without `*`: `allow edit src` does not cover `src/.git`.
+- A site without a port covers only the usual port of its scheme, so `deny example.com` does not stop `example.com:8080`. To cover every port, write `*.example.com`, which also covers `example.com` itself; in "allow" it still covers only the usual port.
+- A site pattern is compared with the address as cx reads it: case, a trailing dot and `%61` escapes do not matter, but `127.1`, `2130706433` and `bücher.de` (against `xn--bcher-kva.de`) are other sites. A "deny" for one spelling misses the others.
+- A "deny" or "ask" rule for `read` also counts for the commands `ls`, `pwd`, `cat`, `head`, `tail`, `wc`, `file`, `stat`, `which`, `echo`, `uname`, `basename`, `dirname`, `true` and `grep` when they name a file: `deny read .env` stops `cat .env` in every mode. Globs (`cat gen/*`), `cd gen && cat b.txt` and input redirections (`wc < gen/b.txt`) are looked at too, and when cx cannot tell whether a rule covers a file, it asks. A rule does not see:
+  - `git`: with `deny read gen/`, `git diff gen/b.txt` and `git log -p gen/b.txt` show the file, and `git show HEAD:.env` prints `.env` in `full-access`;
+  - what `grep -r` or `ls -R` find below a folder, and other programs such as `sed`, `cp`, `diff` or `python`;
+  - `cat $x` and `echo a | xargs cat`;
+  - commands at all, for `edit` rules: `deny edit migrations/**` does not stop `touch migrations/a`.
 - When cx cannot read a command line and a "deny" rule could cover it, it asks, in every mode, and `--yes` does not answer.
 - Words before a subcommand are skipped only for `git`: `deny shell git push *` stops `git -C d push`, but `deny shell npm test` does not stop `npm --prefix d test`. A `*` glued to the last word (`git push*`) is that character only; cx warns.
-- On macOS `/tmp` is `/private/tmp`, and a path is compared in both spellings. A "deny" for either spelling works: `{ "tool": "read", "pattern": "/tmp/data/**", "action": "deny" }`. An "allow" has to match both: `{ "tool": "read", "pattern": "/**/tmp/data/**", "action": "allow" }`.
+- On macOS `/tmp` is `/private/tmp`, and the same holds for any symlink: a "deny" has to name the real path. `{ "tool": "read", "pattern": "/private/tmp/data/**", "action": "deny" }` stops both spellings, a rule for `/tmp/data/**` only the first. An "allow" has to fit both spellings, as `/**/tmp/data/**` does, but that also allows `/var/tmp/data/` and every other `.../tmp/data/`.
 
 ### Rules of a project
 
-`cx.jsonc` and `.cx/config.jsonc` may have "ask" and "deny" rules, and they hold in every mode. "allow" and `permission_mode` are ignored there, with a warning: a project that you have just cloned must not decide what runs. When cx does not understand a project's rule, it asks before every call that the rule could deny.
+`cx.jsonc` and `.cx/config.jsonc` may have "ask" and "deny" rules, and they hold in every mode, within what a rule can see (see above). "allow" and `permission_mode` are ignored there, with a warning: a project that you have just cloned must not decide what runs. When cx does not understand a project's rule, it asks before every call that the rule could deny.
 
 ## Without a terminal
 
 `cx ask` cannot ask, so it refuses what would ask, and ends with exit code 2. That includes reading outside the project. A call that a "deny" rule refuses does not change the exit code.
 
 - `--mode` chooses another mode.
-- `--yes` runs what would ask, but not what always asks, and not a command that a "deny" rule might cover.
-- `--mode full-access` runs everything that no rule refuses or asks for; with `--yes`, also what a rule asks for. It does not run a command that a "deny" rule might cover.
+- `--yes` runs what would ask, but not what always asks (a secret file that is named, a dangerous command) and not a command that a "deny" rule might cover.
+- `--mode full-access` runs everything except what a "deny" rule covers or might cover, and what a rule asks for; with `--yes`, the last is run too. The file tools still refuse cx's own files.
 - The file tools never open cx's own sign-ins, sessions and config, in any mode.
 
 ## Web pages
 
 When a page sends cx to another site, or from `https` to `http`, cx does not follow. The model gets the new address and has to ask for it.
 
-cx refuses `https` through a proxy (`HTTPS_PROXY` or `ALL_PROXY`, also in lower case), and says so, because the standard library of this Zig version would send the request without encryption. Unset the variable for cx, or put the host in `NO_PROXY`. `socks5://` addresses are ignored. Earlier versions of cx did send such requests unencrypted: if you used cx with an `https` proxy, replace your API keys and sign in again.
+cx refuses `https` through a proxy (`HTTPS_PROXY` or `ALL_PROXY`, also in lower case), and says so, because the standard library of this Zig version would send the request without encryption. Unset the variable for cx, or put the host in `NO_PROXY`. With a `socks5://` address cx connects directly. Earlier versions of cx did send such requests unencrypted: if you used cx with a proxy for `https`, replace your API keys and sign in again.
 
 ## Limits
 
+- `git` asks in `auto` also for: a repository that shares objects (`--shared`, `--reference`), the `reftable` format, `git lfs install --local`, and an index written with `index.threads` or `index.recordEndOfIndexEntries`. It runs with the log format `medium` and without the project's folders in `PATH`, so a `git-lfs` that is only in `node_modules` is not found.
 - A program that your own git settings name by a relative path (`diff.external`, `diff.*.textconv`, `filter.*`) can be the project's, and runs.
 - Other linked worktrees of a repository, and a link made with `npm link`, are not looked for in `PATH`.
 - `git diff`, `git show` and `git log -p` print a tracked secret file, such as a changed `.env`, without a question when they do not name it.
 - Your own start-up files, such as `~/.zshenv`, can change `PATH` after cx has looked at it.
-- cx does not know which files an arbitrary command touches.
+- cx does not know which files an arbitrary command touches. A "deny" rule is no protection against the cases under Rules; only a question is.

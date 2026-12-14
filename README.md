@@ -48,7 +48,7 @@ Or run one turn without it:
 cx ask --model anthropic/claude-sonnet-5-5 "explain src/main.zig"
 ```
 
-`--yes` runs what would ask, but not what is dangerous, secret or maybe denied by a rule, and `--json` writes the events to stdout as NDJSON:
+`--yes` runs what would ask, but not dangerous commands, calls that name a secret file, or what a "deny" rule may cover, and `--json` writes the events to stdout as NDJSON:
 
 ```sh
 cx ask --yes --model anthropic/claude-sonnet-5-5 "fix the failing test"
@@ -77,7 +77,7 @@ Set a default model in `~/.cx/config.jsonc` (`{"model": "anthropic/claude-sonnet
 
 cx has no telemetry, analytics, crash reporting, or update checks. It connects only to the model providers you configure (and their sign-in endpoints) and to URLs a `web_fetch` tool call asks for.
 
-cx refuses `https` through a proxy (`HTTPS_PROXY` or `ALL_PROXY`, also in lower case) and says so, because the standard library of this Zig version would send the request without encryption. Unset the variable for cx, or put the host in `NO_PROXY`. Earlier versions of cx did send such requests unencrypted: if you used one with an `https` proxy, replace your API keys and sign in again.
+cx refuses `https` through a proxy (`HTTPS_PROXY` or `ALL_PROXY`, also in lower case) and says so, because the standard library of this Zig version would send the request without encryption. Unset the variable for cx, or put the host in `NO_PROXY`. Earlier versions of cx did send such requests unencrypted: if you used one with a proxy for `https`, replace your API keys and sign in again.
 
 ## Development
 
