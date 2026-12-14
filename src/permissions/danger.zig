@@ -74,9 +74,14 @@ fn opensToAll(mode: []const u8) bool {
 pub fn gitSubcommand(args: []const []const u8) []const []const u8 {
     var i: usize = 0;
     while (i < args.len and args[i].len > 1 and args[i][0] == '-') : (i += 1) {
-        if (isOneOf(&.{ "-C", "-c", "--git-dir", "--work-tree", "--namespace", "--exec-path", "--super-prefix", "--config-env", "--attr-source" }, args[i])) i += 1;
+        if (gitOptionTakesWord(args[i])) i += 1;
     }
     return args[@min(i, args.len)..];
+}
+
+/// Whether the value of this option before git's subcommand is the next word.
+pub fn gitOptionTakesWord(arg: []const u8) bool {
+    return isOneOf(&.{ "-C", "-c", "--git-dir", "--work-tree", "--namespace", "--exec-path", "--super-prefix", "--config-env", "--attr-source" }, arg);
 }
 
 fn ofGit(all: []const []const u8, written: []const []const u8) ?[]const u8 {

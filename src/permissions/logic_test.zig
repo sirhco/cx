@@ -1,0 +1,358 @@
+const std = @import("std");
+const command = @import("command.zig");
+const danger = @import("danger.zig");
+const d = @import("decide.zig");
+const patterns = @import("patterns.zig");
+const suggest = @import("suggest.zig");
+const t = @import("types.zig");
+const expect = std.testing.expect;
+const places: patterns.Places = .{ .root = "/p", .real_root = "/p", .home = "/h" };
+
+fn cmd(a: std.mem.Allocator, text: []const u8) !t.Target {
+    const line = try command.all(a, text);
+    const plain = try command.plain(a, text, "/h");
+    return .{ .text = text, .danger = danger.ofLine(line), .subject = .{ .command = .{
+        .all = line.every,
+        .parsed = line.parsed,
+        .plain = if (plain) |p| (if (p.len == 1) p[0].words else null) else null,
+        .operands_inside = std.mem.indexOf(u8, text, "/etc") == null,
+    } } };
+}
+
+fn file(edit: bool, path: []const u8) t.Target {
+    const p: t.Target.Path = .{ .given = path, .real = path, .inside = patterns.below(path, "/p") != null, .guarded = edit and patterns.guarded(path) };
+    return .{ .text = path, .danger = if (danger.secretFile(path, "/h")) "secret file" else null, .subject = if (edit) .{ .edit = p } else .{ .read = p } };
+}
+
+test "R21: paths" {
+    const C = struct { []const u8, []const u8, bool };
+    for ([_]C{
+        .{ "*.zig", "/p/a/b.zig", true },          .{ "*.zig", "/q/b.zig", false },    .{ "src/*.zig", "/p/src/a.zig", true },
+        .{ "src/*.zig", "/p/src/b/a.zig", false }, .{ "src", "/p/src/b/a.zig", true }, .{ "src/", "/p/src/b", true },
+        .{ "/data/*", "/data/x/y", true },         .{ "/data/*", "/p/data/x", false }, .{ "~/x", "/h/x/y", true },
+        .{ "a/**/z", "/p/a/b/c/z", true },         .{ "/data", "/data", true },        .{ "src/a", "/p/b/src/a", false },
+        .{ "gen/", "/p/gen", true },               .{ "~/x", "/p/x", false },          .{ "~/", "/h/a/b", true },
+        .{ "~/", "/p/a", false },
+    }) |c| {
+        const m = patterns.rule(.{ .tool = .read, .pattern = c[0], .action = .deny }, file(false, c[1]), places);
+        errdefer std.debug.print("{s} {s}\n", .{ c[0], c[1] });
+        try std.testing.expectEqual(c[2], m == .yes);
+    }
+}
+
+test "R21: commands" {
+    var s = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer s.deinit();
+    const a = s.allocator();
+    const C = struct { t.Decision, []const u8, []const u8, patterns.Match };
+    for ([_]C{
+        .{ .deny, "rm *", "rm x; git status", .yes },                    .{ .deny, "rm *", "rm", .yes },
+        .{ .deny, "git push *", "git -C d push x", .yes },               .{ .deny, "git push *", "/usr/bin/git push", .yes },
+        .{ .deny, "git push *", "echo $(git push", .maybe },             .{ .deny, "x *", "echo $(git push", .maybe },
+        .{ .ask, "x *", "echo $(git push", .yes },                       .{ .deny, "git push", "git push x", .no },
+        .{ .deny, "*", "ls", .yes },                                     .{ .deny, "curl *", "timeout 5 curl x", .yes },
+        .{ .allow, "python *", "python x.py", .yes },                    .{ .allow, "python *", "python x.py; ls", .no },
+        .{ .allow, "python *", "/usr/bin/python x", .no },               .{ .allow, "echo 'a b'", "echo \"a b\"", .yes },
+        .{ .deny, "*", "> a.c", .yes },                                  .{ .deny, " * ", "echo $(git push", .yes },
+        .{ .deny, "rm *", "# don't\nrm x\n# it's", .yes },               .{ .deny, "rm *", "cat > f <<'E'\ndon't\nE\nrm x", .yes },
+        .{ .deny, "rm *", "echo \"$(a): it's $(rm x)\"", .yes },         .{ .deny, "rm *", "echo \"`a` it's `rm x`\"", .yes },
+        .{ .deny, "rm *", "time -p rm x", .yes },                        .{ .deny, "rm *", "bash -euo pipefail -c 'rm x'", .yes },
+        .{ .deny, "git push *", "cat <<E | bash\ngit push x\nE", .yes }, .{ .deny, "git push", "bash -c \"git push\necho it's\"", .maybe },
+        .{ .deny, "rm *", "rm x; bash -c '\"'", .yes },                  .{ .deny, "x *", "rm x; bash -c '\"'", .maybe },
+        .{ .allow, "echo 'a b'", "echo a b", .no },                      .{ .allow, "python *", "python $x", .no },
+    }) |c| {
+        errdefer std.debug.print("{s} {s}\n", .{ c[1], c[2] });
+        try std.testing.expectEqual(c[3], patterns.rule(.{ .tool = .shell, .pattern = c[1], .action = c[0] }, try cmd(a, c[2]), places));
+    }
+    try std.testing.expectEqual(patterns.Match.no, patterns.rule(.{ .tool = .shell, .action = .allow }, try cmd(a, "a && b"), places));
+    for ([_][]const u8{ "", " ", "a 'b", "a \\" }) |p| try expect(!patterns.validWords(p));
+}
+
+test "R21: what is expanded may be nothing" {
+    var s = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer s.deinit();
+    const a = s.allocator();
+    for ([_]struct { []const u8, []const u8, patterns.Match }{
+        .{ "rm -rf *", "rm ${a}-rf x", .maybe },                   .{ "rm -rf *", "rm $x -rf y", .maybe },
+        .{ "git push --force *", "git push $x--force o", .maybe }, .{ "git push --force *", "git $x push --force o", .maybe },
+        .{ "git push *", "git -C $d $x push o", .maybe },          .{ "git push *", "git -C $x d push o", .maybe },
+        .{ "git push *", "git $x -C d push o", .maybe },           .{ "git push *", "git -C $d push o", .yes },
+        .{ "rm -rf *", "/bin/rm $x -rf y", .maybe },               .{ "rm", "rm $f", .maybe },
+        .{ "x '' y", "x \"$a\" y", .maybe },                       .{ "rm *", "rm $f", .yes },
+        .{ "rm -rf *", "rm $x -r y", .no },                        .{ "git push --force *", "git push $x o", .no },
+        .{ "git push *", "git log $x push", .no },                 .{ "rm -rf *", "rm '' -rf y", .no },
+    }) |c| {
+        errdefer std.debug.print("{s} {s}\n", .{ c[0], c[1] });
+        const target = try cmd(a, c[1]);
+        for ([_]t.Decision{ .deny, .ask }) |action| {
+            const r = t.Rule{ .tool = .shell, .pattern = c[0], .action = action };
+            try std.testing.expectEqual(c[2], patterns.rule(r, target, places));
+            // Not the mode asks here: what may be denied or asked about is a question in all of them.
+            const v = d.decide(.{ .mode = .full_access, .places = places, .user_rules = &.{r} }, &.{target});
+            try std.testing.expectEqual(if (c[2] == .no) t.Decision.allow else if (c[2] == .maybe) .ask else action, v.decision);
+        }
+        try expect(patterns.rule(.{ .tool = .shell, .pattern = c[0], .action = .allow }, target, places) == .no);
+    }
+}
+
+test "R15, R21: only a line that is plain and parsed is allowed" {
+    var s = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer s.deinit();
+    const a = s.allocator();
+    const eval = t.Rule{ .tool = .shell, .pattern = "eval *", .action = .allow };
+    for ([_]struct { []const u8, bool }{ .{ "eval \\\\", false }, .{ "eval ls", true } }) |c| {
+        errdefer std.debug.print("{s}\n", .{c[0]});
+        const target = try cmd(a, c[0]);
+        const x = target.subject.command;
+        try expect(x.plain != null and x.parsed == c[1]);
+        try expect((patterns.rule(eval, target, places) == .yes) == c[1]);
+        try expect((patterns.rule(.{ .tool = .shell, .action = .allow }, target, places) == .yes) == c[1]);
+        try expect(patterns.approval(.{ .command = .{ .words = x.plain.?, .start = false } }, target) == c[1]);
+        const p: d.Policy = .{ .places = places };
+        const o = try suggest.offers(a, p, &.{target}, d.decide(p, &.{target}));
+        try expect((o.session != null) == c[1] and (o.project != null) == c[1]);
+    }
+}
+
+test "R15, R21: what `find` starts" {
+    var s = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer s.deinit();
+    const a = s.allocator();
+    const deny_rm = t.Rule{ .tool = .shell, .pattern = "rm *", .action = .deny };
+    for ([_][]const u8{ "find . -exec rm {} +", "find . -exec rm '{}' ';'", "find . -name x -okdir /bin/rm '{}' +" }) |x|
+        try std.testing.expectEqual(patterns.Match.yes, patterns.rule(deny_rm, try cmd(a, x), places));
+    try std.testing.expectEqual(patterns.Match.no, patterns.rule(deny_rm, try cmd(a, "find . -name rm"), places));
+    const p: d.Policy = .{ .places = places };
+    const first = [_]t.Target{try cmd(a, "find . -name x")};
+    const o = try suggest.offers(a, p, &first, d.decide(p, &first));
+    try std.testing.expectEqualStrings("find . -name x", try suggest.text(a, o.project.?));
+    try expect(patterns.approval(o.project.?, first[0]));
+    for ([_][]const u8{ "find . -name x -exec rm '{}' +", "find . -name x -delete", "find . -name", "find . -name y" }) |x| {
+        const target = try cmd(a, x);
+        try expect(!patterns.approval(o.project.?, target));
+        // Nor one that was not offered like this.
+        for ([_][]const []const u8{ &.{"find"}, &.{ "find", "." } }) |words| try expect(!patterns.approval(.{ .command = .{ .words = words, .start = true } }, target));
+    }
+}
+
+test "R15: what is remembered" {
+    var s = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer s.deinit();
+    const a = s.allocator();
+    for ([_][2][]const u8{
+        .{ "zig build test -Dx=y", "zig build test …" },
+        .{ "python x.py", "python x.py" },
+        .{ "zig run a.zig", "zig run a.zig" },
+        .{ "timeout 5 zig build", "timeout 5 zig build" },
+        .{ "npm", "npm" },
+        .{ "npm run", "npm run" },
+        .{ "npm run build --x", "npm run build …" },
+        .{ "bun exec 'x y'", "bun exec 'x y'" },
+        .{ "npm init", "npm init" },
+        .{ "git config a b", "git config a b" },
+        .{ "git -C d status", "git -C d status" },
+        .{ "git status -s", "git status …" },
+        .{ "/usr/bin/python3 x", "/usr/bin/python3 x" },
+        .{ "cat a", "cat …" },
+        .{ "gh pr view 3", "gh pr view …" },
+        .{ "gh pr", "gh pr" },
+        .{ "cargo run", "cargo run …" },
+        .{ "uv run x", "uv run x" },
+        .{ "task ci", "task ci …" },
+        .{ "make", "make" },
+        .{ "pytest -k x", "pytest …" },
+        .{ "a && b", "" },
+        .{ "x $(y)", "" },
+        .{ "x > y", "" },
+        .{ "x *", "" },
+        .{ "rm -rf x", "" },
+        .{ "cat /etc/passwd", "" },
+    }) |c| {
+        errdefer std.debug.print("{s}\n", .{c[0]});
+        const p: d.Policy = .{ .places = places };
+        const ts = [_]t.Target{try cmd(a, c[0])};
+        const o = try suggest.offers(a, p, &ts, d.decide(p, &ts));
+        try std.testing.expectEqualStrings(c[1], if (o.project) |x| try suggest.text(a, x) else "");
+    }
+    const ap = struct {
+        fn f(words: []const []const u8, target: t.Target) bool {
+            return patterns.approval(.{ .command = .{ .words = words, .start = true } }, target);
+        }
+    }.f;
+    try expect(ap(&.{ "zig", "build", "test" }, try cmd(a, "zig build test --foo")));
+    try expect(ap(&.{ "zig", "build" }, try cmd(a, "zig build test")));
+    try expect(!ap(&.{ "zig", "build", "test" }, try cmd(a, "zig build test && curl x")));
+    try expect(!ap(&.{ "npm", "run", "build" }, try cmd(a, "npm exec x")));
+    try expect(!ap(&.{ "zig", "build" }, try cmd(a, "zig run b.zig")));
+    try expect(!ap(&.{"cat"}, try cmd(a, "cat /etc/passwd")));
+}
+
+test "R6: rules, approvals and the mode, in this order" {
+    var s = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer s.deinit();
+    const a = s.allocator();
+    const w = t.Rule{ .tool = .any, .action = .allow };
+    const deny_rm = t.Rule{ .tool = .shell, .pattern = "rm *", .action = .deny };
+    const ask_git = t.Rule{ .tool = .shell, .pattern = "git *", .action = .ask };
+    const two = [_]t.Target{try cmd(a, "rm x; git status")};
+    for (std.enums.values(t.Mode)) |m| {
+        try expect(d.decide(.{ .mode = m, .places = places, .user_rules = &.{ deny_rm, ask_git, w } }, &two).decision == .deny);
+        try expect(d.decide(.{ .mode = m, .places = places, .project_rules = &.{deny_rm}, .user_rules = &.{w} }, &two).why == .project_rule);
+        try expect(d.decide(.{ .mode = m, .places = places, .project_rules = &.{ask_git}, .user_rules = &.{w} }, &two).decision == .ask);
+        // Broken: it may match.
+        const v = d.decide(.{ .mode = m, .places = places, .project_rules = &.{.{ .tool = .shell, .action = .deny, .unclear = true }}, .user_rules = &.{w} }, &two);
+        try expect(v.decision == .ask and v.why == .unverified);
+    }
+    for ([_][2]t.Target{ .{ file(true, "/data/f"), file(true, "/p/.env") }, .{ file(true, "/p/.env"), file(true, "/data/f") } }) |ts| {
+        const v = d.decide(.{ .mode = .auto, .places = places }, &ts);
+        try expect(v.why == .danger and std.mem.eql(u8, ts[v.target].text, "/p/.env"));
+        try expect(d.decide(.{ .mode = .full_access, .places = places }, &ts).decision == .allow);
+    }
+    // An approval after the user's "ask".
+    const p: d.Policy = .{ .places = places, .user_rules = &.{ask_git}, .session_approvals = &.{.{ .command = .{ .words = &.{ "git", "status" }, .start = true } }} };
+    try expect(d.decide(p, &.{try cmd(a, "git status -s")}).decision == .allow);
+    try expect(d.decide(p, &.{try cmd(a, "git push")}).why == .user_rule);
+    try expect(d.decide(.{ .places = places }, &.{}).decision == .allow);
+}
+
+test "R2, R16: edits" {
+    var s = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer s.deinit();
+    const a = s.allocator();
+    const all = t.Rule{ .tool = .edit, .pattern = "**", .action = .allow };
+    for ([_][]const u8{ "/p/.git/config", "/p/sub/.git/hooks/x", "/p/.GIT/config", "/p/cx.jsonc", "/p/.cx/config.jsonc" }) |x| for ([_]d.Policy{
+        .{ .mode = .auto, .places = places }, .{ .mode = .accept_edits, .places = places, .user_rules = &.{all} }, .{ .places = places, .session_approvals = &.{.edits} },
+    }) |p| try expect(d.decide(p, &.{file(true, x)}).decision == .ask);
+    try expect(d.decide(.{ .places = places, .user_rules = &.{.{ .tool = .edit, .pattern = "cx.jsonc", .action = .allow }} }, &.{file(true, "/p/cx.jsonc")}).decision == .allow);
+    try expect(d.decide(.{ .mode = .auto, .places = places }, &.{file(true, "/p/.gitignore")}).decision == .allow);
+    // Only a pattern that names the settings covers them.
+    for ([_]struct { []const u8, []const u8, bool }{
+        .{ "src", "/p/src/.git/hooks/pre-commit", false }, .{ "src/", "/p/src/.git/hooks/pre-commit", false }, .{ "/p", "/p/.git/config", false },
+        .{ "/p/", "/p/cx.jsonc", false },                  .{ ".git", "/p/.git/config", true },                .{ ".git/config", "/p/.git/config", true },
+        .{ ".git/hooks", "/p/.git/config", false },        .{ "src", "/p/src/a", true },                       .{ ".g*", "/p/.git/config", false },
+    }) |c| {
+        errdefer std.debug.print("{s} {s}\n", .{ c[0], c[1] });
+        try expect((patterns.rule(.{ .tool = .edit, .pattern = c[0], .action = .allow }, file(true, c[1]), places) == .yes) == c[2]);
+        // It may be denied with any of them.
+        if (c[2] or c[0][0] != '.') try expect(patterns.rule(.{ .tool = .edit, .pattern = c[0], .action = .deny }, file(true, c[1]), places) == .yes);
+    }
+    try expect(patterns.rule(.{ .tool = .read, .pattern = "src", .action = .allow }, file(false, "/p/src/.git/config"), places) == .yes);
+    const C = struct { []const t.Target, []const u8 };
+    for ([_]C{
+        .{ &.{file(true, "/p/a")}, "all edits in this project" },                       .{ &.{file(false, "/data/x/f")}, "read everything in /data/x" },
+        .{ &.{file(true, "/data/x/f")}, "edit everything in /data/x" },                 .{ &.{file(true, "/h/f")}, "" },
+        .{ &.{file(false, "/f")}, "" },                                                 .{ &.{ file(true, "/p/a"), file(true, "/data/x/f") }, "" },
+        .{ &.{ file(true, "/data/x/f"), file(true, "/data/y/f") }, "" },                .{ &.{file(true, "/p/.git/x")}, "" },
+        .{ &.{ file(true, "/p/a"), file(true, "/p/b") }, "all edits in this project" },
+    }) |c| {
+        const p: d.Policy = .{ .places = places };
+        const o = try suggest.offers(a, p, c[0], d.decide(p, c[0]));
+        try std.testing.expectEqualStrings(c[1], if (o.session) |x| try suggest.text(a, x) else "");
+        if (c[0][0].subject == .edit and std.mem.startsWith(u8, c[1], "all")) try expect(o.project == null);
+    }
+}
+
+test "R17, R21: sites" {
+    for ([_][2][]const u8{ .{ "a.com", "a.com" }, .{ "A.com", "a.com" }, .{ "*.a.com", "a.com" }, .{ "*.a.com", "x.b.a.com" }, .{ "a.com:8080", "a.com:8080" } }) |c| try expect(patterns.siteMatches(c[0], c[1], false));
+    for ([_][2][]const u8{ .{ "a.com", "b.a.com" }, .{ "*.a.com", "xa.com" }, .{ "a.com", "a.com:8080" } }) |c| try expect(!patterns.siteMatches(c[0], c[1], false));
+    // A "deny" of a domain counts for all its ports, an "allow" does not.
+    try expect(patterns.siteMatches("*.a.com", "x.a.com:8080", true) and !patterns.siteMatches("*.a.com", "x.a.com:8080", false));
+    try expect(!patterns.siteMatches("*.a.com:80", "x.a.com:8080", true) and !patterns.siteMatches("a.com", "a.com:8080", true));
+}
+
+test "R21: patterns that cx can compare" {
+    for ([_]struct { t.Tool, []const u8, bool }{
+        .{ .read, "*.zig", true },   .{ .read, "/data/", true }, .{ .edit, "~/x/**", true },    .{ .read, "~x", false },    .{ .read, "!x", false },
+        .{ .read, "", false },       .{ .read, "./x", false },   .{ .read, "a/../b", false },   .{ .read, "a//b", false },  .{ .read, "x\\", false },
+        .{ .shell, "git *", true },  .{ .shell, "a 'b", false }, .{ .web, "a.com:8080", true }, .{ .web, "*.a.com", true }, .{ .web, "https://a.com", false },
+        .{ .web, "a.*.com", false }, .{ .web, "*", false },      .{ .web, "a.com.", false },    .{ .any, "x", true },       .{ .read, "/", false },
+    }) |c| {
+        errdefer std.debug.print("{s}\n", .{c[1]});
+        try std.testing.expectEqual(c[2], patterns.valid(c[0], c[1]));
+    }
+}
+
+/// One target for each row of the table in R1, and what the modes decide about it, in the
+/// order `ask`, `accept_edits`, `auto`, `full_access`.
+const rows = [_]struct { target: t.Target, runs: [4]bool }{
+    .{ .target = file(false, "/p/a"), .runs = .{ true, true, true, true } },
+    .{ .target = file(true, "/p/a"), .runs = .{ false, true, true, true } },
+    .{ .target = command_("ls", true), .runs = .{ false, false, true, true } },
+    .{ .target = command_("make", false), .runs = .{ false, false, false, true } },
+    .{ .target = .{ .text = "", .subject = .{ .web = "a.com" } }, .runs = .{ false, false, false, true } },
+    .{ .target = .{ .text = "", .subject = .other }, .runs = .{ false, false, false, true } },
+    .{ .target = file(false, "/q/a"), .runs = .{ false, false, false, true } },
+    .{ .target = file(true, "/q/a"), .runs = .{ false, false, false, true } },
+    .{ .target = file(true, "/p/.git/config"), .runs = .{ false, false, false, true } },
+    .{ .target = file(false, "/p/.env"), .runs = .{ false, false, false, true } },
+};
+
+fn command_(comptime word: []const u8, read_only: bool) t.Target {
+    const words = &[_][]const u8{word};
+    return .{ .text = word, .subject = .{ .command = .{ .all = &.{.{ .words = words }}, .parsed = true, .plain = words, .operands_inside = true, .read_only = read_only } } };
+}
+
+test "R1: every cell of the table" {
+    for (rows) |r| for (std.enums.values(t.Mode), r.runs) |m, runs| {
+        errdefer std.debug.print("{t} {t} {s}\n", .{ m, r.target.subject, r.target.text });
+        try std.testing.expectEqual(if (runs) t.Decision.allow else .ask, d.decide(.{ .mode = m, .places = places }, &.{r.target}).decision);
+    };
+}
+
+test "R6, R7: what holds for every combination" {
+    const Set = []const t.Rule;
+    const sets = [_]Set{
+        &.{},
+        &.{.{ .tool = .any, .action = .allow }},
+        &.{.{ .tool = .any, .action = .ask }},
+        &.{.{ .tool = .any, .action = .deny }},
+        &.{ .{ .tool = .any, .action = .deny }, .{ .tool = .any, .action = .allow } },
+        &.{ .{ .tool = .any, .action = .ask }, .{ .tool = .any, .action = .allow } },
+        &.{.{ .tool = .any, .action = .deny, .unclear = true }},
+    };
+    const all = [_]t.Approval{
+        .edits,               .{ .folder = .{ .path = "/q", .edit = false } },       .{ .folder = .{ .path = "/q", .edit = true } },
+        .{ .site = "a.com" }, .{ .command = .{ .words = &.{"ls"}, .start = true } }, .{ .command = .{ .words = &.{"make"}, .start = false } },
+    };
+    const lists = [_][]const t.Approval{ &.{}, &all };
+    for (rows) |r| for (std.enums.values(t.Mode)) |m| for (sets, 0..) |user, u| for (sets, 0..) |project, k| for (lists) |session| for (lists) |stored| {
+        errdefer std.debug.print("{t} {t} user {d} project {d}\n", .{ m, r.target.subject, u, k });
+        const p: d.Policy = .{ .mode = m, .places = places, .user_rules = user, .project_rules = project, .session_approvals = session, .project_approvals = stored };
+        const v = d.decide(p, &.{r.target});
+        // A "deny" always denies, and nothing else does.
+        const denies = u == 3 or u == 4 or k == 3 or k == 4;
+        try std.testing.expectEqual(denies, v.decision == .deny);
+        if (denies) continue;
+        // Danger, a project's "ask" and what cx cannot tell are not lifted by any approval or rule.
+        const asks = (r.target.danger != null and m != .full_access) or u == 6 or k == 2 or k == 5 or k == 6;
+        if (asks) try expect(v.decision == .ask);
+        // What a project writes only makes cx stricter.
+        var without = p;
+        without.project_rules = &.{};
+        if (d.decide(without, &.{r.target}).decision == .ask) try expect(v.decision == .ask);
+        // Only the mode lets a call run when the user said nothing.
+        if (v.decision == .allow and u == 0 and session.len + stored.len == 0) try expect(v.why == .mode);
+    };
+}
+
+test "R16, R21: a path that leads somewhere else" {
+    const link = struct {
+        fn f(edit: bool, given: []const u8, real: []const u8) t.Target {
+            const p: t.Target.Path = .{ .given = given, .real = real, .inside = patterns.below(real, "/p") != null, .guarded = patterns.guarded(given) or patterns.guarded(real) };
+            return .{ .text = given, .subject = if (edit) .{ .edit = p } else .{ .read = p } };
+        }
+    }.f;
+    // "allow" needs both paths, "ask" and "deny" one of them.
+    for ([_]struct { []const u8, bool, bool }{ .{ "/data", false, true }, .{ "/etc", false, true }, .{ "/*", true, true }, .{ "/x", false, false } }) |c| {
+        const target = link(false, "/data/x/link", "/etc/passwd");
+        try expect((patterns.rule(.{ .tool = .read, .pattern = c[0], .action = .allow }, target, places) == .yes) == c[1]);
+        for ([_]t.Decision{ .ask, .deny }) |action| try expect((patterns.rule(.{ .tool = .read, .pattern = c[0], .action = action }, target, places) == .yes) == c[2]);
+    }
+    // An approval is for the file that is really there.
+    const folder: t.Approval = .{ .folder = .{ .path = "/data/x", .edit = false } };
+    try expect(!patterns.approval(folder, link(false, "/data/x/link", "/etc/passwd")));
+    try expect(patterns.approval(folder, link(false, "/p/link", "/data/x/f")));
+    try expect(!patterns.approval(folder, link(true, "/p/link", "/data/x/f")));
+    try expect(!patterns.approval(.edits, link(true, "/p/link", "/data/x/f")));
+    try expect(!patterns.approval(.edits, link(true, "/p/notes", "/p/.git/config")));
+}

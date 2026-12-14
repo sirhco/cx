@@ -1,0 +1,396 @@
+//! What rules and approvals match. An answer is `maybe` when cx cannot tell.
+const std = @import("std");
+const command = @import("command.zig");
+const danger = @import("danger.zig");
+const lex = @import("command_lex.zig");
+const types = @import("types.zig");
+const wildmatch = @import("../shared/shared.zig").wildmatch;
+const Target = types.Target;
+
+pub const Match = enum { no, maybe, yes };
+
+pub const Places = struct {
+    /// The project's root as given, and with symlinks resolved.
+    root: []const u8,
+    real_root: []const u8,
+    home: ?[]const u8,
+    real_home: ?[]const u8 = null,
+};
+
+/// Fewer than the steps after which `wildmatch` gives up and says that nothing matches.
+const max_work = 19_000;
+
+pub fn rule(r: types.Rule, t: Target, at: Places) Match {
+    const for_it = switch (r.tool) {
+        .any => true,
+        .read => t.subject == .read,
+        .edit => t.subject == .edit,
+        .shell => t.subject == .command,
+        .web => t.subject == .web,
+    };
+    if (!for_it) return .no;
+    if (r.unclear) return .maybe;
+    return switch (t.subject) {
+        .other => if (r.pattern == null) .yes else .no,
+        .read, .edit => |p| ofPath(r, p, at),
+        .command => |c| ofCommand(r, c),
+        .web => |site_| if (r.pattern) |p| yes(siteMatches(p, site_, r.action != .allow)) else .yes,
+    };
+}
+
+fn yes(b: bool) Match {
+    return if (b) .yes else .no;
+}
+
+// ---------------------------------------------------------------- paths
+
+fn ofPath(r: types.Rule, p: Target.Path, at: Places) Match {
+    const allow = r.action == .allow;
+    if (allow and p.guarded and (r.pattern == null or hasGlob(r.pattern.?))) return .no;
+    const pattern = r.pattern orelse return .yes;
+    const a = onePath(pattern, p.given, at, p, allow);
+    const b = onePath(pattern, p.real, at, p, allow);
+    if (allow) return yes(a == .yes and b == .yes);
+    if (a == .yes or b == .yes) return .yes;
+    return if (a == .maybe or b == .maybe) .maybe else .no;
+}
+
+/// Whether cx can compare paths with `pattern`: as in `.gitignore`, without `!`, and either
+/// relative, absolute or with `~/` at its start.
+pub fn validPath(pattern: []const u8) bool {
+    if (pattern.len == 0 or pattern[0] == '!' or pattern[pattern.len - 1] == '\\') return false;
+    if (std.mem.indexOfScalar(u8, pattern, 0) != null) return false;
+    if (pattern[0] == '~' and !std.mem.startsWith(u8, pattern, "~/")) return false;
+    const body = if (pattern[0] == '/') pattern[1..] else pattern;
+    const inner = if (std.mem.endsWith(u8, body, "/")) body[0 .. body.len - 1] else body;
+    // These would never match, as paths do not have them.
+    var parts = std.mem.splitScalar(u8, inner, '/');
+    while (parts.next()) |p| if (command.isOneOf(&.{ "", ".", ".." }, p)) return false;
+    return true;
+}
+
+/// A host, with or without a port, or `*.` and a domain.
+pub fn validSite(pattern: []const u8) bool {
+    const host = if (std.mem.startsWith(u8, pattern, "*.")) pattern[2..] else pattern;
+    if (host.len == 0 or host[0] == '.' or host[host.len - 1] == '.') return false;
+    for (host) |c| if (c <= 0x20 or c == 0x7f or std.mem.indexOfScalar(u8, "*/?#@", c) != null) return false;
+    return std.mem.indexOf(u8, host, "..") == null;
+}
+
+/// Whether `pattern` can be compared with what `tool` touches.
+pub fn valid(tool: types.Tool, pattern: []const u8) bool {
+    if (pattern.len > types.max_pattern_bytes) return false;
+    return switch (tool) {
+        .read, .edit => validPath(pattern),
+        .shell => validWords(pattern),
+        .web => validSite(pattern),
+        .any => validPath(pattern) and validWords(pattern),
+    };
+}
+
+fn hasGlob(pattern: []const u8) bool {
+    return std.mem.indexOfAny(u8, pattern, "*?[\\") != null;
+}
+
+fn onePath(pattern: []const u8, path: []const u8, at: Places, p: Target.Path, allow: bool) Match {
+    if (pattern[0] == '/') return glob(pattern, path, true, p, allow);
+    if (std.mem.startsWith(u8, pattern, "~/")) {
+        const home = at.home orelse return .maybe;
+        const rel = below(path, home) orelse below(path, at.real_home orelse home) orelse return .no;
+        if (pattern.len == 2) return yes(!(allow and p.guarded));
+        return glob(pattern[1..], rel, true, p, allow);
+    }
+    const rel = below(path, at.real_root) orelse below(path, at.root) orelse return .no;
+    const body = std.mem.trimEnd(u8, pattern, "/");
+    const anchored = std.mem.indexOfScalar(u8, body, '/') != null;
+    return glob(pattern, if (anchored) rel[@min(1, rel.len)..] else rel, anchored, p, allow);
+}
+
+/// `path` from the slash after `folder` on; empty for the folder itself.
+pub fn below(path: []const u8, folder: []const u8) ?[]const u8 {
+    const f = std.mem.trimEnd(u8, folder, "/");
+    if (!std.mem.startsWith(u8, path, f)) return null;
+    const rest = path[f.len..];
+    return if (rest.len == 0 or rest[0] == '/') rest else null;
+}
+
+/// As in `.gitignore`: what matches a folder matches all that is in it, a pattern without a
+/// slash matches a name at any depth, and one with a slash at its end only folders.
+fn glob(pattern_: []const u8, path: []const u8, anchored: bool, p: Target.Path, allow: bool) Match {
+    const only_folders = pattern_.len > 1 and pattern_[pattern_.len - 1] == '/';
+    const pattern = if (only_folders) std.mem.trimEnd(u8, pattern_, "/") else pattern_;
+    var work: u64 = 0;
+    var end: usize = 0;
+    while (end < path.len) {
+        end = std.mem.indexOfScalarPos(u8, path, end + 1, '/') orelse path.len;
+        // Whether the last part is a folder is not known for one that does not exist.
+        if (end == path.len and only_folders and !p.folder and allow) return .no;
+        const part = path[0..end];
+        const text = if (anchored) part else command.baseName(part);
+        if (!(wildmatch.matchCounted(pattern, text, .{ .pathname = true }, &work, max_work) orelse return .maybe)) continue;
+        // `allow edit src` does not name `src/.git`.
+        if (!(allow and p.guarded and guarded(path[end..]))) return .yes;
+    }
+    return .no;
+}
+
+/// The settings of git and cx, whose change could start programs or lift questions: `.git` and
+/// `.cx` with all that is in them, and `cx.jsonc`, in any folder.
+pub fn guarded(path: []const u8) bool {
+    var it = std.mem.tokenizeScalar(u8, path, '/');
+    while (it.next()) |p| {
+        if (std.ascii.eqlIgnoreCase(p, ".git") or std.ascii.eqlIgnoreCase(p, ".cx")) return true;
+        if (std.ascii.eqlIgnoreCase(p, "cx.jsonc")) return true;
+    }
+    return false;
+}
+
+// ---------------------------------------------------------------- commands
+
+fn ofCommand(r: types.Rule, c: Target.Command) Match {
+    if (r.action == .allow) {
+        const words = understood(c) orelse return .no;
+        return yes(r.pattern == null or wordsMatch(r.pattern.?, words));
+    }
+    const pattern = r.pattern orelse return .yes;
+    // Also `> x`, which has no words.
+    if (std.mem.eql(u8, std.mem.trim(u8, pattern, " \t"), "*")) return .yes;
+    var found: Match = .no;
+    for (c.all) |x| if (x.words.len > 0 and !x.guessed) {
+        if (wordsMatch(pattern, x.words) or namedMatches(pattern, x.words)) return .yes;
+        // What is expanded may also be something.
+        if (x.bare) |w| if (bareMatches(pattern, w)) {
+            found = .maybe;
+        };
+    };
+    if (c.parsed) return found;
+    // The rest are guesses.
+    return if (r.action == .ask) .yes else .maybe;
+}
+
+/// The words of the line when it is one command that cx understands completely. `plain` alone
+/// does not say so: `eval \\` is plain, but what `eval` runs is not parsed.
+fn understood(c: Target.Command) ?[]const []const u8 {
+    return if (c.parsed) c.plain else null;
+}
+
+/// Without the folder of the program and the options between git and its subcommand.
+fn namedMatches(pattern: []const u8, words: []const []const u8) bool {
+    const name = command.baseName(words[0]);
+    const args = if (std.mem.eql(u8, name, "git")) danger.gitSubcommand(words[1..]) else words[1..];
+    var it: Words = .{ .text = pattern };
+    const first = it.next() orelse return false;
+    if (first.only_star) return true;
+    return first.is(name) and it.rest(args);
+}
+
+fn wordsMatch(pattern: []const u8, words: []const []const u8) bool {
+    var it: Words = .{ .text = pattern };
+    return it.rest(words);
+}
+
+/// `words`: a command's `bare`, whose empty words may be there or not.
+fn bareMatches(pattern: []const u8, words: []const []const u8) bool {
+    var whole: Words = .{ .text = pattern, .skips_empty = true };
+    if (whole.rest(words)) return true;
+    const name = command.baseName(words[0]);
+    var it: Words = .{ .text = pattern, .skips_empty = true };
+    const first = it.next() orelse return false;
+    if (!first.is(name)) return false;
+    if (!std.mem.eql(u8, name, "git")) return it.rest(words[1..]);
+    // In `git -C $x d push` the value of `-C` is `$x`, or `d` when `$x` is nothing.
+    for ([_]bool{ false, true }) |gone| {
+        var rest = it;
+        if (rest.rest(bareSubcommand(words[1..], gone))) return true;
+    }
+    return false;
+}
+
+/// As `danger.gitSubcommand`, with empty words between the options. `gone`: an empty word is not
+/// the value of an option.
+fn bareSubcommand(args: []const []const u8, gone: bool) []const []const u8 {
+    var i: usize = 0;
+    while (i < args.len and (args[i].len == 0 or (args[i].len > 1 and args[i][0] == '-'))) : (i += 1) {
+        if (!danger.gitOptionTakesWord(args[i])) continue;
+        i += 1;
+        while (gone and i < args.len and args[i].len == 0) i += 1;
+    }
+    return args[@min(i, args.len)..];
+}
+
+/// Whether `text` can be read as the words of a rule.
+pub fn validWords(text: []const u8) bool {
+    var it: Words = .{ .text = text };
+    var n: usize = 0;
+    while (it.next()) |_| n += 1;
+    return n > 0 and !it.broken;
+}
+
+/// The words of a pattern, with quotes as in a shell.
+const Words = struct {
+    text: []const u8,
+    at: usize = 0,
+    broken: bool = false,
+    /// `rest` passes over empty words that the pattern does not have.
+    skips_empty: bool = false,
+
+    const Word = struct {
+        raw: []const u8,
+        only_star: bool,
+
+        fn is(w: Word, text: []const u8) bool {
+            var i: usize = 0;
+            var quote: u8 = 0;
+            var k: usize = 0;
+            while (k < w.raw.len) : (k += 1) {
+                var c = w.raw[k];
+                if (quote == 0 and (c == '\'' or c == '"')) {
+                    quote = c;
+                    continue;
+                }
+                if (quote != 0 and c == quote) {
+                    quote = 0;
+                    continue;
+                }
+                if (c == '\\' and quote != '\'' and k + 1 < w.raw.len) {
+                    const next_ = w.raw[k + 1];
+                    if (quote == 0 or std.mem.indexOfScalar(u8, "$`\"\\", next_) != null) {
+                        k += 1;
+                        c = next_;
+                    }
+                }
+                if (i == text.len or text[i] != c) return false;
+                i += 1;
+            }
+            return i == text.len;
+        }
+    };
+
+    fn next(it: *Words) ?Word {
+        while (it.at < it.text.len and lex.is_whitespace(it.text[it.at])) it.at += 1;
+        if (it.at == it.text.len) return null;
+        const from = it.at;
+        var quote: u8 = 0;
+        while (it.at < it.text.len) : (it.at += 1) {
+            const c = it.text[it.at];
+            if (c == '\\' and quote != '\'') {
+                if (it.at + 1 == it.text.len) it.broken = true else it.at += 1;
+            } else if (quote != 0) {
+                if (c == quote) quote = 0;
+            } else if (c == '\'' or c == '"') {
+                quote = c;
+            } else if (lex.is_whitespace(c)) break;
+        }
+        if (quote != 0) it.broken = true;
+        const raw = it.text[from..it.at];
+        return .{ .raw = raw, .only_star = std.mem.eql(u8, raw, "*") };
+    }
+
+    fn rest(it: *Words, words: []const []const u8) bool {
+        for (words) |w| {
+            const before = it.at;
+            const may_skip = it.skips_empty and w.len == 0;
+            const p = it.next() orelse if (may_skip) continue else return false;
+            if (p.only_star and it.atEnd()) return true;
+            if (p.is(w)) continue;
+            if (!may_skip) return false;
+            it.at = before;
+        }
+        const p = it.next() orelse return true;
+        return p.only_star and it.atEnd();
+    }
+
+    fn atEnd(it: *const Words) bool {
+        for (it.text[it.at..]) |c| if (!lex.is_whitespace(c)) return false;
+        return true;
+    }
+};
+
+// ---------------------------------------------------------------- sites
+
+/// `pattern`: a site, or `*.` and a domain, which stands for the domain and all below it.
+/// `any_port`: such a domain without a port stands for all its ports.
+pub fn siteMatches(pattern: []const u8, whole_site: []const u8, any_port: bool) bool {
+    var site_ = whole_site;
+    if (any_port and std.mem.startsWith(u8, pattern, "*.") and std.mem.indexOfScalar(u8, pattern, ':') == null) {
+        if (std.mem.lastIndexOfScalar(u8, site_, ':')) |i| site_ = site_[0..i];
+    }
+    if (!std.mem.startsWith(u8, pattern, "*.")) return std.ascii.eqlIgnoreCase(pattern, site_);
+    const domain = pattern[2..];
+    if (std.ascii.eqlIgnoreCase(domain, site_)) return true;
+    return site_.len > domain.len and site_[site_.len - domain.len - 1] == '.' and std.ascii.endsWithIgnoreCase(site_, domain);
+}
+
+// ---------------------------------------------------------------- approvals
+
+pub fn approval(a: types.Approval, t: Target) bool {
+    return switch (a) {
+        .edits => t.subject == .edit and t.subject.edit.inside and !t.subject.edit.guarded,
+        .folder => |f| switch (t.subject) {
+            .read => |p| !f.edit and below(p.real, f.path) != null,
+            .edit => |p| f.edit and !p.guarded and below(p.real, f.path) != null,
+            else => false,
+        },
+        .site => |s| t.subject == .web and std.mem.eql(u8, s, t.subject.web),
+        .command => |c| t.subject == .command and ofApproval(c, t.subject.command),
+    };
+}
+
+fn ofApproval(a: types.Approval.Command, c: Target.Command) bool {
+    const words = understood(c) orelse return false;
+    if (words.len < a.words.len or (!a.start and words.len != a.words.len)) return false;
+    for (a.words, words[0..a.words.len]) |x, w| if (!std.mem.eql(u8, x, w)) return false;
+    if (!a.start) return true;
+    const f = form(words);
+    return f.start and (!f.files or c.operands_inside);
+}
+
+pub const Form = struct {
+    /// How many words an approval remembers.
+    words: usize,
+    /// Any arguments may follow.
+    start: bool = false,
+    /// The operands are files, which have to be in the project.
+    files: bool = false,
+};
+
+const subcommands = [_]struct { programs: []const []const u8, names: []const []const u8 }{
+    .{ .programs = &.{"git"}, .names = &.{ "add", "commit", "push", "pull", "fetch", "status", "log", "diff", "show", "branch", "checkout", "switch", "merge", "stash", "tag", "restore", "rev-parse" } },
+    .{ .programs = &.{ "npm", "pnpm", "yarn", "bun" }, .names = &.{ "install", "ci", "add", "remove", "test", "run" } },
+    .{ .programs = &.{"cargo"}, .names = &.{ "build", "test", "check", "clippy", "fmt", "doc", "bench", "run" } },
+    .{ .programs = &.{"go"}, .names = &.{ "build", "test", "vet", "fmt", "mod" } },
+    .{ .programs = &.{"zig"}, .names = &.{ "build", "fmt" } },
+    .{ .programs = &.{"uv"}, .names = &.{ "sync", "add", "remove", "lock" } },
+    .{ .programs = &.{"pip"}, .names = &.{ "install", "list", "show" } },
+    .{ .programs = &.{"dotnet"}, .names = &.{ "build", "test", "restore" } },
+    .{ .programs = &.{"swift"}, .names = &.{ "build", "test" } },
+    .{ .programs = &.{"gh"}, .names = &.{ "pr", "issue", "run", "repo" } },
+};
+const any_word = [_][]const u8{ "task", "make", "just", "gradle" };
+const alone = [_][]const u8{ "pytest", "jest", "vitest", "tsc", "eslint", "prettier", "ruff", "mypy", "rustfmt", "gofmt" };
+const on_files = [_][]const u8{ "ls", "cat", "head", "tail", "wc", "file", "stat", "grep", "du", "df", "mkdir", "touch" };
+
+/// What an approval of the plain command `words` remembers.
+pub fn form(words: []const []const u8) Form {
+    const exact: Form = .{ .words = words.len };
+    const p = words[0];
+    if (command.isOneOf(&alone, p)) return .{ .words = 1, .start = true };
+    if (command.isOneOf(&on_files, p)) return .{ .words = 1, .start = true, .files = true };
+    var n: usize = 1;
+    while (n < words.len and n < 3 and subcommandWord(words[n])) n += 1;
+    if (n < 2) return exact;
+    const start: Form = .{ .words = n, .start = true };
+    if (command.isOneOf(&any_word, p)) return start;
+    for (subcommands) |s| if (command.isOneOf(s.programs, p)) {
+        if (!command.isOneOf(s.names, words[1])) return exact;
+        const needs_third = std.mem.eql(u8, p, "gh") or (std.mem.eql(u8, words[1], "run") and !std.mem.eql(u8, p, "cargo"));
+        return if (needs_third and n < 3) exact else start;
+    };
+    return exact;
+}
+
+fn subcommandWord(w: []const u8) bool {
+    if (w.len == 0 or !std.ascii.isAlphabetic(w[0])) return false;
+    for (w) |c| if (!std.ascii.isAlphanumeric(c) and std.mem.indexOfScalar(u8, "-_:", c) == null) return false;
+    return true;
+}
