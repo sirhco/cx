@@ -36,11 +36,15 @@ const max_looked_at = 1024;
 /// The project and the user's home folder, with symlinks resolved. All in `arena`.
 pub fn places(arena: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.Map, root: []const u8) !Places {
     const home = if (env.get("HOME")) |h| (if (h.len > 0 and h[0] == '/') try std.fs.path.resolvePosix(arena, &.{h}) else null) else null;
+    const real_root = try state_guard.realPath(arena, io, root);
+    const real_home = if (home) |h| try state_guard.realPath(arena, io, h) else null;
     return .{
         .root = try arena.dupe(u8, root),
-        .real_root = try state_guard.realPath(arena, io, root) orelse try arena.dupe(u8, root),
+        .real_root = real_root orelse try arena.dupe(u8, root),
+        .root_unknown = real_root == null,
         .home = home,
-        .real_home = if (home) |h| try state_guard.realPath(arena, io, h) orelse h else null,
+        .real_home = real_home orelse home,
+        .home_unknown = home != null and real_home == null,
     };
 }
 
@@ -195,8 +199,9 @@ pub const Collector = struct {
         return permissions.patterns.below(real, c.at.real_root) != null;
     }
 
-    /// The project is the home folder or one above it.
+    /// The project is the home folder or one above it, or may be.
     fn homeIsProject(c: *const Collector) bool {
+        if (c.at.home_unknown) return true;
         if (std.mem.eql(u8, c.at.real_root, "/")) return true;
         return c.inside(c.at.real_home orelse return false);
     }
@@ -1044,6 +1049,86 @@ test "what cannot be checked asks, also when everything is allowed" {
     try asks(policy, &.{t}, "AccessDenied");
     // It is still the command that a "deny" rule can match.
     try std.testing.expect(!t.subject.command.read_only and t.subject.command.plain != null);
+}
+
+test "R12: a stream is no private file" {
+    const f = try Fixture.init();
+    defer f.deinit();
+    const io = std.testing.io;
+    const a = f.t.ctx.arena;
+    try shared.regular_file.makePipe(try std.fs.path.join(a, &.{ f.t.root, "pipe" }));
+    try f.link("pipe", "repo/to_pipe");
+    for ([_][]const u8{ "pipe", "to_pipe", "/dev/null", "/dev/tty" }) |name| try std.testing.expectEqual(null, (try f.shell(try std.mem.concat(a, u8, &.{ "echo x > ", name }))).danger);
+    if (builtin.os.tag != .linux) return; // elsewhere a stream has no name of its own
+    var ends: [2]i32 = undefined;
+    try std.testing.expectEqual(.SUCCESS, std.os.linux.errno(std.os.linux.pipe2(&ends, .{ .CLOEXEC = true })));
+    defer for (ends) |fd| (std.Io.File{ .handle = fd, .flags = .{ .nonblocking = false } }).close(io);
+    try f.t.writeProjectFile("gone", "");
+    const gone = try f.t.tmp.dir.openFile(io, "repo/gone", .{});
+    defer gone.close(io);
+    try f.t.tmp.dir.deleteFile(io, "repo/gone");
+    try f.t.tmp.dir.writeFile(io, .{ .sub_path = "home/auth.json", .data = "{}" });
+    const private = try f.t.tmp.dir.openFile(io, "home/auth.json", .{});
+    defer private.close(io);
+    for ([_]struct { std.posix.fd_t, bool }{ .{ ends[0], false }, .{ ends[1], false }, .{ gone.handle, true }, .{ private.handle, true } }) |c| for ([_][]const u8{ "/proc/self/fd/", "/dev/fd/" }) |at| {
+        errdefer std.debug.print("{s}{d}\n", .{ at, c[0] });
+        try std.testing.expectEqual(c[1], (try f.shell(try std.fmt.allocPrint(a, "echo x > {s}{d}", .{ at, c[0] }))).danger != null);
+    };
+}
+
+test "R12: cx's own folder behind a symlink and a .. is private" {
+    const f = try Fixture.init();
+    defer f.deinit();
+    const a = f.t.ctx.arena;
+    for ([_][]const u8{ "far/deep", "far/home" }) |p| try f.t.tmp.dir.createDirPath(std.testing.io, p);
+    try f.t.tmp.dir.writeFile(std.testing.io, .{ .sub_path = "far/home/auth.json", .data = "{\"test\":\"token\"}" });
+    try f.link("far/deep", "l");
+    try f.t.env.put("CX_HOME", try std.mem.concat(a, u8, &.{ f.t.base, "/l/../home" }));
+    try shared.paths.makeHomeAbsolute(a, std.testing.io, &f.t.env);
+    try std.testing.expectEqualStrings(state_guard.private_state, (try f.shell("cat ../far/home/auth.json")).danger.?);
+    try std.testing.expectEqualStrings(state_guard.private_state, (try f.shell("cat ../l/../home/auth.json")).danger.?);
+}
+
+test "R9, R21: what is in a home folder or a project that cannot be found may be what a rule is about" {
+    if (std.posix.system.geteuid() == 0) return; // root finds everything
+    const f = try Fixture.init();
+    defer f.deinit();
+    const a = f.t.ctx.arena;
+    const io = std.testing.io;
+    try f.t.writeProjectFile("a", "");
+    try f.t.tmp.dir.createDirPath(io, "shut/in");
+    var shut = try f.t.tmp.dir.openDir(io, "shut", .{ .iterate = true });
+    defer shut.close(io);
+    try shut.setPermissions(io, .fromMode(0));
+    defer shut.setPermissions(io, .fromMode(0o700)) catch {};
+    const in = try std.fs.path.join(a, &.{ f.t.base, "shut/in" });
+    try f.t.env.put("HOME", in);
+    const no_home = try places(a, io, &f.t.env, f.t.root);
+    const no_root = try places(a, io, &f.t.env, in);
+    try std.testing.expect(no_home.home_unknown and !no_home.root_unknown and no_root.root_unknown);
+    try std.testing.expect(!f.at.home_unknown and !f.at.root_unknown);
+    for ([_]struct { Places, []const u8, permissions.Decision, permissions.Decision }{
+        .{ no_home, "~/x/", .deny, .ask },
+        .{ no_home, "~/x/", .ask, .ask },
+        .{ no_home, "gen/", .deny, .allow },
+        .{ no_home, "/x/", .deny, .allow },
+        .{ no_root, "gen/", .deny, .ask },
+        .{ f.at, "~/x/", .deny, .allow },
+    }) |c| for ([_][]const u8{ "{\"path\":\"a\"}", "{\"command\":\"cat a\"}", "{\"command\":\"cat a*\"}" }, [_][]const u8{ "read", "shell", "shell" }) |args, name| {
+        errdefer std.debug.print("{s} {t} {s}\n", .{ c[1], c[2], args });
+        const g: Fixture = .{ .t = f.t, .at = c[0] };
+        const p: decide.Policy = .{ .mode = .full_access, .user_rules = &.{.{ .tool = .read, .pattern = c[1], .action = c[2] }}, .places = c[0] };
+        try std.testing.expectEqual(c[3], decide.decide(p, (try g.facts(name, args)).targets).decision);
+    };
+    // Every edit may be one in the home folder, and no folder is offered.
+    const g: Fixture = .{ .t = f.t, .at = no_home };
+    try std.testing.expect(!(try g.one("write", "path", "a")).subject.edit.inside);
+    const t = try g.one("read", "path", "../far/a");
+    for ([_]struct { Places, bool }{ .{ f.at, true }, .{ no_home, false }, .{ no_root, false } }) |c| {
+        const p: decide.Policy = .{ .places = c[0] };
+        const o = try permissions.suggest.offers(a, p, &.{t}, decide.decide(p, &.{t}));
+        try std.testing.expectEqual(c[1], o.session != null);
+    }
 }
 
 test "R17: where a request goes" {

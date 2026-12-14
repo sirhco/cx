@@ -17,6 +17,9 @@ pub const Places = struct {
     real_root: []const u8,
     home: ?[]const u8,
     real_home: ?[]const u8 = null,
+    /// Where it really is could not be found out: `real_root` or `real_home` is only as given.
+    root_unknown: bool = false,
+    home_unknown: bool = false,
 };
 
 /// Fewer than the steps after which `wildmatch` gives up and says that nothing matches.
@@ -115,7 +118,10 @@ fn ofPath(r: types.Rule, p: Target.Path, at: Places) Match {
     const b = onePath(pattern, p.real, at, p, allow);
     if (allow) return yes(a == .yes and b == .yes);
     if (a == .yes or b == .yes) return .yes;
-    return if (a == .maybe or b == .maybe) .maybe else .no;
+    if (a == .maybe or b == .maybe) return .maybe;
+    // The real path may be in the folder that the pattern is about.
+    const unknown = if (pattern[0] == '/') false else if (std.mem.startsWith(u8, pattern, "~/")) at.home_unknown else at.root_unknown;
+    return if (unknown) .maybe else .no;
 }
 
 /// Whether `pattern` can be compared with what `tool` touches.

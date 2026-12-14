@@ -106,7 +106,8 @@ const Id = struct {
 
 const Info = struct {
     id: Id,
-    kind: enum { folder, link, other },
+    /// `special`: a pipe, a socket or a device.
+    kind: enum { folder, link, file, special },
     nlink: u64,
     uid: u64,
     mtime: i128,
@@ -138,7 +139,7 @@ fn info(dir: std.posix.fd_t, path: []const u8, through: bool) (SystemError || er
         const mtime = if (is_linux) st.mtime else st.mtimespec;
         return .{
             .id = if (is_linux) .{ .dev = @as(u64, st.dev_major) << 32 | st.dev_minor, .ino = st.ino } else .{ .dev = @as(u32, @bitCast(st.dev)), .ino = st.ino },
-            .kind = if (std.posix.S.ISDIR(mode)) .folder else if (std.posix.S.ISLNK(mode)) .link else .other,
+            .kind = if (std.posix.S.ISDIR(mode)) .folder else if (std.posix.S.ISLNK(mode)) .link else if (std.posix.S.ISREG(mode)) .file else .special,
             .nlink = st.nlink,
             .uid = st.uid,
             .mtime = @as(i128, mtime.sec) * std.time.ns_per_s + mtime.nsec,
@@ -240,9 +241,11 @@ pub const Guard = struct {
         if (self.home.len == 0) return false;
         if (try self.coversPath(abs)) return true;
         if (std.mem.eql(u8, abs, real)) return false;
+        // A stream can have a real path that is none: `pipe:[1]`. Above, it was compared itself.
+        const a = try info(cwd, abs, true);
+        if (a != null and a.?.kind == .special) return false;
         if (try self.coversPath(real)) return true;
         // realpath does not know every name that the system opens.
-        const a = try info(cwd, abs, true);
         const b = try info(cwd, real, true);
         if ((a == null) != (b == null) or (a != null and !a.?.id.is(b.?.id))) return error.Undecided;
         return false;

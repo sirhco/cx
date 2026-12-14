@@ -98,7 +98,11 @@ fn enter(out: *Reads, words: []const []const u8, how: How, sure: bool) !void {
     if (to) |t| for (from) |f| {
         // The shell takes a `..` out by its text.
         const folder = try std.fs.path.resolvePosix(a, &.{ f, t });
-        if (folder.len > std.Io.Dir.max_path_bytes or std.mem.indexOfScalar(u8, folder, 0) != null) continue;
+        if (folder.len > std.Io.Dir.max_path_bytes or std.mem.indexOfScalar(u8, folder, 0) != null) {
+            out.unresolved = true;
+            there = false;
+            continue;
+        }
         const st = std.Io.Dir.cwd().statFile(c.ctx.io, folder, .{}) catch |e| failed: {
             try state_guard.passOn(e);
             break :failed null;
@@ -202,11 +206,16 @@ fn file(out: *Reads, text: []const u8, how: How) !void {
         .glob => |g| g.folder,
         .unknown => return,
     };
+    // Not a path that the system would open.
+    if (name.len > std.Io.Dir.max_path_bytes or std.mem.indexOfScalar(u8, name, 0) != null) return;
     const tail: ?[]const u8 = if (m == .glob) m.glob.tail else null;
     for (out.folders.items) |folder| {
         const full = if ((name.len > 0 and name[0] == '/') or std.mem.eql(u8, folder, c.at.root)) name else try std.fs.path.join(a, &.{ folder, name });
-        // Not a path that the system would open.
-        if (full.len > std.Io.Dir.max_path_bytes or std.mem.indexOfScalar(u8, full, 0) != null) continue;
+        // The program is in that folder and opens the shorter `name`.
+        if (full.len > std.Io.Dir.max_path_bytes) {
+            out.unresolved = true;
+            continue;
+        }
         const guessed = how.guessed or !out.sure;
         const key = try std.mem.concat(a, u8, &.{ if (guessed) "g" else "s", if (how.lists) "l" else "n", full, "\x00", tail orelse "", if (m == .path) "p" else "f" });
         if ((try out.seen.getOrPut(a, key)).found_existing) continue;
@@ -468,5 +477,30 @@ test "R21: rules for reading see every command of a line" {
         f.t.ctx.policy = &c[0];
         defer f.t.ctx.policy = null;
         try std.testing.expectEqual(c[1], (try f.shell("cat a || true")).subject.command.reads.len > 0);
+    }
+}
+
+test "R21: a path that is too long only with its folder is still compared" {
+    const f = try Fixture.init();
+    defer f.deinit();
+    const a = f.t.ctx.arena;
+    for ([_][]const u8{ "gen/b", "sub/gen/b" }) |p| try f.t.writeProjectFile(p, "");
+    const max = std.Io.Dir.max_path_bytes;
+    const slow = @import("../shared/shared.zig").text.repeat("./", max / 2 - 10);
+    const deep = @import("../shared/shared.zig").text.repeat("x/", max / 2 - 10);
+    const too_long = @import("../shared/shared.zig").text.repeat("./", max / 2 + 10);
+    const rules: []const permissions.Rule = &.{.{ .tool = .read, .pattern = "gen/", .action = .deny }};
+    for ([_]struct { []const []const u8, permissions.Decision }{
+        .{ &.{ "cat ", slow, "gen/b" }, .deny },
+        .{ &.{ "cd sub && cat ", slow, "gen/b" }, .ask },
+        .{ &.{ "cd ", deep, "; cat gen/b" }, .ask },
+        .{ &.{ "cd ", deep, "x; cat gen/b" }, .ask },
+        // The system opens neither.
+        .{ &.{ "cat ", too_long, "gen/b" }, .allow },
+        .{ &.{ "cd sub && cat ", too_long, "gen/b" }, .allow },
+    }) |c| {
+        errdefer std.debug.print("{s} {s}\n", .{ c[0][0], c[0][2] });
+        const v = decide.decide(.{ .mode = .full_access, .user_rules = rules, .places = f.at }, try f.line(try std.mem.concat(a, u8, c[0])));
+        try std.testing.expectEqual(c[1], v.decision);
     }
 }

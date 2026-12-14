@@ -33,6 +33,8 @@ fn candidate(p: decide_mod.Policy, t: Target) ?Approval {
             return .{ .command = .{ .words = words[0..f.words], .start = f.start } };
         },
         .read, .edit => |x| {
+            // Nor can it be told what the folder is above.
+            if (p.places.home_unknown or p.places.root_unknown) return null;
             const edit = t.subject == .edit;
             if (x.inside) return if (edit) .edits else null;
             const folder = if (x.folder) x.real else std.fs.path.dirnamePosix(x.real) orelse return null;
