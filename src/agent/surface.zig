@@ -9,8 +9,22 @@ const tools = @import("../tools/tools.zig");
 const chat = shared.chat;
 
 /// The user's answer to a permission prompt. `deny_noninteractive` means nobody could be
-/// asked (headless without `--yes`); the turn ends as `denied_noninteractive`.
-pub const Decision = enum { allow, deny, deny_noninteractive };
+/// asked (headless without `--yes`); the turn ends as `denied_noninteractive`. The last two
+/// allow the call and remember `Ask.session` or `Ask.project`, which must not be null then.
+pub const Decision = enum { allow, deny, deny_noninteractive, allow_session, allow_project };
+
+/// A question whether a call may run. Everything is valid during `askPermission` only.
+pub const Ask = struct {
+    /// Model-supplied and untrusted.
+    call: chat.ToolCall,
+    /// The change it would make to files, if that could be worked out.
+    preview: ?tools.Preview = null,
+    /// Why cx asks; empty when only the mode does.
+    reason: []const u8 = "",
+    /// What would be allowed from now on in this session, and in this project. Null: not offered.
+    session: ?[]const u8 = null,
+    project: ?[]const u8 = null,
+};
 
 pub const Surface = struct {
     ctx: *anyopaque,
@@ -26,9 +40,9 @@ pub const Surface = struct {
     onUsageFn: ?*const fn (*anyopaque, record: chat.Usage, context_tokens: u64) void = null,
     /// May wait for the user. When `Turn.cancel` is set, or the wait returns
     /// `error.Canceled` (then it sets `Turn.cancel` itself), it returns `deny`.
-    /// `call` is model-supplied and untrusted. `preview` is the change it would make to files,
-    /// if that could be worked out; both are valid during the call.
-    askPermissionFn: *const fn (*anyopaque, call: chat.ToolCall, preview: ?tools.Preview) Decision,
+    askPermissionFn: *const fn (*anyopaque, Ask) Decision,
+    /// Optional. Something to tell the user that is not for the model. Valid during the call.
+    onNoticeFn: ?*const fn (*anyopaque, text: []const u8) void = null,
     /// False when `askPermission` does not show the preview: then none is worked out, and it
     /// gets null.
     wants_previews: bool = true,
@@ -50,8 +64,11 @@ pub const Surface = struct {
     pub fn onUsage(self: Surface, record: chat.Usage, context_tokens: u64) void {
         if (self.onUsageFn) |f| f(self.ctx, record, context_tokens);
     }
-    pub fn askPermission(self: Surface, call: chat.ToolCall, preview: ?tools.Preview) Decision {
-        return self.askPermissionFn(self.ctx, call, preview);
+    pub fn askPermission(self: Surface, ask: Ask) Decision {
+        return self.askPermissionFn(self.ctx, ask);
+    }
+    pub fn onNotice(self: Surface, text: []const u8) void {
+        if (self.onNoticeFn) |f| f(self.ctx, text);
     }
 };
 

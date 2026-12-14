@@ -10,6 +10,7 @@ pub const read_only = @import("read_only.zig");
 pub const suggest = @import("suggest.zig");
 pub const State = @import("state.zig").State;
 pub const Scope = @import("state.zig").Scope;
+pub const storeErrorText = @import("store.zig").errorText;
 pub const Effect = types.Effect;
 pub const Decision = types.Decision;
 pub const Mode = types.Mode;
@@ -19,14 +20,6 @@ pub const Approval = types.Approval;
 pub const Target = types.Target;
 pub const max_rules = types.max_rules;
 pub const max_pattern_bytes = types.max_pattern_bytes;
-
-/// M1 default before rulesets (M2): reads and bookkeeping run; everything else asks.
-pub fn m1Default(effect: Effect) Decision {
-    return switch (effect) {
-        .read, .meta => .allow,
-        .write, .exec, .net => .ask,
-    };
-}
 
 test {
     std.testing.refAllDecls(@This());

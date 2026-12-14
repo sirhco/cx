@@ -10,7 +10,7 @@ const agent = @import("../agent/agent.zig");
 const runtime = @import("../runtime/runtime.zig");
 const config = @import("../config/config.zig");
 const gateway = @import("../gateway/gateway.zig");
-const tools = @import("../tools/tools.zig");
+const permissions = @import("../permissions/permissions.zig");
 const sinks = @import("sinks.zig");
 const chat = shared.chat;
 
@@ -28,12 +28,13 @@ pub const AskArgs = struct {
     help: bool = false,
     resume_id: ?[]const u8 = null,
     model: ?[]const u8 = null,
+    mode: ?permissions.Mode = null,
     /// Positional words joined with single spaces. Points into a static buffer that
     /// the next `parseAskArgs` call overwrites.
     prompt_words_joined: []const u8 = "",
 };
 
-pub const ParseError = error{ MissingValue, UnknownFlag, PromptTooLong, ConflictingFlags };
+pub const ParseError = error{ MissingValue, UnknownFlag, PromptTooLong, ConflictingFlags, UnknownMode };
 
 var joined_buf: [max_prompt_words_bytes]u8 = undefined;
 
@@ -64,6 +65,10 @@ pub fn parseAskArgs(args: []const []const u8) ParseError!AskArgs {
                 i += 1;
                 if (i == args.len) return error.MissingValue;
                 a.model = args[i];
+            } else if (eql(arg, "--mode")) {
+                i += 1;
+                if (i == args.len) return error.MissingValue;
+                a.mode = permissions.Mode.parse(args[i]) orelse return error.UnknownMode;
             } else return error.UnknownFlag;
             continue;
         }
@@ -144,8 +149,9 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer
 
 fn usageError(err: *std.Io.Writer, e: ParseError) !u8 {
     switch (e) {
-        error.MissingValue => try err.writeAll("cx: --model and --resume need a value\n"),
+        error.MissingValue => try err.writeAll("cx: --model, --mode and --resume need a value\n"),
         error.UnknownFlag => try err.writeAll("cx: unknown flag\n"),
+        error.UnknownMode => try err.writeAll("cx: --mode must be ask, accept-edits, auto or full-access\n"),
         error.PromptTooLong => try err.print("cx: prompt longer than {d} bytes; pipe long input on stdin\n", .{max_prompt_words_bytes}),
         error.ConflictingFlags => try err.writeAll("cx: use --continue or --resume, not both\n"),
     }
@@ -171,6 +177,7 @@ pub fn execute(ctx: Ctx, a: AskArgs, out: *std.Io.Writer, err: *std.Io.Writer) !
         return 1;
     };
     defer rt.deinit();
+    if (a.mode) |m| rt.permissions.setMode(m);
 
     const resumed = a.cont or a.resume_id != null;
     // Model precedence: --model, then (when resuming) the session's recorded model,
@@ -219,6 +226,7 @@ pub fn execute(ctx: Ctx, a: AskArgs, out: *std.Io.Writer, err: *std.Io.Writer) !
         .cwd = rt.cwd,
         .yes = a.yes,
         .tool_state = &rt.tool_state,
+        .permissions = &rt.permissions,
         .net = &rt.net,
     };
 
@@ -338,7 +346,7 @@ pub const Ui = union(enum) {
         }
     }
     /// Headless: nobody can answer. (`--yes` approves before this is asked.)
-    fn askPermission(_: *anyopaque, _: chat.ToolCall, _: ?tools.Preview) agent.Decision {
+    fn askPermission(_: *anyopaque, _: agent.Ask) agent.Decision {
         return .deny_noninteractive;
     }
 };
@@ -389,6 +397,13 @@ test "parseAskArgs handles flags and joins the prompt" {
     try std.testing.expectError(error.MissingValue, parseAskArgs(&.{"--model"}));
     const r = try parseAskArgs(&.{ "-r", "abc", "go" });
     try std.testing.expectEqualStrings("abc", r.resume_id.?);
+}
+
+test "R3: parseAskArgs takes a mode by its name" {
+    try std.testing.expectEqual(null, (try parseAskArgs(&.{"x"})).mode);
+    for (permissions.Mode.names) |n| try std.testing.expectEqualStrings(n, (try parseAskArgs(&.{ "--mode", n, "x" })).mode.?.name());
+    for ([_][]const u8{ "", "nope", "full_access", "Auto" }) |n| try std.testing.expectError(error.UnknownMode, parseAskArgs(&.{ "--mode", n, "x" }));
+    try std.testing.expectError(error.MissingValue, parseAskArgs(&.{ "x", "--mode" }));
 }
 
 test "parseAskArgs: --continue, --, unknown flags, conflicts, and the 64 KiB cap" {

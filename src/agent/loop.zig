@@ -2,7 +2,7 @@
 //! failure, or cancellation. Each step streams one model response through the gateway,
 //! persists it, then runs its tool calls through the permission gate:
 //! - consecutive read/meta calls run concurrently in an `std.Io.Group`, each with its own
-//!   arena; any other call first waits for that group and runs alone;
+//!   arena; any other call first waits for that group and runs alone, and so does a question;
 //! - results are persisted in call order, one per call of the assistant message just
 //!   written, so the session log always replays (see `session.replay.load`);
 //! - tools run only after `gw.run` returned `.completed`, so a gateway retry never
@@ -25,14 +25,12 @@ const tools = @import("../tools/tools.zig");
 const session = @import("../session/session.zig");
 const permissions = @import("../permissions/permissions.zig");
 const prompt = @import("prompt.zig");
+const gate = @import("gate.zig");
 const surface = @import("surface.zig");
 const chat = shared.chat;
 
 pub const final_step_note = "This is the final step: tools are disabled. Summarize what you did and what remains.";
 pub const cancelled_text = "cancelled before start";
-pub const denied_by_user_text = "permission denied by user: this call did not run";
-pub const denied_noninteractive_text = "permission required: rerun with --yes to approve tools in headless mode (denied by policy: no one could approve this call, so it did not run)";
-pub const denied_by_policy_text = "permission denied by policy: this call did not run";
 pub const final_step_text = "denied by policy: tools are disabled on the final step (step limit reached), so this call did not run";
 /// Most tool calls run per step; later calls get `too_many_calls_text`.
 pub const max_calls_per_step = 128;
@@ -58,8 +56,9 @@ pub const Turn = struct {
     model_ref: []const u8,
     root: []const u8,
     cwd: []const u8,
-    /// Approve every `ask` without asking (`--yes`).
+    /// Run what would ask, but for dangerous calls (`--yes`).
     yes: bool,
+    permissions: *permissions.State,
     tool_state: *tools.State,
     /// `tools.Context.net`, for `web_fetch`.
     net: *shared.net.Client,
@@ -234,6 +233,8 @@ const Slot = struct {
     /// Set when a call that runs in the group has ended.
     ended: std.Io.Event = .unset,
     in_group: bool = false,
+    /// In `arena`. Null for a tool that cx does not know.
+    judged: ?gate.Judged = null,
 };
 
 /// Decides and runs `calls`, returning one result per call in call order, allocated in
@@ -268,7 +269,9 @@ fn runBatch(t: *Turn, calls: []const chat.ToolCall, result: *TurnResult) ![]chat
         const alone = !concurrentSafe(tool);
         // Also before the question: what it shows may depend on those reads.
         if (alone) drain(t, &group, slots[0..i]);
-        const denied = if (t.cancel.load(.acquire)) null else decide(t, tool, call, result);
+        const judged = if (t.cancel.load(.acquire)) null else judge(t, tool, call, slot);
+        if (judged != null and judged.?.verdict.decision == .ask and !t.yes) drain(t, &group, slots[0..i]);
+        const denied = if (t.cancel.load(.acquire)) null else if (judged) |*j| ask(t, call, slot, j, result) else gate.out_of_memory_text;
         // First, because a cancelled permission prompt answers `deny`.
         if (t.cancel.load(.acquire)) {
             settle(t, call, slot, .cancelled, cancelled_text);
@@ -279,6 +282,7 @@ fn runBatch(t: *Turn, calls: []const chat.ToolCall, result: *TurnResult) ![]chat
             continue;
         }
         try t.surface.onToolStart(call);
+        slot.judged = judged;
         if (alone) {
             runOne(t, call, slot);
             continue;
@@ -332,18 +336,34 @@ fn concurrentSafe(tool: tools.Tool) bool {
     return (tool.effect == .read or tool.effect == .meta) and !std.mem.eql(u8, tool.name, "question");
 }
 
+/// Null when memory ran out. A cancel of the task meanwhile sets `Turn.cancel`, which the caller
+/// looks at first, and stays pending, so that `drain` cancels the calls that still run.
+fn judge(t: *Turn, tool: tools.Tool, call: chat.ToolCall, slot: *Slot) ?gate.Judged {
+    const was = t.io.swapCancelProtection(.unblocked);
+    defer _ = t.io.swapCancelProtection(was);
+    var ctx = context(t, slot.arena.allocator());
+    const j = gate.judge(t.permissions, &ctx, tool, call) catch |e| {
+        if (e == error.Canceled) keepCanceled(t);
+        return null;
+    };
+    // Deciding can take seconds without a wait that notices a cancel.
+    t.io.checkCancel() catch keepCanceled(t);
+    return j;
+}
+
+fn keepCanceled(t: *Turn) void {
+    t.cancel.store(true, .release);
+    t.io.recancel();
+}
+
 /// Null when the call may run, or when `Turn.cancel` is set; otherwise the text of its denied result.
-fn decide(t: *Turn, tool: tools.Tool, call: chat.ToolCall, result: *TurnResult) ?[]const u8 {
-    switch (permissions.m1Default(tool.effect)) {
-        .allow => return null,
-        .deny => return denied_by_policy_text,
-        .ask => {},
-    }
-    if (t.yes) return null;
+fn ask(t: *Turn, call: chat.ToolCall, slot: *Slot, j: *const gate.Judged, result: *TurnResult) ?[]const u8 {
+    // Previews hold whole files: freed as soon as the question is answered.
     var arena = std.heap.ArenaAllocator.init(t.gpa);
     defer arena.deinit();
     var ctx = context(t, arena.allocator());
-    const preview = if (t.surface.wants_previews) tools.preview(&ctx, call) else null;
+    j.apply(&ctx);
+    const preview = if (j.verdict.decision == .ask and !t.yes and t.surface.wants_previews) tools.preview(&ctx, call) else null;
     if (ctx.task_canceled) {
         t.cancel.store(true, .release);
         return null; // the caller looks at the flag first
@@ -351,21 +371,26 @@ fn decide(t: *Turn, tool: tools.Tool, call: chat.ToolCall, result: *TurnResult) 
     const answer = answer: {
         const was = t.io.swapCancelProtection(.unblocked);
         defer _ = t.io.swapCancelProtection(was);
-        break :answer t.surface.askPermission(call, preview);
+        break :answer gate.settle(slot.arena.allocator(), t.permissions, t.surface, t.yes, j, call, preview) catch |e| {
+            if (e == error.OutOfMemory) return gate.out_of_memory_text;
+            t.cancel.store(true, .release);
+            return null;
+        };
     };
-    return switch (answer) {
-        .allow => null,
-        .deny => denied_by_user_text,
-        .deny_noninteractive => blk: {
+    switch (answer) {
+        .run => return null,
+        .denied => |text| return text,
+        .nobody => |text| {
             result.status = .denied_noninteractive;
-            break :blk denied_noninteractive_text;
+            return text;
         },
-    };
+    }
 }
 
 /// Runs one call into `slot`. Never fails: the registry turns every error into a result.
 fn runOne(t: *Turn, call: chat.ToolCall, slot: *Slot) void {
     var ctx = context(t, slot.arena.allocator());
+    if (slot.judged) |*j| j.apply(&ctx);
     const start = nowMs(t.io);
     slot.result = t.registry.execute(&ctx, call);
     if (ctx.task_canceled) t.cancel.store(true, .release);
@@ -978,7 +1003,7 @@ const TaskCancel = struct {
         return error.Late;
     }
     /// Waits like the UI does: a cancel of the task sets the flag and denies.
-    fn askBlock(ctx: *anyopaque, _: chat.ToolCall, _: ?tools.Preview) surface.Decision {
+    fn askBlock(ctx: *anyopaque, _: surface.Ask) surface.Decision {
         const h: *LoopHarness = @ptrCast(@alignCast(ctx));
         reached.set(h.io);
         h.io.sleep(.fromSeconds(20), .awake) catch h.cancel.store(true, .release);
@@ -1010,6 +1035,28 @@ const TaskCancel = struct {
         h.io.sleep(.fromMilliseconds(150), .awake) catch {};
         h.tool_state.reads.mutex.unlock(h.io);
     }
+    /// Holds the rules and the mode until the judge of a call waits for them and the cancel is pending.
+    fn holdJudge(h: *LoopHarness) void {
+        hold(h, &h.permissions.mutex);
+    }
+    var first: *LoopHarness = undefined;
+    /// `holdJudge` for the call after the first.
+    fn holdSecond(_: *anyopaque, _: chat.ToolCall) anyerror!void {
+        first.permissions.mutex.lockUncancelable(first.io);
+    }
+    /// The same for what stores an approval.
+    fn holdStore(h: *LoopHarness) void {
+        hold(h, &h.permissions.changing);
+    }
+    fn hold(h: *LoopHarness, mutex: *std.Io.Mutex) void {
+        while (mutex.state.load(.acquire) != .contended) h.io.sleep(.fromMilliseconds(1), .awake) catch break;
+        reached.set(h.io);
+        h.io.sleep(.fromMilliseconds(150), .awake) catch {};
+        mutex.unlock(h.io);
+    }
+    fn askProject(_: *anyopaque, q: surface.Ask) surface.Decision {
+        return if (q.project != null) .allow_project else .deny;
+    }
     /// Holds the read tracker until the preview of an edit waits for it and the cancel is pending.
     fn holdPreview(h: *LoopHarness) void {
         const reads = &h.tool_state.reads;
@@ -1025,13 +1072,14 @@ const TaskCancel = struct {
         .{ .name = "spin_exec", .description = "", .schema_json = "{}", .effect = .exec, .run = spin },
         .{ .name = "spin_read", .description = "", .schema_json = "{}", .effect = .read, .run = spin },
         tools.web_tools.web_fetch,
+        tools.shell_tool.tool,
     } ++ tools.file_tools.list;
 
     const Case = struct {
         script: []const u8,
         calls: usize = 0,
         cancelled: usize = 0,
-        hook: enum { none, permission, finish, fetch, start, patch, preview } = .none,
+        hook: enum { none, permission, finish, fetch, start, patch, preview, judge, second, store } = .none,
         /// Part of the one result.
         text: []const u8 = "",
         /// A file in the project that must not be there afterwards.
@@ -1042,7 +1090,10 @@ const TaskCancel = struct {
         const h = try LoopHarness.init(c.script, 10, &list);
         defer h.deinit();
         reached = .unset;
-        h.yes = c.hook != .permission and c.hook != .preview;
+        h.yes = switch (c.hook) {
+            .permission, .preview, .judge, .store => false,
+            else => true,
+        };
         _ = h.turn();
         switch (c.hook) {
             .none => {},
@@ -1057,10 +1108,21 @@ const TaskCancel = struct {
                 try h.tool_state.reads.record(h.io, abs, "a");
                 h.tool_state.reads.mutex.lockUncancelable(h.io);
             },
+            .judge => h.permissions.mutex.lockUncancelable(h.io),
+            .second => {
+                first = h;
+                h.t.surface.onToolStartFn = holdSecond;
+            },
+            .store => {
+                h.t.surface.askPermissionFn = askProject;
+                h.permissions.changing.lockUncancelable(h.io);
+            },
         }
         var holder = switch (c.hook) {
             .patch => try h.io.concurrent(holdFirstWrite, .{h}),
             .preview => try h.io.concurrent(holdPreview, .{h}),
+            .judge, .second => try h.io.concurrent(holdJudge, .{h}),
+            .store => try h.io.concurrent(holdStore, .{h}),
             else => null,
         };
         defer if (holder) |*f| f.cancel(h.io);
@@ -1086,6 +1148,7 @@ const TaskCancel = struct {
         try std.testing.expectEqual(c.calls, results);
         try std.testing.expectEqual(c.cancelled, cancelled);
         try std.testing.expectEqual(@as(u32, 0), h.surface_state.asks);
+        try std.testing.expectError(error.FileNotFound, h.tmp.dir.access(h.io, "home/permissions.json", .{}));
         try std.testing.expect(std.mem.endsWith(u8, try h.sessionLog(), "{\"turn_end\":{\"status\":\"cancelled\"}}\n"));
         try h.expectReplayable();
     }
@@ -1115,6 +1178,17 @@ test "R13: a task cancelled at a permission prompt" {
 }
 test "R13: a task cancelled while the preview of a change is worked out" {
     try TaskCancel.check(.{ .script = "{\"tool_calls\":[{\"name\":\"edit\",\"args\":{\"path\":\"f.txt\",\"old_string\":\"a\",\"new_string\":\"b\"}}]}\n{\"text\":\"no\"}\n", .calls = 1, .cancelled = 1, .hook = .preview });
+}
+test "a task cancelled while a call is judged: the call does not run" {
+    try TaskCancel.check(.{ .script = "{\"tool_calls\":[{\"name\":\"shell\",\"args\":{\"command\":\"touch new.txt\"}}]}\n{\"text\":\"no\"}\n", .calls = 1, .cancelled = 1, .hook = .judge, .absent = "new.txt" });
+    // One before it still runs, and only a cancel of its task ends it.
+    for ([_][]const u8{ comptime callsScript(&.{ "block_read", "spin_read" }), "{\"tool_calls\":[{\"name\":\"block_read\"},{\"name\":\"read\",\"args\":{\"path\":\"a\"}}]}\n{\"text\":\"no\"}\n" }) |script|
+        try TaskCancel.check(.{ .script = script, .calls = 2, .cancelled = 2, .hook = .second });
+    // Nothing that is found out about this one waits for anything.
+    try TaskCancel.check(.{ .script = comptime callsScript(&.{"spin_read"}), .calls = 1, .cancelled = 1, .hook = .judge });
+}
+test "R18: a task cancelled while an approval is stored: nothing is stored, and the call does not run" {
+    try TaskCancel.check(.{ .script = "{\"tool_calls\":[{\"name\":\"shell\",\"args\":{\"command\":\"touch new.txt\"}}]}\n{\"text\":\"no\"}\n", .calls = 1, .cancelled = 1, .hook = .store, .absent = "new.txt" });
 }
 test "R13: a task cancelled where no wait notices it, between steps" {
     try TaskCancel.check(.{ .script = comptime callsScript(&.{"spin_exec"}), .calls = 1, .cancelled = 0 });
@@ -1239,4 +1313,42 @@ test "a surface that wants no previews gets none" {
     _ = try runTurn(t, "go");
     try std.testing.expectEqual(@as(u32, 1), h.surface_state.asks);
     try std.testing.expectEqual(@as(u32, 0), h.surface_state.previews);
+}
+
+test "R21: the files that a command reads are looked up only when a rule is about reading" {
+    const h = try LoopHarness.init("", 10, &test_tools);
+    defer h.deinit();
+    var arena = std.heap.ArenaAllocator.init(h.gpa);
+    defer arena.deinit();
+    const rule = [_]permissions.Rule{.{ .tool = .read, .pattern = "other", .action = .deny }};
+    for ([_][]const permissions.Rule{ &.{}, &rule }) |rules| {
+        h.permissions.user_rules = rules;
+        var ctx = context(h.turn(), arena.allocator());
+        const j = try gate.judge(&h.permissions, &ctx, tools.shell_tool.tool, .{ .id = "1", .name = "shell", .args_json = "{\"command\":\"cat a\"}" });
+        try std.testing.expectEqual(rules.len, j.facts.targets[0].subject.command.reads.len);
+    }
+}
+
+test "R5: a mode that changes while the facts are collected counts" {
+    const h = try LoopHarness.init("", 10, &test_tools);
+    defer h.deinit();
+    // Changes the mode at its second use: `collect` is the first to need more than the policy.
+    const Alloc = struct {
+        arena: std.heap.ArenaAllocator,
+        state: *permissions.State,
+        n: usize = 0,
+
+        fn alloc(ctx: *anyopaque, len: usize, a: std.mem.Alignment, ra: usize) ?[*]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.n += 1;
+            if (self.n == 2) self.state.setMode(.accept_edits);
+            return self.arena.allocator().rawAlloc(len, a, ra);
+        }
+    };
+    var own: Alloc = .{ .arena = .init(h.gpa), .state = &h.permissions };
+    defer own.arena.deinit();
+    var ctx = context(h.turn(), .{ .ptr = &own, .vtable = &.{ .alloc = Alloc.alloc, .resize = std.mem.Allocator.noResize, .remap = std.mem.Allocator.noRemap, .free = std.mem.Allocator.noFree } });
+    const j = try gate.judge(&h.permissions, &ctx, tools.file_tools.write, .{ .id = "1", .name = "write", .args_json = "{\"path\":\"a\",\"content\":\"\"}" });
+    try std.testing.expectEqual(permissions.Decision.allow, j.verdict.decision);
+    try std.testing.expectEqual(permissions.Mode.accept_edits, j.policy.mode);
 }

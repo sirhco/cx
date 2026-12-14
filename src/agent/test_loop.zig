@@ -6,6 +6,7 @@ const config = @import("../config/config.zig");
 const gateway = @import("../gateway/gateway.zig");
 const tools = @import("../tools/tools.zig");
 const session = @import("../session/session.zig");
+const permissions = @import("../permissions/permissions.zig");
 const surface = @import("surface.zig");
 const Turn = @import("loop.zig").Turn;
 const chat = shared.chat;
@@ -34,9 +35,9 @@ pub const RecordingSurface = struct {
     pub fn onToolResult(ctx: *anyopaque, _: chat.ToolResult) anyerror!void {
         of(ctx).tool_results += 1;
     }
-    pub fn ask(ctx: *anyopaque, _: chat.ToolCall, preview: ?tools.Preview) surface.Decision {
+    pub fn ask(ctx: *anyopaque, q: surface.Ask) surface.Decision {
         of(ctx).asks += 1;
-        of(ctx).previews += @intFromBool(preview != null);
+        of(ctx).previews += @intFromBool(q.preview != null);
         return of(ctx).decision;
     }
     pub fn get(self: *RecordingSurface) surface.Surface {
@@ -65,6 +66,7 @@ pub const LoopHarness = struct {
     history: std.ArrayList(chat.Message),
     registry: tools.Registry,
     tool_state: tools.State,
+    permissions: permissions.State,
     cancel: std.atomic.Value(bool),
     surface_state: RecordingSurface,
     yes: bool,
@@ -103,6 +105,7 @@ pub const LoopHarness = struct {
         h.history = .empty;
         h.registry = tools.Registry.init(list);
         h.tool_state = tools.State.init(gpa);
+        h.permissions = .init(gpa, io, .{ .home = home, .places = try tools.targets.places(a, io, &h.env, h.root) });
         h.cancel = std.atomic.Value(bool).init(false);
         h.surface_state = .{};
         h.yes = false;
@@ -113,6 +116,7 @@ pub const LoopHarness = struct {
 
     pub fn deinit(h: *LoopHarness) void {
         if (h.canceller) |*f| f.cancel(h.io);
+        h.permissions.deinit();
         h.tool_state.deinit(h.io);
         h.sess.close();
         h.gw.deinit();
@@ -145,6 +149,7 @@ pub const LoopHarness = struct {
             .cwd = h.root,
             .yes = h.yes,
             .tool_state = &h.tool_state,
+            .permissions = &h.permissions,
             .net = &h.net,
         };
         return &h.t;

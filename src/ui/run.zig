@@ -567,6 +567,7 @@ pub const Ui = struct {
             .cwd = rt.cwd,
             .yes = false,
             .tool_state = &rt.tool_state,
+            .permissions = &rt.permissions,
             .net = &rt.net,
         };
         const r = agent.runTurn(&turn, prompt);

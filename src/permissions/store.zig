@@ -157,6 +157,48 @@ pub const Store = struct {
     }
 };
 
+/// For the user: why approvals could not be read or stored, for every error of `State`. Follows
+/// `<what happened>: `.
+pub fn errorText(e: anyerror) []const u8 {
+    return switch (e) {
+        error.OutOfMemory => "out of memory",
+        error.Canceled => "cancelled",
+        error.Corrupt => "permissions.json cannot be read; correct or delete it",
+        error.StreamTooLong => "permissions.json is larger than 1 MiB; make it smaller or delete it",
+        error.NotRegularFile, error.IsDir, error.SymLinkLoop => "permissions.json or permissions.lock is not a regular file",
+        error.TooManyApprovals => "there are too many approvals; remove some with /permissions",
+        error.UnusableRoot => "the path of this project is not valid UTF-8; allow it for the session instead",
+        error.UnusableApproval => "permissions.json cannot hold this approval; allow it for the session instead",
+        error.OnlyForSession => "this can be allowed for the session only",
+        error.AccessDenied, error.PermissionDenied => "cx has no permission to read or change permissions.json in its folder",
+        error.ReadOnlyFileSystem => "the folder of permissions.json is on a read-only disk",
+        error.NoSpaceLeft, error.DiskQuota => "there is no space left on the disk for permissions.json",
+        else => "permissions.json could not be read or written because of a system error",
+    };
+}
+
+test "every error of the store has a text that says what is wrong" {
+    const State = @import("state.zig").State;
+    const S = struct {
+        fn check(comptime f: anytype) !void {
+            const result = @typeInfo(@TypeOf(f)).@"fn".return_type.?;
+            inline for (@typeInfo(@typeInfo(result).error_union.error_set).error_set.error_names.?) |name| {
+                const text = errorText(@field(anyerror, name));
+                errdefer std.debug.print("{s}: {s}\n", .{ name, text });
+                try std.testing.expect(std.mem.indexOf(u8, text, name) == null);
+                // Only a file with mistakes in it can be corrected.
+                const wrong = std.mem.indexOf(u8, text, "correct or delete it") != null;
+                try std.testing.expectEqual(std.mem.eql(u8, name, "Corrupt"), wrong);
+            }
+        }
+    };
+    try S.check(State.load);
+    try S.check(State.remember);
+    try S.check(State.forget);
+    const general = errorText(error.Unexpected);
+    for ([_]anyerror{ error.UnusableRoot, error.UnusableApproval, error.OnlyForSession, error.StreamTooLong, error.NotRegularFile, error.TooManyApprovals, error.AccessDenied }) |e| try std.testing.expect(!std.mem.eql(u8, general, errorText(e)));
+}
+
 const TestHome = struct {
     tmp: std.testing.TmpDir,
     arena: std.heap.ArenaAllocator,

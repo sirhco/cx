@@ -659,6 +659,7 @@ pub const App = struct {
                 try app.endReply();
                 try app.noteFmt("error: {s}", .{text}, .{ .fg = .red });
             },
+            .notice => |text| try app.note(text, .{ .fg = .yellow }),
             .tool_start => |t| {
                 var arena = std.heap.ArenaAllocator.init(app.gpa);
                 defer arena.deinit();

@@ -6,7 +6,6 @@ const builtin = @import("builtin");
 const shared = @import("../shared/shared.zig");
 const config = @import("../config/config.zig");
 const session = @import("../session/session.zig");
-const permissions = @import("../permissions/permissions.zig");
 const tool_mod = @import("tool.zig");
 const meta_tools = @import("meta_tools.zig");
 const chat = shared.chat;
@@ -362,14 +361,6 @@ test "todo replaces and renders the list" {
     const reg = Registry.init(&meta_tools.list);
     const r = reg.execute(&t.ctx, .{ .id = "1", .name = "todo", .args_json = "{\"todos\":[{\"content\":\"a\",\"status\":\"done\"},{\"content\":\"b\",\"status\":\"pending\"}]}" });
     try std.testing.expectEqualStrings("- [x] a\n- [ ] b\n", r.content);
-}
-
-test "m1Default permission table" {
-    try std.testing.expectEqual(permissions.Decision.allow, permissions.m1Default(.read));
-    try std.testing.expectEqual(permissions.Decision.allow, permissions.m1Default(.meta));
-    try std.testing.expectEqual(permissions.Decision.ask, permissions.m1Default(.write));
-    try std.testing.expectEqual(permissions.Decision.ask, permissions.m1Default(.exec));
-    try std.testing.expectEqual(permissions.Decision.ask, permissions.m1Default(.net));
 }
 
 test "fuzz: tool_args" {
