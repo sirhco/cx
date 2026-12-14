@@ -117,6 +117,13 @@ pub const Target = struct {
         guarded: bool = false,
         folder: bool = false,
     };
+    pub const Read = struct {
+        path: Path,
+        /// `below`: something in the folder `path`, as in `cat gen/*`. `unknown`: any file.
+        what: enum { file, below, unknown } = .file,
+        /// The line could not be parsed, and the command is a guess.
+        guessed: bool = false,
+    };
     pub const Command = struct {
         /// Every simple command, as `command.Line.every` has them.
         all: []const command.Simple,
@@ -128,9 +135,11 @@ pub const Target = struct {
         /// They are, but `plain` is a `grep` that may search through folders: `operands_inside` is
         /// false, and only an approval of the exact words covers it.
         walks: bool = false,
-        /// The files that programs of the table in `read_only.zig` read here, wherever they are. For
-        /// rules about reading that ask or deny.
-        reads: []const Path = &.{},
+        /// The files that the line gives to programs of the table in `read_only.zig` or as input,
+        /// wherever they are. For rules about reading that ask or deny.
+        reads: []const Read = &.{},
+        /// There are more than `reads` has, or cx did not see all of the line.
+        reads_cut: bool = false,
         read_only: bool = false,
     };
 };

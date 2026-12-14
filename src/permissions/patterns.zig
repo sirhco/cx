@@ -21,23 +21,60 @@ pub const Places = struct {
 const max_work = 19_000;
 
 pub fn rule(r_: types.Rule, t: Target, at: Places) Match {
-    const reads = if (t.subject == .command) ofReads(r_, t.subject.command.reads, at) else .no;
+    const reads = if (t.subject == .command) ofReads(r_, t.subject.command, at) else .no;
     if (reads == .yes) return .yes;
     const m = ofSubject(r_, t, at);
     return if (m == .no) reads else m;
 }
 
-/// A rule about reading that asks or denies also counts for a command that reads the file.
-fn ofReads(r: types.Rule, reads: []const Target.Path, at: Places) Match {
-    if (r.action == .allow or (r.tool != .read and r.tool != .any) or reads.len == 0) return .no;
-    if (r.unclear) return .maybe;
-    var found: Match = .no;
-    for (reads) |p| switch (ofPath(r, p, at)) {
-        .yes => return .yes,
+/// Whether a command that reads a file can match `r`, too.
+pub fn aboutReading(r: types.Rule) bool {
+    return r.action != .allow and (r.tool == .read or r.tool == .any);
+}
+
+fn ofReads(r: types.Rule, c: Target.Command, at: Places) Match {
+    if (!aboutReading(r)) return .no;
+    var found: Match = if (c.reads_cut) .maybe else .no;
+    if (r.unclear) return if (c.reads.len > 0) .maybe else found;
+    for (c.reads) |x| switch (ofRead(r, x, at)) {
+        .yes => if (x.guessed) {
+            found = .maybe;
+        } else return .yes,
         .maybe => found = .maybe,
         .no => {},
     };
     return found;
+}
+
+fn ofRead(r: types.Rule, x: Target.Read, at: Places) Match {
+    const pattern = r.pattern orelse return .yes;
+    if (x.what == .unknown) return .maybe;
+    const m = ofPath(r, x.path, at);
+    if (m != .no or x.what == .file) return m;
+    return if (mayBeBelow(pattern, x.path.given, at) or mayBeBelow(pattern, x.path.real, at)) .maybe else .no;
+}
+
+/// Whether a path that `pattern` names can be in `folder`. A pattern that is only a name is in any
+/// folder, so that cx would always ask; it does not count.
+fn mayBeBelow(pattern: []const u8, folder: []const u8, at: Places) bool {
+    const body = std.mem.trimEnd(u8, pattern, "/");
+    if (std.mem.indexOfScalar(u8, body, '/') == null) return false;
+    const cut = std.mem.indexOfAny(u8, body, "*?[\\") orelse body.len;
+    const fixed = if (cut == body.len) body else body[0 .. std.mem.lastIndexOfScalar(u8, body[0..cut], '/') orelse 0];
+    if (pattern[0] == '/') return related(folder, fixed);
+    const home = std.mem.startsWith(u8, pattern, "~/");
+    const bases = if (home) [_]?[]const u8{ at.home, at.real_home } else [_]?[]const u8{ at.root, at.real_root };
+    for (bases) |b| if (b) |base| {
+        if (below(base, folder) != null) return true;
+        const rel = below(folder, base) orelse continue;
+        if (related(rel[@min(1, rel.len)..], if (home) fixed[@min(2, fixed.len)..] else fixed)) return true;
+    };
+    return false;
+}
+
+/// One is the other or above it.
+fn related(a: []const u8, b: []const u8) bool {
+    return a.len == 0 or b.len == 0 or below(a, b) != null or below(b, a) != null;
 }
 
 fn ofSubject(r_: types.Rule, t: Target, at: Places) Match {

@@ -13,6 +13,14 @@ pub const Policy = struct {
     project_approvals: []const types.Approval = &.{},
     session_approvals: []const types.Approval = &.{},
     places: patterns.Places,
+
+    /// Whether a rule needs to know what a command reads.
+    pub fn asksAboutReading(p: Policy) bool {
+        for ([_][]const types.Rule{ p.user_rules, p.project_rules }) |rules| for (rules) |r| {
+            if (patterns.aboutReading(r)) return true;
+        };
+        return false;
+    }
 };
 
 /// Among asks, the first of these that applies to a target is reported.
