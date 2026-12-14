@@ -80,7 +80,8 @@ fn read(ctx: *Context, parts: []const []const u8, max: usize) !?[]const u8 {
 fn resolve(ctx: *Context, dir: []const u8, text: []const u8) !?[]const u8 {
     const name = std.mem.trimEnd(u8, text, "\r\n");
     if (name.len == 0 or name.len > std.Io.Dir.max_path_bytes or std.mem.indexOfAny(u8, name, "\x00\n") != null) return null;
-    return state_guard.realPath(ctx.arena, ctx.io, try std.fs.path.resolvePosix(ctx.arena, &.{ dir, name }));
+    // Not cleaned by its text: git follows a link before a `..` after it.
+    return state_guard.realPath(ctx.arena, ctx.io, if (name[0] == '/') name else try std.fs.path.join(ctx.arena, &.{ dir, name }));
 }
 
 // ---------------------------------------------------------------- tests
@@ -140,6 +141,9 @@ test "R13: repositories in which git starts nothing" {
     // A `.git` file that names the repository of another project.
     try r.sh("mkdir ../other && echo \"gitdir: $PWD/.git\" > ../other/.git");
     try std.testing.expectEqual(null, try check(ctx, try std.fs.path.join(r.a, &.{ r.t.base, "other" })));
+    // git follows the link before the `..`, to settings that start a program.
+    try r.sh("cp -R .git ../deep && mkdir ../deep/er && git config -f ../deep/config core.fsmonitor x && ln -s ../../deep/er .git/x && echo x/.. > .git/commondir");
+    try std.testing.expectEqual(null, try check(ctx, root));
 }
 
 test "R13: repositories in which git could start a program" {

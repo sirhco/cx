@@ -563,7 +563,7 @@ fn realish(arena: std.mem.Allocator, io: std.Io, abs: []const u8) ![]const u8 {
 }
 
 /// `sure`: cleared when something else than a missing name kept it from being resolved.
-/// Dangling links are followed (at most `max_link_hops`).
+/// Dangling links are followed (at most `max_link_hops`). A `..` counts from where the folder before it really is.
 fn follow(arena: std.mem.Allocator, io: std.Io, abs: []const u8, sure: *bool) ![]const u8 {
     var path = abs;
     var tail: []const u8 = "";
@@ -571,7 +571,7 @@ fn follow(arena: std.mem.Allocator, io: std.Io, abs: []const u8, sure: *bool) ![
     var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
     while (true) {
         if (std.Io.Dir.realPathFileAbsoluteAlloc(io, path, arena)) |r| {
-            return if (tail.len == 0) r else try std.fs.path.join(arena, &.{ r, tail });
+            return if (tail.len == 0) r else try std.fs.path.resolvePosix(arena, &.{ r, tail });
         } else |e| switch (e) {
             error.OutOfMemory, error.Canceled => return e,
             error.FileNotFound, error.NotDir => {},
@@ -585,7 +585,7 @@ fn follow(arena: std.mem.Allocator, io: std.Io, abs: []const u8, sure: *bool) ![
                 return abs;
             }
             hops += 1;
-            path = try std.fs.path.resolvePosix(arena, &.{ dir, buf[0..n] });
+            path = if (buf[0] == '/') try arena.dupe(u8, buf[0..n]) else try std.fs.path.join(arena, &.{ dir, buf[0..n] });
             continue;
         } else |e| if (e == error.Canceled) return error.Canceled;
         const base = std.fs.path.basenamePosix(path);

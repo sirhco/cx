@@ -26,8 +26,9 @@ pub const Facts = struct {
     git_dir: ?[]const u8 = null,
 };
 
-/// Most words of a command whose files are looked at; of all others only the name counts.
-const max_looked_at = 4096;
+/// Most different names of a command whose files are looked at. With more of them, a line that could
+/// run without a question is dangerous.
+const max_looked_at = 1024;
 
 /// The project and the user's home folder, with symlinks resolved. All in `arena`.
 pub fn places(arena: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.Map, root: []const u8) !Places {
@@ -92,7 +93,7 @@ fn collectAny(ctx: *Context, at: Places, t: tool.Tool, call: chat.ToolCall) !Fac
         if (text.len == 0 or text.len > shell_tool.max_command_bytes) return .{};
         try c.line(text, a.background);
     } else if (is(t, &.{ "web_fetch", "web_search" })) {
-        const url = if (args.object.get("url")) |u| (if (u == .string) u.string else "") else "";
+        const url = (try tool.decodeArgs(struct { url: []const u8 = "" }, ctx, args)).url;
         try c.targets.append(ctx.arena, .{ .text = url, .subject = .{ .web = try shared.net.siteOf(ctx.arena, url) orelse "" } });
     } else switch (t.effect) {
         .read, .meta => {},
@@ -108,7 +109,10 @@ const Collector = struct {
     targets: std.ArrayList(Target) = .empty,
     paths: std.ArrayList(tool.Decided) = .empty,
     git_dir: ?[]const u8 = null,
-    looked_at: usize = 0,
+    /// Names that are not private.
+    looked_at: std.StringHashMapUnmanaged(void) = .empty,
+    /// There were more than `max_looked_at`.
+    too_many: bool = false,
 
     /// `through`: a symlink at the end is followed. False when the link itself is removed.
     fn path(c: *Collector, edit: bool, text: []const u8, through: bool) !void {
@@ -191,6 +195,8 @@ const Collector = struct {
             why = w;
             break;
         };
+        // Only such a line can run without a question.
+        if (why == null and plain != null and c.too_many) why = "too long to check";
         var out: Target.Command = .{ .all = all.every, .parsed = all.parsed };
         if (plain) |list| {
             if (list.len == 1) {
@@ -233,9 +239,20 @@ const Collector = struct {
         if (c.secret(name)) return "secret file";
         // Not a path that the system would open.
         if (name.len > std.Io.Dir.max_path_bytes or std.mem.indexOfScalar(u8, name, 0) != null) return null;
-        if (c.looked_at == max_looked_at) return null;
-        c.looked_at += 1;
+        if (c.looked_at.contains(name)) return null;
+        if (c.looked_at.count() == max_looked_at) {
+            c.too_many = true;
+            return null;
+        }
+        try c.looked_at.put(a, name, {});
         const abs = try c.absolute(name);
+        if (try c.filePrivate(abs)) |why| return why;
+        const opened = try c.openedBy(name) orelse return null;
+        return if (std.mem.eql(u8, opened, abs)) null else c.filePrivate(opened);
+    }
+
+    fn filePrivate(c: *Collector, abs: []const u8) !?[]const u8 {
+        const a = c.ctx.arena;
         if (c.secret(abs)) return "secret file";
         if (try state_guard.realPath(a, c.ctx.io, abs)) |r| if (c.secret(r)) return "secret file";
         const private = c.guard.covers(abs) catch |e| switch (e) {
@@ -247,10 +264,30 @@ const Collector = struct {
         return if (private) state_guard.private_state else null;
     }
 
+    /// The path that a program opens for `name`. The system goes to the folder that a symlink leads
+    /// to before a `..` after it, unlike `absolute`. Null when that cannot be told.
+    fn openedBy(c: *Collector, name: []const u8) !?[]const u8 {
+        const a = c.ctx.arena;
+        var parts = std.mem.splitScalar(u8, name, '/');
+        while (parts.next()) |p| {
+            if (std.mem.eql(u8, p, "..")) break;
+        } else return try c.absolute(name);
+        var at: []const u8 = if (name[0] == '/') "/" else c.at.real_root;
+        parts.reset();
+        while (parts.next()) |p| {
+            if (p.len == 0 or std.mem.eql(u8, p, ".")) continue;
+            at = if (std.mem.eql(u8, p, ".."))
+                std.fs.path.dirnamePosix(try state_guard.realPath(a, c.ctx.io, at) orelse return null) orelse "/"
+            else
+                try std.fs.path.join(a, &.{ at, p });
+        }
+        return at;
+    }
+
     /// Whether `text` is in the project. `what`: null when it is not there or cannot be examined.
     fn examine(c: *Collector, text: []const u8, what: *?std.Io.File.Kind) !bool {
         what.* = null;
-        const abs = try c.absolute(text);
+        const abs = try c.openedBy(text) orelse return false;
         const real = try state_guard.realPath(c.ctx.arena, c.ctx.io, abs) orelse return false;
         if (!c.inside(real)) return false;
         if (std.Io.Dir.cwd().statFile(c.ctx.io, abs, .{})) |st| {
@@ -315,6 +352,9 @@ const Collector = struct {
             if (dir.len == 0 or dir[0] != '/') return false; // depends on the folder it runs in
             const file = try std.fs.path.join(a, &.{ dir, name });
             std.Io.Dir.cwd().access(c.ctx.io, file, .{ .execute = true }) catch |e| if (e == error.Canceled) return e else continue;
+            // A shell passes over a folder with that name.
+            const st = std.Io.Dir.cwd().statFile(c.ctx.io, file, .{}) catch |e| if (e == error.Canceled) return e else continue;
+            if (st.kind != .file) continue;
             const real = try state_guard.realPath(a, c.ctx.io, file) orelse return false;
             const real_dir = try state_guard.realPath(a, c.ctx.io, dir) orelse return false;
             return !c.inside(real) and !c.inside(real_dir);
@@ -428,6 +468,74 @@ test "R10: commands that name secret files or private state" {
     for ([_][]const u8{ "git commit -m " ++ &long, "cat .env.example", "ls" }) |t| try std.testing.expect((try f.shell(t)).danger == null);
 }
 
+test "R10, R12: a .. after a symlink leaves the folder that it leads to" {
+    const f = try Fixture.init();
+    defer f.deinit();
+    const a = f.t.ctx.arena;
+    try f.t.writeProjectFile("a/b/x", "");
+    try f.t.writeProjectFile("x", "");
+    try f.link("../..", "repo/a/b/up");
+    try f.t.tmp.dir.writeFile(std.testing.io, .{ .sub_path = "outside", .data = "" });
+    try f.t.tmp.dir.writeFile(std.testing.io, .{ .sub_path = "home/auth.json", .data = "{}" });
+    for ([_][]const u8{ "cat a/b/up/../outside", "cat a/b/up/../home/auth.json", "ls a/b/up/..", "cat ../repo/a/b/up/../outside", try std.fmt.allocPrint(a, "cat {s}/a/b/up/../outside", .{f.t.root}) }) |t| {
+        errdefer std.debug.print("{s}\n", .{t});
+        const c = (try f.shell(t)).subject.command;
+        try std.testing.expect(!c.read_only and !c.operands_inside);
+    }
+    try std.testing.expect((try f.shell("cat a/b/up/../home/auth.json")).danger != null);
+    for ([_][]const u8{ "cat a/../x", "cat a/b/../../x", "cat a/b/up/x", "cat ../repo/x", "ls a/.." }) |t| {
+        errdefer std.debug.print("{s}\n", .{t});
+        try std.testing.expect((try f.shell(t)).subject.command.read_only);
+    }
+}
+
+test "R10: too many names before a private one" {
+    const f = try Fixture.init();
+    defer f.deinit();
+    const a = f.t.ctx.arena;
+    try f.t.writeProjectFile(".cx/auth.json", "{}");
+    try f.t.env.put("CX_HOME", try std.fs.path.join(a, &.{ f.t.root, ".cx" }));
+    for ([_]struct { usize, []const u8 }{ .{ 200, state_guard.private_state }, .{ 1500, "too long to check" } }) |c| {
+        var t: std.ArrayList(u8) = .empty;
+        try t.appendSlice(a, "cat ");
+        for (0..c[0]) |i| try t.print(a, "{x}{s}", .{ i, if (i % 50 == 49) " " else ":" });
+        try t.appendSlice(a, " .cx/auth.json");
+        const x = try f.shell(t.items);
+        try std.testing.expect(x.subject.command.plain != null and !x.subject.command.read_only);
+        try std.testing.expectEqualStrings(c[1], x.danger.?);
+    }
+    // The same name again costs nothing.
+    var t: std.ArrayList(u8) = .empty;
+    try t.appendSlice(a, "echo");
+    for (0..2000) |_| try t.appendSlice(a, " ab");
+    try std.testing.expect((try f.shell(t.items)).subject.command.read_only);
+}
+
+test "R10, R12: a link that leads to nothing yet counts from the folder that it is in" {
+    const f = try Fixture.init();
+    defer f.deinit();
+    try f.t.writeProjectFile("a/b/x", "");
+    try f.link("../..", "repo/a/b/up");
+    try f.link("../new", "repo/out");
+    try f.link("a/b/up/../home/auth.json", "repo/key");
+    for ([_][]const u8{ "touch out", "touch a/b/up/out", "touch key", "touch a/b/up/key" }) |t| {
+        errdefer std.debug.print("{s}\n", .{t});
+        try std.testing.expect(!(try f.shell(t)).subject.command.operands_inside);
+    }
+    for ([_][]const u8{ "touch key", "touch a/b/up/key", "x > a/b/up/../home/auth.json", "find . -exec cat a/b/up/../home/auth.json ';'" }) |t| {
+        errdefer std.debug.print("{s}\n", .{t});
+        try std.testing.expectEqualStrings(state_guard.private_state, (try f.shell(t)).danger orelse "");
+    }
+    try std.testing.expect(!(try f.one("read", "path", "a/b/up/out")).subject.read.inside);
+}
+
+test "R17: the address is the one that the tool reads" {
+    const f = try Fixture.init();
+    defer f.deinit();
+    // JSON arrays of numbers are text for `decodeArgs`.
+    try std.testing.expectEqualStrings("a.b", (try f.facts("web_fetch", "{\"url\":[104,116,116,112,58,47,47,97,46,98]}")).targets[0].subject.web);
+}
+
 test "R12, R15: what is read-only depends on files, the shell and PATH" {
     const f = try Fixture.init();
     defer f.deinit();
@@ -470,7 +578,8 @@ test "R12, R15: what is read-only depends on files, the shell and PATH" {
     try f.t.writeProjectFile("bin/ls", "#!/bin/sh\n");
     const planted = try std.fs.path.join(a, &.{ f.t.root, "bin/ls" });
     try std.Io.Dir.cwd().setFilePermissions(std.testing.io, planted, .fromMode(0o755), .{});
-    for ([_][]const u8{ try std.fmt.allocPrint(a, "{s}/bin:/usr/bin:/bin", .{f.t.root}), "bin:/bin", ":/bin" }) |path| {
+    try f.t.tmp.dir.createDirPath(std.testing.io, "user/bin/ls");
+    for ([_][]const u8{ try std.fmt.allocPrint(a, "{s}/user/bin:{s}/bin:/usr/bin:/bin", .{ f.t.base, f.t.root }), try std.fmt.allocPrint(a, "{s}/bin:/usr/bin:/bin", .{f.t.root}), "bin:/bin", ":/bin" }) |path| {
         try f.t.env.put("PATH", path);
         try std.testing.expect(!try ro(f, "ls"));
     }
