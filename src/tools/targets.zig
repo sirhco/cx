@@ -25,7 +25,9 @@ pub const Facts = struct {
     paths: []const tool.Decided = &.{},
     /// For `Context.git_dir`, when the command runs because it is read-only.
     git_dir: ?[]const u8 = null,
-    /// Why there are no targets. With `.none` there is at least one.
+    /// Why there are no targets. With `.none` there is at least one. `refused`: the tool will
+    /// refuse the call, and must not get far if it does not. It has targets when that is because
+    /// of cx's private state, so that rules and headless turns treat it like any other.
     without: enum { none, books, refused } = .none,
 };
 
@@ -49,7 +51,7 @@ pub fn places(arena: std.mem.Allocator, io: std.Io, env: *const std.process.Envi
 }
 
 /// No targets for a call that only keeps books, and for one whose arguments the tool will
-/// refuse: `Facts.without` says which, and nothing else comes without one.
+/// not take: `Facts.without` says which, and nothing else comes without one.
 /// Fails only with `error.OutOfMemory` and `error.Canceled`.
 pub fn collect(ctx: *Context, at: Places, t: tool.Tool, call: chat.ToolCall) error{ OutOfMemory, Canceled }!Facts {
     const facts = collectAny(ctx, at, t, call) catch |e| {
@@ -121,7 +123,7 @@ fn collectAny(ctx: *Context, at: Places, t: tool.Tool, call: chat.ToolCall) !Fac
         .read, .meta => return .{ .without = .books },
         .write, .exec, .net => try c.targets.append(ctx.arena, .{ .text = t.name, .subject = .other }),
     }
-    return .{ .targets = c.targets.items, .paths = c.paths.items, .git_dir = c.git_dir };
+    return .{ .targets = c.targets.items, .paths = c.paths.items, .git_dir = c.git_dir, .without = if (c.private) .refused else .none };
 }
 
 pub const Collector = struct {
@@ -131,6 +133,8 @@ pub const Collector = struct {
     targets: std.ArrayList(Target) = .empty,
     paths: std.ArrayList(tool.Decided) = .empty,
     git_dir: ?[]const u8 = null,
+    /// The tool will refuse one of `paths` as cx's private state.
+    private: bool = false,
     /// Names that are not private.
     looked_at: std.StringHashMapUnmanaged(void) = .empty,
     /// There were more than `max_looked_at`.
@@ -143,6 +147,9 @@ pub const Collector = struct {
         if (text.len == 0 or text.len > std.Io.Dir.max_path_bytes or std.mem.indexOfScalar(u8, text, 0) != null) return error.InvalidArguments;
         const abs = try c.absolute(text);
         if (abs.len > std.Io.Dir.max_path_bytes) return error.InvalidArguments;
+        if (c.guard.covers(abs)) |private| {
+            if (private) c.private = true;
+        } else |e| try state_guard.passOn(e); // not known: the question is as for any other path
         const followed = try state_guard.realPath(a, c.ctx.io, abs);
         const folder = try state_guard.realPath(a, c.ctx.io, std.fs.path.dirnamePosix(abs) orelse "/");
         const place = if (folder) |f| try std.fs.path.join(a, &.{ f, std.fs.path.basenamePosix(abs) }) else null;

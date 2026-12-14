@@ -46,7 +46,8 @@ pub const Surface = struct {
     /// False when `askPermission` does not show the preview: then none is worked out, and it
     /// gets null.
     wants_previews: bool = true,
-    /// Passed to tools as `Context.asker` (the `question` tool); null when headless.
+    /// Passed to tools as `Context.asker` (the `question` tool); null when headless,
+    /// where nobody answers `askPermission` either.
     asker: ?tools.Asker,
 
     pub fn onEvent(self: Surface, ev: gateway.Event) !void {

@@ -77,6 +77,8 @@ pub fn settle(arena: std.mem.Allocator, state: *permissions.State, s: surface.Su
         .unverified => .{ .nobody = denied_unverified_text },
         else => .run,
     };
+    // The tool refuses it, whatever the user would say. A headless turn ends as with any question.
+    if (j.facts.without == .refused and s.asker != null) return .run;
     const offers = try permissions.suggest.offers(arena, j.policy.*, j.facts.targets, v);
     const answer = s.askPermission(.{
         .call = call,
@@ -503,6 +505,114 @@ test "what a tool refuses after the decision is denied, with the reason" {
     for ([_]chat.ToolResult{ resultAt(h, 0), second }) |r| try std.testing.expectEqual(chat.ToolStatus.denied, r.status);
     try std.testing.expect(has(resultAt(h, 0), "tools cannot read or change it"));
     try std.testing.expect(has(second, "cx cannot check its own folder (AccessDenied)"));
+}
+
+/// The calls that every file tool refuses, each for a file that it could use otherwise.
+const private_calls = [_][]const u8{
+    toolCall("read", "{\"path\":\"../home/permissions.json\"}"),
+    toolCall("read", "{\"path\":\"../home/config.jsonc\"}"),
+    toolCall("read", "{\"path\":\"../home/config.json.new\"}"),
+    toolCall("read", "{\"path\":\"link\"}"),
+    toolCall("read", "{\"path\":\"hard\"}"),
+    toolCall("glob", "{\"pattern\":\"*\",\"path\":\"../home/sessions\"}"),
+    toolCall("grep", "{\"pattern\":\"KEY\",\"path\":\"../home/config.jsonc\"}"),
+    toolCall("write", "{\"path\":\"../home/permissions.json\",\"content\":\"x\"}"),
+    toolCall("edit", "{\"path\":\"../home/config.jsonc\",\"old_string\":\"KEY\",\"new_string\":\"x\"}"),
+    toolCall("apply_patch", "{\"patch\":\"*** Begin Patch\\n*** Add File: made\\n+x\\n*** Delete File: ../home/config.jsonc\\n*** End Patch\"}"),
+    toolCall("apply_patch", "{\"patch\":\"*** Begin Patch\\n*** Update File: a\\n*** Move to: ../home/config.jsonc\\n*** End Patch\"}"),
+    toolCall("apply_patch", "{\"patch\":\"*** Begin Patch\\n*** Delete File: ../home/config.jsonc\\n*** Add File: made\\n+x\\n*** End Patch\"}"),
+};
+
+fn privateFiles(h: *LoopHarness) !void {
+    for ([_][2][]const u8{ .{ "home/permissions.json", "{}" }, .{ "home/config.jsonc", "KEY" }, .{ "home/notes", "x" }, .{ "repo/a", "x" } }) |f| try h.tmp.dir.writeFile(h.io, .{ .sub_path = f[0], .data = f[1] });
+    try h.tmp.dir.symLink(h.io, "../home/config.jsonc", "repo/link", .{});
+    try h.tmp.dir.hardLink("home/config.jsonc", h.tmp.dir, "repo/hard", h.io, .{});
+}
+
+/// None of `private_calls` did anything.
+fn untouched(h: *LoopHarness) !void {
+    const a = h.history_arena.allocator();
+    for ([_][2][]const u8{ .{ "home/permissions.json", "{}" }, .{ "home/config.jsonc", "KEY" }, .{ "repo/a", "x" } }) |f| try std.testing.expectEqualStrings(f[1], try h.tmp.dir.readFileAlloc(h.io, f[0], a, .limited(100)));
+    try std.testing.expectError(error.FileNotFound, h.tmp.dir.access(h.io, "repo/made", .{}));
+}
+
+const FakeUser = struct {
+    fn question(_: *anyopaque, _: []const u8, _: []const []const u8) anyerror![]const u8 {
+        return error.NotAsked;
+    }
+};
+
+test "R14, R19: what the tools refuse because it is cx's own is refused without a question" {
+    const read_other = toolCall("read", "{\"path\":\"../home/notes\"}");
+    inline for (private_calls) |call| for (std.enums.values(permissions.Mode)) |mode| {
+        errdefer std.debug.print("{t} {s}", .{ mode, call });
+        const h = try LoopHarness.init(call ++ read_other ++ done_line, 10, tools.builtin(&.{}));
+        defer h.deinit();
+        try privateFiles(h);
+        h.permissions.setMode(mode);
+        var q: Asked = .{ .answers = &.{.deny} };
+        const t = q.install(h.turn());
+        t.surface.asker = .{ .ctx = h, .askFn = FakeUser.question };
+        const r = try loop.runTurn(t, "go");
+        try std.testing.expectEqual(loop.TurnResult.Status.done, r.status);
+        try std.testing.expectEqual(chat.ToolStatus.denied, resultAt(h, 0).status);
+        try std.testing.expect(has(resultAt(h, 0), tools.private_state) and has(resultAt(h, 0), "tools cannot read or change it"));
+        try untouched(h);
+        // The next one of another file there asks, and can be remembered.
+        const second = h.history.items[4].tool_result.?;
+        if (mode == .full_access) {
+            try std.testing.expectEqual(@as(usize, 0), q.n);
+            try std.testing.expectEqual(chat.ToolStatus.ok, second.status);
+        } else {
+            try std.testing.expectEqual(@as(usize, 1), q.n);
+            try std.testing.expect(q.offered[0]);
+            try std.testing.expectEqualStrings("outside the project", q.reason(0));
+            try std.testing.expectEqualStrings(denied_by_user_text, second.content);
+        }
+        const p = try h.permissions.policy(h.history_arena.allocator());
+        try std.testing.expect(p.session_approvals.len == 0 and p.project_approvals.len == 0);
+    };
+}
+
+test "R14, R19: a deny rule and a headless turn say of cx's own files what they say of others" {
+    const deny = [_]permissions.Rule{ .{ .tool = .read, .action = .deny }, .{ .tool = .edit, .action = .deny } };
+    inline for (private_calls) |call| for ([_]struct { bool, bool, bool }{ .{ false, false, false }, .{ true, false, false }, .{ false, true, false }, .{ false, true, true } }) |c| {
+        const yes, const rule, const user = c;
+        errdefer std.debug.print("yes {}, rule {}, user {}: {s}", .{ yes, rule, user, call });
+        const h = try LoopHarness.init(call ++ done_line, 10, tools.builtin(&.{}));
+        defer h.deinit();
+        try privateFiles(h);
+        h.yes = yes;
+        h.surface_state.decision = .deny_noninteractive;
+        if (rule) h.permissions.user_rules = &deny;
+        const t = h.turn();
+        if (user) t.surface.asker = .{ .ctx = h, .askFn = FakeUser.question };
+        const r = try loop.runTurn(t, "go");
+        // A file in the project, for all that is known by its name.
+        const asks = !yes and !rule and std.mem.indexOf(u8, call, "\"hard\"") == null;
+        const out = resultAt(h, 0);
+        errdefer std.debug.print("{t} {s}\n", .{ out.status, out.content });
+        try std.testing.expectEqual(@as(loop.TurnResult.Status, if (asks) .denied_noninteractive else .done), r.status);
+        try std.testing.expectEqual(chat.ToolStatus.denied, out.status);
+        if (rule) try std.testing.expectEqualStrings(denied_by_user_rule_text, out.content);
+        if (yes) try std.testing.expect(has(out, "tools cannot read or change it"));
+        try untouched(h);
+    };
+}
+
+test "R14, R19: a path that cx cannot judge asks as before, and the tool refuses it" {
+    const h = try LoopHarness.init(toolCall("read", "{\"path\":\"../home/config.jsonc\"}") ++ done_line, 10, tools.builtin(&.{}));
+    defer h.deinit();
+    try privateFiles(h);
+    try h.tmp.dir.setFilePermissions(h.io, "home", .fromMode(0o300), .{});
+    defer h.tmp.dir.setFilePermissions(h.io, "home", .fromMode(0o700), .{}) catch {};
+    var q: Asked = .{ .answers = &.{.allow} };
+    const t = q.install(h.turn());
+    t.surface.asker = .{ .ctx = h, .askFn = FakeUser.question };
+    _ = try loop.runTurn(t, "go");
+    try std.testing.expectEqual(@as(usize, 1), q.n);
+    try std.testing.expectEqual(chat.ToolStatus.denied, resultAt(h, 0).status);
+    try std.testing.expect(has(resultAt(h, 0), "cx cannot check its own folder"));
 }
 
 test "a cancel while a call is judged ends the turn, and nobody is asked" {
