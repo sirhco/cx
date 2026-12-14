@@ -470,7 +470,7 @@ pub const Ui = struct {
         state.forget(f.entry.scope, f.entry.approval) catch |e| {
             if (e == error.Canceled) return e;
             const what = if (try permission_commands.isStored(ui.o.gpa, state, f.entry.approval)) "it is still in permissions.json" else "permissions.json could not be changed";
-            return ui.app.noteFmt("removed for now, but {s}: {s}", .{ what, agent.storeErrorText(e) }, .{ .fg = .red });
+            return ui.app.noteFmt("removed until this cx ends, but {s}: {s}", .{ what, agent.storeErrorText(e) }, .{ .fg = .red });
         };
         try ui.app.noteFmt("removed: {s}", .{try permission_commands.entryText(arena.allocator(), f.entry)}, .{ .fg = .gray });
     }

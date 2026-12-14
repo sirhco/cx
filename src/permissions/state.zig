@@ -143,9 +143,11 @@ pub const State = struct {
     }
 
     /// An approval to remove stops counting here at once, before anything that waits, and does not
-    /// come back whatever happens then, until the user allows it again. Another cx, or the next
-    /// one, still has it when the file could not be changed. Waits for the change of another task
-    /// and then for another cx, a second at most for each.
+    /// come back whatever happens then, until the user allows it again. The exception: with more
+    /// than `max_dropped` removed ones that the file may still have, those beyond come back with
+    /// the next list from the file. Another cx, or the next one, still has it when the file could
+    /// not be changed. Waits for the change of another task and then for another cx, a second at
+    /// most for each.
     fn change(s: *State, c: store_mod.Change) !void {
         switch (c) {
             .add => |a| s.allowAgain(a),

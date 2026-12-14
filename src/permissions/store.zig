@@ -178,7 +178,7 @@ pub fn errorText(e: anyerror) []const u8 {
         error.Corrupt => "permissions.json cannot be read; correct or delete it",
         error.StreamTooLong => "permissions.json is larger than 1 MiB; make it smaller or delete it",
         error.NotRegularFile, error.IsDir, error.SymLinkLoop => "permissions.json or permissions.lock is not a regular file",
-        error.StoreBusy => "another cx is using permissions.json; try again",
+        error.StoreBusy => "another cx is using permissions.json",
         error.TooManyApprovals => "there are too many approvals; remove some with /permissions",
         error.UnusableRoot => "the path of this project is not valid UTF-8, which permissions.json cannot hold",
         error.UnusableApproval => "permissions.json cannot hold this approval",
@@ -210,6 +210,8 @@ test "every error of the store has a text that says what is wrong" {
     try S.check(State.load);
     try S.check(State.remember);
     try S.check(State.forget);
+    // Neither what was removed nor the call that ran can be tried again from here.
+    try std.testing.expectEqualStrings("another cx is using permissions.json", errorText(error.StoreBusy));
     const general = errorText(error.Unexpected);
     for ([_]anyerror{ error.UnusableRoot, error.UnusableApproval, error.OnlyForSession, error.StreamTooLong, error.NotRegularFile, error.TooManyApprovals, error.AccessDenied, error.StoreBusy }) |e| try std.testing.expect(!std.mem.eql(u8, general, errorText(e)));
 }

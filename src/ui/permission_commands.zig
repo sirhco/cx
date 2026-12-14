@@ -30,7 +30,7 @@ pub const Forget = struct {
     }
 };
 
-const all_runs = "all runs, except what rules stop";
+const all_runs = "also what is dangerous; rules count";
 
 /// In the order of `Mode`.
 pub fn modeItems(arena: std.mem.Allocator, now: Mode) ![]const picker.Item {
@@ -66,7 +66,8 @@ pub fn entryItems(arena: std.mem.Allocator, list: []const Entry) ![]const picker
     const out = try arena.alloc(picker.Item, list.len + 1);
     out[0] = .{ .label = "keep all" };
     for (list, out[1..]) |e, *o| o.* = .{
-        .label = try std.mem.concat(arena, u8, &.{ scopeText(e.scope), " · ", try line(arena, try permissions.suggest.text(arena, e.approval)) }),
+        .lead = if (e.scope == .session) "this session · " else "this project · ",
+        .label = try line(arena, try permissions.suggest.text(arena, e.approval)),
     };
     return out;
 }
@@ -541,9 +542,9 @@ test "R20: an approval that stays in its file is not called removed" {
             // Below the limit of the file as it is, and above it as cx would write it.
             .too_large => .{
                 .data = try std.mem.concat(a, u8, &.{ before[0..std.mem.lastIndexOfScalar(u8, before[0..std.mem.lastIndexOfScalar(u8, before, '}').?], '}').?], ",\"/other\":[", repeat("{\"site\":\"x\"},", 60_000), "{\"site\":\"x\"}]}}" }),
-                .says = "removed for now, but it is still in permissions.json: there are too many approvals",
+                .says = "removed until this cx ends, but it is still in permissions.json: there are too many approvals",
             },
-            .broken => .{ .data = "{broken", .says = "removed for now, but permissions.json could not be changed: permissions.json cannot be read; correct or delete it" },
+            .broken => .{ .data = "{broken", .says = "removed until this cx ends, but permissions.json could not be changed: permissions.json cannot be read; correct or delete it" },
             .canceled, .good => .{ .data = before, .says = "removed: web pages of a.com (this project)" },
         };
         try t.tmp.dir.writeFile(io, .{ .sub_path = file, .data = c.data });
@@ -757,7 +758,7 @@ test "R4: nothing that is typed chooses full-access in the second question" {
 test "R4: what the lists say fits 60 columns, and says that rules still count" {
     var h = Harness.init();
     defer h.deinit();
-    const said = "full-access  all runs, except what rules stop";
+    const said = "full-access  also what is dangerous; rules count";
     for (std.enums.values(Mode)) |mode| {
         h.app.mode = mode;
         if (h.app.phase == .loading) try h.app.loaded("fake/m", h.now);
@@ -770,6 +771,36 @@ test "R4: what the lists say fits 60 columns, and says that rules still count" {
     h.app.mode = .ask;
     try h.typed("/mode full-access\r");
     try h.has("yes, " ++ said ++ "\n");
+}
+
+test "R20: whatever is typed, the first row keeps all, and only the approval itself is searched" {
+    var h = Harness.init();
+    defer h.deinit();
+    try h.app.loaded("fake/m", h.now);
+    for (' ' + 1..0x7f) |c| for ([_]bool{ false, true }) |twice| {
+        try h.app.showPermissions(two_approvals);
+        for (0..@as(usize, if (twice) 2 else 1)) |_| try h.typed(&.{@intCast(c)});
+        try h.has("\n❯ keep all\n");
+        try h.typed("\r");
+        try expect(h.action() == null and h.app.list == null);
+    };
+    // The scope is shown, but both have it.
+    for ([_][2][]const u8{
+        .{ "project", "❯ keep all\nfake/m" },
+        .{ "session", "❯ keep all\nfake/m" },
+        .{ "of b", "❯ keep all\n  this project · web pages of b.com\nfake/m" },
+        .{ "pages", "❯ keep all\n  this session · web pages of a.com\n  this project · web pages of b.com\nfake/m" },
+    }) |c| {
+        try h.app.showPermissions(two_approvals);
+        try h.typed(c[0]);
+        try h.has(c[1]);
+        try h.typed("\x1b");
+    }
+    try h.app.showPermissions(two_approvals);
+    try h.typed("b.com" ++ down);
+    _ = try h.screen();
+    try h.typed("\r");
+    try forgotten(&h, "b.com");
 }
 
 test "R4: Shift-Tab changes no mode in a window that shows none" {

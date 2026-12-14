@@ -495,6 +495,7 @@ pub const App = struct {
         if (list.len == 0) return;
         var pick = try picker.Picker.init(app.gpa, "Remove an approval", try permission_commands.entryItems(a, list));
         errdefer pick.deinit();
+        pick.keeps_first = true; // a letter and Enter remove nothing
         const own = try pick.arena.allocator().alloc(permission_commands.Entry, list.len);
         for (own, list) |*to, e| to.* = .{ .scope = e.scope, .approval = try e.approval.dupe(pick.arena.allocator()) };
         app.closeList();

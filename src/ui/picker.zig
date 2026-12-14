@@ -9,7 +9,8 @@ const Span = style.Span;
 
 pub const max_filter_bytes = 256;
 
-pub const Item = struct { label: []const u8, detail: []const u8 = "" };
+/// Typing searches the label only. `lead` is shown before it.
+pub const Item = struct { label: []const u8, detail: []const u8 = "", lead: []const u8 = "" };
 
 pub const Outcome = union(enum) {
     open,
@@ -28,6 +29,8 @@ pub const Picker = struct {
     items: []const Item,
     /// Typing narrows the list. If not, only the arrow keys, Enter and Esc do something.
     filters: bool = true,
+    /// The first item stays there, and is the chosen one, whatever is typed.
+    keeps_first: bool = false,
     filter: std.ArrayList(u8) = .empty,
     /// Indices into `items`, best first.
     matches: std.ArrayList(u32) = .empty,
@@ -39,7 +42,7 @@ pub const Picker = struct {
         errdefer p.deinit();
         const a = p.arena.allocator();
         const copy = try a.alloc(Item, items.len);
-        for (items, copy) |i, *c| c.* = .{ .label = try oneLine(a, i.label), .detail = try oneLine(a, i.detail) };
+        for (items, copy) |i, *c| c.* = .{ .label = try oneLine(a, i.label), .detail = try oneLine(a, i.detail), .lead = try oneLine(a, i.lead) };
         p.items = copy;
         try p.update();
         return p;
@@ -91,7 +94,7 @@ pub const Picker = struct {
         p.selected = 0;
         p.matches.clearRetainingCapacity();
         for (p.items, scores, 0..) |item, *s, i| {
-            s.* = if (p.filter.items.len == 0) 0 else score(p.filter.items, item.label) orelse continue;
+            s.* = if (p.filter.items.len == 0) 0 else if (i == 0 and p.keeps_first) std.math.maxInt(i32) else score(p.filter.items, item.label) orelse continue;
             p.matches.appendAssumeCapacity(@intCast(i));
         }
         std.mem.sort(u32, p.matches.items, @as([]const i32, scores), struct {
@@ -128,6 +131,7 @@ pub fn listRows(arena: std.mem.Allocator, items: []const Item, selected: usize, 
         const on = i == selected;
         r.* = try cut(arena, &.{
             .{ .text = if (on) "❯ " else "  ", .style = .{ .fg = .cyan } },
+            .{ .text = item.lead, .style = if (on) .{ .fg = .cyan } else .{} },
             .{ .text = item.label, .style = if (on) .{ .fg = .cyan } else .{} },
             .{ .text = if (item.detail.len > 0) "  " else "" },
             .{ .text = item.detail, .style = .{ .fg = .gray } },
