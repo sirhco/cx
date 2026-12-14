@@ -466,8 +466,10 @@ pub const App = struct {
                 const m = permissions.Mode.parse(n) orelse return app.say(permission_commands.unknown_mode_text, now);
                 try app.chooseMode(m);
             } else {
-                app.list = .{ .picker = try .init(app.gpa, "Mode", try permission_commands.modeItems(a, app.mode.?)), .of = .modes };
-                app.list.?.picker.selected = @backingInt(app.mode.?);
+                // Not in one step: when that fails, `app.list` can be set with no picker in it.
+                var p = try picker.Picker.init(app.gpa, "Mode", try permission_commands.modeItems(a, app.mode.?));
+                p.selected = @backingInt(app.mode.?);
+                app.list = .{ .picker = p, .of = .modes };
             },
             .permissions => try app.actions.append(app.gpa, .list_permissions),
             .clear => try app.actions.append(app.gpa, .clear),
