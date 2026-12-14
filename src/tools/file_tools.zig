@@ -40,7 +40,7 @@ pub fn resolve(ctx: *Context, path: []const u8) ![]const u8 {
         try std.fs.path.resolvePosix(ctx.arena, &.{ ctx.root, path });
     if (out.len > std.Io.Dir.max_path_bytes)
         return tool.invalid(ctx, "invalid arguments: path is longer than {d} bytes", .{std.Io.Dir.max_path_bytes});
-    var guard = try state_guard.Guard.init(ctx.arena, ctx.io, ctx.env);
+    var guard = try state_guard.Guard.init(ctx.arena, ctx.io, ctx.env, ctx.mounts);
     if (guard.covers(out) catch |e| return refusePrivate(ctx, path, e)) return refusePrivate(ctx, path, error.PrivateState);
     return out;
 }
@@ -60,7 +60,7 @@ pub fn refusePrivate(ctx: *Context, path: []const u8, e: anyerror) anyerror {
 pub fn open(ctx: *Context, abs: []const u8, path: []const u8) !std.Io.File {
     const file = try regular_file.open(ctx.io, abs, .{});
     errdefer file.close(ctx.io);
-    var guard = try state_guard.Guard.init(ctx.arena, ctx.io, ctx.env);
+    var guard = try state_guard.Guard.init(ctx.arena, ctx.io, ctx.env, ctx.mounts);
     guard.checkOpened(file) catch |e| return refusePrivate(ctx, path, e);
     return file;
 }
@@ -146,7 +146,7 @@ pub fn writeFileAtomic(ctx: *Context, abs_path: []const u8, data: []const u8) !v
 fn openTarget(ctx: *Context, dir_path: []const u8, base: []const u8, path: []const u8) !std.Io.Dir {
     const dir = try state_guard.openFolder(dir_path);
     errdefer dir.close(ctx.io);
-    var guard = try state_guard.Guard.init(ctx.arena, ctx.io, ctx.env);
+    var guard = try state_guard.Guard.init(ctx.arena, ctx.io, ctx.env, ctx.mounts);
     guard.checkTarget(dir, base) catch |e| return refusePrivate(ctx, path, e);
     return dir;
 }

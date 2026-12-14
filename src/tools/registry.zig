@@ -167,6 +167,7 @@ pub const TestEnv = struct {
     todos: TodoList,
     shells: ShellJobs,
     fetches: FetchJobs,
+    mounts: tool_mod.Mounts,
     net: shared.net.Client,
     cancel: std.atomic.Value(bool),
     ctx: Context,
@@ -203,6 +204,7 @@ pub const TestEnv = struct {
         t.todos = .{ .arena = std.heap.ArenaAllocator.init(gpa) };
         t.shells = ShellJobs.init(gpa);
         t.fetches = FetchJobs.init(gpa);
+        t.mounts = .{};
         t.net = try shared.net.Client.init(gpa, io, &t.env);
         t.cancel = std.atomic.Value(bool).init(false);
         t.ctx = .{
@@ -219,6 +221,7 @@ pub const TestEnv = struct {
             .net = &t.net,
             .shells = &t.shells,
             .fetches = &t.fetches,
+            .mounts = &t.mounts,
             .asker = null,
         };
         return t;

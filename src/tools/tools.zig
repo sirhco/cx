@@ -38,6 +38,7 @@ pub const State = struct {
     todos: TodoList,
     shells: ShellJobs,
     fetches: FetchJobs,
+    mounts: tool.Mounts = .{},
 
     pub fn init(gpa: std.mem.Allocator) State {
         return .{

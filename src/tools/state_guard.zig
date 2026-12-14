@@ -1,5 +1,6 @@
 //! Keeps tools out of cx's own private state under CX_HOME: the credential store
-//! (`auth.json`, its temp siblings, and `auth.lock`), the user's config, which can hold API
+//! (`auth.json`, its temp siblings, and `auth.lock`), the approvals of projects
+//! (`permissions.json` with the same siblings), the user's config, which can hold API
 //! keys (`config.jsonc`, every other name that starts with `config.json`, and the file that
 //! `config.jsonc` links to), and every session's logs and blobs (`sessions/`). Also out of
 //! the environment of processes (`/proc/<pid>/environ` on Linux), which holds API keys too.
@@ -10,8 +11,9 @@
 //! `read` is auto-allowed, so without this an instruction planted in a repo could pull
 //! secrets or other sessions' prompts into the conversation (AGENTS.md: secrets never
 //! reach sessions). The current session's oversized outputs stay reachable through
-//! `read_tool_result` handles, which never take a path. `shell` is not covered: every
-//! command needs the user's approval (or `--yes`).
+//! `read_tool_result` handles, which never take a path. `shell` opens files itself, where no
+//! guard can stop it: a command that names private state counts as dangerous instead, so it is
+//! never read-only and always asks (`targets.zig`).
 //!
 //! Files and folders are recognised by device and inode, not by the text of a path: a system
 //! has several names for one file (`/System/Volumes/Data/...`, `/.nofollow/...` and
@@ -21,7 +23,7 @@
 //! or when it is one of the private files under another name. `covers` judges a path before
 //! use, also one that does not exist yet; `checkOpened` judges the file that was opened, and
 //! `checkTarget` a name in the opened folder that is written to. What cannot be judged is
-//! refused (`error.Undecided`). Not recognised: hard links to files in `sessions/`.
+//! refused: with the error of the system, or `error.Undecided`. Not recognised: hard links to files in `sessions/`.
 const std = @import("std");
 const builtin = @import("builtin");
 const shared = @import("../shared/shared.zig");
@@ -44,13 +46,38 @@ const ups = shared.text.repeat("../", max_depth);
 const max_known_files = 1024;
 /// Most entries of `sessions/` compared with something that is mounted elsewhere.
 const max_session_entries = 200_000;
-/// Most answers to that remembered.
-const max_mounts = 64;
 
 pub const Error = error{
     PrivateState,
     /// The system does not say what this is, so it may be private.
     Undecided,
+};
+
+/// Why the system does not let a path be looked at.
+const SystemError = error{ AccessDenied, SymLinkLoop, NameTooLong };
+
+/// Whether something that is mounted is in `sessions`, as far as it was worked out. Lives as
+/// long as a session: the answer needs a walk over all of `sessions`.
+pub const Mounts = struct {
+    mutex: std.Io.Mutex = .init,
+    known: [64]Known = undefined,
+    len: usize = 0,
+    next: usize = 0,
+    /// How often `sessions` was walked, for tests.
+    walks: usize = 0,
+
+    const Known = struct { id: Id, sessions: Id, mtime: i128, private: bool };
+
+    fn find(self: *const Mounts, id: Id, sessions: Info) ?bool {
+        for (self.known[0..self.len]) |k| if (k.id.is(id) and k.sessions.is(sessions.id) and k.mtime == sessions.mtime) return k.private;
+        return null;
+    }
+
+    fn add(self: *Mounts, k: Known) void {
+        self.known[self.next] = k;
+        self.next = (self.next + 1) % self.known.len;
+        self.len = @max(self.len, if (self.next == 0) self.known.len else self.next);
+    }
 };
 
 const Id = struct {
@@ -66,6 +93,7 @@ const Info = struct {
     id: Id,
     kind: enum { folder, link, other },
     nlink: u64,
+    uid: u64,
     mtime: i128,
     /// Linux: something is mounted here, so `..` does not lead to where it really is.
     mounted: bool = false,
@@ -73,18 +101,21 @@ const Info = struct {
 
 /// What `path`, relative to the folder `dir`, is; `dir` itself when `path` is empty. Null when
 /// it does not exist. Asks the system itself because `std.Io.File.Stat` has no device.
-fn info(dir: std.posix.fd_t, path: []const u8, follow: bool) error{Undecided}!?Info {
-    const name = std.posix.toPosixPath(path) catch return error.Undecided;
+fn info(dir: std.posix.fd_t, path: []const u8, through: bool) (SystemError || error{Undecided})!?Info {
+    const name = std.posix.toPosixPath(path) catch return error.NameTooLong;
     while (true) {
         var st: if (is_linux) linux.Statx else std.c.Stat = undefined;
-        const err = if (is_linux) linux.errno(linux.statx(dir, &name, linux.AT.NO_AUTOMOUNT | @as(u32, if (path.len == 0) linux.AT.EMPTY_PATH else if (follow) 0 else linux.AT.SYMLINK_NOFOLLOW), linux.STATX.BASIC_STATS, &st)) else std.posix.errno(if (path.len == 0)
+        const err = if (is_linux) linux.errno(linux.statx(dir, &name, linux.AT.NO_AUTOMOUNT | @as(u32, if (path.len == 0) linux.AT.EMPTY_PATH else if (through) 0 else linux.AT.SYMLINK_NOFOLLOW), linux.STATX.BASIC_STATS, &st)) else std.posix.errno(if (path.len == 0)
             std.c.fstat(dir, &st)
         else
-            std.c.fstatat(dir, &name, &st, if (follow) 0 else std.posix.AT.SYMLINK_NOFOLLOW));
+            std.c.fstatat(dir, &name, &st, if (through) 0 else std.posix.AT.SYMLINK_NOFOLLOW));
         switch (err) {
             .SUCCESS => {},
             .INTR => continue,
             .NOENT, .NOTDIR => return null,
+            .ACCES, .PERM => return error.AccessDenied,
+            .LOOP => return error.SymLinkLoop,
+            .NAMETOOLONG => return error.NameTooLong,
             else => return error.Undecided,
         }
         const mode: std.posix.mode_t = st.mode;
@@ -93,11 +124,17 @@ fn info(dir: std.posix.fd_t, path: []const u8, follow: bool) error{Undecided}!?I
             .id = if (is_linux) .{ .dev = @as(u64, st.dev_major) << 32 | st.dev_minor, .ino = st.ino } else .{ .dev = @as(u32, @bitCast(st.dev)), .ino = st.ino },
             .kind = if (std.posix.S.ISDIR(mode)) .folder else if (std.posix.S.ISLNK(mode)) .link else .other,
             .nlink = st.nlink,
+            .uid = st.uid,
             .mtime = @as(i128, mtime.sec) * std.time.ns_per_s + mtime.nsec,
             // STATX_ATTR_MOUNT_ROOT; the fields of `linux.STATX_ATTR` are not where the kernel has them.
             .mounted = is_linux and @as(u64, @bitCast(st.attributes)) & 0x2000 != 0,
         };
     }
+}
+
+/// The id of the user who owns what is at `path`; null when it does not exist.
+pub fn ownerOf(path: []const u8) !?u64 {
+    return if (try info(cwd, path, true)) |f| f.uid else null;
 }
 
 /// Opens a folder only to reach names in it, which needs no right to list it.
@@ -144,8 +181,7 @@ pub const Guard = struct {
     linked: bool = false,
     listed: ?Info = null,
     config_id: ?Id = null,
-    /// Answers of `mountedSession`, so that a walk in something mounted asks once.
-    mounts: std.ArrayList(struct { id: Id, private: bool }) = .empty,
+    mounts: *Mounts,
     /// Folders that `folder` lately found not to be in `sessions`: in a walk the one above is.
     outside: [32]Id = @splat(.{ .dev = 0, .ino = 0 }),
     outside_next: usize = 0,
@@ -153,10 +189,10 @@ pub const Guard = struct {
     last: ?Folder = null,
     last_path: std.ArrayList(u8) = .empty,
 
-    /// Everything lives in `arena`.
-    pub fn init(arena: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.Map) !Guard {
+    /// Everything lives in `arena`, but `mounts`.
+    pub fn init(arena: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.Map, mounts: *Mounts) !Guard {
         const raw = shared.paths.cxHome(arena, env) catch |e| switch (e) {
-            error.NoHome => return .{ .arena = arena, .io = io },
+            error.NoHome => return .{ .arena = arena, .io = io, .mounts = mounts },
             else => |x| return x,
         };
         const home = if (std.fs.path.isAbsolutePosix(raw))
@@ -166,6 +202,7 @@ pub const Guard = struct {
         return .{
             .arena = arena,
             .io = io,
+            .mounts = mounts,
             .home = home,
             .sessions = try std.fs.path.join(arena, &.{ home, "sessions" }),
             .config = try std.fs.path.join(arena, &.{ home, "config.jsonc" }),
@@ -201,7 +238,7 @@ pub const Guard = struct {
             if (try self.coversFile(found)) return true;
             part = std.fs.path.dirnamePosix(part) orelse return error.Undecided;
         }
-        const dir = openFolder(part) catch return error.Undecided;
+        const dir = openFolder(part) catch |e| return undecided(e);
         defer dir.close(self.io);
         return self.coversName(dir, std.mem.trimStart(u8, path[part.len..], "/"));
     }
@@ -247,7 +284,7 @@ pub const Guard = struct {
         var at = here;
         for (1..max_depth) |n| {
             if (at.id.is(sessions.id)) out.private = true;
-            if (at.mounted and !at.id.is(root.id) and try self.mountedSession(at.id, sessions.id)) out.private = true;
+            if (at.mounted and !at.id.is(root.id) and try self.mountedSession(at.id, sessions)) out.private = true;
             if (out.private) return out;
             for (self.outside) |o| if (o.is(at.id)) return self.isOutside(here.id, out);
             const up = try info(dir.handle, ups[0 .. 3 * n], true) orelse return error.Undecided;
@@ -268,7 +305,7 @@ pub const Guard = struct {
     fn coversFile(self: *Guard, f: Info) !bool {
         if (try self.refresh(f.id)) return true;
         if (self.config_id) |c| if (c.is(f.id)) return true;
-        if (f.mounted) if (try info(cwd, self.sessions, true)) |s| return self.mountedSession(f.id, s.id);
+        if (f.mounted) if (try info(cwd, self.sessions, true)) |s| return self.mountedSession(f.id, s);
         return false;
     }
 
@@ -297,14 +334,14 @@ pub const Guard = struct {
         while (it.next(self.io) catch |e| return undecided(e)) |entry| {
             if (!privateName(entry.name)) continue;
             // A link, and what it leads to.
-            for ([_]bool{ false, true }) |follow| {
-                const f = info(dir.handle, entry.name, follow) catch |e| if (follow) continue else return e;
+            for ([_]bool{ false, true }) |through| {
+                const f = info(dir.handle, entry.name, through) catch |e| if (through) continue else return e;
                 if (f == null or f.?.kind == .folder) continue;
                 if (id != null and f.?.id.is(id.?)) found = true;
                 if (self.known.items.len < max_known_files) {
                     try self.known.append(self.arena, f.?.id);
                 } else self.known_all = false;
-                if (!follow and f.?.kind != .link) break;
+                if (!through and f.?.kind != .link) break;
                 self.linked = true;
             }
         }
@@ -312,17 +349,20 @@ pub const Guard = struct {
     }
 
     /// Whether `id`, which is mounted somewhere, is in `sessions`. There `..` does not tell.
-    fn mountedSession(self: *Guard, id: Id, sessions: Id) !bool {
-        if (id.dev != sessions.dev) return false;
-        for (self.mounts.items) |m| if (m.id.is(id)) return m.private;
-        const private = try self.inSessions(id, sessions);
-        if (self.mounts.items.len < max_mounts) try self.mounts.append(self.arena, .{ .id = id, .private = private });
+    fn mountedSession(self: *Guard, id: Id, sessions: Info) !bool {
+        if (id.dev != sessions.id.dev) return false;
+        // Also held during the walk, so that calls that run together wait for one.
+        try self.mounts.mutex.lock(self.io);
+        defer self.mounts.mutex.unlock(self.io);
+        if (self.mounts.find(id, sessions)) |private| return private;
+        const private = try self.inSessions(id, sessions.id);
+        self.mounts.add(.{ .id = id, .sessions = sessions.id, .mtime = sessions.mtime, .private = private });
         return private;
     }
 
     fn inSessions(self: *Guard, id: Id, sessions: Id) !bool {
         // Usually the mount that CX_HOME is on.
-        const top = openFolder(self.sessions) catch return error.Undecided;
+        const top = openFolder(self.sessions) catch |e| return undecided(e);
         defer top.close(self.io);
         var above = sessions;
         for (1..max_depth) |n| {
@@ -333,11 +373,20 @@ pub const Guard = struct {
         }
         var dir = Dir.cwd().openDir(self.io, self.sessions, .{ .iterate = true }) catch |e| return undecided(e);
         defer dir.close(self.io);
-        var it = try dir.walk(self.arena);
-        defer it.deinit();
+        self.mounts.walks += 1;
+        var it = try dir.walkSelectively(self.arena);
+        defer {
+            while (it.stack.items.len > 1) it.leave(self.io);
+            it.deinit();
+        }
         for (0..max_session_entries) |_| {
-            const entry = (it.next(self.io) catch |e| return undecided(e)) orelse return false;
+            // Another cx can delete a session meanwhile.
+            const entry = (it.next(self.io) catch |e| if (e == error.FileNotFound) continue else return undecided(e)) orelse return false;
             if (try info(entry.dir.handle, entry.basename, false)) |f| if (f.id.is(id)) return true;
+            it.enter(self.io, entry) catch |e| switch (e) {
+                error.FileNotFound, error.NotDir => {},
+                else => return undecided(e),
+            };
         }
         return error.Undecided;
     }
@@ -360,7 +409,7 @@ pub const Guard = struct {
         }
         if (self.last == null or !std.mem.eql(u8, self.last_path.items, dir_path)) {
             self.last = null;
-            const dir = openFolder(dir_path) catch return error.Undecided;
+            const dir = openFolder(dir_path) catch |e| return undecided(e);
             defer dir.close(self.io);
             const of = try self.folder(dir);
             self.last_path.clearRetainingCapacity();
@@ -400,8 +449,15 @@ pub const Guard = struct {
 };
 
 /// What an error of `std.Io` means for a check.
-fn undecided(e: anyerror) error{ Canceled, Undecided } {
-    return if (e == error.Canceled) error.Canceled else error.Undecided;
+fn undecided(e: anyerror) (SystemError || error{ Canceled, OutOfMemory, Undecided }) {
+    return switch (e) {
+        error.Canceled => error.Canceled,
+        error.OutOfMemory => error.OutOfMemory,
+        error.AccessDenied, error.PermissionDenied => error.AccessDenied,
+        error.SymLinkLoop => error.SymLinkLoop,
+        error.NameTooLong => error.NameTooLong,
+        else => error.Undecided,
+    };
 }
 
 /// True for `/proc/<pid>/environ` and `/proc/<pid>/task/<tid>/environ`.
@@ -417,12 +473,12 @@ fn isEnviron(path: []const u8) bool {
     return std.mem.eql(u8, name, "environ") and parts.next() == null;
 }
 
-/// True when `rest`, a path below CX_HOME, is `sessions[/...]`, `auth.json*`, `auth.lock*` or
-/// `config.json*`.
+/// True when `rest`, a path below CX_HOME, is `sessions[/...]` or starts with one of the names
+/// of private files.
 fn privateName(rest: []const u8) bool {
     if (afterFold(rest, "sessions")) |after| if (after.len == 0 or after[0] == '/') return true;
     if (std.mem.indexOfScalar(u8, rest, '/') != null) return false;
-    for ([_][]const u8{ "auth.json", "auth.lock", "config.json" }) |name| if (afterFold(rest, name) != null) return true;
+    for ([_][]const u8{ "auth.json", "auth.lock", "config.json", "permissions.json", "permissions.lock" }) |name| if (afterFold(rest, name) != null) return true;
     return false;
 }
 
@@ -464,8 +520,21 @@ const Fold = struct {
 };
 
 /// The real path of the absolute `abs`: symlinks resolved for the part that exists, the
-/// rest appended as written. Dangling links are followed (at most `max_link_hops`).
+/// rest appended as written. Null when the system does not let it be followed.
+pub fn realPath(arena: std.mem.Allocator, io: std.Io, abs: []const u8) !?[]const u8 {
+    var sure = true;
+    const real = try follow(arena, io, abs, &sure);
+    return if (sure) real else null;
+}
+
 fn realish(arena: std.mem.Allocator, io: std.Io, abs: []const u8) ![]const u8 {
+    var sure = true;
+    return follow(arena, io, abs, &sure);
+}
+
+/// `sure`: cleared when something else than a missing name kept it from being resolved.
+/// Dangling links are followed (at most `max_link_hops`).
+fn follow(arena: std.mem.Allocator, io: std.Io, abs: []const u8, sure: *bool) ![]const u8 {
     var path = abs;
     var tail: []const u8 = "";
     var hops: usize = 0;
@@ -475,11 +544,16 @@ fn realish(arena: std.mem.Allocator, io: std.Io, abs: []const u8) ![]const u8 {
             return if (tail.len == 0) r else try std.fs.path.join(arena, &.{ r, tail });
         } else |e| switch (e) {
             error.OutOfMemory, error.Canceled => return e,
-            else => {},
+            error.FileNotFound, error.NotDir => {},
+            else => sure.* = false,
         }
         const dir = std.fs.path.dirnamePosix(path) orelse
             return if (tail.len == 0) path else try std.fs.path.join(arena, &.{ path, tail });
-        if (hops < max_link_hops) if (std.Io.Dir.readLinkAbsolute(io, path, &buf)) |n| {
+        if (std.Io.Dir.readLinkAbsolute(io, path, &buf)) |n| {
+            if (hops == max_link_hops) {
+                sure.* = false;
+                return abs;
+            }
             hops += 1;
             path = try std.fs.path.resolvePosix(arena, &.{ dir, buf[0..n] });
             continue;
@@ -492,9 +566,10 @@ fn realish(arena: std.mem.Allocator, io: std.Io, abs: []const u8) ![]const u8 {
 
 test "private names are sessions, auth.json siblings, auth.lock and the config only" {
     for ([_][]const u8{
-        "auth.json",        "auth.json.12ab.tmp", "auth.lock",      "Auth.Lock",      "sessions",             "Sessions/x/log.jsonl",
-        "config.json",      "Config.JSONC",       "config.jsonc",   "config.jsonc~",  "config.jsonc.bak",     "auth.j\u{17f}on",
-        "auth.loc\u{212a}", "con\u{fb01}g.json",  "se\u{df}ions/x", "se\u{1e9e}ions", "\u{17f}es\u{17f}ions",
+        "auth.json",        "auth.json.12ab.tmp",        "auth.lock",            "Auth.Lock",            "sessions",         "Sessions/x/log.jsonl",
+        "config.json",      "Config.JSONC",              "config.jsonc",         "config.jsonc~",        "config.jsonc.bak", "auth.j\u{17f}on",
+        "permissions.json", "permissions.json.12ab.tmp", "permissions.lock",     "Permi\u{df}ions.json", "auth.loc\u{212a}", "con\u{fb01}g.json",
+        "se\u{df}ions/x",   "se\u{1e9e}ions",            "\u{17f}es\u{17f}ions",
     }) |name| try std.testing.expect(privateName(name));
     for ([_][]const u8{
         "", "AGENTS.md", "cx.jsonc", "sub/auth.lock", "sub/auth.json", "sub/config.jsonc", "sessionsx", "session", "auth.js", "se\u{df}", "se\u{e9}ions",
@@ -1027,7 +1102,7 @@ test "private state made after the guard is recognised" {
     defer t.deinit();
     const io = std.testing.io;
     const a = t.ctx.arena;
-    var guard = try Guard.init(a, io, &t.env);
+    var guard = try Guard.init(a, io, &t.env, &t.mounts);
     const auth = try std.fs.path.join(a, &.{ t.base, "repo/hard" });
     try t.writeProjectFile("hard", "x");
     try std.testing.expect(!try guard.covers(auth));
@@ -1093,4 +1168,149 @@ test "everything is open when no home is known" {
     _ = t.env.swapRemove("HOME");
     try expectOpen(t, t.root, "plain.txt");
     try std.testing.expectEqual(chat.ToolStatus.ok, call(t, "read", "{\"path\":\"../home/auth.lock\"}").status);
+}
+
+test "R25: an error of the system is named, and nothing is said about private state" {
+    if (std.posix.system.geteuid() == 0) return error.SkipZigTest; // root reads everything
+    const t = try TestEnv.init(32768);
+    defer t.deinit();
+    const io = std.testing.io;
+    try t.writeProjectFile("closed/x.txt", "x");
+    try t.writeProjectFile("open.txt", "needle\n");
+    try t.tmp.dir.symLink(io, "loop", "repo/loop", .{});
+    var closed = try t.tmp.dir.openDir(io, "repo/closed", .{ .iterate = true });
+    defer closed.close(io);
+    try closed.setPermissions(io, .fromMode(0));
+    defer closed.setPermissions(io, .fromMode(0o700)) catch {};
+    const long: [300]u8 = @splat('a');
+    for ([_][2][]const u8{ .{ "closed/x.txt", "AccessDenied" }, .{ "loop", "SymLinkLoop" }, .{ &long, "NameTooLong" } }) |c| {
+        const r = call(t, "read", try std.fmt.allocPrint(t.ctx.arena, "{{\"path\":\"{s}\"}}", .{c[0]}));
+        errdefer std.debug.print("{s}: {s}\n", .{ c[0], r.content });
+        try std.testing.expect(r.status != .ok);
+        try std.testing.expect(std.mem.indexOf(u8, r.content, c[1]) != null);
+        try std.testing.expect(std.mem.indexOf(u8, r.content, "private state") == null);
+    }
+    const r = call(t, "grep", "{\"pattern\":\"needle\"}");
+    try std.testing.expectEqualStrings("open.txt:1:needle\n", r.content);
+}
+
+test "R26: an answer about a mount is kept for the session until `sessions` changes" {
+    const t = try TestEnv.init(32768);
+    defer t.deinit();
+    const io = std.testing.io;
+    const a = t.ctx.arena;
+    try plantState(t);
+    const sessions = try std.fs.path.join(a, &.{ t.base, "home/sessions" });
+    // As if they were mounted.
+    const in = (try info(cwd, try std.fs.path.join(a, &.{ sessions, "abcd/other" }), true)).?;
+    const out = (try info(cwd, t.root, true)).?;
+    for (0..3) |_| {
+        var g = try Guard.init(a, io, &t.env, &t.mounts); // one for each call
+        const s = (try info(cwd, sessions, true)).?;
+        try std.testing.expect(try g.mountedSession(in.id, s));
+        try std.testing.expect(!try g.mountedSession(out.id, s));
+    }
+    try std.testing.expectEqual(@as(usize, 2), t.mounts.walks);
+    try t.tmp.dir.createDirPath(io, "home/sessions/new");
+    var g = try Guard.init(a, io, &t.env, &t.mounts);
+    try std.testing.expect(!try g.mountedSession(out.id, (try info(cwd, sessions, true)).?));
+    try std.testing.expectEqual(@as(usize, 3), t.mounts.walks);
+}
+
+test "R26: sessions that come and go during the walk do not make it fail" {
+    const t = try TestEnv.init(32768);
+    defer t.deinit();
+    const io = std.testing.io;
+    const a = t.ctx.arena;
+    try plantState(t);
+    const S = struct {
+        fn churn(dir: std.Io.Dir, stop: *std.atomic.Value(bool)) void {
+            while (!stop.load(.seq_cst)) for ([_][]const u8{ "home/sessions/k1/s", "home/sessions/k2/s", "home/sessions/k3/s" }) |path| {
+                dir.createDirPath(std.testing.io, path) catch {};
+                dir.deleteTree(std.testing.io, path[0..16]) catch {};
+            };
+        }
+    };
+    var stop: std.atomic.Value(bool) = .init(false);
+    var fut = try io.concurrent(S.churn, .{ t.tmp.dir, &stop });
+    defer {
+        stop.store(true, .seq_cst);
+        fut.await(io);
+    }
+    const sessions = (try info(cwd, try std.fs.path.join(a, &.{ t.base, "home/sessions" }), true)).?.id;
+    const out = (try info(cwd, t.root, true)).?.id;
+    for (0..500) |_| {
+        var g = try Guard.init(a, io, &t.env, &t.mounts);
+        try std.testing.expect(!try g.inSessions(out, sessions));
+    }
+}
+
+test "R26: with the project mounted apart from CX_HOME, only the first read walks the sessions" {
+    if (!is_linux) return error.SkipZigTest;
+    const t = try TestEnv.init(32768);
+    defer t.deinit();
+    try plantState(t);
+    try t.writeProjectFile("seen.txt", "x\n");
+    const other = aliasOf(t, .bind, t.root) catch return error.SkipZigTest;
+    defer unbind(t, .bind, other);
+    const args = try std.fmt.allocPrint(t.ctx.arena, "{{\"path\":\"{s}/seen.txt\"}}", .{other});
+    try std.testing.expectEqual(chat.ToolStatus.ok, call(t, "read", args).status);
+    const first = t.mounts.walks;
+    try std.testing.expect(first > 0);
+    for (0..3) |_| try std.testing.expectEqual(chat.ToolStatus.ok, call(t, "read", args).status);
+    try std.testing.expectEqual(first, t.mounts.walks);
+}
+
+test "realPath: null only when the system does not let it be followed" {
+    const t = try TestEnv.init(32768);
+    defer t.deinit();
+    const io = std.testing.io;
+    const a = t.ctx.arena;
+    try t.writeProjectFile("a/x", "");
+    try t.tmp.dir.symLink(io, "a", "repo/b", .{});
+    try t.tmp.dir.symLink(io, "a/new", "repo/c", .{});
+    try t.tmp.dir.symLink(io, "loop", "repo/loop", .{});
+    for ([_][2][]const u8{ .{ "b/x", "a/x" }, .{ "b/y/z", "a/y/z" }, .{ "c", "a/new" }, .{ "a/x/y", "a/x/y" } }) |c|
+        try std.testing.expectEqualStrings(try std.fs.path.join(a, &.{ t.root, c[1] }), (try realPath(a, io, try std.fs.path.join(a, &.{ t.root, c[0] }))).?);
+    try std.testing.expectEqual(null, try realPath(a, io, try std.fs.path.join(a, &.{ t.root, "loop/x" })));
+}
+
+test "R27: an opened file is judged by what it is, not by its name" {
+    const t = try TestEnv.init(32768);
+    defer t.deinit();
+    try plantState(t);
+    const io = std.testing.io;
+    const a = t.ctx.arena;
+    try t.tmp.dir.hardLink("home/auth.json", t.tmp.dir, "repo/h", io, .{});
+    for ([_][]const u8{ "repo/h", "home/auth.json" }) |rel| {
+        const abs = try std.fs.path.join(a, &.{ t.base, rel });
+        var guard = try Guard.init(a, io, &t.env, t.ctx.mounts);
+        {
+            const file = try std.Io.Dir.openFileAbsolute(io, abs, .{});
+            defer file.close(io);
+            try std.testing.expectError(error.PrivateState, guard.checkOpened(file));
+        }
+        // As `grep` reads a file that it found.
+        try std.testing.expectError(error.PrivateState, @import("search/walk.zig").readFileNoFollow(io, abs, a, 1 << 20, &guard));
+    }
+}
+
+test "R27: a cancel that meets a check is passed on" {
+    const t = try TestEnv.init(32768);
+    defer t.deinit();
+    try plantState(t);
+    try t.writeProjectFile("f", "x");
+    const S = struct {
+        fn opened(guard: *Guard, file: std.Io.File) anyerror!void {
+            return guard.checkOpened(file);
+        }
+        fn path(arena: std.mem.Allocator, abs: []const u8) anyerror!void {
+            _ = try realPath(arena, std.testing.io, abs);
+        }
+    };
+    const file = try t.tmp.dir.openFile(t.ctx.io, "repo/f", .{});
+    defer file.close(t.ctx.io);
+    var guard = try Guard.init(t.ctx.arena, t.ctx.io, &t.env, t.ctx.mounts);
+    try std.testing.expectError(error.Canceled, registry.runCanceled(S.opened, .{ &guard, file }));
+    try std.testing.expectError(error.Canceled, registry.runCanceled(S.path, .{ t.ctx.arena, "/nowhere/at/all" }));
 }

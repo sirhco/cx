@@ -11,6 +11,7 @@ const chat = shared.chat;
 pub const ReadTracker = @import("read_tracker.zig").ReadTracker;
 pub const ShellJobs = @import("shell_jobs.zig").ShellJobs;
 pub const FetchJobs = @import("fetch_jobs.zig").FetchJobs;
+pub const Mounts = @import("state_guard.zig").Mounts;
 
 /// Asks the interactive user a question. The asker owns the answer it returns, which is valid
 /// only until it is asked again: a tool copies it before it returns. An asker that returns an
@@ -50,6 +51,7 @@ pub const Context = struct {
     net: *shared.net.Client,
     shells: *ShellJobs,
     fetches: *FetchJobs,
+    mounts: *Mounts,
     asker: ?Asker,
     /// Set by `Registry.execute` when the tool ended with `error.Canceled`, and by a tool that
     /// got it and returns a result all the same: the task that ran it was cancelled, and

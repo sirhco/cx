@@ -138,7 +138,7 @@ fn globWith(ctx: *Context, args: std.json.Value, limits: Limits) anyerror!Output
     if (st.kind != .directory) return file_tools.failed(ctx, "{s} is not a directory", .{shown_path});
     const base = baseOf(ctx, abs);
 
-    var guard = try state_guard.Guard.init(ctx.arena, ctx.io, ctx.env);
+    var guard = try state_guard.Guard.init(ctx.arena, ctx.io, ctx.env, ctx.mounts);
     var w = walk.Walker.init(ctx.arena, ctx.gpa, ctx.io, base.walk_root, base.sub);
     w.cancel = ctx.cancel;
     w.max_ignore_work = limits.ignore_work;
@@ -181,6 +181,7 @@ fn walkNotes(wr: *std.Io.Writer, w: *const walk.Walker) !void {
 
 /// Why a walk ended early or left entries out, if it did.
 fn limitNotes(wr: *std.Io.Writer, w: *const walk.Walker) !void {
+    if (w.skipped_unknown) try wr.writeAll("[skipped what could not be checked]\n");
     if (w.skipped_private) try wr.writeAll("[skipped " ++ state_guard.explained ++ "]\n");
     if (w.ignore_limit) {
         try wr.writeAll("[stopped: .gitignore matching limit reached; narrow the path]\n");
@@ -345,7 +346,7 @@ fn grepWith(ctx: *Context, args: std.json.Value, limits: Limits) anyerror!Output
     };
 
     var out: std.Io.Writer.Allocating = .init(ctx.arena);
-    var guard = try state_guard.Guard.init(ctx.arena, ctx.io, ctx.env);
+    var guard = try state_guard.Guard.init(ctx.arena, ctx.io, ctx.env, ctx.mounts);
     var s: Search = .{ .ctx = ctx, .guard = &guard, .re = &re, .fold = a.case_insensitive, .max_results = @intCast(max_results), .out = &out.writer, .budget = limits.regex_work };
     var gm: GlobMeter = .{ .limit = limits.glob_work };
     defer s.line_buf.deinit(ctx.gpa);
@@ -364,7 +365,8 @@ fn grepWith(ctx: *Context, args: std.json.Value, limits: Limits) anyerror!Output
                 continue;
             };
             s.file(e.abs, display(base, e)) catch |err| switch (err) {
-                error.PrivateState, error.Undecided => w.?.skipped_private = true,
+                error.PrivateState => w.?.skipped_private = true,
+                error.Undecided => w.?.skipped_unknown = true,
                 else => return err,
             };
             if (s.done()) break;
@@ -502,7 +504,7 @@ test "grep stops when the regex work budget runs out or the call is cancelled" {
     var re = try regex.compile(std.testing.allocator, "a?a?a?a?a?a?a?a?aaaaaaaaz");
     defer re.deinit(std.testing.allocator);
     var out: std.Io.Writer.Allocating = .init(t.ctx.arena);
-    var guard = try state_guard.Guard.init(t.ctx.arena, t.ctx.io, t.ctx.env);
+    var guard = try state_guard.Guard.init(t.ctx.arena, t.ctx.io, t.ctx.env, t.ctx.mounts);
     var s: Search = .{ .ctx = &t.ctx, .guard = &guard, .re = &re, .fold = false, .max_results = 10, .out = &out.writer, .budget = 1000 };
     defer s.line_buf.deinit(t.ctx.gpa);
     const abs = try std.fs.path.join(t.ctx.arena, &.{ t.root, "a.txt" });
@@ -582,7 +584,7 @@ test "a cancel that meets a file does not skip it" {
             var re = try regex.compile(ctx.gpa, "main");
             defer re.deinit(ctx.gpa);
             var out: std.Io.Writer.Allocating = .init(ctx.arena);
-            var guard = try state_guard.Guard.init(ctx.arena, ctx.io, ctx.env);
+            var guard = try state_guard.Guard.init(ctx.arena, ctx.io, ctx.env, ctx.mounts);
             var s: Search = .{ .ctx = ctx, .guard = &guard, .re = &re, .fold = false, .max_results = 1, .out = &out.writer };
             defer s.line_buf.deinit(ctx.gpa);
             try s.file(try std.fs.path.join(ctx.arena, &.{ ctx.root, "a.txt" }), "a.txt");

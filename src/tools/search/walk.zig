@@ -65,6 +65,8 @@ pub const Walker = struct {
     guard: ?*state_guard.Guard = null,
     /// An entry was skipped because `guard` hides it.
     skipped_private: bool = false,
+    /// An entry was skipped because `guard` could not tell whether it is private.
+    skipped_unknown: bool = false,
 
     stack: std.ArrayList(Frame) = .empty,
     lists: std.ArrayList(*const ignore.PatternList) = .empty,
@@ -204,8 +206,13 @@ pub const Walker = struct {
             };
             defer dir.close(self.io);
             const in = if (self.guard) |g| g.folder(dir) catch |e| switch (e) {
-                error.Undecided => state_guard.Folder{ .private = true },
-                else => return e,
+                error.OutOfMemory, error.Canceled => return e,
+                error.Undecided => {
+                    self.skipped_unknown = true;
+                    self.lists.shrinkRetainingCapacity(ignore_len);
+                    return false;
+                },
+                else => break :list, // unreadable
             } else state_guard.Folder{};
             if (in.private) {
                 self.skipped_private = true;
@@ -238,8 +245,12 @@ pub const Walker = struct {
                     else => continue, // symlinks, devices, pipes, sockets
                 };
                 const private = if (self.guard) |g| g.hides(dir, in, e, kind == .file) catch |err| switch (err) {
-                    error.Undecided => true,
-                    else => return err,
+                    error.OutOfMemory, error.Canceled => return err,
+                    error.Undecided => {
+                        self.skipped_unknown = true;
+                        continue;
+                    },
+                    else => continue, // unreadable
                 } else false;
                 try children.append(self.arena, .{ .name = try self.arena.dupe(u8, e.name), .kind = kind, .private = private });
             }

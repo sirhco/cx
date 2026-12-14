@@ -387,6 +387,7 @@ fn context(t: *Turn, arena: std.mem.Allocator) tools.Context {
         .net = t.net,
         .shells = &t.tool_state.shells,
         .fetches = &t.tool_state.fetches,
+        .mounts = &t.tool_state.mounts,
         .asker = t.surface.asker,
     };
 }
