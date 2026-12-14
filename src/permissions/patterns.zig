@@ -21,6 +21,26 @@ pub const Places = struct {
 const max_work = 19_000;
 
 pub fn rule(r_: types.Rule, t: Target, at: Places) Match {
+    const reads = if (t.subject == .command) ofReads(r_, t.subject.command.reads, at) else .no;
+    if (reads == .yes) return .yes;
+    const m = ofSubject(r_, t, at);
+    return if (m == .no) reads else m;
+}
+
+/// A rule about reading that asks or denies also counts for a command that reads the file.
+fn ofReads(r: types.Rule, reads: []const Target.Path, at: Places) Match {
+    if (r.action == .allow or (r.tool != .read and r.tool != .any) or reads.len == 0) return .no;
+    if (r.unclear) return .maybe;
+    var found: Match = .no;
+    for (reads) |p| switch (ofPath(r, p, at)) {
+        .yes => return .yes,
+        .maybe => found = .maybe,
+        .no => {},
+    };
+    return found;
+}
+
+fn ofSubject(r_: types.Rule, t: Target, at: Places) Match {
     var r = r_;
     const for_it = switch (r.tool) {
         .any => true,

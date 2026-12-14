@@ -128,6 +128,9 @@ pub const Target = struct {
         /// They are, but `plain` is a `grep` that may search through folders: `operands_inside` is
         /// false, and only an approval of the exact words covers it.
         walks: bool = false,
+        /// The files that programs of the table in `read_only.zig` read here, wherever they are. For
+        /// rules about reading that ask or deny.
+        reads: []const Path = &.{},
         read_only: bool = false,
     };
 };

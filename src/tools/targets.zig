@@ -205,27 +205,51 @@ const Collector = struct {
                 out.walks = out.operands_inside and try c.grepWalks(list[0].words);
                 if (out.walks) out.operands_inside = false;
             }
+            if (all.parsed) out.reads = try c.filesRead(list);
             if (all.parsed and why == null and !background) out.read_only = try c.readOnly(list);
         }
         try c.targets.append(a, .{ .text = text, .danger = why, .subject = .{ .command = out } });
-        if (out.read_only) try c.filesRead(plain.?);
     }
 
-    /// The files of a read-only line, for the rules for reading. Those of git are not told.
-    fn filesRead(c: *Collector, list: []const command.Simple) !void {
+    /// The files that programs of the table in `read_only.zig` read, for the rules about reading.
+    /// Those of git are not told.
+    fn filesRead(c: *Collector, list: []const command.Simple) ![]const Target.Path {
         const a = c.ctx.arena;
-        for (list) |x| {
-            if (std.mem.eql(u8, x.words[0], "git")) continue;
-            const f = try permissions.read_only.judge(a, &.{x}) orelse continue;
-            for (f.paths) |p| {
-                const abs = try c.absolute(p.text);
-                const opened = try c.openedBy(p.text);
-                const real = if (opened) |o| try state_guard.realPath(a, c.ctx.io, o) else null;
-                var kind: ?std.Io.File.Kind = null;
-                const in = try c.examine(p.text, &kind);
-                try c.targets.append(a, .{ .text = p.text, .subject = .{ .read = .{ .given = abs, .real = real orelse abs, .inside = in, .folder = kind == .directory } } });
+        var out: std.ArrayList(Target.Path) = .empty;
+        for (list) |x_| {
+            // `/bin/cat` reads the same files.
+            const words = try a.dupe([]const u8, x_.words);
+            words[0] = command.baseName(words[0]);
+            var x = x_;
+            x.words = words;
+            const of = for (permissions.read_only.programs) |p| {
+                if (std.mem.eql(u8, p.name, words[0])) break p.operands;
+            } else continue;
+            if (try permissions.read_only.judge(a, &.{x})) |f| {
+                for (f.paths) |p| try c.fileRead(&out, p.text);
+            } else if (of == .pattern) {
+                for ((try grepFiles(a, words)).files) |w| try c.fileRead(&out, w);
+            } else if (of == .paths) {
+                // An option that the table does not have: in doubt each word is a file.
+                for (words[1..]) |w| {
+                    const long = std.mem.startsWith(u8, w, "--");
+                    const from = if (long) (std.mem.indexOfScalar(u8, w, '=') orelse continue) + 1 else 0;
+                    if (long or !std.mem.startsWith(u8, w, "-")) try c.fileRead(&out, w[from..]);
+                }
             }
         }
+        return out.items;
+    }
+
+    fn fileRead(c: *Collector, out: *std.ArrayList(Target.Path), text: []const u8) !void {
+        const a = c.ctx.arena;
+        if (text.len == 0) return;
+        const abs = try c.absolute(text);
+        const opened = try c.openedBy(text);
+        const real = if (opened) |o| try state_guard.realPath(a, c.ctx.io, o) else null;
+        var kind: ?std.Io.File.Kind = null;
+        const in = try c.examine(text, &kind);
+        try out.append(a, .{ .given = abs, .real = real orelse abs, .inside = in, .folder = kind == .directory });
     }
 
     fn namesPrivate(c: *Collector, x: command.Simple) !?[]const u8 {
@@ -367,42 +391,9 @@ const Collector = struct {
     /// Whether `words` are a `grep` that may search through folders. In doubt they are.
     fn grepWalks(c: *Collector, words: []const []const u8) !bool {
         if (!std.mem.eql(u8, words[0], "grep")) return false;
-        var operands: std.ArrayList([]const u8) = .empty;
-        var pattern_due = true;
-        var options = true;
-        var i: usize = 1;
-        while (i < words.len) : (i += 1) {
-            const w = words[i];
-            if (!options or w.len < 2 or w[0] != '-') {
-                try operands.append(c.ctx.arena, w);
-            } else if (std.mem.eql(u8, w, "--")) {
-                // It may be the value of a long option before it.
-                options = std.mem.startsWith(u8, words[i - 1], "--");
-            } else if (w[1] == '-') {
-                const name = w[0 .. std.mem.indexOfScalar(u8, w, '=') orelse w.len];
-                for ([_][]const u8{ "--recursive", "--dereference-recursive", "--directories" }) |o| if (std.mem.startsWith(u8, o, name)) return true;
-                for ([_][]const u8{ "--regexp", "--file" }) |o| if (std.mem.startsWith(u8, o, name)) {
-                    pattern_due = false;
-                };
-            } else for (w[1..], 2..) |o, rest| switch (o) {
-                'r', 'R' => return true,
-                'e', 'f', 'd', 'D' => {
-                    if (o == 'e' or o == 'f') pattern_due = false;
-                    if (rest == w.len) i += 1;
-                    const value = if (rest < w.len) w[rest..] else if (i < words.len) words[i] else "";
-                    if (o == 'd' and !command.isOneOf(&.{ "skip", "read" }, value)) return true;
-                    break;
-                },
-                // A number, here or in the next word.
-                'A', 'B', 'C', 'm' => {
-                    if (rest < w.len and std.ascii.isDigit(w[rest])) break;
-                    if (rest == w.len and i + 1 < words.len and std.mem.indexOfNone(u8, words[i + 1], "0123456789") == null) i += 1;
-                },
-                else => {},
-            };
-        }
-        for (operands.items, 0..) |w, k| {
-            if (k == 0 and pattern_due) continue;
+        const g = try grepFiles(c.ctx.arena, words);
+        if (g.recursive) return true;
+        for (g.files) |w| {
             var kind: ?std.Io.File.Kind = null;
             _ = try c.examine(w, &kind);
             if (kind == .directory) return true;
@@ -441,6 +432,60 @@ const Collector = struct {
     }
 };
 
+const Grep = struct {
+    /// In doubt true.
+    recursive: bool,
+    /// What it searches, and files with patterns.
+    files: []const []const u8,
+};
+
+/// Also for options that the table in `read_only.zig` does not have.
+fn grepFiles(a: std.mem.Allocator, words: []const []const u8) !Grep {
+    var operands: std.ArrayList([]const u8) = .empty;
+    var files: std.ArrayList([]const u8) = .empty;
+    var recursive = false;
+    var pattern_due = true;
+    var options = true;
+    var i: usize = 1;
+    while (i < words.len) : (i += 1) {
+        const w = words[i];
+        if (!options or w.len < 2 or w[0] != '-') {
+            try operands.append(a, w);
+        } else if (std.mem.eql(u8, w, "--")) {
+            // It may be the value of a long option before it.
+            options = std.mem.startsWith(u8, words[i - 1], "--");
+        } else if (w[1] == '-') {
+            const end = std.mem.indexOfScalar(u8, w, '=') orelse w.len;
+            const name = w[0..end];
+            for ([_][]const u8{ "--recursive", "--dereference-recursive", "--directories" }) |o| if (std.mem.startsWith(u8, o, name)) {
+                recursive = true;
+            };
+            for ([_][]const u8{ "--regexp", "--file" }) |o| if (std.mem.startsWith(u8, o, name)) {
+                pattern_due = false;
+                if (end < w.len and std.mem.eql(u8, o, "--file")) try files.append(a, w[end + 1 ..]);
+            };
+        } else for (w[1..], 2..) |o, rest| switch (o) {
+            'r', 'R' => recursive = true,
+            'e', 'f', 'd', 'D' => {
+                if (o == 'e' or o == 'f') pattern_due = false;
+                if (rest == w.len) i += 1;
+                const value = if (rest < w.len) w[rest..] else if (i < words.len) words[i] else "";
+                if (o == 'f') try files.append(a, value);
+                if (o == 'd' and !command.isOneOf(&.{ "skip", "read" }, value)) recursive = true;
+                break;
+            },
+            // A number, here or in the next word.
+            'A', 'B', 'C', 'm' => {
+                if (rest < w.len and std.ascii.isDigit(w[rest])) break;
+                if (rest == w.len and i + 1 < words.len and std.mem.indexOfNone(u8, words[i + 1], "0123456789") == null) i += 1;
+            },
+            else => {},
+        };
+    }
+    try files.appendSlice(a, operands.items[@intFromBool(pattern_due and operands.items.len > 0)..]);
+    return .{ .recursive = recursive, .files = files.items };
+}
+
 // ---------------------------------------------------------------- tests
 
 const TestEnv = registry.TestEnv;
@@ -473,9 +518,8 @@ const Fixture = struct {
         try std.testing.expectEqual(@as(usize, 1), x.targets.len);
         return x.targets[0];
     }
-    /// The command itself, without the files that it reads.
     fn shell(f: Fixture, text: []const u8) !Target {
-        return (try f.line(text))[0];
+        return f.one("shell", "command", text);
     }
     fn line(f: Fixture, text: []const u8) ![]const Target {
         return (try f.facts("shell", try std.fmt.allocPrint(f.t.ctx.arena, "{{\"command\":{f}}}", .{std.json.fmt(text, .{})}))).targets;
@@ -636,42 +680,68 @@ test "R10: names after an @ and glued to a short option" {
     }
 }
 
-test "R12, R21: rules for reading count for a command that only reads" {
+test "R21: rules for reading hold for cat and the like in every mode" {
     const f = try Fixture.init();
     defer f.deinit();
     const a = f.t.ctx.arena;
-    for ([_][]const u8{ "gen/b.txt", "a.c", "d/x", "-n", "src/Up.txt" }) |p| try f.t.writeProjectFile(p, "");
+    for ([_][]const u8{ "gen/b.txt", "a", "d/x", ".env", "src/Up.txt" }) |p| try f.t.writeProjectFile(p, "");
+    try f.t.tmp.dir.createDirPath(std.testing.io, "user/x");
+    try f.t.tmp.dir.writeFile(std.testing.io, .{ .sub_path = "user/x/y", .data = "" });
     try f.link("gen/b.txt", "repo/lnk");
     try f.link("../gen", "repo/d/up");
     const modes = [_]permissions.Mode{ .ask, .accept_edits, .auto, .full_access };
-    for ([_][]const u8{ "cat gen/b.txt", "cat lnk", "cat d/up/../gen/b.txt", "ls gen", "cat a.c | grep x gen/b.txt", "ls && head -n 5 gen/b.txt", "cat a.c gen/new" }) |t| for (modes) |mode| {
-        errdefer std.debug.print("{s} {t}\n", .{ t, mode });
+    const C = struct { []const u8, []const []const u8 };
+    for ([_]C{
+        .{ ".env", &.{ "cat .env", "cat a .env", "cat a && cat .env", "grep x .env", "tail -f .env", "/bin/cat .env" } },
+        .{ "~/x/", &.{ "cat ~/x/y", "ls ~/x", "cat ../user/x/y" } },
+        .{ "gen/", &.{
+            "cat gen/b.txt",            "cat lnk",               "cat d/up/../gen/b.txt", "head -n1 gen/b.txt",         "cat a gen/b.txt",      "cat a && cat gen/b.txt",                        "cat a | grep x gen/b.txt",
+            "cat gen/new",              "ls gen",                "cat gen",               "grep -r x gen",              "grep -rf a gen",       "grep -f gen/b.txt a",                           "grep --file=gen/b.txt a",
+            "grep --color x gen/b.txt", "grep -r x a gen/b.txt", "wc --files gen/b.txt",  "wc --files0-from=gen/b.txt", "stat -f %z gen/b.txt", "ls; ls; ls; ls; ls; ls; ls; ls; cat gen/b.txt",
+        } },
+    }) |c| for (c[1]) |t| {
         const targets = try f.line(t);
-        for ([_]permissions.Decision{ .deny, .ask }) |action| {
-            const v = decide.decide(.{ .mode = mode, .user_rules = &.{.{ .tool = .read, .pattern = "gen/", .action = action }}, .places = f.at }, targets);
-            try std.testing.expectEqual(action, v.decision);
-        }
+        for ([_]permissions.RuleTool{ .read, .any }) |of| for ([_]permissions.Decision{ .deny, .ask }) |action| for (modes) |mode| {
+            errdefer std.debug.print("{s}: {t} {t} {t}\n", .{ t, of, action, mode });
+            const rules: []const permissions.Rule = &.{.{ .tool = of, .pattern = c[0], .action = action }};
+            for ([_]decide.Policy{ .{ .mode = mode, .user_rules = rules, .places = f.at }, .{ .mode = mode, .project_rules = rules, .places = f.at } }) |p| try std.testing.expectEqual(action, decide.decide(p, targets).decision);
+        };
     };
-    // Without such a rule nothing is different.
-    const cat: permissions.Approval = .{ .command = .{ .words = &.{"cat"}, .start = true } };
-    for ([_][]const u8{ "cat a.c", "cat gen/new", "cat -- -n", "cat -", "cat a.c -n" }) |t| {
+    // What is no file, and programs that cx does not know to read.
+    const deny: []const permissions.Rule = &.{.{ .tool = .read, .pattern = "gen", .action = .deny }};
+    for ([_][]const u8{ "cat a", "echo gen", "grep gen a", "grep -r gen src", "grep --color -e gen a", "basename gen", "python gen/b.txt", "cp gen/b.txt x" }) |t| {
         errdefer std.debug.print("{s}\n", .{t});
-        const targets = try f.line(t);
-        for (targets[1..]) |x| try std.testing.expect(x.subject.read.inside and x.danger == null);
-        if (targets[0].subject.command.read_only) try std.testing.expectEqual(.allow, decide.decide(.{ .mode = .auto, .places = f.at }, targets).decision);
-        const ask: decide.Policy = .{ .places = f.at };
-        const v = decide.decide(ask, targets);
-        try std.testing.expect(v.decision == .ask and v.target == 0 and v.why == .mode);
-        const o = try permissions.suggest.offers(a, ask, targets, v);
-        try std.testing.expect(o.session.?.eql(cat) and o.project.?.eql(cat));
-        try std.testing.expectEqual(.allow, decide.decide(.{ .session_approvals = &.{cat}, .places = f.at }, targets).decision);
+        try std.testing.expectEqual(.allow, decide.decide(.{ .mode = .full_access, .user_rules = deny, .places = f.at }, try f.line(t)).decision);
+    }
+    // An approval comes after the user's rules, and before the project's (R6).
+    const cat: permissions.Approval = .{ .command = .{ .words = &.{"cat"}, .start = true } };
+    const ask: []const permissions.Rule = &.{.{ .tool = .read, .pattern = "gen/", .action = .ask }};
+    const b = try f.line("cat gen/b.txt");
+    try std.testing.expectEqual(.allow, decide.decide(.{ .user_rules = ask, .session_approvals = &.{cat}, .places = f.at }, b).decision);
+    try std.testing.expectEqual(.ask, decide.decide(.{ .project_rules = ask, .session_approvals = &.{cat}, .places = f.at }, b).decision);
+    // To allow reading allows no command, and to allow the command needs nothing else.
+    const out = try f.line("cat ~/x/y");
+    for ([_]permissions.RuleTool{ .read, .shell }) |of| {
+        const p: decide.Policy = .{ .user_rules = &.{.{ .tool = of, .pattern = if (of == .read) "~/x/" else "cat *", .action = .allow }}, .places = f.at };
+        try std.testing.expectEqual(if (of == .read) permissions.Decision.ask else .allow, decide.decide(p, out).decision);
+    }
+    const folder: permissions.Approval = .{ .folder = .{ .path = try std.fs.path.join(a, &.{ f.t.base, "user/x" }), .edit = false } };
+    try std.testing.expectEqual(.ask, decide.decide(.{ .session_approvals = &.{folder}, .places = f.at }, out).decision);
+    // Without a rule nothing is different.
+    for ([_]struct { []const u8, bool, bool }{ .{ "cat a", true, true }, .{ "cat gen/new", true, true }, .{ "cat -", true, true }, .{ "cat ~/x/y", false, false }, .{ "cat a && cat gen/b.txt", true, false } }) |c| {
+        errdefer std.debug.print("{s}\n", .{c[0]});
+        const targets = try f.line(c[0]);
+        try std.testing.expectEqual(@as(usize, 1), targets.len);
+        try std.testing.expectEqual(c[1], decide.decide(.{ .mode = .auto, .places = f.at }, targets).decision == .allow);
+        try std.testing.expectEqual(.allow, decide.decide(.{ .mode = .full_access, .places = f.at }, targets).decision);
+        const p: decide.Policy = .{ .places = f.at };
+        const o = try permissions.suggest.offers(a, p, targets, decide.decide(p, targets));
+        if (c[2]) try std.testing.expect(o.session.?.eql(cat) and o.project.?.eql(cat)) else try std.testing.expectEqual(permissions.suggest.Offers{}, o);
     }
     // Both spellings of what is read.
-    const up = (try f.line("cat d/up/../src/Up.txt"))[1].subject.read;
+    const up = (try f.shell("cat d/up/../src/Up.txt")).subject.command.reads[0];
     try std.testing.expectEqualStrings(try std.fs.path.join(a, &.{ f.t.root, "d/src/Up.txt" }), up.given);
     try std.testing.expectEqualStrings(try std.fs.path.join(a, &.{ f.t.root, "src/Up.txt" }), up.real);
-    // Other commands have only their own rules.
-    for ([_][]const u8{ "cp gen/b.txt x", "cat gen/b.txt > x" }) |t| try std.testing.expectEqual(@as(usize, 1), (try f.line(t)).len);
 }
 
 test "R15: an approval of grep covers no search through folders" {

@@ -191,7 +191,7 @@ This is the first of three parts of milestone M2 (M2a permissions and modes, M2b
 **Rules**
 - R21. `permissions` in a config file is a list of `{"tool", "pattern", "action"}`: at most 500 in the user's config, 500 in `CX_CONFIG_CONTENT`, and 500 in all files of a project together. `tool` is `read`, `edit`, `shell`, `web` or `*`; `action` is `allow`, `ask` or `deny`; `pattern` is at most 1,024 bytes and optional, which means "everything".
   - `read`, `edit`: a glob as in `.gitignore` files without `!`, relative to the project root, or absolute, or starting with `~/`. Only an absolute or `~/` pattern matches outside the project. The path is compared as given and with symlinks resolved: "allow" needs both to match, "ask" and "deny" need one. "allow" never covers the targets of R2 unless its pattern names them without a glob character. A pattern for a folder above them does not name them, nor does one for a name inside them, such as `config` for `.git/config`.
-    Rules for `read` also count for the files that a read-only command (R12) names, as given and as the system opens them, in every mode: `deny read gen/` stops `cat gen/b.txt`. They do not count for git's operands (R13), nor do rules for `read` and `edit` reach what other commands open.
+    "Deny" and "ask" rules for `read` also count for a command that cx knows to read: each program of the table in R12, also written with a folder or with options that the table does not have, in a line that is one or more plain commands as in R12. Its files are compared as given and as the system opens them, wherever they are, in every mode: `deny read .env` stops `cat .env` in `full-access`, too. This is so only for files that the line names: not for what `grep -r` or `ls -R` finds in a folder above, for git's operands (R13), or for other programs, such as `python`. "Allow" rules for `read` and approvals of folders allow no command, and rules for `edit` do not reach commands. Between rules and approvals the order is that of R6.
   - `shell`: words; a last word `*` stands for any further arguments. "ask" and "deny" match when any simple command of the line matches, found as in R11. A command that matches only with everything expanded taken out, such as `rm $x -rf y` for `rm -rf *`, is one that may match (R6 step 2), and an "ask" rule does match it. "allow", with or without a pattern, matches only a line that is one plain command as R15 requires; a pattern the user writes may name any program, also one that R15 remembers only by its exact words. If a line cannot be parsed, every "deny" rule for `shell` may match it (R6 step 2), and every "ask" rule does.
   - `web`: a site as in R17, or `*.` and a domain, which covers the domain and everything below it. Without a port, such a pattern covers every port in "ask" and "deny", and only the scheme's own in "allow".
   - `*`: an "ask" or "deny" with the pattern `*` is one without a pattern: it covers everything, also sites and paths outside the project.
@@ -262,6 +262,7 @@ pub const Target = struct {
     guarded: bool,         // edit: a target of R2
     dangerous: bool,       // R10, R11
     read_only: bool,       // command: R12, R13
+    reads: []const Path,   // command: the files that it reads, for R21
     // what rules and approvals are compared with, per kind
     subject: Subject,
 };
