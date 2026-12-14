@@ -109,6 +109,19 @@ fn run(ctx: *Context, args: std.json.Value) anyerror!Output {
     };
 }
 
+/// The user's own settings count, so those are set here that would make git start a program that
+/// the project has: its own one by a relative name, or one that the settings of a submodule name.
+const git_settings = [_][2][]const u8{
+    .{ "diff.autoRefreshIndex", "false" },
+    .{ "core.fsmonitor", "false" },
+    .{ "core.hooksPath", "/dev/null" },
+    // These run git in a submodule, also in one that only a commit names.
+    .{ "diff.submodule", "short" },
+    .{ "status.submoduleSummary", "false" },
+    // It starts `gpg.program` with what is in a commit.
+    .{ "log.showSignature", "false" },
+};
+
 /// The environment in which git uses the repository that was checked, whatever it would find by
 /// itself, and writes nothing to it.
 fn gitEnv(ctx: *Context, git_dir: []const u8) !std.process.Environ.Map {
@@ -126,11 +139,15 @@ fn gitEnv(ctx: *Context, git_dir: []const u8) !std.process.Environ.Map {
     try m.put("GIT_DIR", git_dir);
     try m.put("GIT_WORK_TREE", ctx.root);
     try m.put("GIT_OPTIONAL_LOCKS", "0");
+    // git would start a transport for an object that is missing.
+    try m.put("GIT_NO_LAZY_FETCH", "1");
     // After the settings that the user's environment already has.
-    const n = std.fmt.parseInt(u16, ctx.env.get("GIT_CONFIG_COUNT") orelse "0", 10) catch 0;
-    try m.put(try std.fmt.allocPrint(ctx.arena, "GIT_CONFIG_KEY_{d}", .{n}), "diff.autoRefreshIndex");
-    try m.put(try std.fmt.allocPrint(ctx.arena, "GIT_CONFIG_VALUE_{d}", .{n}), "false");
-    try m.put("GIT_CONFIG_COUNT", try std.fmt.allocPrint(ctx.arena, "{d}", .{@as(u32, n) + 1}));
+    const n: u32 = std.fmt.parseInt(u16, ctx.env.get("GIT_CONFIG_COUNT") orelse "0", 10) catch 0;
+    for (git_settings, n..) |s, i| {
+        try m.put(try std.fmt.allocPrint(ctx.arena, "GIT_CONFIG_KEY_{d}", .{i}), s[0]);
+        try m.put(try std.fmt.allocPrint(ctx.arena, "GIT_CONFIG_VALUE_{d}", .{i}), s[1]);
+    }
+    try m.put("GIT_CONFIG_COUNT", try std.fmt.allocPrint(ctx.arena, "{d}", .{n + git_settings.len}));
     return m;
 }
 

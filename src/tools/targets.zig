@@ -435,6 +435,8 @@ const Grep = struct {
     recursive: bool,
     /// What it searches, and files with patterns.
     files: []const []const u8,
+    /// None of `files` is one to search: it reads its input, or the current folder.
+    no_operand: bool,
     /// Which words are only what it looks for. In doubt none.
     patterns: []const usize,
 };
@@ -494,9 +496,10 @@ pub fn grepFiles(a: std.mem.Allocator, words: []const []const u8) !Grep {
             else => {},
         };
     }
-    try files.appendSlice(a, operands.items[@intFromBool(pattern_due and operands.items.len > 0)..]);
+    const searched = operands.items[@intFromBool(pattern_due and operands.items.len > 0)..];
+    try files.appendSlice(a, searched);
     if (pattern_due) if (first) |k| try patterns.append(a, k);
-    return .{ .recursive = recursive, .files = files.items, .patterns = if (doubt) &.{} else patterns.items };
+    return .{ .recursive = recursive, .files = files.items, .no_operand = searched.len == 0, .patterns = if (doubt) &.{} else patterns.items };
 }
 
 // ---------------------------------------------------------------- tests

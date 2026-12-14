@@ -6,7 +6,12 @@ const max_parts = 64;
 const max_tokens = 256;
 
 /// The paths that a word stands for: `tail` has the first glob character in its first part.
-pub const Word = struct { folder: []const u8, tail: []const u8 };
+pub const Word = struct {
+    folder: []const u8,
+    tail: []const u8,
+    /// The program shows what is in a folder that it gets.
+    lists: bool = false,
+};
 
 /// What a rule names: `body` has no slash around it.
 pub const Pattern = struct {
@@ -36,9 +41,10 @@ pub fn mayMatch(w: Word, p: Pattern) bool {
     for (0..n + 1) |i| for (0..m + 1) |j| {
         if (!reached[i][j]) continue;
         if (j == m) {
-            // `other/*` is for files: that one of them is a folder `gen` does not matter. In the
-            // project itself it does.
-            if (i == n and n > depth + 1 and p.only_folders and !p.anchored and !literal(g.items[n - 1])) continue;
+            // `*` and `other/*` are for files: that one of them is a folder `gen` does not matter.
+            // In the project itself it does for a program that looks into folders. After `g*/` comes
+            // a name that is not known.
+            if (i == n and !std.mem.endsWith(u8, w.tail, "/") and n > depth + @intFromBool(w.lists) and p.only_folders and !p.anchored and !literal(g.items[n - 1])) continue;
             return true;
         }
         const any_p = stars(q.items[j]);
@@ -158,7 +164,11 @@ test "R21: what a word with glob characters can be" {
         try std.testing.expectEqual(c[3], mayMatch(.{ .folder = c[0], .tail = c[1] }, .{ .base = "/p", .body = c[2], .anchored = true, .only_folders = false }));
     }
     const name: Pattern = .{ .base = "/p", .body = "gen", .anchored = false, .only_folders = true };
-    try std.testing.expect(mayMatch(.{ .folder = "/p", .tail = "*" }, name));
+    try std.testing.expect(!mayMatch(.{ .folder = "/p", .tail = "*" }, name));
+    try std.testing.expect(mayMatch(.{ .folder = "/p", .tail = "*", .lists = true }, name));
+    try std.testing.expect(!mayMatch(.{ .folder = "/p/a", .tail = "*", .lists = true }, name));
+    try std.testing.expect(mayMatch(.{ .folder = "/p", .tail = "**" }, name));
+    for ([_][]const u8{ "/p", "/p/a" }) |f| try std.testing.expect(mayMatch(.{ .folder = f, .tail = "g*/" }, name));
     try std.testing.expect(mayMatch(.{ .folder = "/p/a", .tail = "*/b" }, name));
     try std.testing.expect(!mayMatch(.{ .folder = "/p/a", .tail = "*" }, name));
     try std.testing.expect(!mayMatch(.{ .folder = "/q", .tail = "*/b" }, name));

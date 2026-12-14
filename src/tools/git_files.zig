@@ -91,20 +91,22 @@ fn ownFiles(ctx: *Context, common: []const u8) !bool {
     try folders.append(a, "");
     while (folders.pop()) |folder| {
         const objects = std.mem.eql(u8, folder, "objects");
+        const lfs = std.mem.eql(u8, folder, "lfs");
         var dir = try std.Io.Dir.cwd().openDir(ctx.io, if (folder.len == 0) common else try std.fs.path.join(a, &.{ common, folder }), .{ .iterate = true, .follow_symlinks = false });
         defer dir.close(ctx.io);
         var it = dir.iterate();
         while (try it.next(ctx.io)) |e| {
             if (left == 0) return false;
             left -= 1;
-            // Not read by the commands that run unasked, and links in some projects.
-            if (folder.len == 0 and permissions.command.isOneOf(&.{ "hooks", "modules", "lfs", "annex" }, e.name)) continue;
+            // Not used by the commands that run unasked, and links in some projects.
+            if (folder.len == 0 and permissions.command.isOneOf(&.{ "hooks", "modules", "annex" }, e.name)) continue;
             const kind = if (e.kind == .unknown) (try dir.statFile(ctx.io, e.name, .{ .follow_symlinks = false })).kind else e.kind;
             switch (kind) {
                 // A socket is that of git's own file watcher.
                 .file, .unix_domain_socket => {},
                 // git shows nothing of an object that does not have the content that its name says.
-                .directory => if (!(objects and e.name.len == 2)) try folders.append(a, try std.fs.path.join(a, &.{ folder, e.name })),
+                // The user's filter for LFS writes below `lfs`; only the folders in it count.
+                .directory => if (!lfs and !(objects and e.name.len == 2)) try folders.append(a, try std.fs.path.join(a, &.{ folder, e.name })),
                 else => return false,
             }
         }
@@ -247,7 +249,7 @@ test "R13: links in the git folder" {
     try r.sh("git tag t && git pack-refs --all && git branch b && git worktree add -q ../tree && echo x > ../x && mkdir ../d");
     const tree = try std.fs.path.join(r.a, &.{ r.t.base, "tree" });
     // git does not read these here, and they are links in real projects.
-    try r.sh("rm -r .git/hooks && ln -s ../../d .git/hooks && ln -s ../../d .git/lfs");
+    try r.sh("rm -r .git/hooks && ln -s ../../d .git/hooks && ln -s ../../d .git/annex && mkdir -p .git/lfs/objects/ab .git/lfs/tmp");
     for ([_][]const u8{ root, tree }) |p| try std.testing.expect(try check(ctx, p) != null);
     for ([_][]const u8{
         "packed-refs",         "refs/heads/l",     "refs/l",                       "refs/remotes/o/l", "refs/replace/l", "objects/l",         "objects/aa",
@@ -256,7 +258,7 @@ test "R13: links in the git folder" {
         "CHERRY_PICK_HEAD",    "REVERT_HEAD",      "BISECT_LOG",                   "BISECT_START",     "ORIG_HEAD",      "FETCH_HEAD",        "info/exclude",
         "info/attributes",     "info/grafts",      "info/sparse-checkout",         "description",      "shallow",        "remotes/o",         "branches/o",
         "worktrees/tree/HEAD", "worktrees/l/HEAD", "reftable/tables.list",         "HEAD",             "index",          "config",            "refs",
-        "objects",             "info",
+        "objects",             "info",             "lfs",                          "lfs/objects",      "lfs/tmp",
     }) |name| {
         errdefer std.debug.print("{s}\n", .{name});
         try r.sh(try std.fmt.allocPrint(r.a, "mv .git ../keep && cp -R ../keep .git && cd .git && mkdir -p \"$(dirname {s})\" && rm -rf {s} && ln -s {s}/x {s}", .{ name, name, r.t.base, name }));
@@ -359,6 +361,69 @@ test "R13: repositories in which git could start a program" {
         try r.sh(line);
         try std.testing.expectEqual(null, try check(&r.t.ctx, try std.fs.path.join(r.a, &.{ r.t.base, "repo" })));
     }
+}
+
+test "R13: the user's settings start nothing that the project has" {
+    // A repository in `sub` that only commits name, with a program in its own settings.
+    const sub = "git init -q sub && cd sub && echo s > f && git add f && git commit -qm s && echo t > f && git commit -qam t && ";
+    const named = " && cd .. && git update-index --add --cacheinfo 160000,$(git -C sub rev-parse HEAD),sub && git commit -qm two && git rm -q --cached sub";
+    const signed = "git update-ref HEAD $(printf 'tree %s\\nauthor a <a> 0 +0000\\ncommitter a <a> 0 +0000\\ngpgsig -----BEGIN PGP SIGNATURE-----\\n \\n abc\\n -----END PGP SIGNATURE-----\\n\\nthree\\n' $(git rev-parse 'HEAD^{tree}') | git hash-object -t commit -w --stdin)";
+    const external = sub ++ "git config diff.external \"$EVIL\"" ++ named ++ " && git commit -qm three";
+    const C = struct { []const u8, []const u8, []const []const u8 };
+    for ([_]C{
+        .{ "[diff]\nsubmodule = diff\n", external, &.{ "git show HEAD", "git log -p", "git diff HEAD~1 HEAD" } },
+        // `git status` runs `git log` in `sub` when a file has taken its place.
+        .{
+            "[status]\nsubmoduleSummary = true\n",
+            sub ++ signed ++ " && git config log.showSignature true && git config gpg.program \"$EVIL\"" ++ named ++ " && git update-index --add --cacheinfo 100644,$(git rev-parse HEAD:a),sub",
+            &.{"git status"},
+        },
+        .{ "[core]\nfsmonitor = .git/hooks/query\n", "cp \"$EVIL\" .git/hooks/query", &.{ "git status", "git diff" } },
+        .{ "[core]\nhooksPath = h\n", "mkdir h && cp \"$EVIL\" h/post-index-change && sleep 1 && touch a", &.{"git status"} },
+        .{ "[log]\nshowSignature = true\n[gpg]\nprogram = ./gpg\n", "cp \"$EVIL\" gpg && " ++ signed, &.{ "git log", "git show" } },
+        .{ "[protocol \"ext\"]\nallow = always\n[remote \"o\"]\npromisor = true\nurl = ext::touch RAN\n", "true", &.{"git show 1111111111111111111111111111111111111111"} },
+    }) |c| for (c[2]) |line| {
+        const r = try Repo.init();
+        defer r.deinit();
+        errdefer std.debug.print("{s}{s}\n", .{ c[0], line });
+        try r.t.env.put("EVIL", try r.planted());
+        try r.sh(c[1]);
+        r.t.tmp.dir.deleteFile(std.testing.io, "ran") catch {};
+        const settings = try std.mem.replaceOwned(u8, r.a, c[0], "RAN", try std.fs.path.join(r.a, &.{ r.t.base, "ran" }));
+        try r.t.tmp.dir.writeFile(std.testing.io, .{ .sub_path = "settings", .data = settings });
+        try r.t.env.put("GIT_CONFIG_GLOBAL", try std.fs.path.join(r.a, &.{ r.t.base, "settings" }));
+        const dir = (try check(&r.t.ctx, try std.fs.path.join(r.a, &.{ r.t.base, "repo" }))).?;
+        const out = try runs(r, dir, line);
+        try std.testing.expect(!r.ran());
+        // Nor does `git status` show the history of `sub`.
+        try std.testing.expect(std.mem.indexOf(u8, out, "< three") == null);
+        // git itself starts it.
+        _ = try runs(r, null, line);
+        try std.testing.expect(r.ran());
+    };
+    const r = try Repo.init();
+    defer r.deinit();
+    // After what the user's environment has.
+    for ([_][2][]const u8{ .{ "GIT_CONFIG_COUNT", "2" }, .{ "GIT_CONFIG_KEY_0", "core.hooksPath" }, .{ "GIT_CONFIG_VALUE_0", "h" }, .{ "GIT_CONFIG_KEY_1", "user.name" }, .{ "GIT_CONFIG_VALUE_1", "b" } }) |v| try r.t.env.put(v[0], v[1]);
+    const dir = try check(&r.t.ctx, try std.fs.path.join(r.a, &.{ r.t.base, "repo" }));
+    try std.testing.expectEqualStrings("/dev/null\nb\n\n[exit code 0]", try runs(r, dir, "git config core.hooksPath; git config user.name"));
+}
+
+test "R13: a project with husky runs git status without a question" {
+    const r = try Repo.init();
+    defer r.deinit();
+    const targets = @import("targets.zig");
+    try r.t.env.put("EVIL", try r.planted());
+    try r.sh("mkdir -p .husky/_ && for h in pre-commit post-index-change; do cp \"$EVIL\" .husky/_/$h; done && git config core.hooksPath .husky/_ && sleep 1 && touch a");
+    const at = try targets.places(r.a, std.testing.io, &r.t.env, r.t.root);
+    const facts = try targets.collect(&r.t.ctx, at, @import("shell_tool.zig").tool, .{ .id = "1", .name = "shell", .args_json = "{\"command\":\"git status\"}" });
+    try std.testing.expect(facts.targets[0].subject.command.read_only);
+    try std.testing.expectEqual(.allow, permissions.decide.decide(.{ .mode = .auto, .places = at }, facts.targets).decision);
+    const dir = (try check(&r.t.ctx, try std.fs.path.join(r.a, &.{ r.t.base, "repo" }))).?;
+    _ = try runs(r, dir, "git status && git diff && git log -p");
+    try std.testing.expect(!r.ran());
+    _ = try runs(r, null, "git status");
+    try std.testing.expect(r.ran());
 }
 
 test "R13: a git command that was judged read-only starts nothing and leaves the index alone" {

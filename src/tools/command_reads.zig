@@ -33,6 +33,8 @@ const How = struct {
     /// A `*` or `$` in it is only that character.
     exact: bool,
     guessed: bool,
+    /// As in `Target.Read`.
+    lists: bool = false,
 };
 
 /// `plain`: the commands of `line` when cx understands the line completely.
@@ -116,7 +118,7 @@ fn add(out: *Reads, list: *std.ArrayList([]const u8), folder: []const u8) !void 
     try list.append(out.c.ctx.arena, folder);
 }
 
-fn program(out: *Reads, words_: []const []const u8, how: How) !void {
+fn program(out: *Reads, words_: []const []const u8, how_: How) !void {
     const a = out.c.ctx.arena;
     // `/bin/cat` reads the same files.
     const words = try a.dupe([]const u8, words_);
@@ -124,10 +126,16 @@ fn program(out: *Reads, words_: []const []const u8, how: How) !void {
     const p = for (read_only.programs) |p| {
         if (std.mem.eql(u8, p.name, words[0])) break p;
     } else return;
+    const grep = if (p.operands == .pattern) try targets_mod.grepFiles(a, words) else null;
+    var how = how_;
+    how.lists = if (grep) |g| g.recursive else std.mem.eql(u8, p.name, "ls");
+    // Where no `cd` came before, the current folder is the project.
+    const moved = out.folders.items.len != 1 or !std.mem.eql(u8, out.folders.items[0], out.c.at.root);
+    if (how.lists and moved and (if (grep) |g| g.no_operand else onlyOptions(words))) try file(out, ".", how);
     if (try read_only.judge(a, &.{.{ .words = words }})) |f| {
         for (f.paths) |x| try file(out, x.text, how);
-    } else if (p.operands == .pattern) {
-        for ((try targets_mod.grepFiles(a, words)).files) |w| try file(out, w, how);
+    } else if (grep) |g| {
+        for (g.files) |w| try file(out, w, how);
     } else if (p.operands == .paths) {
         // An option that the table does not have: in doubt each word is a file.
         var i: usize = 1;
@@ -141,6 +149,15 @@ fn program(out: *Reads, words_: []const []const u8, how: How) !void {
             } else try file(out, w, how);
         }
     }
+}
+
+/// Whether `ls` gets no file.
+fn onlyOptions(words: []const []const u8) bool {
+    for (words[1..], 1..) |w, i| {
+        if (std.mem.eql(u8, w, "--")) return i + 1 == words.len;
+        if (w.len < 2 or w[0] != '-') return false;
+    }
+    return true;
 }
 
 /// What the shell makes of a word.
@@ -186,7 +203,7 @@ fn file(out: *Reads, text: []const u8, how: How) !void {
         // Not a path that the system would open.
         if (full.len > std.Io.Dir.max_path_bytes or std.mem.indexOfScalar(u8, full, 0) != null) continue;
         const guessed = how.guessed or !out.sure;
-        const key = try std.mem.concat(a, u8, &.{ if (guessed) "g" else "s", full, "\x00", tail orelse "", if (m == .path) "p" else "f" });
+        const key = try std.mem.concat(a, u8, &.{ if (guessed) "g" else "s", if (how.lists) "l" else "n", full, "\x00", tail orelse "", if (m == .path) "p" else "f" });
         if ((try out.seen.getOrPut(a, key)).found_existing) continue;
         if (out.cut) return;
         if (out.list.items.len == max_reads) {
@@ -201,6 +218,7 @@ fn file(out: *Reads, text: []const u8, how: How) !void {
         try out.list.append(a, .{
             .path = .{ .given = abs, .real = real orelse abs, .inside = in, .folder = m != .path or kind == .directory },
             .tail = tail,
+            .lists = how.lists,
             .guessed = guessed,
         });
     }
@@ -212,6 +230,7 @@ fn file(out: *Reads, text: []const u8, how: How) !void {
 fn withBraces(out: *Reads, text: []const u8) !void {
     const a = out.c.ctx.arena;
     var reads = false;
+    var lists = false;
     var at: usize = 0;
     while (at < text.len) {
         const end = std.mem.indexOfAnyPos(u8, text, at, " \t\r\n;|&()<>") orelse text.len;
@@ -222,10 +241,15 @@ fn withBraces(out: *Reads, text: []const u8) !void {
             const name = command.baseName(bare.items);
             for (read_only.programs) |p| {
                 if ((p.operands == .paths or p.operands == .pattern) and std.mem.eql(u8, p.name, name)) reads = true;
+                // Whether this `grep` searches through folders is not known.
+                if (reads and command.isOneOf(&.{ "ls", "grep" }, name)) lists = true;
             }
-            if (reads and std.mem.indexOfScalar(u8, bare.items, '{') != null) for (try alternatives(out, bare.items)) |w| try file(out, w, .{ .exact = false, .guessed = true });
+            if (reads and std.mem.indexOfScalar(u8, bare.items, '{') != null) for (try alternatives(out, bare.items)) |w| try file(out, w, .{ .exact = false, .guessed = true, .lists = lists });
         }
-        if (end < text.len and std.mem.indexOfScalar(u8, ";|&()", text[end]) != null) reads = false;
+        if (end < text.len and std.mem.indexOfScalar(u8, ";|&()", text[end]) != null) {
+            reads = false;
+            lists = false;
+        }
         at = end + 1;
     }
 }
@@ -353,23 +377,27 @@ test "R21: rules for reading see every command of a line" {
         .{
             "gen/", .deny,
             &.{
-                "cat gen/b.txt || true",                  "cat gen/b.txt > x",                   "cat gen/b.txt &",         "cat < gen/b.txt",           "python x.py < gen/b.txt",  "python x.py 0<> gen/b.txt",      "cat gen/*",                  "cat gen/$x",            "cat ./gen/b*",
-                "X=1 cat gen/b.txt",                      "(cat gen/b.txt)",                     "sudo cat gen/b.txt",      "sh -c 'cat gen/b.txt'",     "sh -c 'cat gen/*'",        "find . -exec cat gen/b.txt \\;", "echo $(cat gen/b.txt)",      "< gen/b.txt",           "cat $x gen/b.txt",
-                "while true; do cat a; done < gen/b.txt", "$x | /bin/cat gen/b.txt",             "grep $x gen/b.txt",       "cat gen/*/$x",              "head -n \"$n\" gen/b.txt",
+                "cat gen/b.txt || true",                  "cat gen/b.txt > x",                   "cat gen/b.txt &",         "cat < gen/b.txt",                "python x.py < gen/b.txt",  "python x.py 0<> gen/b.txt",      "cat gen/*",                  "cat gen/$x",            "cat ./gen/b*",
+                "X=1 cat gen/b.txt",                      "(cat gen/b.txt)",                     "sudo cat gen/b.txt",      "sh -c 'cat gen/b.txt'",          "sh -c 'cat gen/*'",        "find . -exec cat gen/b.txt \\;", "echo $(cat gen/b.txt)",      "< gen/b.txt",           "cat $x gen/b.txt",
+                "while true; do cat a; done < gen/b.txt", "$x | /bin/cat gen/b.txt",             "grep $x gen/b.txt",       "cat gen/*/$x",                   "head -n \"$n\" gen/b.txt",
                 // A `cd` before it.
                 "cd gen && cat b.txt",            "cd src && cat ../gen/b.txt", "cd gen; cat b.txt > x", "cd ./gen && cat *",
-                "cd src && cd ../gen && cat b.txt",       "cd src && cat a && cat ../gen/b.txt", "cat gen/b.txt && cd src", "cd -- gen && grep x b.txt",
+                "cd src && cd ../gen && cat b.txt",       "cd src && cat a && cat ../gen/b.txt", "cat gen/b.txt && cd src", "cd -- gen && grep x b.txt",      "cd gen && ls",             "cd gen && ls -la",               "cd gen && ls --",            "cd gen && ls -I b",     "cd gen && grep -r --include b x",
+                "cd gen && grep -r x",                    "cd gen && grep -rf ../a",             "cd gen && grep -R -e x",  "cd src && cd ../gen; ls | head", "cd gen && /bin/ls",
             },
         },
         .{ "gen/", .ask, &.{
-            "cat *",                       "cat ./*",                   "cat ../*/gen/b.txt",                       "sh -c 'cat *'",         "cat $'gen/b.txt'",                    "cat \"gen/b.txt",          "cat g{en,x}/b.txt",  "cat {gen/b.txt,a}",        "cat {x,g{en,a}}/b.txt",       "cat g*/b.txt",            "cat g*/$x",                 "ls */b.txt",
-            "cd gen && cat b.txt || true", "cd nowhere; cat gen/b.txt", "cd src && cd - && cat gen/b.txt && cat a", "(cd gen && cat b.txt)", "if true; then cd gen; fi; cat b.txt", "cd $x; cd gen; cat b.txt", "cd gen | cat b.txt", "echo | cd gen; cat b.txt", "sh -c 'cd gen && cat b.txt'", "(cd src); cat gen/b.txt", "true || cd gen; cat b.txt",
+            "ls *",                     "cat a *; ls *",        "grep -r x *",              "sh -c 'ls *'",                "ls -d {*,x}",                 "ls .{/*,x}",                "grep -r x {a,*}",                          "cat **",                "cd src && ls ../*",
+            "cd gen && ls || true",     "sh -c 'cd gen && ls'", "cd $x; cd gen; ls",        "cat ../*/gen/b.txt",          "cat $'gen/b.txt'",            "cat \"gen/b.txt",           "cat g{en,x}/b.txt",                        "cat {gen/b.txt,a}",     "cat {x,g{en,a}}/b.txt",
+            "cat g*/b.txt",             "cat g*/$x",            "cat other/g*/$x",          "ls */b.txt",                  "cd gen && cat b.txt || true", "cd nowhere; cat gen/b.txt", "cd src && cd - && cat gen/b.txt && cat a", "(cd gen && cat b.txt)", "if true; then cd gen; fi; cat b.txt",
+            "cd $x; cd gen; cat b.txt", "cd gen | cat b.txt",   "echo | cd gen; cat b.txt", "sh -c 'cd gen && cat b.txt'", "(cd src); cat gen/b.txt",     "true || cd gen; cat b.txt",
         } },
         .{ "gen/", null, &.{
-            "echo gen/b.txt",      "cat a || true",            "cat other/*",       "git commit -m \"cat gen/b.txt\"",       "cat a > gen/b.txt",     "cat <<< gen/b.txt",      "cat <&3",           "echo *",                                   "grep 'gen/*' a",      "cat '*'",              "cat 'x$y'",
-            "python gen/b.txt",    "cat a # gen/b.txt",        "grep $x a",         "cat /nowhere/*",                        "cat $x/b",              "cat *.txt",              "cat $x",            "cat < $x",                                 "cat ~root/x",         "cat `echo gen`/b.txt", "find . -exec cat {} +",
-            "cat $x/gen/b.txt",    "ls *.zig",                 "grep -c x *.log",   "for f in *.zig; do wc -l \"$f\"; done", "wc -l $(git ls-files)", "cat a | head -n \"$n\"", "cat x{en,y}/b.txt", "while read l; do cat \"$l\"; done < list", "cd src && cat b.txt", "cd src && cat *.c",    "cd gen && cat ../a",
-            "cd gen && ls ../src", "cd gen && cd .. && cat a", "(cd src && cat a)", "cd $x && cat b.txt",                    "head -n gen a",         "tail -qn gen a -f",
+            "echo gen/b.txt",        "cat a || true",      "cat other/*",               "cat *",                            "cat ./*",                               "cat .{/*,x}",           "ls a; cat .{/*,x}",          "sh -c 'cat *'",                  "grep foo *",                               "wc -l *",             "head -20 *",                      "stat *",             "file *",              "cd src && cat ../*",
+            "cd src && ls",          "cd gen && cat",      "cd gen && ls --color ../a", "cd gen && grep -r --color x ../a", "cd gen && grep x",                      "cd gen && cd .. && ls", "cd gen && grep -r x ../src", "cd gen && grep -rf ../a ../src", "ls",                                       "grep -r x",           "git commit -m \"cat gen/b.txt\"", "cat a > gen/b.txt",  "cat <<< gen/b.txt",   "cat <&3",
+            "echo *",                "grep 'gen/*' a",     "cat '*'",                   "cat 'x$y'",                        "python gen/b.txt",                      "cat a # gen/b.txt",     "grep $x a",                  "cat /nowhere/*",                 "cat $x/b",                                 "cat *.txt",           "cat $x",                          "cat < $x",           "cat ~root/x",         "cat `echo gen`/b.txt",
+            "find . -exec cat {} +", "cat $x/gen/b.txt",   "ls *.zig",                  "grep -c x *.log",                  "for f in *.zig; do wc -l \"$f\"; done", "wc -l $(git ls-files)", "cat a | head -n \"$n\"",     "cat x{en,y}/b.txt",              "while read l; do cat \"$l\"; done < list", "cd src && cat b.txt", "cd src && cat *.c",               "cd gen && cat ../a", "cd gen && ls ../src", "cd gen && cd .. && cat a",
+            "(cd src && cat a)",     "cd $x && cat b.txt", "head -n gen a",             "tail -qn gen a -f",
         } },
         .{ ".env", .ask, &.{ "cat .e*", "cat other/.e*", "cat .??*", "cat .{env,x}", "cd src; cat $x ../.e*" } },
         .{ ".env", null, &.{
@@ -407,6 +435,11 @@ test "R21: rules for reading see every command of a line" {
         };
     }
     try f.t.env.put("SHELL", "/bin/sh");
+    // A plain `ls` of the project names no file, for a rule about everything.
+    for ([_]struct { []const u8, permissions.Decision }{ .{ "ls", .allow }, .{ "cd src && ls", .deny } }) |c| {
+        const all: decide.Policy = .{ .mode = .full_access, .user_rules = &.{.{ .tool = .read, .action = .deny }}, .places = f.at };
+        try std.testing.expectEqual(c[1], decide.decide(all, try f.line(c[0])).decision);
+    }
     // More files than cx looks at.
     const deny: []const permissions.Rule = &.{.{ .tool = .read, .pattern = "gen/", .action = .deny }};
     const p: decide.Policy = .{ .mode = .full_access, .user_rules = deny, .places = f.at };

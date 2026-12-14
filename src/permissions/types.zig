@@ -121,6 +121,8 @@ pub const Target = struct {
         path: Path,
         /// What follows below the folder `path`, with glob characters in its first part: `b*/c`.
         tail: ?[]const u8 = null,
+        /// The program shows what is in a folder: `ls`, or a `grep` that searches through it.
+        lists: bool = false,
         /// The command is a guess, or it may run in another folder.
         guessed: bool = false,
     };

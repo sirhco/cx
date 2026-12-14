@@ -9,16 +9,20 @@ pub const max_name_bytes = 4096;
 
 pub const ObjectFormat = enum { sha1, sha256 };
 
+/// `core.hooksPath` is harmless because `shell_tool.zig` turns hooks off for the commands that run
+/// unasked.
 const keys = [_]struct { section: []const u8, names: []const []const u8 }{
-    .{ .section = "core", .names = &.{ "repositoryformatversion", "filemode", "bare", "logallrefupdates", "ignorecase", "precomposeunicode", "symlinks", "autocrlf", "eol", "safecrlf", "abbrev", "quotepath", "untrackedcache" } },
+    .{ .section = "core", .names = &.{ "repositoryformatversion", "filemode", "bare", "logallrefupdates", "ignorecase", "precomposeunicode", "symlinks", "autocrlf", "eol", "safecrlf", "abbrev", "quotepath", "untrackedcache", "hookspath" } },
     .{ .section = "user", .names = &.{ "name", "email", "signingkey" } },
     .{ .section = "pull", .names = &.{ "rebase", "ff" } },
+    .{ .section = "fetch", .names = &.{"prune"} },
     .{ .section = "push", .names = &.{ "default", "autosetupremote" } },
     .{ .section = "init", .names = &.{"defaultbranch"} },
     .{ .section = "merge", .names = &.{"conflictstyle"} },
     .{ .section = "diff", .names = &.{"algorithm"} },
     .{ .section = "color", .names = &.{"ui"} },
     .{ .section = "gc", .names = &.{"auto"} },
+    .{ .section = "maintenance", .names = &.{ "auto", "strategy" } },
     .{ .section = "rerere", .names = &.{"enabled"} },
     .{ .section = "commit", .names = &.{"gpgsign"} },
     .{ .section = "tag", .names = &.{"gpgsign"} },
@@ -168,16 +172,17 @@ fn staysInside(name: []const u8) bool {
 test "R13: settings" {
     const start = "[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = false\n\tlogallrefupdates = true\n";
     for ([_][]const u8{
-        "",                                           start,                  start ++ "[remote \"origin\"]\n\turl = git@x:y.git\n\tfetch = +refs/heads/*:refs/remotes/origin/*\n[branch \"main\"]\n\tremote = origin\n\tmerge = refs/heads/main\n",
-        "# c\r\n[CORE]\r\n  IgnoreCase=true ; x\r\n", "[user]\nname = a b\n", "[extensions]\nworktreeConfig = true\n",
+        "",                                                                                                           start,                  start ++ "[remote \"origin\"]\n\turl = git@x:y.git\n\tfetch = +refs/heads/*:refs/remotes/origin/*\n[branch \"main\"]\n\tremote = origin\n\tmerge = refs/heads/main\n",
+        "# c\r\n[CORE]\r\n  IgnoreCase=true ; x\r\n",                                                                 "[user]\nname = a b\n", "[extensions]\nworktreeConfig = true\n",
+        "[core]\nhooksPath = .husky/_\n[fetch]\nprune = true\n[maintenance]\nauto = false\nstrategy = incremental\n",
     }) |c| try std.testing.expect(config(c) == .sha1);
     try std.testing.expect(config("[extensions]\n\tobjectformat = sha256\n") == .sha256);
     for ([_][]const u8{
-        "[core]\nfsmonitor = x\n",     "[include]\npath = x\n",                 "[includeIf \"x\"]\npath = x\n",      "[remote \"o\"]\npromisor = true\n", "[core]\nbare = true\n",      "[core]\nbare\n",
-        "[core] fsmonitor = x\n",      "[core]\nabbrev = 7\\\nfsmonitor = x\n", "[core \"x\"]\nabbrev = 7\n",         "[core.x]\nabbrev = 7\n",            "[diff]\nexternal = x\n",     "[diff \"x\"]\ntextconv = x\n",
-        "[filter \"x\"]\nclean = x\n", "[alias]\nstatus = x\n",                 "[submodule \"x\"]\nurl = x\n",       "fsmonitor = x\n",                   "[core\nabbrev = 7\n",        "[remote \"a\\\"b\"]\nurl = x\n",
-        "\xef\xbb\xbf[core]\n",        "[core]\nabbrev = \x00\n",               "[extensions]\nobjectformat = md5\n", "[extensions]\npartialclone = o\n",  "[gpg]\nprogram = x\n",       "[core]\npager = x\n",
-        "[core]\nworktree = x\n",      "[core]\nhookspath = x\n",               "[core]\nsshcommand = x\n",           "[core]\nattributesfile = x\n",      "[core]\nexcludesfile = x\n",
+        "[core]\nfsmonitor = x\n",     "[include]\npath = x\n",                 "[includeIf \"x\"]\npath = x\n",      "[remote \"o\"]\npromisor = true\n", "[core]\nbare = true\n",  "[core]\nbare\n",
+        "[core] fsmonitor = x\n",      "[core]\nabbrev = 7\\\nfsmonitor = x\n", "[core \"x\"]\nabbrev = 7\n",         "[core.x]\nabbrev = 7\n",            "[diff]\nexternal = x\n", "[diff \"x\"]\ntextconv = x\n",
+        "[filter \"x\"]\nclean = x\n", "[alias]\nstatus = x\n",                 "[submodule \"x\"]\nurl = x\n",       "fsmonitor = x\n",                   "[core\nabbrev = 7\n",    "[remote \"a\\\"b\"]\nurl = x\n",
+        "\xef\xbb\xbf[core]\n",        "[core]\nabbrev = \x00\n",               "[extensions]\nobjectformat = md5\n", "[extensions]\npartialclone = o\n",  "[gpg]\nprogram = x\n",   "[core]\npager = x\n",
+        "[core]\nworktree = x\n",      "[core]\nsshcommand = x\n",              "[core]\nattributesfile = x\n",       "[core]\nexcludesfile = x\n",
     }) |c| try std.testing.expectEqual(null, config(c));
 }
 

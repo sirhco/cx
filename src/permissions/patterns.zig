@@ -62,7 +62,7 @@ fn ofRead(r: types.Rule, x: Target.Read, at: Places) Match {
         const base = b orelse continue;
         if (i == 1 and bases[0] != null and std.mem.eql(u8, base, bases[0].?)) continue;
         if (k == 1 and std.mem.eql(u8, folder, folders[0])) continue;
-        if (globs.mayMatch(.{ .folder = folder, .tail = tail }, .{
+        if (globs.mayMatch(.{ .folder = folder, .tail = tail, .lists = x.lists }, .{
             .base = base,
             .body = body,
             .anchored = whole or home or std.mem.indexOfScalar(u8, body, '/') != null,
