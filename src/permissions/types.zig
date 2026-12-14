@@ -125,6 +125,9 @@ pub const Target = struct {
         plain: ?[]const []const u8 = null,
         /// Every operand of `plain` is a path in the project.
         operands_inside: bool = false,
+        /// They are, but `plain` is a `grep` that may search through folders: `operands_inside` is
+        /// false, and only an approval of the exact words covers it.
+        walks: bool = false,
         read_only: bool = false,
     };
 };

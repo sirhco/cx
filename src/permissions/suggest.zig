@@ -29,7 +29,7 @@ fn candidate(p: decide_mod.Policy, t: Target) ?Approval {
         .web => |s| return if (s.len > 0) .{ .site = s } else null,
         .command => |c| {
             const words = c.plain orelse return null;
-            const f = patterns.form(words);
+            const f: patterns.Form = if (c.walks) .{ .words = words.len } else patterns.form(words);
             return .{ .command = .{ .words = words[0..f.words], .start = f.start } };
         },
         .read, .edit => |x| {

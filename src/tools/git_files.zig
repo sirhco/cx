@@ -146,6 +146,22 @@ test "R13: repositories in which git starts nothing" {
     try std.testing.expectEqual(null, try check(ctx, root));
 }
 
+test "R12, R13: in a line with git, the files of the other commands count for rules" {
+    const r = try Repo.init();
+    defer r.deinit();
+    const targets = @import("targets.zig");
+    const decide = permissions.decide;
+    try r.sh("mkdir gen && echo x > gen/b");
+    const at = try targets.places(r.a, std.testing.io, &r.t.env, r.t.root);
+    const policy: decide.Policy = .{ .mode = .auto, .user_rules = &.{.{ .tool = .read, .pattern = "gen/", .action = .deny }}, .places = at };
+    for ([_]struct { []const u8, permissions.Decision }{ .{ "git status && cat gen/b", .deny }, .{ "git status && cat a", .allow }, .{ "git diff -- gen/b", .allow } }) |c| {
+        errdefer std.debug.print("{s}\n", .{c[0]});
+        const facts = try targets.collect(&r.t.ctx, at, @import("shell_tool.zig").tool, .{ .id = "1", .name = "shell", .args_json = try std.fmt.allocPrint(r.a, "{{\"command\":\"{s}\"}}", .{c[0]}) });
+        try std.testing.expect(facts.targets[0].subject.command.read_only);
+        try std.testing.expectEqual(c[1], decide.decide(policy, facts.targets).decision);
+    }
+}
+
 test "R13: repositories in which git could start a program" {
     for ([_][]const u8{
         "git config core.fsmonitor x",
