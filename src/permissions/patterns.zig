@@ -100,7 +100,7 @@ fn ofSubject(r_: types.Rule, t: Target, at: Places) Match {
         .other => if (r.pattern == null) .yes else .no,
         .read, .edit => |p| ofPath(r, p, at),
         .command => |c| ofCommand(r, c),
-        .web => |site_| if (r.pattern) |p| yes(siteMatches(p, site_, r.action != .allow)) else .yes,
+        .web => |site_| if (r.pattern) |p| ofSite(p, site_, t.text, r.action == .allow) else .yes,
     };
 }
 
@@ -434,17 +434,38 @@ const Words = struct {
 // ---------------------------------------------------------------- sites
 
 /// `pattern`: a site, or `*.` and a domain, which stands for the domain and all below it.
-/// `any_port`: such a domain without a port stands for all its ports.
-pub fn siteMatches(pattern: []const u8, whole_site: []const u8, any_port: bool) bool {
-    var site_ = whole_site;
-    if (any_port and std.mem.startsWith(u8, pattern, "*.") and std.mem.indexOfScalar(u8, pattern, ':') == null) {
-        if (std.mem.lastIndexOfScalar(u8, site_, ':')) |i| site_ = site_[0..i];
-    }
-    if (!std.mem.startsWith(u8, pattern, "*.")) return std.ascii.eqlIgnoreCase(pattern, site_);
-    const domain = pattern[2..];
-    if (std.ascii.eqlIgnoreCase(domain, site_)) return true;
-    return site_.len > domain.len and site_[site_.len - domain.len - 1] == '.' and std.ascii.endsWithIgnoreCase(site_, domain);
+/// Without a port, "deny" and "ask" are for every port, and "allow" for the one that is usual
+/// for the scheme of `url`.
+fn ofSite(pattern: []const u8, site_: []const u8, url: []const u8, allow: bool) Match {
+    const below_too = std.mem.startsWith(u8, pattern, "*.");
+    const want: Site = .of(if (below_too) pattern[2..] else pattern);
+    const got: Site = .of(site_);
+    if (site_.len == 0 or !std.ascii.endsWithIgnoreCase(got.host, want.host)) return .no;
+    const before = got.host[0 .. got.host.len - want.host.len];
+    if (before.len > 0 and !(below_too and before[before.len - 1] == '.')) return .no;
+    const port = want.port orelse return yes(!allow or got.port == null);
+    const plain = std.ascii.startsWithIgnoreCase(url, "http:");
+    if (std.mem.eql(u8, port, got.port orelse if (plain) "80" else "443")) return .yes;
+    // `web_fetch` follows a redirect to https on the same host.
+    return if (!allow and plain and got.port == null and std.mem.eql(u8, port, "443")) .maybe else .no;
 }
+
+const Site = struct {
+    /// An IPv6 address without its brackets.
+    host: []const u8,
+    port: ?[]const u8 = null,
+
+    fn of(text: []const u8) Site {
+        const colon = std.mem.lastIndexOfScalar(u8, text, ':') orelse return .{ .host = text };
+        if (text[0] == '[') {
+            if (text[text.len - 1] == ']') return .{ .host = text[1 .. text.len - 1] };
+            if (text[colon - 1] == ']') return .{ .host = text[1 .. colon - 1], .port = text[colon + 1 ..] };
+        }
+        // More than one: an IPv6 address.
+        if (std.mem.indexOfScalar(u8, text, ':') != colon) return .{ .host = text };
+        return .{ .host = text[0..colon], .port = text[colon + 1 ..] };
+    }
+};
 
 // ---------------------------------------------------------------- approvals
 

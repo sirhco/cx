@@ -300,12 +300,81 @@ test "R2, R16: edits" {
     }
 }
 
+fn web(url: []const u8) !t.Target {
+    var buf: [1024]u8 = undefined;
+    var fixed: std.heap.FixedBufferAllocator = .init(&buf);
+    const site = try @import("../shared/shared.zig").net.siteOf(fixed.allocator(), url) orelse "";
+    return .{ .text = url, .subject = .{ .web = try std.testing.allocator.dupe(u8, site) } };
+}
+
 test "R17, R21: sites" {
-    for ([_][2][]const u8{ .{ "a.com", "a.com" }, .{ "A.com", "a.com" }, .{ "*.a.com", "a.com" }, .{ "*.a.com", "x.b.a.com" }, .{ "a.com:8080", "a.com:8080" } }) |c| try expect(patterns.siteMatches(c[0], c[1], false));
-    for ([_][2][]const u8{ .{ "a.com", "b.a.com" }, .{ "*.a.com", "xa.com" }, .{ "a.com", "a.com:8080" } }) |c| try expect(!patterns.siteMatches(c[0], c[1], false));
-    // A "deny" of a domain counts for all its ports, an "allow" does not.
-    try expect(patterns.siteMatches("*.a.com", "x.a.com:8080", true) and !patterns.siteMatches("*.a.com", "x.a.com:8080", false));
-    try expect(!patterns.siteMatches("*.a.com:80", "x.a.com:8080", true) and !patterns.siteMatches("a.com", "a.com:8080", true));
+    const M = patterns.Match;
+    // Pattern, address, what "deny" and "ask" say, and what "allow" says.
+    for ([_]struct { []const u8, []const u8, M, M }{
+        .{ "a.com", "https://a.com/x", .yes, .yes },              .{ "A.com", "http://a.COM./", .yes, .yes },
+        .{ "*.a.com", "https://a.com", .yes, .yes },              .{ "*.a.com", "https://x.b.a.com", .yes, .yes },
+        .{ "a.com", "https://b.a.com", .no, .no },                .{ "*.a.com", "https://xa.com", .no, .no },
+        .{ "b.a.com", "https://a.com:8080", .no, .no },           .{ "a.com", "https://a.com.b:8080", .no, .no },
+        // Without a port, "deny" and "ask" are for every port.
+        .{ "a.com", "http://a.com:8080", .yes, .no },             .{ "A.com", "http://a.com.:8080", .yes, .no },
+        .{ "a.com", "http://a.com:443", .yes, .no },              .{ "a.com", "https://a.com:80", .yes, .no },
+        .{ "a.com", "https://a.com:443", .yes, .yes },            .{ "a.com", "http://b.a.com:8080", .no, .no },
+        .{ "*.a.com", "http://x.a.com:8080", .yes, .no },         .{ "localhost", "http://localhost:3000", .yes, .no },
+        .{ "localhost", "http://localhost", .yes, .yes },         .{ "127.0.0.1", "http://127.0.0.1:3000", .yes, .no },
+        .{ "127.0.0.1", "http://127.0.0.2:3000", .no, .no },
+        // With one, for that port.
+             .{ "a.com:8080", "http://a.com:8080", .yes, .yes },
+        .{ "a.com:8080", "https://a.com:8080", .yes, .yes },      .{ "a.com:8080", "https://a.com", .no, .no },
+        .{ "a.com:8080", "http://a.com:80801", .no, .no },        .{ "a.com:808", "http://a.com:8080", .no, .no },
+        .{ "*.a.com:80", "http://x.a.com:8080", .no, .no },       .{ "localhost:3000", "http://localhost:3000", .yes, .yes },
+        .{ "localhost:3000", "http://localhost:3001", .no, .no }, .{ "127.0.0.1:3000", "http://127.0.0.1:3000", .yes, .yes },
+        .{ "127.0.0.1:3000", "http://127.0.0.1", .no, .no },
+        // Also when it is the usual one, which is not in the name of the site.
+             .{ "a.com:443", "https://a.com", .yes, .yes },
+        .{ "a.com:443", "HTTPS://a.com:443/", .yes, .yes },       .{ "a.com:443", "http://a.com:443", .yes, .yes },
+        .{ "a.com:80", "http://a.com", .yes, .yes },              .{ "a.com:80", "https://a.com:80", .yes, .yes },
+        .{ "a.com:80", "https://a.com", .no, .no },               .{ "*.a.com:443", "https://x.a.com", .yes, .yes },
+        .{ "a.com:443", "https://a.com:8443", .no, .no },
+        // A redirect to https on the same host would be followed.
+                .{ "a.com:443", "http://a.com", .maybe, .no },
+        .{ "*.a.com:443", "http://x.a.com", .maybe, .no },        .{ "a.com:443", "http://a.com:80", .maybe, .no },
+        .{ "a.com:443", "http://b.com", .no, .no },               .{ "a.com:443", "http://a.com:8080", .no, .no },
+        // IPv6
+        .{ "[::1]", "http://[::1]", .yes, .yes },                 .{ "[::1]", "http://[::1]:3000", .yes, .no },
+        .{ "[::1]:3000", "http://[::1]:3000", .yes, .yes },       .{ "[::1]:3000", "http://[::1]", .no, .no },
+        .{ "[::1]:80", "http://[::1]", .yes, .yes },              .{ "::1", "http://[::1]", .yes, .yes },
+        .{ "::1", "http://[::1]:3000", .yes, .no },               .{ "[2606:4700::AB]", "http://[2606:4700::ab]:1", .yes, .no },
+        .{ "[::1]", "http://[::1:3000]", .no, .no },              .{ "::1:3000", "http://[::1]:3000", .no, .no },
+        .{ "[::2]", "http://[::1]:3000", .no, .no },              .{ "[::1]x", "http://[::1]", .no, .no },
+        // Not an address that cx would ask.
+        .{ ":443", "https://", .no, .no },                        .{ "a.com", "https://u@a.com", .no, .no },
+    }) |c| {
+        errdefer std.debug.print("{s} {s}\n", .{ c[0], c[1] });
+        const target = try web(c[1]);
+        defer std.testing.allocator.free(target.subject.web);
+        for ([_]t.Decision{ .deny, .ask, .allow }, [_]M{ c[2], c[2], c[3] }) |action, want|
+            try std.testing.expectEqual(want, patterns.rule(.{ .tool = .web, .pattern = c[0], .action = action }, target, places));
+    }
+}
+
+test "R17: an approval of a site is for its port only" {
+    const a: t.Approval = .{ .site = "a.com" };
+    const b: t.Approval = .{ .site = "a.com:8080" };
+    for ([_]struct { []const u8, bool, bool }{ .{ "https://a.com", true, false }, .{ "http://a.com:8080", false, true }, .{ "https://a.com:80", false, false }, .{ "http://b.a.com", false, false } }) |c| {
+        const target = try web(c[0]);
+        defer std.testing.allocator.free(target.subject.web);
+        try std.testing.expectEqual([2]bool{ c[1], c[2] }, [2]bool{ patterns.approval(a, target), patterns.approval(b, target) });
+    }
+}
+
+test "R21: a deny of a site stops its other ports in every mode, also from a project" {
+    const target = try web("http://localhost:3000/x");
+    defer std.testing.allocator.free(target.subject.web);
+    const rules = [_]t.Rule{.{ .tool = .web, .pattern = "localhost", .action = .deny }};
+    for ([_]t.Mode{ .ask, .accept_edits, .auto, .full_access }) |mode| {
+        try std.testing.expect(d.decide(.{ .mode = mode, .places = places, .user_rules = &rules }, &.{target}).decision == .deny);
+        try std.testing.expect(d.decide(.{ .mode = mode, .places = places, .project_rules = &rules }, &.{target}).decision == .deny);
+    }
 }
 
 test "R21: patterns that cx can compare" {
