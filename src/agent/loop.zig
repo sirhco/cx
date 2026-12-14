@@ -91,7 +91,10 @@ pub fn runTurn(t: *Turn, user_text: []const u8) !TurnResult {
     var result: TurnResult = .{ .status = .done, .steps = 0, .usage = .{} };
     var turn_arena = std.heap.ArenaAllocator.init(t.gpa);
     defer turn_arena.deinit();
-    const base_prompt = try prompt.build(turn_arena.allocator(), t.io, t.env, t.cfg, t.root, t.cwd, std.Io.Timestamp.now(t.io, .real).toMilliseconds());
+    const ta = turn_arena.allocator();
+    var left_out: prompt.LeftOut = .{};
+    const base_prompt = try prompt.build(ta, t.io, t.env, t.cfg, &.{ .user_rules = t.permissions.user_rules, .project_rules = t.permissions.project_rules, .places = t.permissions.places }, t.root, t.cwd, std.Io.Timestamp.now(t.io, .real).toMilliseconds(), &left_out);
+    if (try left_out.text(ta, t.root)) |text| if (t.tool_state.isNew(text)) t.surface.onNotice(text);
     var cut_off_replies: u32 = 0;
     var step: u32 = 1;
     while (step <= t.cfg.max_steps) : (step += 1) {

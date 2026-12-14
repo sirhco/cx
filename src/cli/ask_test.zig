@@ -356,3 +356,22 @@ test "R14: ask without --yes denies an edit without touching the file" {
     var ui: ask.Ui = undefined;
     try std.testing.expect(!ui.surface().wants_previews);
 }
+
+test "R10: a secret file that the project names as instructions is left out, and stderr says so" {
+    for ([_][]const []const u8{ &.{ "--model", "fake/m", "go" }, &.{ "--json", "--yes", "--mode", "full-access", "--model", "fake/m", "go" } }) |args| {
+        const h = try Harness.init("{\"text\":\"ok\"}\n");
+        defer h.deinit();
+        const a = h.arena.allocator();
+        try h.env.put("CX_FAKE_LOG", try std.fs.path.join(a, &.{ h.base, "fake.log" }));
+        try h.tmp.dir.writeFile(h.io, .{ .sub_path = "repo/.env", .data = shared.text.repeat("SECRET", 10_000) });
+        try h.tmp.dir.writeFile(h.io, .{ .sub_path = "repo/cx.jsonc", .data = "{\"instructions\":[\".env\"]}" });
+        const o = try h.ask_(args, null);
+        try std.testing.expectEqual(@as(u8, 0), o.code);
+        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, o.err, "cx: warning: the model does not get this project's instruction file .env: it is a secret file\n"));
+        try std.testing.expect(std.mem.indexOf(u8, o.err, "SECRET") == null);
+        const Line = struct { system_len: usize };
+        const log = try h.tmp.dir.readFileAlloc(h.io, "fake.log", a, .limited(1 << 20));
+        const line = try std.json.parseFromSliceLeaky(Line, a, log[0..std.mem.indexOfScalar(u8, log, '\n').?], .{ .ignore_unknown_fields = true });
+        try std.testing.expect(line.system_len < 10_000);
+    }
+}

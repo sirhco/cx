@@ -34,6 +34,7 @@ These ask in every mode but `full-access`, whatever you have approved or allowed
   - This counts for the tools that read and edit files, and for commands that have the file's name written out (`cat .env`).
   - A name that the shell makes does not count: `cat .env*`, `cat .e?v` and `grep -rn SECRET .` print `.env`, even with `--yes`. Only cx's own `grep` tool leaves secret files out of a search, and says so; the command `grep` does not. `glob` lists their names.
   - A word that is only a search pattern is no file: `grep event.key a.c` is fine.
+  - A project's instruction files (`AGENTS.md`, and what `instructions` in its `cx.jsonc` names) go to the model without a question, so cx leaves out one that is a secret file or a symlink to one, in every mode, and says so once. It does not recognise a hard link with another name. The same holds for one that a "deny" rule for `read` covers. Files that `instructions` in your own `~/.cx/config.jsonc` names are always sent.
 - **Dangerous commands:** `rm` with both a recursive and a force option; `sudo`, `doas`, `su`; a `git push` that overwrites or deletes (`--force`, `-f`, `--delete`, `+branch`, `:branch`); a shell that reads a pipe, such as `curl … | sh`; `mkfs`; `dd` to a device (but not `/dev/null`); `chmod` with `777`, `a+w` or `o+w`. cx also looks inside `$(…)`, `bash -c '…'`, `env`, `xargs`, `time`, `nohup`, `find -exec` and the like.
 
 This is there for accidents, not for attacks. A script, or another program, can do the same things without cx noticing, and `find -delete` is not on the list.

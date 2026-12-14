@@ -43,6 +43,8 @@ pub const State = struct {
     shells: ShellJobs,
     fetches: FetchJobs,
     mounts: tool.Mounts = .{},
+    /// Of the last warning about instruction files: see `isNew`.
+    told: u64 = 0,
 
     pub fn init(gpa: std.mem.Allocator) State {
         return .{
@@ -67,7 +69,15 @@ pub const State = struct {
         self.reads = ReadTracker.init(gpa);
         self.todos.items = .empty;
         _ = self.todos.arena.reset(.free_all);
+        self.told = 0;
         return running;
+    }
+
+    /// Whether the user has not just been told `text` in this session: the same would be said in every turn.
+    pub fn isNew(self: *State, text: []const u8) bool {
+        const hash = std.hash.Wyhash.hash(1, text);
+        defer self.told = hash;
+        return self.told != hash;
     }
 
     /// Kills every background job's process group, waits for abandoned fetches, then frees

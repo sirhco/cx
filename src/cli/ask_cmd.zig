@@ -205,7 +205,7 @@ pub fn execute(ctx: Ctx, a: AskArgs, out: *std.Io.Writer, err: *std.Io.Writer) !
         else => |x| return x,
     };
 
-    var ui: Ui = if (a.json) .{ .json = .{ .w = out } } else .{ .plain = .{ .out = out, .err = err, .hold = if (ctx.stdout_tty) null else gpa } };
+    var ui: Ui = if (a.json) .{ .json = .{ .w = out, .err = err } } else .{ .plain = .{ .out = out, .err = err, .hold = if (ctx.stdout_tty) null else gpa } };
     defer switch (ui) {
         .plain => |*p| p.deinit(),
         .json => {},
@@ -321,6 +321,7 @@ pub const Ui = union(enum) {
             .onToolStartFn = onToolStart,
             .onToolResultFn = onToolResult,
             .askPermissionFn = askPermission,
+            .onNoticeFn = onNotice,
             .wants_previews = false,
             .asker = null,
         };
@@ -344,6 +345,11 @@ pub const Ui = union(enum) {
         switch (of(ctx).*) {
             .json => |*j| try j.toolResult(r),
             .plain => |*p| try p.toolResult(r),
+        }
+    }
+    fn onNotice(ctx: *anyopaque, text: []const u8) void {
+        switch (of(ctx).*) {
+            inline else => |s| sinks.warning(s.err, text) catch {},
         }
     }
     /// Headless: nobody can answer. (`--yes` approves before this is asked.)

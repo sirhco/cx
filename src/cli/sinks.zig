@@ -20,6 +20,7 @@ const plain_name_bytes = 64;
 
 pub const JsonSink = struct {
     w: *std.Io.Writer,
+    err: *std.Io.Writer,
 
     pub fn event(self: *JsonSink, ev: gateway.Event) !void {
         const w = self.w;
@@ -81,6 +82,14 @@ pub const JsonSink = struct {
         try endLine(w);
     }
 };
+
+/// Something for the user that is no event, on stderr.
+pub fn warning(err: *std.Io.Writer, text: []const u8) !void {
+    try err.writeAll("cx: warning: ");
+    try lineSafe(err, text);
+    try err.writeByte('\n');
+    try err.flush();
+}
 
 fn field(w: *std.Io.Writer, name: []const u8, value: []const u8) !void {
     try w.print(",\"{s}\":", .{name});
@@ -353,7 +362,7 @@ fn allContinuation(s: []const u8) bool {
 test "NDJSON sink writes one valid object per line with type" {
     var buf: [4096]u8 = undefined;
     var w: std.Io.Writer = .fixed(&buf);
-    var s = JsonSink{ .w = &w };
+    var s = JsonSink{ .w = &w, .err = &w };
     try s.event(.{ .text_delta = "hi\n\"q\"" });
     try s.event(.{ .tool_call_start = .{ .index = 0, .id = "c", .name = "read" } });
     try s.toolResult(.{ .call_id = "c", .name = "read", .content = "x", .status = .ok });
@@ -372,7 +381,7 @@ test "NDJSON sink serializes every event kind with its fields, and invalid UTF-8
     const gpa = std.testing.allocator;
     var buf: [8192]u8 = undefined;
     var w: std.Io.Writer = .fixed(&buf);
-    var s = JsonSink{ .w = &w };
+    var s = JsonSink{ .w = &w, .err = &w };
     const events = [_]gateway.Event{
         .{ .text_delta = "a\xffb" },
         .{ .reasoning_delta = "think" },

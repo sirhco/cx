@@ -247,3 +247,16 @@ test "R14: keys that are fast, held down or pasted remember nothing and run noth
     try t.gone("> payy");
     try ui.quit(t);
 }
+
+test "R10: the UI tells that the project's AGENTS.md leads to a secret file" {
+    const p = try H.Project.init(done);
+    defer p.deinit();
+    try p.writeFile(".env", "KEY=SECRET-VALUE");
+    try std.Io.Dir.cwd().symLink(p.io, ".env", try std.fs.path.join(p.arena.allocator(), &.{ p.repo, "AGENTS.md" }), .{});
+    const t = try ui.open(p, &.{});
+    defer t.deinit();
+    try t.send("go\r");
+    try t.see("instruction file AGENTS.md: it");
+    try t.see("Finished.");
+    try ui.quit(t);
+}
