@@ -52,7 +52,7 @@ pub const Approval = union(enum) {
     /// A folder outside the project with all that is in it, symlinks resolved.
     folder: struct { path: []const u8, edit: bool },
     command: Command,
-    /// As `patterns.site` gives it.
+    /// A host in lower case, with its port if that is not the usual one. See `patterns.siteMatches`.
     site: []const u8,
 
     pub const Command = struct {
@@ -75,14 +75,15 @@ pub const Approval = union(enum) {
         };
     }
 
-    pub fn dupe(a: Approval, gpa: std.mem.Allocator) std.mem.Allocator.Error!Approval {
+    /// What is copied cannot be freed one by one.
+    pub fn dupe(a: Approval, arena: std.mem.Allocator) std.mem.Allocator.Error!Approval {
         return switch (a) {
             .edits => .edits,
-            .folder => |x| .{ .folder = .{ .path = try gpa.dupe(u8, x.path), .edit = x.edit } },
-            .site => |x| .{ .site = try gpa.dupe(u8, x) },
+            .folder => |x| .{ .folder = .{ .path = try arena.dupe(u8, x.path), .edit = x.edit } },
+            .site => |x| .{ .site = try arena.dupe(u8, x) },
             .command => |x| copy: {
-                const words = try gpa.alloc([]const u8, x.words.len);
-                for (words, x.words) |*to, w| to.* = try gpa.dupe(u8, w);
+                const words = try arena.alloc([]const u8, x.words.len);
+                for (words, x.words) |*to, w| to.* = try arena.dupe(u8, w);
                 break :copy .{ .command = .{ .words = words, .start = x.start } };
             },
         };
@@ -101,7 +102,7 @@ pub const Target = struct {
         read: Path,
         edit: Path,
         command: Command,
-        /// As `patterns.site` gives it.
+        /// A host in lower case, with its port if that is not the usual one. See `patterns.siteMatches`.
         web: []const u8,
         /// Of a tool that cx knows nothing more about.
         other,

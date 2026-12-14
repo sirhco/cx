@@ -20,7 +20,8 @@ pub const Places = struct {
 /// Fewer than the steps after which `wildmatch` gives up and says that nothing matches.
 const max_work = 19_000;
 
-pub fn rule(r: types.Rule, t: Target, at: Places) Match {
+pub fn rule(r_: types.Rule, t: Target, at: Places) Match {
+    var r = r_;
     const for_it = switch (r.tool) {
         .any => true,
         .read => t.subject == .read,
@@ -30,6 +31,8 @@ pub fn rule(r: types.Rule, t: Target, at: Places) Match {
     };
     if (!for_it) return .no;
     if (r.unclear) return .maybe;
+    // `*` for every tool is everything, also sites and paths outside the project.
+    if (r.tool == .any and r.action != .allow and r.pattern != null and onlyStar(r.pattern.?)) r.pattern = null;
     return switch (t.subject) {
         .other => if (r.pattern == null) .yes else .no,
         .read, .edit => |p| ofPath(r, p, at),
@@ -128,8 +131,9 @@ fn glob(pattern_: []const u8, path: []const u8, anchored: bool, p: Target.Path, 
         const part = path[0..end];
         const text = if (anchored) part else command.baseName(part);
         if (!(wildmatch.matchCounted(pattern, text, .{ .pathname = true }, &work, max_work) orelse return .maybe)) continue;
-        // `allow edit src` does not name `src/.git`.
-        if (!(allow and p.guarded and guarded(path[end..]))) return .yes;
+        // `allow edit src` does not name `src/.git`, and `config` not `.git/config`.
+        const unnamed = guarded(path[end..]) or (!anchored and guarded(part[0 .. part.len - text.len]));
+        if (!(allow and p.guarded and unnamed)) return .yes;
     }
     return .no;
 }
@@ -154,7 +158,7 @@ fn ofCommand(r: types.Rule, c: Target.Command) Match {
     }
     const pattern = r.pattern orelse return .yes;
     // Also `> x`, which has no words.
-    if (std.mem.eql(u8, std.mem.trim(u8, pattern, " \t"), "*")) return .yes;
+    if (onlyStar(pattern)) return .yes;
     var found: Match = .no;
     for (c.all) |x| if (x.words.len > 0 and !x.guessed) {
         if (wordsMatch(pattern, x.words) or namedMatches(pattern, x.words)) return .yes;
@@ -180,8 +184,13 @@ fn namedMatches(pattern: []const u8, words: []const []const u8) bool {
     const args = if (std.mem.eql(u8, name, "git")) danger.gitSubcommand(words[1..]) else words[1..];
     var it: Words = .{ .text = pattern };
     const first = it.next() orelse return false;
-    if (first.only_star) return true;
     return first.is(name) and it.rest(args);
+}
+
+fn onlyStar(pattern: []const u8) bool {
+    var it: Words = .{ .text = pattern };
+    const first = it.next() orelse return false;
+    return first.only_star and it.atEnd();
 }
 
 fn wordsMatch(pattern: []const u8, words: []const []const u8) bool {
@@ -328,7 +337,7 @@ pub fn approval(a: types.Approval, t: Target) bool {
         .edits => t.subject == .edit and t.subject.edit.inside and !t.subject.edit.guarded,
         .folder => |f| switch (t.subject) {
             .read => |p| !f.edit and below(p.real, f.path) != null,
-            .edit => |p| f.edit and !p.guarded and below(p.real, f.path) != null,
+            .edit => |p| f.edit and !p.inside and !p.guarded and below(p.real, f.path) != null,
             else => false,
         },
         .site => |s| t.subject == .web and std.mem.eql(u8, s, t.subject.web),

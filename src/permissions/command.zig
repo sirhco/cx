@@ -192,9 +192,8 @@ const Reader = struct {
         const piped = c.piped and !std.mem.eql(u8, baseName(c.words[0]), "xargs");
         // Too deep to follow: any word may be the program.
         if (depth == max_depth) return r.guessWords(c.words[1..], piped);
-        if (isShell(baseName(c.words[0]))) {
+        if (textArgs(c.words)) |args| {
             // `sh -c '"$@"' _ a` runs `a`.
-            const args = shellArgs(c.words[1..]);
             if (args.text) |t| if (std.mem.indexOfScalar(u8, t, '$') != null) try r.guessWords(args.rest, c.piped);
         }
         var started: Started = .{ .words = c.words };
@@ -433,6 +432,44 @@ pub fn shellArgs(args: []const []const u8) ShellArgs {
     return .{ .reads_input = !runs_text };
 }
 
+/// Null for a program that is not given text to run.
+fn textArgs(words: []const []const u8) ?ShellArgs {
+    const p = baseName(words[0]);
+    if (isShell(p)) return shellArgs(words[1..]);
+    return if (std.mem.eql(u8, p, "su")) suArgs(words[1..]) else null;
+}
+
+/// The options of `su` may also follow the user, and its last `-c` counts.
+fn suArgs(args: []const []const u8) ShellArgs {
+    var out: ShellArgs = .{};
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        const a = args[i];
+        if (a.len < 2 or a[0] != '-' or std.mem.eql(u8, a, "--")) continue;
+        // Where the value is when it is in the same word.
+        var joined: ?usize = null;
+        var runs_it = false;
+        if (a[1] == '-') {
+            const eq = std.mem.indexOfScalar(u8, a, '=');
+            const name = a[0 .. eq orelse a.len];
+            for ([_][]const u8{ "--command", "--session-command" }) |l| runs_it = runs_it or std.mem.startsWith(u8, l, name);
+            const takes = for ([_][]const u8{ "--shell", "--group", "--supp-group", "--whitelist-environment" }) |l| {
+                if (std.mem.startsWith(u8, l, name)) break true;
+            } else runs_it;
+            if (!takes) continue;
+            if (eq) |e| joined = e + 1;
+        } else {
+            const k = std.mem.indexOfAnyPos(u8, a, 1, "cgGsw") orelse continue;
+            runs_it = a[k] == 'c';
+            if (k + 1 < a.len) joined = k + 1;
+        }
+        if (joined == null) i += 1;
+        if (!runs_it or i == args.len) continue;
+        out = .{ .text = if (joined) |j| a[j..] else args[i], .rest = args[i + 1 ..] };
+    }
+    return out;
+}
+
 /// What a wrapper such as `env`, or a shell with `-c`, starts.
 pub fn behind(arena: std.mem.Allocator, words: []const []const u8) !Behind {
     if (words.len == 0) return .none;
@@ -447,7 +484,7 @@ pub fn behind(arena: std.mem.Allocator, words: []const []const u8) !Behind {
     }
     if (words.len < 2) return .none;
     const p = baseName(words[0]);
-    if (isShell(p)) return if (shellArgs(words[1..]).text) |t| .{ .text = t } else .none;
+    if (textArgs(words)) |args| return if (args.text) |t| .{ .text = t } else .none;
     if (std.mem.eql(u8, p, "eval")) return .{ .text = try std.mem.join(arena, " ", words[if (std.mem.eql(u8, words[1], "--")) 2 else 1..]) };
     const w = for (wrappers) |w| {
         if (std.mem.eql(u8, w.name, p)) break w;
@@ -461,10 +498,13 @@ pub fn behind(arena: std.mem.Allocator, words: []const []const u8) !Behind {
         }
         // `env -` is `env -i`.
         if (std.mem.eql(u8, a, "-")) continue;
+        // `sudo A=1 -u b x`
+        if (w.sets and isAssignment(a)) continue;
         if (std.mem.startsWith(u8, a, "--")) {
             const eq = std.mem.indexOfScalar(u8, a, '=');
             const name = a[0 .. eq orelse a.len];
             // Programs take any beginning of an option that is clear.
+            for (w.prints_long) |l| if (name.len > 3 and std.mem.startsWith(u8, l, name)) return .none;
             if (w.text != 0 and std.mem.startsWith(u8, "--split-string", name) and name.len > 3)
                 return textAnd(arena, if (eq) |e| a[e + 1 ..] else "", words[i + 1 ..]);
             if (eq == null) for (w.long) |l| if (std.mem.startsWith(u8, l, name)) {
@@ -557,6 +597,9 @@ const Wrapper = struct {
     text: u8 = 0,
     /// With one of these it starts nothing.
     prints: []const u8 = "",
+    prints_long: []const []const u8 = &.{},
+    /// Options may follow assignments.
+    sets: bool = false,
 };
 
 const wrappers = [_]Wrapper{
@@ -568,6 +611,15 @@ const wrappers = [_]Wrapper{
     .{ .name = "time", .short = "fo", .long = &.{ "--format", "--output" } },
     .{ .name = "timeout", .short = "ks", .long = &.{ "--signal", "--kill-after" } },
     .{ .name = "setsid" },
+    .{
+        .name = "sudo",
+        .short = "ughpCDRrtTU",
+        .long = &.{ "--user", "--group", "--host", "--prompt", "--close-from", "--chdir", "--chroot", "--role", "--type", "--command-timeout", "--other-user" },
+        .prints = "el",
+        .prints_long = &.{ "--edit", "--list" },
+        .sets = true,
+    },
+    .{ .name = "doas", .short = "uCa" },
     // zsh
     .{ .name = "-" },
     .{ .name = "noglob" },
@@ -751,6 +803,32 @@ test "ordinary lines are parsed, without false commands" {
         .{ "git commit -m \"$(cat <<'E'\nrun bash\nE\n)\"", "git,commit,-m,$-;cat<<E;" },
         .{ "diff <(a) <(b) > c 2>/dev/null &", "diff,$-,$->c>/dev/null;a;b;" },
         .{ "{ a; (b); } | c", "a;b;|c;" },
+        .{ "sudo rm x", "sudo,rm,x;rm,x;" },
+        .{ "sudo -nu b -g c rm x", "sudo,-nu,b,-g,c,rm,x;rm,x;" },
+        .{ "sudo -ub -p '' -C 3 rm x", "sudo,-ub,-p,,-C,3,rm,x;rm,x;" },
+        .{ "sudo -h a -D b -R c -r d -t e -T f -U g rm x", "sudo,-h,a,-D,b,-R,c,-r,d,-t,e,-T,f,-U,g,rm,x;rm,x;" },
+        .{ "sudo --user b --group=c --chdir d rm x", "sudo,--user,b,--group=c,--chdir,d,rm,x;rm,x;" },
+        .{ "sudo --preserve-env=A --login rm x", "sudo,--preserve-env=A,--login,rm,x;rm,x;" },
+        .{ "sudo -E A=1 rm x", "sudo,-E,A=1,rm,x;rm,x;" },
+        .{ "sudo A=1 -u b rm x", "sudo,A=1,-u,b,rm,x;rm,x;" },
+        .{ "sudo -- rm x", "sudo,--,rm,x;rm,x;" },
+        .{ "sudo -e f; sudo -ne f; sudo --edit f", "sudo,-e,f;sudo,-ne,f;sudo,--edit,f;" },
+        .{ "sudo -l; sudo -l rm x; sudo --list rm x", "sudo,-l;sudo,-l,rm,x;sudo,--list,rm,x;" },
+        .{ "sudo; sudo -k; sudo -u b", "sudo;sudo,-k;sudo,-u,b;" },
+        .{ "doas -n -u b -C c rm x", "doas,-n,-u,b,-C,c,rm,x;rm,x;" },
+        .{ "su; su b; su - b", "su;su,b;su,-,b;" },
+        .{ "su -c 'rm x; y'", "su,-c,rm x; y;rm,x;y;" },
+        .{ "su b -c 'rm x'", "su,b,-c,rm x;rm,x;" },
+        .{ "su - b -c 'rm x'", "su,-,b,-c,rm x;rm,x;" },
+        .{ "su -lc 'rm x' b", "su,-lc,rm x,b;rm,x;" },
+        .{ "su -s /bin/sh -c'rm x' b", "su,-s,/bin/sh,-crm x,b;rm,x;" },
+        .{ "su --shell c --command='rm x'", "su,--shell,c,--command=rm x;rm,x;" },
+        .{ "su --command 'rm x' b", "su,--command,rm x,b;rm,x;" },
+        .{ "su -c a -c 'rm x'", "su,-c,a,-c,rm x;rm,x;" },
+        .{ "sudo su -c 'rm x'", "sudo,su,-c,rm x;su,-c,rm x;rm,x;" },
+        .{ "sudo sh -c 'rm x'", "sudo,sh,-c,rm x;sh,-c,rm x;rm,x;" },
+        .{ "a | sudo -u b sh", "a;|sudo,-u,b,sh;|sh;" },
+        .{ "sudo sh <<E\nrm x\nE", "sudo,sh<<E;sh;rm,x;" },
     }) |c| try std.testing.expectEqualStrings(c[1], try showEvery(a, c[0]));
 }
 
@@ -782,6 +860,8 @@ test "the commands of a line that shells read differently are found" {
         "time -- for x do zap -rf y; done",
         "time -p coproc zap -rf y",
         "sh -c '\"$@\"' _ zap -rf y",
+        "su b -c '\"$@\"' _ zap -rf y",
+        "sudo sudo sudo sudo sudo sudo zap -rf y",
         "xargs sh -c 'a; \"$@\"' _ rm -rf",
         "sh -c '\"$@\"' _ sh <<E\nzap\nE",
         "\\alias g='zap -rf y'\ng",

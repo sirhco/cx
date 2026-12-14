@@ -39,6 +39,8 @@ fn candidate(p: decide_mod.Policy, t: Target) ?Approval {
             if (std.mem.eql(u8, folder, "/")) return null;
             // Not the home folder or one above it.
             for ([_]?[]const u8{ p.places.home, p.places.real_home }) |home| if (home) |h| if (patterns.below(h, folder) != null) return null;
+            // Edits in the project have an approval of their own.
+            if (edit) for ([_][]const u8{ p.places.root, p.places.real_root }) |root| if (patterns.below(root, folder) != null) return null;
             return .{ .folder = .{ .path = folder, .edit = edit } };
         },
     }

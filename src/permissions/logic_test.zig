@@ -65,7 +65,48 @@ test "R21: commands" {
         try std.testing.expectEqual(c[3], patterns.rule(.{ .tool = .shell, .pattern = c[1], .action = c[0] }, try cmd(a, c[2]), places));
     }
     try std.testing.expectEqual(patterns.Match.no, patterns.rule(.{ .tool = .shell, .action = .allow }, try cmd(a, "a && b"), places));
+    for ([_]t.Decision{ .ask, .deny }) |action| for ([_][]const u8{ "foo", "ls foo", "ls", "ls $x foo" }) |x|
+        try std.testing.expectEqual(patterns.Match.no, patterns.rule(.{ .tool = .shell, .pattern = "* foo", .action = action }, try cmd(a, x), places));
     for ([_][]const u8{ "", " ", "a 'b", "a \\" }) |p| try expect(!patterns.validWords(p));
+}
+
+test "R11, R21: rules see behind sudo, doas and su" {
+    var s = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer s.deinit();
+    const a = s.allocator();
+    for ([_]struct { []const u8, []const u8, patterns.Match }{
+        .{ "rm *", "sudo rm x", .yes },         .{ "rm *", "sudo -u b rm x", .yes },     .{ "rm *", "sudo -E A=1 rm x", .yes },
+        .{ "rm *", "sudo -- rm x", .yes },      .{ "rm *", "doas -u b rm x", .yes },     .{ "rm *", "su -c 'rm x'", .yes },
+        .{ "rm *", "su b -c 'rm x'", .yes },    .{ "rm *", "su - b -c 'rm x'", .yes },   .{ "rm *", "sudo su -c 'rm x'", .yes },
+        .{ "rm *", "sudo sh -c 'rm x'", .yes }, .{ "rm *", "/usr/bin/sudo rm x", .yes }, .{ "git push *", "sudo -u b git push", .yes },
+        .{ "rm *", "sudo -e rm", .no },         .{ "rm *", "sudo -l rm x", .no },        .{ "rm *", "sudo ls rm", .no },
+        .{ "rm *", "su rm", .no },              .{ "sudo *", "sudo rm x", .yes },
+    }) |c| {
+        errdefer std.debug.print("{s} {s}\n", .{ c[0], c[1] });
+        const target = try cmd(a, c[1]);
+        try expect(target.danger != null);
+        for ([_]t.Decision{ .ask, .deny }) |action| try std.testing.expectEqual(c[2], patterns.rule(.{ .tool = .shell, .pattern = c[0], .action = action }, target, places));
+    }
+    // "allow" is for the line as it is written, and does not lift the danger.
+    const target = try cmd(a, "sudo rm x");
+    for ([_]struct { []const u8, bool }{ .{ "rm *", false }, .{ "sudo rm *", true } }) |c| {
+        const r = t.Rule{ .tool = .shell, .pattern = c[0], .action = .allow };
+        try expect((patterns.rule(r, target, places) == .yes) == c[1]);
+        try expect(d.decide(.{ .places = places, .user_rules = &.{r} }, &.{target}).why == .danger);
+    }
+}
+
+test "R21: `*` for every tool is everything" {
+    const all = [_]t.Target{
+        file(false, "/p/a"),                             file(true, "/q/a"),                 command_("ls", true),
+        .{ .text = "", .subject = .{ .web = "a.com" } }, .{ .text = "", .subject = .other }, .{ .text = "", .subject = .{ .command = .{ .all = &.{.{ .words = &.{} }}, .parsed = true } } },
+    };
+    for (all) |target| for ([_]t.Decision{ .ask, .deny }) |action| for ([_][]const u8{ "*", " * " }) |p|
+        try std.testing.expectEqual(patterns.Match.yes, patterns.rule(.{ .tool = .any, .pattern = p, .action = action }, target, places));
+    for (all, [_]bool{ true, false, true, false, false, false }) |target, is|
+        try std.testing.expectEqual(is, patterns.rule(.{ .tool = .any, .pattern = "*", .action = .allow }, target, places) == .yes);
+    // A pattern for one tool is as before.
+    try std.testing.expectEqual(patterns.Match.no, patterns.rule(.{ .tool = .edit, .pattern = "*", .action = .deny }, file(true, "/q/a"), places));
 }
 
 test "R21: what is expanded may be nothing" {
@@ -227,9 +268,16 @@ test "R2, R16: edits" {
     try expect(d.decide(.{ .mode = .auto, .places = places }, &.{file(true, "/p/.gitignore")}).decision == .allow);
     // Only a pattern that names the settings covers them.
     for ([_]struct { []const u8, []const u8, bool }{
-        .{ "src", "/p/src/.git/hooks/pre-commit", false }, .{ "src/", "/p/src/.git/hooks/pre-commit", false }, .{ "/p", "/p/.git/config", false },
-        .{ "/p/", "/p/cx.jsonc", false },                  .{ ".git", "/p/.git/config", true },                .{ ".git/config", "/p/.git/config", true },
-        .{ ".git/hooks", "/p/.git/config", false },        .{ "src", "/p/src/a", true },                       .{ ".g*", "/p/.git/config", false },
+        .{ "src", "/p/src/.git/hooks/pre-commit", false },    .{ "src/", "/p/src/.git/hooks/pre-commit", false }, .{ "/p", "/p/.git/config", false },
+        .{ "/p/", "/p/cx.jsonc", false },                     .{ ".git", "/p/.git/config", true },                .{ ".git/config", "/p/.git/config", true },
+        .{ ".git/hooks", "/p/.git/config", false },           .{ "src", "/p/src/a", true },                       .{ ".g*", "/p/.git/config", false },
+        .{ "config", "/p/.git/config", false },               .{ "hooks", "/p/.git/hooks/pre-commit", false },    .{ "hooks/", "/p/.git/hooks/pre-commit", false },
+        .{ "config.jsonc", "/p/.cx/config.jsonc", false },    .{ "info", "/p/.git/info/exclude", false },         .{ "**/config", "/p/.git/config", false },
+        .{ "*/hooks/**", "/p/.git/hooks/pre-commit", false }, .{ "/p/**/config", "/p/.git/config", false },       .{ "/p/*/config", "/p/.git/config", false },
+        .{ "**", "/p/.git/config", false },                   .{ "cx.js*", "/p/cx.jsonc", false },                .{ "cx.jsonc", "/p/.cx/cx.jsonc", false },
+        .{ "config", "/p/src/config", true },                 .{ ".git/", "/p/.git/config", true },               .{ ".git", "/p/sub/.git/config", true },
+        .{ ".cx", "/p/.cx/config.jsonc", true },              .{ "cx.jsonc", "/p/sub/cx.jsonc", true },           .{ ".cx/config.jsonc", "/p/.cx/config.jsonc", true },
+        .{ ".git/hooks", "/p/.git/hooks/pre-commit", true },  .{ "/p/.git", "/p/.git/config", true },
     }) |c| {
         errdefer std.debug.print("{s} {s}\n", .{ c[0], c[1] });
         try expect((patterns.rule(.{ .tool = .edit, .pattern = c[0], .action = .allow }, file(true, c[1]), places) == .yes) == c[2]);
@@ -355,4 +403,71 @@ test "R16, R21: a path that leads somewhere else" {
     try expect(!patterns.approval(folder, link(true, "/p/link", "/data/x/f")));
     try expect(!patterns.approval(.edits, link(true, "/p/link", "/data/x/f")));
     try expect(!patterns.approval(.edits, link(true, "/p/notes", "/p/.git/config")));
+}
+
+test "R16: a folder for edits never covers the project" {
+    var s = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer s.deinit();
+    const a = s.allocator();
+    // The project is in the folder, as given or with symlinks resolved.
+    for ([_]patterns.Places{
+        .{ .root = "/data/p", .real_root = "/data/p", .home = "/h" },
+        .{ .root = "/link", .real_root = "/data/p", .home = "/h" },
+        .{ .root = "/data/p", .real_root = "/r/p", .home = "/h" },
+    }) |at| {
+        const p: d.Policy = .{ .places = at };
+        for ([_]struct { []const u8, bool, ?[]const u8 }{
+            .{ "/data/f", true, null },                           .{ "/data/f", false, "read everything in /data" },
+            .{ "/data/q/f", true, "edit everything in /data/q" }, .{ "/data/pq/f", true, "edit everything in /data/pq" },
+        }) |c| {
+            errdefer std.debug.print("{s} {s}\n", .{ at.root, c[0] });
+            const ts = [_]t.Target{file(c[1], c[0])};
+            const o = try suggest.offers(a, p, &ts, d.decide(p, &ts));
+            try expect((o.session != null) == (c[2] != null) and (o.project != null) == (c[2] != null));
+            if (c[2]) |text| try std.testing.expectEqualStrings(text, try suggest.text(a, o.session.?));
+        }
+    }
+    const folder: t.Approval = .{ .folder = .{ .path = "/data", .edit = true } };
+    const inside: t.Target = .{ .text = "", .subject = .{ .edit = .{ .given = "/data/p/a", .real = "/data/p/a", .inside = true } } };
+    try expect(!patterns.approval(folder, inside) and patterns.approval(folder, file(true, "/data/f")));
+    try expect(d.decide(.{ .places = .{ .root = "/data/p", .real_root = "/data/p", .home = "/h" }, .session_approvals = &.{folder} }, &.{inside}).decision == .ask);
+}
+
+test "modes" {
+    for (std.enums.values(t.Mode)) |m| try std.testing.expectEqual(m, t.Mode.parse(m.name()));
+    try std.testing.expectEqual(t.Mode.accept_edits, t.Mode.parse("accept-edits"));
+    for ([_][]const u8{ "", "accept_edits", "Ask", "ask ", "full" }) |x| try std.testing.expectEqual(null, t.Mode.parse(x));
+    for ([_][2]t.Mode{ .{ .ask, .accept_edits }, .{ .accept_edits, .auto }, .{ .auto, .ask }, .{ .full_access, .ask } }) |c| try std.testing.expectEqual(c[1], c[0].next());
+}
+
+test "approvals: equal, and copied" {
+    // No two of them are the same.
+    const all = [_]t.Approval{
+        .edits,
+        .{ .folder = .{ .path = "/q", .edit = false } },
+        .{ .folder = .{ .path = "/q", .edit = true } },
+        .{ .folder = .{ .path = "/r", .edit = true } },
+        .{ .site = "a.com" },
+        .{ .site = "b.com" },
+        .{ .command = .{ .words = &.{ "a", "b" }, .start = true } },
+        .{ .command = .{ .words = &.{ "a", "b" }, .start = false } },
+        .{ .command = .{ .words = &.{"a"}, .start = true } },
+        .{ .command = .{ .words = &.{ "a", "c" }, .start = true } },
+    };
+    var s = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer s.deinit();
+    for (all, 0..) |x, i| {
+        for (all, 0..) |y, k| try std.testing.expectEqual(i == k, x.eql(y));
+        const copy = try x.dupe(s.allocator());
+        try expect(copy.eql(x));
+        switch (copy) {
+            .edits => {},
+            .folder => |f| try expect(f.path.ptr != x.folder.path.ptr),
+            .site => |w| try expect(w.ptr != x.site.ptr),
+            .command => |c| {
+                try expect(c.words.ptr != x.command.words.ptr);
+                for (c.words, x.command.words) |w, v| try expect(w.ptr != v.ptr);
+            },
+        }
+    }
 }
