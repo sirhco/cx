@@ -188,8 +188,10 @@ const Reader = struct {
             for (c.words[1..]) |w| if (std.mem.indexOfScalar(u8, w, '=')) |eq| try r.guess(w[eq + 1 ..], false);
             return;
         }
+        // `xargs` reads the pipe itself.
+        const piped = c.piped and !std.mem.eql(u8, baseName(c.words[0]), "xargs");
         // Too deep to follow: any word may be the program.
-        if (depth == max_depth) return r.guessWords(c.words[1..], c.piped);
+        if (depth == max_depth) return r.guessWords(c.words[1..], piped);
         if (isShell(baseName(c.words[0]))) {
             // `sh -c '"$@"' _ a` runs `a`.
             const args = shellArgs(c.words[1..]);
@@ -202,7 +204,7 @@ const Reader = struct {
         }
         switch (try behind(r.arena, c.words)) {
             .none => {},
-            .words => |w| try r.follow(.{ .words = w, .piped = c.piped }, depth + 1),
+            .words => |w| try r.follow(.{ .words = w, .piped = piped }, depth + 1),
             .text => |t| {
                 const before = r.out.items.len;
                 try r.read(t, depth + 1, c.piped, false);
@@ -404,8 +406,6 @@ pub fn shellArgs(args: []const []const u8) ShellArgs {
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
         const a = args[i];
-        // `$x` that was expanded to nothing
-        if (a.len == 0 and !runs_text) continue;
         if (a.len > 0 and (a[0] == '-' or a[0] == '+')) {
             if (std.mem.startsWith(u8, a, "--command=")) return .{ .text = a["--command=".len..], .rest = args[i + 1 ..] };
             if (std.mem.eql(u8, a, "-") or std.mem.eql(u8, a, "--")) {
@@ -724,7 +724,7 @@ test "ordinary lines are parsed, without false commands" {
         .{ "npm test 2>&1 | tail -20", "npm,test>&1;|tail,-20;" },
         .{ "for f in *.c; do echo \"$f\"; done", "for,f,in,*.c;echo,$-;" },
         .{ "if [ -f a ]; then cat a; else echo no; fi", "[,-f,a,];cat,a;echo,no;" },
-        .{ "find . -name \"*.zig\" | xargs grep -n foo", "find,.,-name,*.zig;|xargs,grep,-n,foo;|grep,-n,foo;" },
+        .{ "find . -name \"*.zig\" | xargs grep -n foo", "find,.,-name,*.zig;|xargs,grep,-n,foo;grep,-n,foo;" },
         .{ "PORT=${PORT:-80} node x.js", "node,x.js;" },
         .{ "echo ${f%.c} ${a#*/}", "echo,$-,$-;" },
         .{ "python3 - <<'EOF'\nprint('it')\nx = {1: 'a'}\nEOF", "python3,-<<EOF;" },

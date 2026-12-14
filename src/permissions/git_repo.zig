@@ -98,6 +98,7 @@ pub fn index(bytes: []const u8, format: ObjectFormat) bool {
     const count = std.mem.readInt(u32, bytes[8..12], .big);
     const end = bytes.len - hash;
     var at: usize = 12;
+    var name_len: usize = 0;
     for (0..count) |_| {
         const start = at;
         const fixed = 40 + hash + 2;
@@ -114,14 +115,22 @@ pub fn index(bytes: []const u8, format: ObjectFormat) bool {
             at += 2;
         }
         if (version == 4) {
-            // How much of the name before it goes; only its length matters here.
-            for (0..10) |_| {
+            // How much of the end of the name before it goes. No index has names that need more.
+            var gone: usize = 0;
+            for (0..4) |i| {
                 if (at == end) return false;
+                const b = bytes[at];
                 at += 1;
-                if (bytes[at - 1] & 0x80 == 0) break;
+                gone = if (i == 0) b & 0x7f else ((gone + 1) << 7) | (b & 0x7f);
+                if (b & 0x80 == 0) break;
             } else return false;
-        }
+            if (gone > name_len) return false;
+            name_len -= gone;
+        } else name_len = 0;
         const nul = std.mem.indexOfScalarPos(u8, bytes[0..end], at, 0) orelse return false;
+        name_len += nul - at;
+        // git goes by the length that the entry states, up to 0xfff.
+        if (flags & 0xfff != @min(name_len, 0xfff)) return false;
         at = if (version == 4) nul + 1 else start + ((nul - start + 8) & ~@as(usize, 7));
         if (at > end) return false;
     }
@@ -129,6 +138,8 @@ pub fn index(bytes: []const u8, format: ObjectFormat) bool {
         if (end - at < 8) return false;
         // git must know an extension whose name starts with a small letter; `link` is a split index.
         if (!std.ascii.isUpper(bytes[at])) return false;
+        // Where entries are, for threads: git may read them from there. Only written on request.
+        for ([_][]const u8{ "EOIE", "IEOT" }) |name| if (std.mem.eql(u8, bytes[at..][0..4], name)) return false;
         const size = std.mem.readInt(u32, bytes[at + 4 ..][0..4], .big);
         at += 8;
         if (end - at < size) return false;
@@ -191,7 +202,31 @@ test "R13: the index, as git writes it" {
         const one = try d.readFileAlloc(io, ".git/index", gpa, .limited(max_index_bytes));
         defer gpa.free(one);
         try std.testing.expect(index(one, want));
-        for (0..one.len) |n| _ = index(one[0..n], want);
+        const hash: usize = if (want == .sha1) 20 else 32;
+        // The last name is `abcdefgh`, of which version 4 has only the end.
+        const last = std.mem.lastIndexOf(u8, one, "cdefgh").? + "cdefgh".len;
+        for (0..one.len) |n| {
+            const whole = index(one[0..n], want);
+            if (n <= last + hash) try std.testing.expect(!whole);
+        }
+        // Another length of the first name, `a`, than where its NUL is.
+        const flags = 12 + 40 + hash;
+        for ([_]u8{ 0, 2, 9, 66 }) |len| {
+            one[flags + 1] = len;
+            try std.testing.expect(!index(one, want));
+        }
+        one[flags + 1] = 1;
+        one[flags] |= 0x0f;
+        try std.testing.expect(!index(one, want));
+        one[flags] &= 0xf0;
+        try std.testing.expect(index(one, want));
+        if (version[0] == '4') {
+            // It takes more from the name before it than there is.
+            const number = flags + 4;
+            try std.testing.expectEqual(0, one[number]);
+            one[number] = 1;
+            try std.testing.expect(!index(one, want));
+        }
         const other: ObjectFormat = if (want == .sha1) .sha256 else .sha1;
         try std.testing.expect(!index(one, other));
         const link = if (want == .sha1) "160000,1111111111111111111111111111111111111111,sub" else "160000,1111111111111111111111111111111111111111111111111111111111111111,sub";
@@ -200,9 +235,54 @@ test "R13: the index, as git writes it" {
         defer gpa.free(two);
         try std.testing.expect(!index(two, want));
         try git(d, &.{ "git", "rm", "-q", "--cached", "sub" });
+        // A name that is longer than the length has room for.
+        const long: [4800]u8 = comptime @splat('x');
+        try git(d, &.{ "git", "update-index", "--add", "--cacheinfo", if (want == .sha1) "100644,1111111111111111111111111111111111111111," ++ long else "100644,1111111111111111111111111111111111111111111111111111111111111111," ++ long });
+        const with_long = try d.readFileAlloc(io, ".git/index", gpa, .limited(max_index_bytes));
+        defer gpa.free(with_long);
+        try std.testing.expect(index(with_long, want));
+        // Only written when the user asks for it.
+        try git(d, &.{ "git", "-c", "index.recordEndOfIndexEntries=true", "update-index", "--force-write-index" });
+        const offsets = try d.readFileAlloc(io, ".git/index", gpa, .limited(max_index_bytes));
+        defer gpa.free(offsets);
+        try std.testing.expect(std.mem.indexOf(u8, offsets, "EOIE") != null and !index(offsets, want));
         try git(d, &.{ "git", "update-index", "--split-index" });
         const three = try d.readFileAlloc(io, ".git/index", gpa, .limited(max_index_bytes));
         defer gpa.free(three);
         try std.testing.expect(!index(three, want));
     };
+}
+
+test "R13: a submodule behind a NUL in a name" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    // Up to the NULs these are the files `a` and `yyy…` and an extension `ABCD`. With the length
+    // that the first one states, the second one starts at 148 and is the submodule `sub`.
+    var bytes: [240]u8 = @splat(0);
+    @memcpy(bytes[0..12], "DIRC\x00\x00\x00\x02\x00\x00\x00\x02");
+    const file = [_]u8{ 0, 0, 0x81, 0xa4 };
+    bytes[12 + 24 ..][0..4].* = file;
+    @memset(bytes[12 + 40 ..][0..20], 0x11);
+    bytes[12 + 61] = 66;
+    bytes[12 + 62] = 'a';
+    bytes[76 + 24 ..][0..4].* = file;
+    @memset(bytes[76 + 40 ..][0..20], 0x11);
+    bytes[76 + 61] = 34;
+    @memset(bytes[76 + 62 .. 172], 'y');
+    bytes[148 + 24 ..][0..4].* = .{ 0, 0, 0xe0, 0 };
+    @memcpy(bytes[180..188], "ABCD\x00\x00\x00\x20");
+    @memset(bytes[148 + 40 ..][0..20], 0x11);
+    bytes[148 + 61] = 3;
+    @memcpy(bytes[148 + 62 ..][0..3], "sub");
+    std.crypto.hash.Sha1.hash(bytes[0..220], bytes[220..], .{});
+
+    try git(tmp.dir, &.{ "git", "init", "-q", "--object-format=sha1" });
+    try tmp.dir.writeFile(io, .{ .sub_path = ".git/index", .data = &bytes });
+    try git(tmp.dir, &.{ "git", "ls-files", "--error-unmatch", "sub" });
+    const same = try tmp.dir.readFileAlloc(io, ".git/index", gpa, .limited(max_index_bytes));
+    defer gpa.free(same);
+    try std.testing.expectEqualSlices(u8, &bytes, same);
+    try std.testing.expect(!index(&bytes, .sha1));
 }

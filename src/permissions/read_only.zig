@@ -104,7 +104,6 @@ fn readsWith(arena: std.mem.Allocator, p: Program, args: []const []const u8, pat
             } else if (std.mem.indexOfNone(u8, a[1..], p.flags) != null) return false;
             continue;
         }
-        // A lone `-` is the input.
         if (a.len == 0) return false;
         operands = true;
         if (pattern_due) {
@@ -114,7 +113,8 @@ fn readsWith(arena: std.mem.Allocator, p: Program, args: []const []const u8, pat
         switch (p.operands) {
             .text => {},
             .none => return false,
-            .paths, .pattern => if (!std.mem.eql(u8, a, "-")) try paths.append(arena, .{ .text = a, .folder_allowed = p.folders }),
+            // A lone `-` is the input only for these on all systems.
+            .paths, .pattern => if (!std.mem.eql(u8, a, "-") or !isOneOf(&.{ "cat", "grep" }, p.name)) try paths.append(arena, .{ .text = a, .folder_allowed = p.folders }),
         }
     }
     return true;
@@ -145,6 +145,7 @@ fn readsGit(arena: std.mem.Allocator, args: []const []const u8, paths: *std.Arra
     const is_log = std.mem.eql(u8, sub, "log");
     const is_branch = std.mem.eql(u8, sub, "branch");
     var options = true;
+    var lists = false;
     var operands: usize = 0;
     var i: usize = 1;
     while (i < args.len) : (i += 1) {
@@ -156,13 +157,14 @@ fn readsGit(arena: std.mem.Allocator, args: []const []const u8, paths: *std.Arra
                 i += 1;
                 if (i == args.len or !isNumber(args[i])) return false;
             } else if (!gitOption(sub, a)) return false;
+            if (std.mem.eql(u8, a, "--list")) lists = true;
         } else {
             if (!plainOperand(a)) return false;
             operands += 1;
             try paths.append(arena, .{ .text = a, .folder_allowed = true });
         }
     }
-    return !is_branch or operands == 0 or isOneOf(args[1..], "--list");
+    return !is_branch or operands == 0 or lists;
 }
 
 fn gitOption(sub: []const u8, a: []const u8) bool {
@@ -231,6 +233,9 @@ test "R12, R13: what is read-only" {
     const f = (try facts(a, "grep -n x a.c -- -b && ls ~/s && cat - d")).?;
     for ([_][]const u8{ "a.c", "--", "-b", "/h/s", "d" }, f.paths) |want, p| try std.testing.expectEqualStrings(want, p.text);
     try std.testing.expect(f.paths[3].folder_allowed and !f.paths[0].folder_allowed and !f.git);
+    const input = (try facts(a, "cat - && grep x - && head - && wc -l - && ls -")).?;
+    try std.testing.expectEqual(3, input.paths.len);
+    for (input.paths) |p| try std.testing.expectEqualStrings("-", p.text);
     const after = (try facts(a, "head a.c -n 5 && git diff HEAD lnk/x")).?;
     for ([_][]const u8{ "a.c", "-n", "5", "HEAD", "lnk/x" }, after.paths) |want, p| try std.testing.expectEqualStrings(want, p.text);
     const g = (try facts(a, "grep /etc/passwd -e root")).?;
@@ -255,19 +260,20 @@ pub const reading = [_][]const u8{
 };
 
 pub const other = [_][]const u8{
-    "",                                   "rm x",                "ls > x",                        "ls *.c",                  "echo $HOME",               "echo \"$(id)\"",
-    "tail -f x",                          "tail -F x",           "grep -r x .",                   "grep -f p a",             "grep --file=p a",          "file -C",
-    "file -f x",                          "file -m x a",         "wc --files0-from=x",            "/bin/ls",                 "./ls",                     "ls --color",
-    "ls -Z",                              "cat < x",             "cat a &",                       "cat a || b",              "A=1 ls",                   "head -n",
-    "head -n x a",                        "head -n5x a",         "sort a",                        "find . -delete",          "sed -i x a",               "awk x",
-    "env",                                "xargs ls",            "ls | xargs rm",                 "ls && rm x",              "pwd x",                    "uname x",
-    "true x",                             "echo a > b",          "echo a 2>b",                    "cat ~root/x",             "date",                     "tee x",
-    "ls; ls; ls; ls; ls; ls; ls; ls; ls", "python x",            "zig build",                     "cat ''",                  "git",                      "git push",
-    "git commit -m x",                    "git -C d status",     "git -c a=b status",             "git --no-pager log",      "git status -x",            "git diff --output=x",
-    "git diff --ext-diff",                "git diff --textconv", "git diff --no-index a b",       "git diff /etc/passwd",    "git diff ../x",            "git diff a/../../x",
-    "git diff ~/x",                       "git diff :x",         "git log --format=%GK",          "git log '--format=%+G?'", "git log '--format=%-GS'",  "git log '--pretty=% G?'",
-    "git log --show-signature",           "git log --output=x",  "git log -n",                    "git log -O x",            "git branch x",             "git branch -d x",
-    "git branch -D x",                    "git branch -m a b",   "git branch --edit-description", "git show --output=x",     "git rev-parse --parseopt", "git rev-parse --git-path x",
-    "git stash",                          "git fetch",           "git checkout x",                "git config a b",          "git grep -O x",            "git blame a",
-    "git archive x",                      "git diff --cached=x", "git status --cached",           "git rev-parse --short=x", "git show a:../x",          "git bisect",
+    "",                                   "rm x",                   "ls > x",                        "ls *.c",                  "echo $HOME",               "echo \"$(id)\"",
+    "tail -f x",                          "tail -F x",              "grep -r x .",                   "grep -f p a",             "grep --file=p a",          "file -C",
+    "file -f x",                          "file -m x a",            "wc --files0-from=x",            "/bin/ls",                 "./ls",                     "ls --color",
+    "ls -Z",                              "cat < x",                "cat a &",                       "cat a || b",              "A=1 ls",                   "head -n",
+    "head -n x a",                        "head -n5x a",            "sort a",                        "find . -delete",          "sed -i x a",               "awk x",
+    "env",                                "xargs ls",               "ls | xargs rm",                 "ls && rm x",              "pwd x",                    "uname x",
+    "true x",                             "echo a > b",             "echo a 2>b",                    "cat ~root/x",             "date",                     "tee x",
+    "ls; ls; ls; ls; ls; ls; ls; ls; ls", "python x",               "zig build",                     "cat ''",                  "git",                      "git push",
+    "git commit -m x",                    "git -C d status",        "git -c a=b status",             "git --no-pager log",      "git status -x",            "git diff --output=x",
+    "git diff --ext-diff",                "git diff --textconv",    "git diff --no-index a b",       "git diff /etc/passwd",    "git diff ../x",            "git diff a/../../x",
+    "git diff ~/x",                       "git diff :x",            "git log --format=%GK",          "git log '--format=%+G?'", "git log '--format=%-GS'",  "git log '--pretty=% G?'",
+    "git log --show-signature",           "git log --output=x",     "git log -n",                    "git log -O x",            "git branch x",             "git branch -d x",
+    "git branch -D x",                    "git branch -m a b",      "git branch --edit-description", "git show --output=x",     "git rev-parse --parseopt", "git rev-parse --git-path x",
+    "git stash",                          "git fetch",              "git checkout x",                "git config a b",          "git grep -O x",            "git blame a",
+    "git archive x",                      "git diff --cached=x",    "git status --cached",           "git rev-parse --short=x", "git show a:../x",          "git bisect",
+    "git branch x -- --list",             "git branch -- x --list",
 };

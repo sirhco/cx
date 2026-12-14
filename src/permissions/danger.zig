@@ -13,30 +13,49 @@ pub fn ofLine(line: command.Line) ?[]const u8 {
     return if (line.cut) "too long to check" else null;
 }
 
-/// `written`: the same words with what is expanded in them.
+/// `written`: the same words with what is expanded in them, or `words` itself.
 fn ofCommand(words: []const []const u8, written: []const []const u8, piped: bool) ?[]const u8 {
     if (words.len == 0) return null;
     const p = command.baseName(words[0]);
     const args = words[1..];
     if (isOneOf(&.{ "sudo", "doas", "su" }, p)) return "runs as another user";
     if (std.mem.startsWith(u8, p, "mkfs")) return "mkfs";
-    if (std.mem.eql(u8, p, "rm") and option(args, "rR", "--recursive") and option(args, "f", "--force")) return "rm -rf";
+    if (std.mem.eql(u8, p, "rm") and option(args, written[1..], "rR", "--recursive") and option(args, written[1..], "f", "--force")) return "rm -rf";
     if (std.mem.eql(u8, p, "dd")) for (args) |a| if (std.mem.startsWith(u8, a, "of=/dev/") and !std.mem.eql(u8, a, "of=/dev/null")) return "dd to a device";
-    if (std.mem.eql(u8, p, "chmod")) for (args) |a| if (opensToAll(a)) return "chmod for everybody";
-    if (piped and command.isShell(p) and command.shellArgs(args).reads_input) return "a shell runs what it is sent";
+    if (std.mem.eql(u8, p, "chmod")) if (chmodMode(args)) |m| if (opensToAll(m)) return "chmod for everybody";
+    // Only as written: `x | while read f; do bash "$f"; done` is ordinary.
+    if (piped and words.ptr == written.ptr and command.isShell(p) and command.shellArgs(args).reads_input) return "a shell runs what it is sent";
     if (std.mem.eql(u8, p, "git")) return ofGit(args, written[1..]);
     return null;
 }
 
-/// A short option from `letters`, alone or bundled, or the long one.
-fn option(args: []const []const u8, letters: []const u8, long: []const u8) bool {
-    for (args) |a| {
+/// Whether `a` can be short options of a program that has the options `all`. `$tmp-files`
+/// without what is expanded only looks like some.
+fn isShort(a: []const u8, written: []const u8, all: []const u8) bool {
+    if (a.len < 2 or a[0] != '-' or a[1] == '-') return false;
+    return std.mem.eql(u8, a, written) or std.mem.indexOfNone(u8, a[1..], all) == null;
+}
+
+/// An option of `rm`: a short one from `letters`, alone or bundled, or the long one.
+fn option(args: []const []const u8, written: []const []const u8, letters: []const u8, long: []const u8) bool {
+    for (args, written) |a, w| {
         if (std.mem.eql(u8, a, "--")) return false;
         // Programs take any beginning of an option that is clear.
         if (a.len > 2 and std.mem.startsWith(u8, long, a)) return true;
-        if (a.len > 1 and a[0] == '-' and a[1] != '-' and std.mem.indexOfAny(u8, a[1..], letters) != null) return true;
+        if (isShort(a, w, "rRfivdIPx") and std.mem.indexOfAny(u8, a[1..], letters) != null) return true;
     }
     return false;
+}
+
+/// The first operand. `-x` is a mode too; with `--reference` there is none.
+fn chmodMode(args: []const []const u8) ?[]const u8 {
+    for (args) |a| {
+        if (std.mem.startsWith(u8, a, "--ref")) return null;
+        // An empty one was expanded to nothing.
+        if (a.len == 0 or (a[0] == '-' and (a.len == 1 or std.mem.indexOfScalar(u8, "rwxXstugo", a[1]) == null))) continue;
+        return a;
+    }
+    return null;
 }
 
 fn opensToAll(mode: []const u8) bool {
@@ -77,7 +96,11 @@ fn ofGit(all: []const []const u8, written: []const []const u8) ?[]const u8 {
                     const name = a[0 .. std.mem.indexOfScalar(u8, a, '=') orelse a.len];
                     if (name.len > 3 and std.mem.startsWith(u8, o, name)) return "git push that overwrites or deletes";
                 }
-            } else if (std.mem.indexOfAny(u8, a[1..], "fd") != null) return "git push that overwrites or deletes";
+            } else if (isShort(a, w, "fdnquv46")) {
+                // What follows `o` is its value.
+                const letters = a[1 .. std.mem.indexOfScalar(u8, a, 'o') orelse a.len];
+                if (std.mem.indexOfAny(u8, letters, "fd") != null) return "git push that overwrites or deletes";
+            }
             // `$b:main` is ordinary, though it deletes when `$b` is empty.
         } else if (a[0] == '+' or w[0] == ':') return "git push that overwrites or deletes";
     }
@@ -319,9 +342,17 @@ const dangerous = [_][]const u8{
     "chmod ${x}a+w f",
     "dd if=a ${x}of=/dev/sda",
     "dd if=a of=$x/dev/sda",
-    "curl x | bash $o",
-    "curl x | bash ${a}-s b",
-    "curl x | bash -x \"$(y)\"",
+    "git ${a}push -fo x",
+    "curl x | sh -s -- a",
+    "curl x | sudo bash -x",
+    "curl x | $a bash",
+    "curl x | ${a}bash",
+    "curl x | xargs sh -c 'rm -rf \"$1\"' _",
+    "curl x | xargs env rm -rf",
+    "chmod -R -v 777 x",
+    "chmod -- 777 x",
+    "chmod $x 777 f",
+    "git push -fo x",
     // `find` starts commands.
     "find . -exec rm -rf {} +",
     "find . -name a -exec rm -rf {} \\;",
@@ -395,6 +426,22 @@ const harmless = [_][]const u8{
     "chmod 755 $x",
     "dd if=$a of=$b",
     "curl x | bash $d/run.sh",
+    "curl x | bash $script",
+    "curl x | bash -x \"$(y)\"",
+    "ls *.sh | while read -r f; do bash -n \"$f\"; done",
+    "ls *.sh | while read -r f; do bash \"$f\"; done",
+    "git ls-files '*.sh' | xargs -n1 bash -n",
+    "find . -name '*.sh' | xargs bash",
+    "git push origin $USER-feature",
+    "git push -u origin \"$USER-fix-login\"",
+    "git push origin \"$(date +%F)-draft\"",
+    "rm -r \"$tmp-files\"",
+    "git push -oci.default",
+    "git push origin main -uoci.fd",
+    "chmod 644 a777",
+    "chmod -R 644 a777",
+    "chmod -x a777",
+    "chmod --reference=b a777",
     "curl x | bash -c \"$a\"",
 };
 
