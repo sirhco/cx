@@ -167,7 +167,7 @@ pub const App = struct {
     };
     const List = struct {
         picker: picker.Picker,
-        /// Lists in the order of the items.
+        /// Lists in the order of the items; before `approvals` there is one to keep all.
         of: union(enum) { models, sessions: []const []const u8, modes, full_access, approvals: []const permission_commands.Entry },
         /// The user has seen the row that is chosen now.
         seen: bool = false,
@@ -241,10 +241,11 @@ pub const App = struct {
         if (k.code == .enter and k.plain() and t - app.answered_at < prompt_mod.guard_ms) return;
         // It takes back an answer that is not given yet, whatever has the prompt's place by now.
         if ((k.code == .esc or k.isCtrl('c')) and app.hasAnswer()) return app.stop(now);
-        if (app.list != null) return app.listKey(k);
+        // A stuck turn says that Ctrl-C leaves, also while a list is open.
+        if (app.list != null and !(k.isCtrl('c') and app.saw_leave and app.stuck(now))) return app.listKey(k);
         if (try app.completeKey(k)) return;
         if (k.code == .tab and k.shift and !k.ctrl and !k.alt) {
-            if (app.mode) |m| if (!app.complete.isOpen()) try app.setMode(m.next());
+            if (app.mode) |m| if (!app.complete.isOpen() and !app.tooSmall()) try app.setMode(m.next());
             return;
         }
         if (k.code == .esc) return app.stop(now);
@@ -281,7 +282,8 @@ pub const App = struct {
         const p = &app.prompt.?;
         if (k.code == .esc or k.isCtrl('c')) {
             // Too early for the prompt, so it was meant for the list that was there before.
-            return if (app.list != null and !p.armed(t)) app.closeList() else app.stop(now);
+            const early = if (p.shown_at) |since| t - since < prompt_mod.guard_ms else true;
+            return if (app.list != null and early) app.closeList() else app.stop(now);
         }
         if (!p.takes(k, t, quiet)) {
             p.early_at = now;
@@ -448,6 +450,7 @@ pub const App = struct {
                 try app.chooseMode(m);
             } else {
                 app.list = .{ .picker = try .init(app.gpa, "Mode", try permission_commands.modeItems(a, app.mode.?)), .of = .modes };
+                app.list.?.picker.selected = @backingInt(app.mode.?);
             },
             .permissions => try app.actions.append(app.gpa, .list_permissions),
             .clear => try app.actions.append(app.gpa, .clear),
@@ -471,7 +474,8 @@ pub const App = struct {
     /// `full_access` only after a second question.
     fn chooseMode(app: *App, m: permissions.Mode) !void {
         if (m != .full_access or app.mode.? == .full_access) return app.setMode(m);
-        const p = try picker.Picker.init(app.gpa, "Run everything without asking?", &permission_commands.confirm_items);
+        var p = try picker.Picker.init(app.gpa, "Run everything without asking?", &permission_commands.confirm_items);
+        p.filters = false;
         app.closeList();
         app.list = .{ .picker = p, .of = .full_access };
     }
@@ -489,7 +493,7 @@ pub const App = struct {
         try app.add(.note, try permission_commands.rows(app.out.allocator(), p, app.width()));
         const list = try permission_commands.entries(a, p);
         if (list.len == 0) return;
-        var pick = try picker.Picker.init(app.gpa, "Remove an approval (Esc keeps all)", try permission_commands.entryItems(a, list));
+        var pick = try picker.Picker.init(app.gpa, "Remove an approval", try permission_commands.entryItems(a, list));
         errdefer pick.deinit();
         const own = try pick.arena.allocator().alloc(permission_commands.Entry, list.len);
         for (own, list) |*to, e| to.* = .{ .scope = e.scope, .approval = try e.approval.dupe(pick.arena.allocator()) };
@@ -540,7 +544,8 @@ pub const App = struct {
                         try app.actions.append(app.gpa, .{ .open_session = own });
                     },
                     .approvals => |list| {
-                        const f = try permission_commands.Forget.init(app.gpa, list[i]);
+                        if (i == 0) return; // "keep all"
+                        const f = try permission_commands.Forget.init(app.gpa, list[i - 1]);
                         errdefer f.deinit();
                         try app.actions.append(app.gpa, .{ .forget = f });
                     },
@@ -557,6 +562,7 @@ pub const App = struct {
     /// The session was closed, and `jobs` background jobs with it. What was typed and not sent
     /// is still there: in the composer, or with the Up key.
     pub fn sessionClosed(app: *App, jobs: usize) !void {
+        app.closeList(); // it can be about that session
         app.ledger = null;
         app.editor.forgetSent();
         app.complete.update(&app.editor);
@@ -857,12 +863,16 @@ pub const App = struct {
         return @max(app.size.cols, min_size.cols) - 1;
     }
 
+    fn tooSmall(app: *const App) bool {
+        return app.size.cols < min_size.cols or app.size.rows < min_size.rows;
+    }
+
     /// What to show now. Rows live in `arena` or until `wroteFinished`.
     pub fn frame(app: *App, arena: std.mem.Allocator, now: i64) !Frame {
         const stuck_now = app.stuck(now);
         app.says_leave = stuck_now and !app.paste_stalled;
         app.shows_list = false;
-        if (app.size.cols < min_size.cols or app.size.rows < min_size.rows) {
+        if (app.tooSmall()) {
             // Nobody can answer what is not there.
             if (app.prompt) |*p| p.hidden();
             const rows = try wrap_mod.wrap(arena, &.{.{ .text = if (app.says_leave) stuck_text else "cx: terminal too small" }}, .{ .width = app.size.cols -| 1 });

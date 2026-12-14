@@ -30,6 +30,8 @@ pub const Forget = struct {
     }
 };
 
+const all_runs = "all runs, except what rules stop";
+
 /// In the order of `Mode`.
 pub fn modeItems(arena: std.mem.Allocator, now: Mode) ![]const picker.Item {
     const out = try arena.alloc(picker.Item, Mode.names.len);
@@ -39,7 +41,7 @@ pub fn modeItems(arena: std.mem.Allocator, now: Mode) ![]const picker.Item {
             .ask => "asks before edits, commands and web pages",
             .accept_edits => "edits in the project run",
             .auto => "also commands that only read",
-            .full_access => "everything runs, also what is dangerous",
+            .full_access => all_runs,
         };
         o.* = .{ .label = m.name(), .detail = if (m == now) try std.mem.concat(arena, u8, &.{ what, " (now)" }) else what };
     }
@@ -49,7 +51,7 @@ pub fn modeItems(arena: std.mem.Allocator, now: Mode) ![]const picker.Item {
 /// The first one changes nothing.
 pub const confirm_items = [_]picker.Item{
     .{ .label = "no, go back" },
-    .{ .label = "yes, full-access", .detail = "commands, edits and web pages run without a question, anywhere" },
+    .{ .label = "yes, full-access", .detail = all_runs },
 };
 
 pub fn entries(arena: std.mem.Allocator, p: permissions.decide.Policy) ![]const Entry {
@@ -59,13 +61,23 @@ pub fn entries(arena: std.mem.Allocator, p: permissions.decide.Policy) ![]const 
     return out.items;
 }
 
+/// One that keeps all, then the entries. The scope comes first, so that it is never cut off.
 pub fn entryItems(arena: std.mem.Allocator, list: []const Entry) ![]const picker.Item {
-    const out = try arena.alloc(picker.Item, list.len);
-    for (list, out) |e, *o| o.* = .{
-        .label = try line(arena, try permissions.suggest.text(arena, e.approval)),
-        .detail = if (e.scope == .session) "this session" else "this project",
+    const out = try arena.alloc(picker.Item, list.len + 1);
+    out[0] = .{ .label = "keep all" };
+    for (list, out[1..]) |e, *o| o.* = .{
+        .label = try std.mem.concat(arena, u8, &.{ scopeText(e.scope), " · ", try line(arena, try permissions.suggest.text(arena, e.approval)) }),
     };
     return out;
+}
+
+/// For a message, so a long one is cut.
+pub fn entryText(arena: std.mem.Allocator, e: Entry) ![]const u8 {
+    return std.fmt.allocPrint(arena, "{s} ({s})", .{ try shorten(arena, try line(arena, try permissions.suggest.text(arena, e.approval)), 120), scopeText(e.scope) });
+}
+
+fn scopeText(s: permissions.Scope) []const u8 {
+    return if (s == .session) "this session" else "this project";
 }
 
 /// Whether the file can be read and has it. After an approval could not be removed, which `State`
@@ -225,10 +237,12 @@ test "R20: /permissions lists everything, and removes an approval" {
         std.debug.print("missing: {s}\n{s}\n", .{ want, s });
         return e;
     };
-    try t.typed("\x1b[B", 0);
+    for (0..2) |_| try t.typed("\x1b[B", 0);
     try ui.paint();
     try t.typed("\r", 0);
     try ui.act();
+    try ui.paint();
+    try contains(try t.written(), "removed: zig build … (this project)");
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const p = try state.policy(arena.allocator());
@@ -368,8 +382,10 @@ test "R20: a prompt that opens before the list was asked for is answered first, 
     const a = h.action().?.answer;
     try expect(a.seq == 7 and a.answer == .allow);
     try expect(h.action() == null);
-    try h.has("❯ web pages of a.com  this session\n  web pages of b.com  this project\n");
+    try h.has("❯ keep all\n  this session · web pages of a.com\n  this project · web pages of b.com\n");
     h.now += 2000;
+    try h.typed(down);
+    _ = try h.screen();
     try h.typed("\r");
     try forgotten(&h, "a.com");
     try expect(h.action() == null and h.app.list == null);
@@ -437,6 +453,7 @@ test "R20: an answer is taken back, and its Enter is not used twice, with a list
     var h = try running();
     defer h.deinit();
     try h.app.showPermissions(two_approvals);
+    try h.typed(down);
     try h.event(which);
     _ = try h.screen();
     h.now += 2000;
@@ -524,16 +541,18 @@ test "R20: an approval that stays in its file is not called removed" {
             // Below the limit of the file as it is, and above it as cx would write it.
             .too_large => .{
                 .data = try std.mem.concat(a, u8, &.{ before[0..std.mem.lastIndexOfScalar(u8, before[0..std.mem.lastIndexOfScalar(u8, before, '}').?], '}').?], ",\"/other\":[", repeat("{\"site\":\"x\"},", 60_000), "{\"site\":\"x\"}]}}" }),
-                .says = "cx asks again for now, but it is still in permissions.json: there are too many approvals",
+                .says = "removed for now, but it is still in permissions.json: there are too many approvals",
             },
-            .broken => .{ .data = "{broken", .says = "cx asks again for now, but permissions.json could not be changed: permissions.json cannot be read; correct or delete it" },
-            .canceled, .good => .{ .data = before, .says = "removed; cx asks again" },
+            .broken => .{ .data = "{broken", .says = "removed for now, but permissions.json could not be changed: permissions.json cannot be read; correct or delete it" },
+            .canceled, .good => .{ .data = before, .says = "removed: web pages of a.com (this project)" },
         };
         try t.tmp.dir.writeFile(io, .{ .sub_path = file, .data = c.data });
         try t.typed("/permissions\r", 0);
         try ui.act();
         try ui.paint();
         _ = try t.written();
+        try t.typed(down, 0);
+        try ui.paint();
         try t.typed("\r", 0);
         if (case == .canceled) {
             const Task = struct {
@@ -554,7 +573,7 @@ test "R20: an approval that stays in its file is not called removed" {
         }
         const left = (try state.policy(a)).project_approvals;
         if (case == .canceled) {
-            try expect(std.mem.indexOf(u8, said.items, "asks again") == null);
+            try expect(std.mem.indexOf(u8, said.items, "removed") == null);
             try std.testing.expectEqual(@as(usize, 1), left.len);
             continue;
         }
@@ -588,8 +607,8 @@ test "R20: what a config or an approval holds steers no terminal and passes for 
         "\n  *: not understood, so cx asks  (\"" ++ shown ++ "\")\n",
         "\n  \"web pages of " ++ shown ++ "\"\n",
         "\n  \"zig '" ++ shown ++ "' …\"\n",
-        "❯ \"web pages of " ++ shown ++ "\"  this session\n",
-        "\n  \"edit everything in /" ++ shown ++ "\"  this project\n",
+        "\n  this session · \"web pages of " ++ shown ++ "\"\n",
+        "\n  this project · \"edit everything in /" ++ shown ++ "\"\n",
     }) |want| try contains(s, want);
     for ([_][]const u8{ "\x1b", "\u{202e}", "\t", "\nmode: full" }) |bad| try expect(std.mem.indexOf(u8, s, bad) == null);
     // Nor with the place where a long one is broken.
@@ -674,6 +693,7 @@ test "out of memory at any point of the lists of modes and approvals frees every
             try std.testing.expectEqual(@as(usize, 3), app.actions.items.len);
             try app.showPermissions(two_approvals);
             try app.showPermissions(two_approvals);
+            try app.input(.{ .key = .{ .code = .down } }, 0);
             _ = try app.frame(frames.allocator(), 0);
             app.frameSeen();
             try app.input(.{ .key = .{ .code = .enter } }, 0);
@@ -681,4 +701,125 @@ test "out of memory at any point of the lists of modes and approvals frees every
         }
     }.run;
     try std.testing.checkAllAllocationFailures(std.testing.allocator, run, .{});
+}
+
+test "R4, R20: a doubled or held Enter changes no mode and removes nothing" {
+    for ([_]i64{ 0, 100, 500 }) |after| {
+        for ([_]Mode{ .ask, .accept_edits, .auto, .full_access }) |mode| for ([_][]const u8{ "/permissions\r", "/mode\r", "/mode full-access\r" }, 0..) |command, which_list| {
+            if (which_list == 2 and mode == .full_access) continue; // is set already
+            var h = Harness.init();
+            defer h.deinit();
+            h.app.mode = mode;
+            try h.app.loaded("fake/m", h.now);
+            try h.typed(command);
+            if (which_list == 0) {
+                try expect(h.action().? == .list_permissions);
+                try h.app.showPermissions(two_approvals);
+            }
+            for (0..10) |_| {
+                _ = try h.screen();
+                h.now += after;
+                try h.typed("\r");
+                // The list of modes has the one that is set as the chosen one.
+                while (h.action()) |a| try std.testing.expectEqual(mode, a.set_mode);
+            }
+            try expect(h.app.mode.? == mode and h.app.list == null);
+        };
+        // Held when it chose full-access from the list.
+        var h = Harness.init();
+        defer h.deinit();
+        try h.app.loaded("fake/m", h.now);
+        try h.typed("/mode\r" ++ down ++ down ++ down);
+        for (0..10) |_| {
+            _ = try h.screen();
+            h.now += after;
+            try h.typed("\r");
+        }
+        try expect(h.action() == null and h.app.mode.? == .ask and h.app.list == null);
+    }
+}
+
+test "R4: nothing that is typed chooses full-access in the second question" {
+    var h = Harness.init();
+    defer h.deinit();
+    try h.app.loaded("fake/m", h.now);
+    for (' '..0x7f) |c| for ([_]bool{ false, true }) |twice| {
+        try h.typed("/mode full-access\r");
+        try h.has("Run everything without asking?  \n❯ no, go back\n  yes, ");
+        for (0..@as(usize, if (twice) 2 else 1)) |_| try h.typed(&.{@intCast(c)});
+        try h.has("❯ no, go back\n  yes, ");
+        try h.typed("\r");
+        try expect(h.action() == null and h.app.mode.? == .ask and h.app.list == null);
+    };
+    try std.testing.expectEqualStrings("", h.app.editor.text.items);
+}
+
+test "R4: what the lists say fits 60 columns, and says that rules still count" {
+    var h = Harness.init();
+    defer h.deinit();
+    const said = "full-access  all runs, except what rules stop";
+    for (std.enums.values(Mode)) |mode| {
+        h.app.mode = mode;
+        if (h.app.phase == .loading) try h.app.loaded("fake/m", h.now);
+        for (try modeItems(h.arena.allocator(), mode)) |i| try expect(2 + i.label.len + 2 + i.detail.len < 60);
+        try h.typed("/mode\r");
+        try h.has(said);
+        try h.has(" (now)\n");
+        try h.typed("\x1b");
+    }
+    h.app.mode = .ask;
+    try h.typed("/mode full-access\r");
+    try h.has("yes, " ++ said ++ "\n");
+}
+
+test "R4: Shift-Tab changes no mode in a window that shows none" {
+    var h = Harness.init();
+    defer h.deinit();
+    try h.app.loaded("fake/m", h.now);
+    for ([_]@import("tty.zig").Size{ .{ .cols = 19, .rows = 20 }, .{ .cols = 60, .rows = 5 } }) |size| {
+        h.app.resized(size);
+        try h.typed(back_tab);
+        try expect(h.action() == null and h.app.mode.? == .ask);
+    }
+    h.app.resized(.{ .cols = 20, .rows = 6 });
+    try h.typed(back_tab);
+    try modeSet(&h, .accept_edits);
+    try h.has("accept-edits");
+}
+
+test "R20: Esc at a prompt that was visible stops the turn, whatever was typed just before" {
+    var h = try running();
+    defer h.deinit();
+    try h.app.showPermissions(two_approvals);
+    try h.event(may_run);
+    _ = try h.screen();
+    h.now += 1000;
+    try h.typed("x");
+    h.now += 1;
+    try h.typed("\x1b");
+    try expect(h.action().? == .cancel);
+}
+
+test "R20: a list ends with the session, and Ctrl-C leaves a stuck turn from a list as the screen says" {
+    var h = try running();
+    defer h.deinit();
+    try h.app.showPermissions(two_approvals);
+    try h.app.sessionClosed(0);
+    try expect(h.app.list == null);
+    for ([_]bool{ false, true }) |saw| {
+        try h.typed("\x1b");
+        try expect(h.action().? == .cancel);
+        try h.typed("/mode\r");
+        _ = try h.screen();
+        h.now += 1500;
+        if (saw) try h.has("press Ctrl-C to quit");
+        try h.typed("\x03");
+        if (saw) {
+            try expect(h.action().? == .abandon);
+            continue;
+        }
+        // Nothing has said so yet: it closes the list.
+        try expect(h.action() == null and h.app.list == null);
+        h.app.stopping = null;
+    }
 }

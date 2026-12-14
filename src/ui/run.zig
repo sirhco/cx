@@ -465,12 +465,14 @@ pub const Ui = struct {
 
     fn forget(ui: *Ui, f: permission_commands.Forget) !void {
         const state = &ui.rt.?.permissions;
+        var arena = std.heap.ArenaAllocator.init(ui.o.gpa);
+        defer arena.deinit();
         state.forget(f.entry.scope, f.entry.approval) catch |e| {
             if (e == error.Canceled) return e;
             const what = if (try permission_commands.isStored(ui.o.gpa, state, f.entry.approval)) "it is still in permissions.json" else "permissions.json could not be changed";
-            return ui.app.noteFmt("cx asks again for now, but {s}: {s}", .{ what, agent.storeErrorText(e) }, .{ .fg = .red });
+            return ui.app.noteFmt("removed for now, but {s}: {s}", .{ what, agent.storeErrorText(e) }, .{ .fg = .red });
         };
-        try ui.app.note("removed; cx asks again", .{ .fg = .gray });
+        try ui.app.noteFmt("removed: {s}", .{try permission_commands.entryText(arena.allocator(), f.entry)}, .{ .fg = .gray });
     }
 
     /// Ends the open session with its jobs and all that tools remember of it. Takes over `next`.

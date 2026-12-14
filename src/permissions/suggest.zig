@@ -48,7 +48,8 @@ fn candidate(p: decide_mod.Policy, t: Target) ?Approval {
     }
 }
 
-/// What will be allowed, in one line. Words are quoted so that the line can be read in one way only.
+/// What will be allowed, in one line. Words are quoted so that the line can be read in one way
+/// only. So is the first one of a command when the text of another approval starts with it.
 pub fn text(arena: std.mem.Allocator, a: Approval) std.mem.Allocator.Error![]const u8 {
     switch (a) {
         .edits => return "all edits in this project",
@@ -58,10 +59,30 @@ pub fn text(arena: std.mem.Allocator, a: Approval) std.mem.Allocator.Error![]con
             var out: std.ArrayList(u8) = .empty;
             for (c.words, 0..) |w, i| {
                 if (i > 0) try out.append(arena, ' ');
-                try out.appendSlice(arena, try lex.quoteWord(arena, w));
+                const ours = i == 0 and for ([_][]const u8{ "all", "web", "read", "edit" }) |x| {
+                    if (std.mem.eql(u8, w, x)) break true;
+                } else false;
+                if (ours) try out.print(arena, "'{s}'", .{w}) else try out.appendSlice(arena, try lex.quoteWord(arena, w));
             }
             if (c.start) try out.appendSlice(arena, " …");
             return out.items;
         },
     }
+}
+
+test "R20: the text of a command is never that of another approval" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for ([_]struct { Approval, []const []const u8, []const u8 }{
+        .{ .edits, &.{ "all", "edits", "in", "this", "project" }, "'all' edits in this project" },
+        .{ .{ .site = "a.com" }, &.{ "web", "pages", "of", "a.com" }, "'web' pages of a.com" },
+        .{ .{ .folder = .{ .path = "/d", .edit = false } }, &.{ "read", "everything", "in", "/d" }, "'read' everything in /d" },
+        .{ .{ .folder = .{ .path = "/d", .edit = true } }, &.{ "edit", "everything", "in", "/d" }, "'edit' everything in /d" },
+    }) |c| {
+        const got = try text(a, .{ .command = .{ .words = c[1], .start = false } });
+        try std.testing.expectEqualStrings(c[2], got);
+        try std.testing.expect(!std.mem.eql(u8, got, try text(a, c[0])));
+    }
+    try std.testing.expectEqualStrings("zig read …", try text(a, .{ .command = .{ .words = &.{ "zig", "read" }, .start = true } }));
 }

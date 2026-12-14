@@ -26,6 +26,8 @@ pub const Picker = struct {
     arena: std.heap.ArenaAllocator,
     title: []const u8,
     items: []const Item,
+    /// Typing narrows the list. If not, only the arrow keys, Enter and Esc do something.
+    filters: bool = true,
     filter: std.ArrayList(u8) = .empty,
     /// Indices into `items`, best first.
     matches: std.ArrayList(u32) = .empty,
@@ -51,6 +53,10 @@ pub const Picker = struct {
     }
 
     pub fn key(p: *Picker, k: keys.Key) !Outcome {
+        if (!p.filters) switch (k.code) {
+            .up, .down, .enter, .esc => {},
+            else => return .ignored,
+        };
         switch (k.code) {
             .esc => return .closed,
             .enter, .tab => return if (p.selected < p.matches.items.len) .{ .chosen = p.matches.items[p.selected] } else .open,
@@ -99,7 +105,7 @@ pub const Picker = struct {
     pub fn rows(p: *const Picker, arena: std.mem.Allocator, width: usize, max_rows: usize) ![]const Row {
         if (max_rows == 0) return &.{};
         var out: std.ArrayList(Row) = .empty;
-        const typed = if (p.filter.items.len > 0) p.filter.items else "type to filter";
+        const typed = if (p.filter.items.len > 0) p.filter.items else if (p.filters) "type to filter" else "";
         try out.append(arena, try cut(arena, &.{
             .{ .text = p.title, .style = .{ .bold = true } },
             .{ .text = "  " },
