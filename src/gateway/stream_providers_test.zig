@@ -171,6 +171,47 @@ test "signing in is asked for when chatgpt or copilot has no credential" {
     }
 }
 
+test "https through a proxy is refused once, with the way out, for the request and the refresh" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    for ([_]struct { ref: []const u8, host: []const u8 }{
+        .{ .ref = "openai/gpt-5.5", .host = "llm.test" },
+        .{ .ref = "chatgpt/gpt-5.5", .host = "auth.openai.com" }, // the token has expired
+    }) |c| {
+        var dog = try io.concurrent(kit.watchdog, .{io});
+        defer dog.cancel(io);
+        var srv = try kit.Server.start(&.{.{ .bytes = kit.plainResponse("502 Bad Gateway", "", "") }});
+        defer srv.deinit();
+        var fut = try io.concurrent(kit.Server.serve, .{ &srv, io });
+        defer fut.cancel(io);
+        const h = try kit.Harness.init("");
+        defer h.deinit();
+        h.cfg.retry.budget_ms = 1;
+        h.net.deinit();
+        var buf: [64]u8 = undefined;
+        try h.env.put("HTTPS_PROXY", try std.fmt.bufPrint(&buf, "http://user:hunter2@127.0.0.1:{d}", .{srv.lb.port()}));
+        h.net = try shared.net.Client.init(gpa, io, &h.env);
+        for ([_][]const u8{ "openai", "chatgpt" }) |id| try h.provider(id, "https://llm.test/v1");
+        try h.env.put("OPENAI_API_KEY", key);
+        var token_buf: [512]u8 = undefined;
+        const token = auth.jwt.testToken(&token_buf, "{\"https://api.openai.com/auth\":{\"chatgpt_account_id\":\"acct_test\"}}");
+        var st = auth.Store.init(gpa, io, &h.env, h.home);
+        try st.put("chatgpt", .{ .oauth = .{ .refresh_token = "rt", .access_token = token, .expires_ms = 0 } });
+
+        var rec: kit.Recorder = .{};
+        var cancel = std.atomic.Value(bool).init(false);
+        try std.testing.expectEqual(Outcome.failed, try h.gw.run(.{ .model = "", .system = "", .messages = &history, .tools = &.{} }, c.ref, rec.tee(h.acc.sink()), &cancel));
+        const f = h.acc.failure.?;
+        errdefer std.debug.print("{s}: {t} {s}\n", .{ c.ref, f.kind, f.message });
+        try std.testing.expectEqual(@as(u32, 0), rec.retries);
+        try std.testing.expectEqual(event.ErrorKind.transport, f.kind);
+        var want: [128]u8 = undefined;
+        try std.testing.expect(std.mem.indexOf(u8, f.message, try std.fmt.bufPrint(&want, "add {s} to NO_PROXY", .{c.host})) != null);
+        try std.testing.expect(std.mem.indexOf(u8, f.message, "hunter2") == null and std.mem.indexOf(u8, f.message, "127.0.0.1") == null);
+        try std.testing.expectEqual(@as(u32, 0), srv.served.load(.acquire));
+    }
+}
+
 test "a 401 from chatgpt rules out the token that was sent, also when the retry fails" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;

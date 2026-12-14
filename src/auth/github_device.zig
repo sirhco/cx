@@ -139,7 +139,7 @@ pub fn login(gpa: std.mem.Allocator, io: std.Io, env: *const std.process.Environ
         waited_ms += started.untilNow(io, .awake).toMilliseconds();
         const r = result catch |err| {
             failures += 1;
-            if (err == error.Canceled or err == error.OutOfMemory or failures >= max_poll_failures) return err;
+            if (err == error.Canceled or err == error.OutOfMemory or err == error.HttpsProxyUnsupported or failures >= max_poll_failures) return err;
             continue;
         };
         defer secret.zeroAndFree(gpa, r.body);

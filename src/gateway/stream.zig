@@ -476,6 +476,8 @@ const Attempt = struct {
         var stream = att.net.open(.POST, att.url, headers.items, att.body) catch |err| {
             const any: anyerror = err;
             if (any == error.Canceled or any == error.OutOfMemory or att.abort.load(.acquire)) return if (any == error.OutOfMemory) error.OutOfMemory else error.Canceled;
+            // Trying again would not help.
+            if (any == error.HttpsProxyUnsupported) return att.failWith(.{ .kind = .client_error, .report = .transport, .message = net.httpsProxyMessage(try a.alloc(u8, 512), att.url) });
             return att.failWith(.{ .kind = .transport, .message = try std.fmt.allocPrint(a, "could not reach the provider: {s}", .{@errorName(err)}) });
         };
         defer stream.deinit();
@@ -499,7 +501,7 @@ const Attempt = struct {
             try a.dupe(u8, m)
         else
             try std.fmt.allocPrint(a, "could not get credentials for {s}: {s}", .{ if (auth.credentials.validProviderId(att.prov.id)) att.prov.id else "<invalid>", @errorName(err) });
-        return att.failWith(.{ .kind = .client_error, .report = .auth_expired, .message = message });
+        return att.failWith(.{ .kind = .client_error, .report = if (err == error.HttpsProxyUnsupported) .transport else .auth_expired, .message = message });
     }
 
     fn statusFailure(att: *Attempt, stream: *net.Stream) !void {

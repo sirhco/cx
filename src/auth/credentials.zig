@@ -97,6 +97,8 @@ pub fn describe(buf: []u8, err: anyerror, provider_id: []const u8) ?[]const u8 {
         error.ChatgptAccountMissing => "the ChatGPT token names no account: run `cx auth login chatgpt`",
         // The refresh was refused for a reason cx does not know, or its reply was unusable.
         error.OAuthRejected, error.ImplausibleToken => std.fmt.bufPrint(buf, "the sign-in for {s} could not be renewed: run `cx auth login {s}`", .{ id, id }) catch null,
+        // Only refreshes are sent from here.
+        error.HttpsProxyUnsupported => net.httpsProxyMessage(buf, if (std.mem.eql(u8, id, chatgpt.store_key)) chatgpt.token_endpoint else google_cloud.token_endpoint),
         error.ChatgptRefreshTimedOut => "refreshing the ChatGPT sign-in timed out",
         else => storeErrorMessage(err),
     };

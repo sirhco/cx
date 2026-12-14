@@ -139,6 +139,8 @@ pub const Tokens = struct {
         var scratch = std.heap.ArenaAllocator.init(wiping.allocator());
         defer scratch.deinit();
         const sa = scratch.allocator();
+        // There are credentials, but they cannot be used.
+        var reason: error{ NoGoogleCredentials, HttpsProxyUnsupported } = error.NoGoogleCredentials;
 
         if (self.client_id) |id| if (self.client_secret) |sec| {
             const stored = self.deps.storedFn(self.deps.ctx, sa) catch |e| blk: {
@@ -148,7 +150,10 @@ pub const Tokens = struct {
             if (stored) |st| {
                 if (self.deps.refreshFn(self.deps.ctx, id, sec, st.refresh_token)) |tr| {
                     if (self.setReply(tr, now_ms, .cx_oauth)) return else |_| {}
-                } else |e| try stop(e);
+                } else |e| {
+                    try stop(e);
+                    if (e == error.HttpsProxyUnsupported) reason = error.HttpsProxyUnsupported;
+                }
             }
         };
         const adc_text = self.deps.readAdcFn(self.deps.ctx, sa) catch |e| blk: {
@@ -163,13 +168,16 @@ pub const Tokens = struct {
             if (adc) |u| {
                 if (self.deps.refreshFn(self.deps.ctx, u.client_id, u.client_secret, u.refresh_token)) |tr| {
                     if (self.setReply(tr, now_ms, .adc_file)) return else |_| {}
-                } else |e| try stop(e);
+                } else |e| {
+                    try stop(e);
+                    if (e == error.HttpsProxyUnsupported) reason = error.HttpsProxyUnsupported;
+                }
             }
         }
         if (self.deps.gcloudFn(self.deps.ctx, sa)) |out| {
             if (self.set(firstLine(out), now_ms + gcloud_assumed_ttl_ms, .gcloud_cli)) return else |_| {}
         } else |e| try stop(e);
-        return error.NoGoogleCredentials;
+        return reason;
     }
 };
 
@@ -277,9 +285,11 @@ const Fake = struct {
     stored: ?store.OAuth = null,
     adc: ?[]const u8 = null,
     gcloud_ok: bool = false,
+    refuse: ?anyerror = null,
     fn refresh(ctx: *anyopaque, _: []const u8, _: []const u8, rt: []const u8) anyerror!oauth.TokenResponse {
         const self: *Fake = @ptrCast(@alignCast(ctx));
         self.refresh_calls += 1;
+        if (self.refuse) |e| return e;
         return .{ .access_token = if (std.mem.eql(u8, rt, "adc-rt")) "tok-adc" else "tok-cx", .expires_in = 3600 };
     }
     fn readAdc(ctx: *anyopaque, _: std.mem.Allocator) anyerror!?[]const u8 {
@@ -316,6 +326,19 @@ test "source order: cx oauth, then ADC authorized_user, then gcloud" {
     f.gcloud_ok = false;
     t.invalidate();
     try std.testing.expectError(error.NoGoogleCredentials, t.bearer(io, arena.allocator(), 0));
+}
+
+test "a refresh that a proxy would get is named as the reason, unless gcloud has a token" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var f: Fake = .{ .stored = .{ .refresh_token = "cx-rt" }, .refuse = error.HttpsProxyUnsupported };
+    var t = Tokens.init(f.deps(), "cid", "csec");
+    try std.testing.expectError(error.HttpsProxyUnsupported, t.bearer(std.testing.io, arena.allocator(), 0));
+    f.stored = null;
+    f.adc = "{\"type\":\"authorized_user\",\"client_id\":\"c\",\"client_secret\":\"s\",\"refresh_token\":\"adc-rt\"}";
+    try std.testing.expectError(error.HttpsProxyUnsupported, t.bearer(std.testing.io, arena.allocator(), 0));
+    f.gcloud_ok = true;
+    try std.testing.expectEqualStrings("tok-gcloud", try t.bearer(std.testing.io, arena.allocator(), 0));
 }
 
 test "refreshes only within 300 s of expiry" {

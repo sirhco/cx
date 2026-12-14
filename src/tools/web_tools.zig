@@ -123,6 +123,10 @@ fn describe(ctx: *Context, url: []const u8, err: anyerror) !Output {
         error.NonCanonicalAddress => failed(ctx, "refused {s}: a numeric host must be a plain dotted IPv4 address such as 93.184.216.34", .{url}),
         error.UnsupportedScheme => failed(ctx, "refused {s}: only http and https URLs can be fetched", .{url}),
         error.BlankInUrl => failed(ctx, "refused {s}: the address has a blank or a control character in it; write a blank as %20", .{url}),
+        error.HttpsProxyUnsupported => {
+            var buf: [512]u8 = undefined;
+            return failed(ctx, "{s} was not fetched: {s}", .{ url, net.httpsProxyMessage(&buf, url) });
+        },
         error.CredentialsInUrl => failed(ctx, "refused {s}: URLs with a user name or password are not fetched", .{url}),
         // The registry turns both into a cancelled result.
         error.Canceled, error.Cancelled => err,
@@ -345,6 +349,19 @@ test "R24: a redirect to an address without a site is refused with the reason" {
     }
     // `sameSite` lets it go on to the hop that refuses it, also when the host is another one.
     try std.testing.expect(try sameSite(t.ctx.arena, "http://a.com/", "http://user@b.com/"));
+}
+
+test "web_fetch says what to do about https through a proxy" {
+    const t = try TestEnv.init(32768);
+    defer t.deinit();
+    t.net.deinit();
+    try t.env.put("HTTPS_PROXY", "http://user:hunter2@127.0.0.1:1");
+    t.net = try net.Client.init(t.gpa, t.ctx.io, &t.env);
+    const reg = Registry.init(&.{web_fetch});
+    const r = reg.execute(&t.ctx, .{ .id = "1", .name = "web_fetch", .args_json = "{\"url\":\"https://a.test/x\"}" });
+    try std.testing.expectEqual(chat.ToolStatus.failed, r.status);
+    try std.testing.expect(std.mem.indexOf(u8, r.content, "https through a proxy is not supported yet; add a.test to NO_PROXY") != null);
+    try std.testing.expect(std.mem.indexOf(u8, r.content, "hunter2") == null);
 }
 
 test "isHtml and resolveLocation" {

@@ -4,13 +4,15 @@
 //! std's `initDefaultProxies`. std ignores `NO_PROXY`, so this file applies it: requests to
 //! hosts that match `NO_PROXY` (falling back to `no_proxy`), and to `localhost`, `127.0.0.1`
 //! and `::1`, go through a second client that has no proxies.
+//! `https` is refused where a proxy would be used (`Client.pick`): std 0.17.1 asks the proxy for
+//! a tunnel, but then sends the request into it, or to the proxy itself, without TLS.
 //! Redirects are never followed (see `Client.open`).
 //!
 //! `Client.fetchWeb` is the `web_fetch` path: no credentials, and unless private
 //! addresses are allowed it resolves the host once, refuses any non-public address
 //! (`resolvePublic`), and connects to the exact address it checked, so DNS cannot answer
 //! with a public address for the check and a private one for the connection. Through a
-//! proxy the proxy resolves the name (see `fetchWebFn`).
+//! proxy, which only `http` uses, the proxy resolves the name (see `fetchWebFn`).
 const std = @import("std");
 const build_options = @import("build_options");
 const secret = @import("secret.zig");
@@ -50,8 +52,21 @@ pub const Client = struct {
         self.arena.deinit();
     }
 
-    /// The client for `uri`: `direct` for loopback and `NO_PROXY` hosts, else `http`.
-    fn pick(self: *Client, uri: std.Uri) *std.http.Client {
+    /// `error.HttpsProxyUnsupported` when a request to `url` would be refused for that.
+    pub fn check(self: *Client, url: []const u8) !void {
+        _ = try self.pick(try std.Uri.parse(url));
+    }
+
+    /// The client for a request to `uri`. Every request asks here, so that none over `https`
+    /// reaches a proxy: it would be readable there and on the way, with the keys in it.
+    fn pick(self: *Client, uri: std.Uri) error{HttpsProxyUnsupported}!*std.http.Client {
+        const client = self.route(uri);
+        if (std.http.Client.Protocol.fromUri(uri) == .tls and client.https_proxy != null) return error.HttpsProxyUnsupported;
+        return client;
+    }
+
+    /// `direct` for loopback and `NO_PROXY` hosts, else `http`.
+    fn route(self: *Client, uri: std.Uri) *std.http.Client {
         const component = uri.host orelse return &self.http;
         var buf: [std.Io.net.HostName.max_len]u8 = undefined;
         var host = component.toRaw(&buf) catch return &self.http;
@@ -77,7 +92,7 @@ pub const Client = struct {
     fn openTyped(self: *Client, method: std.http.Method, url: []const u8, headers: []const Header, body: ?[]const u8, content_type: []const u8) !Stream {
         const gpa = self.http.allocator;
         const uri = try std.Uri.parse(url);
-        const client = self.pick(uri);
+        const client = try self.pick(uri);
         const st = try gpa.create(State);
         errdefer gpa.destroy(st);
         st.gpa = gpa;
@@ -133,6 +148,14 @@ pub const Client = struct {
 
 pub const Fetched = struct { status: u16, body: []u8 };
 
+/// What to tell the user about `error.HttpsProxyUnsupported` for a request to `url`. Says
+/// nothing of the proxy's address, which can hold a password. 512 bytes of `buf` are enough.
+pub fn httpsProxyMessage(buf: []u8, url: []const u8) []const u8 {
+    var host_buf: [std.Io.net.HostName.max_len]u8 = undefined;
+    const host = if (std.Uri.parse(url)) |uri| WebTarget.hostOf(uri, &host_buf) catch "the host" else |_| "the host";
+    return std.fmt.bufPrint(buf, "https through a proxy is not supported yet; add {s} to NO_PROXY, or unset HTTPS_PROXY and ALL_PROXY", .{host}) catch "https through a proxy is not supported yet";
+}
+
 // ---------------------------------------------------------------- web_fetch
 
 pub const WebOptions = struct {
@@ -172,7 +195,7 @@ pub const WebError = error{ BlankInUrl, UnsupportedScheme, CredentialsInUrl, Pri
 /// - Direct connections resolve the host once with `resolvePublicAddress`, refuse when
 ///   any address is not public, and connect to the checked address while TLS (SNI and
 ///   certificate checks) and the Host header keep the name. Nothing resolves it again.
-/// - Through a proxy (`HTTP(S)_PROXY`, host not in `NO_PROXY`) the proxy resolves the
+/// - Through a proxy (`HTTP_PROXY`, host not in `NO_PROXY`, never `https`) the proxy resolves the
 ///   name, so the check can only be local: literal and numeric hosts are refused as
 ///   above, and a name this machine resolves to a non-public address is refused. A name
 ///   this machine cannot resolve is passed to the proxy. What the proxy can reach is
@@ -185,11 +208,8 @@ pub fn fetchWebFn(self: *Client, gpa: std.mem.Allocator, url: []const u8, opts: 
     const protocol = to.protocol;
     const host = to.host;
     const port = to.port;
-    const client = self.pick(uri);
-    const proxied = switch (protocol) {
-        .plain => client.http_proxy != null,
-        .tls => client.https_proxy != null,
-    };
+    const client = try self.pick(uri);
+    const proxied = protocol == .plain and client.http_proxy != null;
     var pin: ?std.Io.net.IpAddress = null;
     if (!opts.allow_private) {
         if (proxied) {
@@ -892,6 +912,92 @@ test "loopback hosts bypass a configured proxy" {
     var s = try c.open(.GET, url, &.{}, null);
     defer s.deinit();
     try std.testing.expectEqual(@as(u16, 204), s.status);
+}
+
+/// Answers every request, as a proxy that allows every tunnel, and keeps what it got.
+const ProxyLog = struct {
+    lb: Loopback,
+    buf: [4096]u8 = undefined,
+    len: usize = 0,
+
+    fn serve(self: *ProxyLog, io: std.Io) void {
+        while (true) {
+            const s = self.lb.server.accept(io) catch return;
+            defer s.close(io);
+            var buf: [2048]u8 = undefined;
+            var r = s.reader(io, &buf);
+            var w = s.writer(io, &.{});
+            while (true) {
+                while (std.mem.indexOf(u8, r.interface.buffered(), "\r\n\r\n") == null) r.interface.fillMore() catch break;
+                const got = r.interface.buffered();
+                const n = @min(got.len, self.buf.len - self.len);
+                @memcpy(self.buf[self.len..][0..n], got[0..n]);
+                self.len += n;
+                const tunnel = std.mem.startsWith(u8, got, "CONNECT ");
+                r.interface.tossBuffered();
+                w.interface.writeAll(if (tunnel) "HTTP/1.1 200 OK\r\n\r\n" else "HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n") catch break;
+                if (!tunnel) break;
+            }
+        }
+    }
+};
+
+test "https is refused where a proxy would get it, before anything is sent" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var dog = try io.concurrent(watchdog, .{io});
+    defer dog.cancel(io);
+    for ([_][]const u8{ "HTTPS_PROXY", "https_proxy", "ALL_PROXY" }) |name| {
+        var proxy: ProxyLog = .{ .lb = try Loopback.listen(io) };
+        defer proxy.lb.deinit(io);
+        var fut = try io.concurrent(ProxyLog.serve, .{ &proxy, io });
+        defer fut.cancel(io);
+        var env: std.process.Environ.Map = .init(gpa);
+        defer env.deinit();
+        var url_buf: [64]u8 = undefined;
+        const proxy_url = try std.fmt.bufPrint(&url_buf, "http://user:hunter2@127.0.0.1:{d}", .{proxy.lb.port()});
+        try env.put(name, proxy_url);
+        try env.put("HTTP_PROXY", proxy_url);
+        try env.put("NO_PROXY", "direct.test");
+        var c = try Client.init(gpa, io, &env);
+        defer c.deinit();
+
+        const key: []const Header = &.{.{ .name = "x-api-key", .value = "dummy-key" }};
+        if (c.open(.POST, "https://a.test/v1", key, "{}")) |opened| {
+            var s = opened;
+            s.deinit();
+            return error.TestExpectedError;
+        } else |e| try std.testing.expectEqual(error.HttpsProxyUnsupported, e);
+        try std.testing.expectError(error.HttpsProxyUnsupported, c.postForm(gpa, "https://a.test/token", "code=dummy", 64));
+        for ([_]bool{ false, true }) |private|
+            try std.testing.expectError(error.HttpsProxyUnsupported, c.fetchWeb(gpa, "https://a.test/", .{ .limit = 64, .allow_private = private }));
+        try std.testing.expectError(error.HttpsProxyUnsupported, c.check("https://a.test/"));
+        // Hosts in NO_PROXY and loopback do not use it.
+        for ([_][]const u8{ "https://direct.test/", "https://127.0.0.1/", "https://[::1]/", "https://LOCALHOST./" }) |u|
+            try std.testing.expectEqual(&c.direct, try c.pick(try std.Uri.parse(u)));
+
+        // The first that the proxy hears of is a request over http, which still goes there.
+        var s = try c.open(.GET, "http://a.test/plain", &.{}, null);
+        defer s.deinit();
+        try std.testing.expectEqual(@as(u16, 204), s.status);
+        const got = proxy.buf[0..proxy.len];
+        try std.testing.expectStringStartsWith(got, "CONNECT a.test:80 ");
+        try std.testing.expect(std.mem.indexOf(u8, got, "GET /plain ") != null and std.mem.indexOf(u8, got, "dummy") == null);
+    }
+}
+
+test "httpsProxyMessage names the host and nothing else of the address" {
+    var buf: [512]u8 = undefined;
+    for ([_][2][]const u8{
+        .{ "https://user:pw@a.test:81/secret", "add a.test to NO_PROXY" },
+        .{ "https://[2606:4700::1111]/", "add 2606:4700::1111 to NO_PROXY" },
+        .{ "https://a%0Ab/", "add the host to NO_PROXY" },
+        .{ "nothing", "add the host to NO_PROXY" },
+    }) |c| {
+        const m = httpsProxyMessage(&buf, c[0]);
+        try std.testing.expect(std.mem.indexOf(u8, m, c[1]) != null);
+        try std.testing.expect(std.mem.indexOf(u8, m, "pw") == null and std.mem.indexOf(u8, m, "secret") == null);
+    }
 }
 
 test "noProxyMatch" {
