@@ -471,3 +471,31 @@ test "approvals: equal, and copied" {
         }
     }
 }
+
+test "R21: a star glued to the last word of a command is seen, and how to set it apart" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for ([_][2][]const u8{
+        .{ "git push*", "git push *" },
+        .{ "npm run*  ", "npm run *" },
+        .{ "npm run test:*", "npm run test *" }, // as other agents write it
+        .{ "git **", "git *" },
+        .{ "**", "*" },
+        .{ "git 'push'*", "git 'push' *" },
+        .{ "a\\\\*", "a\\\\ *" },
+        .{ "a\\**", "a\\* *" },
+        .{ "a\\ *", "a\\  *" },
+        .{ "a\\:*", "a\\: *" },
+        .{ "a :*", "a : *" },
+    }) |c| {
+        errdefer std.debug.print("{s}\n", .{c[0]});
+        const got = (try patterns.starApart(a, c[0])) orelse return error.NotSeen;
+        try std.testing.expectEqualStrings(c[1], got);
+        try std.testing.expect(patterns.validWords(got) and try patterns.starApart(a, got) == null);
+    }
+    for ([_][]const u8{ "", "git", "*", "git push *", "git push * ", "git push\\*", "git 'push*'", "git \"push*\"", "cc *.c -o x", "a* b", "cc *.c" }) |p| {
+        errdefer std.debug.print("{s}\n", .{p});
+        try std.testing.expect(try patterns.starApart(a, p) == null);
+    }
+}

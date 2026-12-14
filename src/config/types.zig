@@ -39,5 +39,16 @@ pub const Config = struct {
     retry: Retry = .{},
     timeouts: Timeouts = .{},
     web_fetch: WebFetch = .{},
+    /// One of `permissions.Mode.names`. Only from the user's layers.
     permission_mode: ?[]const u8 = null,
+    /// For the schema only. Always empty after loading: the rules are in `Loaded`, where the
+    /// user's and the project's are apart.
+    permissions: []const PermissionRule = &.{},
+};
+
+pub const PermissionRule = struct {
+    tool: enum { read, edit, shell, web, @"*" },
+    /// Without it, the rule is for everything the tool does.
+    pattern: ?[]const u8 = null,
+    action: enum { allow, ask, deny },
 };

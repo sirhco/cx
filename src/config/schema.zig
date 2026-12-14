@@ -15,6 +15,11 @@ pub fn generate(gpa: std.mem.Allocator) ![]u8 {
 fn writeTypeBody(w: *std.Io.Writer, comptime T: type) !void {
     switch (@typeInfo(T)) {
         .bool => try w.writeAll("\"type\":\"boolean\""),
+        .@"enum" => |e| {
+            try w.writeAll("\"enum\":[");
+            inline for (e.field_names, 0..) |name, i| try w.print("{s}\"{s}\"", .{ if (i > 0) "," else "", name });
+            try w.writeByte(']');
+        },
         .int => try w.writeAll("\"type\":\"integer\",\"minimum\":0"),
         .optional => |o| try writeTypeBody(w, o.child),
         .pointer => |p| if (p.child == u8) try w.writeAll("\"type\":\"string\"") else {

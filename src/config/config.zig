@@ -18,5 +18,6 @@ test {
     _ = @import("jsonc.zig");
     _ = @import("types.zig");
     _ = @import("load.zig");
+    _ = @import("permission_rules.zig");
     _ = @import("schema.zig");
 }

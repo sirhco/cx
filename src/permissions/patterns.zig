@@ -235,6 +235,28 @@ pub fn validWords(text: []const u8) bool {
     return n > 0 and !it.broken;
 }
 
+/// Null, unless the last word of `pattern` ends with a `*` that is glued to it, such as
+/// `git push*`, and so is only that character. Then the pattern with a word of its own for it.
+pub fn starApart(a: std.mem.Allocator, pattern: []const u8) error{OutOfMemory}!?[]const u8 {
+    var it: Words = .{ .text = pattern };
+    var last: Words.Word = .{ .raw = "", .only_star = false };
+    var end: usize = 0;
+    while (it.next()) |w| {
+        last = w;
+        end = it.at;
+    }
+    if (last.only_star or it.broken) return null;
+    var word = std.mem.trimEnd(u8, last.raw, "*");
+    const escaped = (word.len - std.mem.trimEnd(u8, word, "\\").len) % 2 == 1;
+    if (escaped and word.len < last.raw.len) word = last.raw[0 .. word.len + 1];
+    if (word.len == last.raw.len) return null;
+    const before = pattern[0 .. end - last.raw.len];
+    if (word.len == 0) return try std.mem.concat(a, u8, &.{ before, "*" });
+    // `npm run test:*` is how other agents write `npm run test *`.
+    if (word.len > 1 and word[word.len - 1] == ':' and word[word.len - 2] != '\\') word.len -= 1;
+    return try std.mem.concat(a, u8, &.{ before, word, " *" });
+}
+
 /// The words of a pattern, with quotes as in a shell.
 const Words = struct {
     text: []const u8,

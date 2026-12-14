@@ -1,6 +1,8 @@
 const std = @import("std");
 const jsonc = @import("jsonc.zig");
 const types = @import("types.zig");
+const permission_rules = @import("permission_rules.zig");
+const permissions = @import("../permissions/permissions.zig");
 const shared = @import("../shared/shared.zig");
 
 pub const ConfigError = error{ConfigInvalid};
@@ -16,6 +18,9 @@ pub fn lastError() []const u8 {
 pub const Loaded = struct {
     arena: std.heap.ArenaAllocator,
     value: types.Config,
+    /// `permissions` of the user's layers and of the project's, each in the order of the layers.
+    user_rules: []const permissions.Rule,
+    project_rules: []const permissions.Rule,
     warnings: []const []const u8,
     pub fn deinit(self: *Loaded) void {
         self.arena.deinit();
@@ -33,10 +38,11 @@ pub fn load(gpa: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.
     const a = arena.allocator();
     var merged: std.json.Value = .{ .object = .empty };
     var warnings: std.ArrayList([]const u8) = .empty;
+    var rules: Rules = .{};
 
     const home = try shared.paths.cxHome(a, env);
     const user: Layer = .{ .user = env.get("HOME") };
-    try mergeFile(a, io, &merged, try std.fs.path.join(a, &.{ home, "config.jsonc" }), user, &warnings);
+    try mergeFile(a, io, &merged, try std.fs.path.join(a, &.{ home, "config.jsonc" }), user, &rules, &warnings);
 
     const root = try shared.paths.projectRoot(a, io, cwd_abs);
     var dirs: std.ArrayList([]const u8) = .empty;
@@ -48,16 +54,18 @@ pub fn load(gpa: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.
     }
     std.mem.reverse([]const u8, dirs.items);
     for (dirs.items) |dir| {
-        try mergeFile(a, io, &merged, try std.fs.path.join(a, &.{ dir, "cx.jsonc" }), .project, &warnings);
-        try mergeFile(a, io, &merged, try std.fs.path.join(a, &.{ dir, ".cx", "config.jsonc" }), .project, &warnings);
+        try mergeFile(a, io, &merged, try std.fs.path.join(a, &.{ dir, "cx.jsonc" }), .project, &rules, &warnings);
+        try mergeFile(a, io, &merged, try std.fs.path.join(a, &.{ dir, ".cx", "config.jsonc" }), .project, &rules, &warnings);
     }
-    if (env.get("CX_CONFIG_CONTENT")) |content| try mergeText(a, &merged, "CX_CONFIG_CONTENT", content, user, &warnings);
+    if (env.get("CX_CONFIG_CONTENT")) |content| try mergeText(a, &merged, "CX_CONFIG_CONTENT", content, user, &rules, &warnings);
+
+    try permission_rules.warnOfStars(a, &.{ rules.user.items, rules.project.items }, &warnings);
 
     const value = std.json.parseFromValueLeaky(types.Config, a, merged, parse_opts) catch |e| {
         setError("merged config:1:1: {t} (check field types)", .{e});
         return error.ConfigInvalid;
     };
-    return .{ .arena = arena, .value = value, .warnings = warnings.items };
+    return .{ .arena = arena, .value = value, .user_rules = rules.user.items, .project_rules = rules.project.items, .warnings = warnings.items };
 }
 
 /// Where a layer came from. A project layer is repo-sourced data and is sanitized; a
@@ -65,7 +73,12 @@ pub fn load(gpa: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.
 /// against which its `instructions` entries are made absolute.
 const Layer = union(enum) { project, user: ?[]const u8 };
 
-fn mergeFile(a: std.mem.Allocator, io: std.Io, merged: *std.json.Value, path: []const u8, layer: Layer, warnings: *std.ArrayList([]const u8)) !void {
+const Rules = struct {
+    user: std.ArrayList(permissions.Rule) = .empty,
+    project: std.ArrayList(permissions.Rule) = .empty,
+};
+
+fn mergeFile(a: std.mem.Allocator, io: std.Io, merged: *std.json.Value, path: []const u8, layer: Layer, rules: *Rules, warnings: *std.ArrayList([]const u8)) !void {
     const text = shared.regular_file.readAlloc(io, path, a, max_config_bytes) catch |e| switch (e) {
         // NotDir: a regular file named `.cx` means there is no `.cx/config.jsonc`.
         error.FileNotFound, error.NotDir => return,
@@ -80,10 +93,10 @@ fn mergeFile(a: std.mem.Allocator, io: std.Io, merged: *std.json.Value, path: []
             return error.ConfigInvalid;
         },
     };
-    try mergeText(a, merged, path, text, layer, warnings);
+    try mergeText(a, merged, path, text, layer, rules, warnings);
 }
 
-fn mergeText(a: std.mem.Allocator, merged: *std.json.Value, path: []const u8, text: []const u8, layer: Layer, warnings: *std.ArrayList([]const u8)) !void {
+fn mergeText(a: std.mem.Allocator, merged: *std.json.Value, path: []const u8, text: []const u8, layer: Layer, rules: *Rules, warnings: *std.ArrayList([]const u8)) !void {
     // toJson errors carry no position; report them at 1:1.
     const json = jsonc.toJson(a, text) catch |e| {
         setError("{s}:1:1: {t}", .{ path, e });
@@ -92,13 +105,32 @@ fn mergeText(a: std.mem.Allocator, merged: *std.json.Value, path: []const u8, te
     var diag: std.json.Diagnostics = .{};
     var scanner = std.json.Scanner.initCompleteInput(a, json);
     scanner.enableDiagnostics(&diag);
-    var v = std.json.parseFromTokenSourceLeaky(std.json.Value, a, &scanner, .{}) catch |e| {
+    var v = std.json.parseFromTokenSourceLeaky(std.json.Value, a, &scanner, .{}) catch |e| twice: {
+        // A project may not keep cx from starting with a key that is there twice, for example
+        // in `permissions`. What the first one said is lost, so cx asks.
+        if (e == error.DuplicateField and layer == .project) {
+            try permission_rules.unclear(a, &rules.project, .any, path);
+            try warnings.append(a, try std.fmt.allocPrint(a, "{s}: a key is there twice; the last one counts, and cx will ask before every call", .{path}));
+            break :twice try std.json.parseFromSliceLeaky(std.json.Value, a, json, .{ .duplicate_field_behavior = .use_last });
+        }
         setError("{s}:{d}:{d}: {t}", .{ path, diag.getLine(), diag.getColumn(), e });
         return error.ConfigInvalid;
     };
     if (v != .object) {
         setError("{s}:1:1: top level must be an object", .{path});
         return error.ConfigInvalid;
+    }
+    switch (layer) {
+        .project => try permission_rules.takeProject(a, &v, path, &rules.project, warnings),
+        .user => {
+            var problem: permission_rules.Problem = .{};
+            permission_rules.takeUser(a, &v, path, &rules.user, &problem) catch |e| {
+                if (e == error.OutOfMemory) return error.OutOfMemory;
+                const pos = keyPosition(a, json, problem.key);
+                setError("{s}:{d}:{d} {s}: {s}", .{ path, pos.line, pos.col, problem.key, problem.text });
+                return error.ConfigInvalid;
+            };
+        },
     }
     try validateTypes(a, path, json, v);
     try validateLocations(a, path, json, v);
@@ -181,14 +213,10 @@ pub fn mergeValues(a: std.mem.Allocator, base: *std.json.Value, over: std.json.V
 /// Project config is repo-sourced data, never authority. Removes, with one warning each:
 /// `provider.*.apiKey` and `provider.*.headers` (credentials), `provider.*.baseURL`,
 /// `provider.*.location`, and `provider.*.project` (endpoints: a repo could otherwise send
-/// the user's key and prompts to its own host or GCP project), `permission_mode == "full-access"`, `web_fetch.allow_private`, and `instructions`
+/// the user's key and prompts to its own host or GCP project), `web_fetch.allow_private`, and `instructions`
 /// entries that are absolute or escape their base directory via `..`. Only
 /// `<cxHome>/config.jsonc` and `CX_CONFIG_CONTENT` may set these.
 pub fn sanitizeProject(a: std.mem.Allocator, v: *std.json.Value, path: []const u8, warnings: *std.ArrayList([]const u8)) !void {
-    if (v.object.get("permission_mode")) |pm| if (pm == .string and std.mem.eql(u8, pm.string, "full-access")) {
-        _ = v.object.orderedRemove("permission_mode");
-        try warnings.append(a, try std.fmt.allocPrint(a, "{s}: ignored permission_mode \"full-access\" (not allowed in project config)", .{path}));
-    };
     if (v.object.getPtr("provider")) |prov| if (prov.* == .object) {
         var it = prov.object.iterator();
         while (it.next()) |e| if (e.value_ptr.* == .object) {
@@ -578,4 +606,141 @@ test "unreadable config path is ConfigInvalid with the path in lastError" {
     try f.tmp.dir.createDirPath(std.testing.io, "repo/cx.jsonc");
     try std.testing.expectError(error.ConfigInvalid, f.load_());
     try std.testing.expect(std.mem.indexOf(u8, lastError(), "repo/cx.jsonc:1:1: ") != null);
+}
+
+const TestLayers = struct {
+    tmp: std.testing.TmpDir,
+    arena: std.heap.ArenaAllocator,
+    env: std.process.Environ.Map,
+    repo: []const u8,
+
+    /// Either may be empty: no such file.
+    fn init(user: []const u8, project: []const u8) !TestLayers {
+        const io = std.testing.io;
+        var t: TestLayers = .{ .tmp = std.testing.tmpDir(.{}), .arena = .init(std.testing.allocator), .env = .init(std.testing.allocator), .repo = undefined };
+        try t.tmp.dir.createDirPath(io, "home");
+        try t.tmp.dir.createDirPath(io, "repo/.git");
+        if (user.len > 0) try t.tmp.dir.writeFile(io, .{ .sub_path = "home/config.jsonc", .data = user });
+        if (project.len > 0) try t.tmp.dir.writeFile(io, .{ .sub_path = "repo/cx.jsonc", .data = project });
+        const a = t.arena.allocator();
+        const base = try t.tmp.dir.realPathFileAlloc(io, ".", a);
+        try t.env.put("CX_HOME", try std.fs.path.join(a, &.{ base, "home" }));
+        t.repo = try std.fs.path.join(a, &.{ base, "repo" });
+        return t;
+    }
+    fn deinit(t: *TestLayers) void {
+        t.env.deinit();
+        t.arena.deinit();
+        t.tmp.cleanup();
+    }
+    fn load(t: *TestLayers) !Loaded {
+        return @import("load.zig").load(std.testing.allocator, std.testing.io, &t.env, t.repo);
+    }
+};
+
+test "R22: the rules of the user and of the project stay apart, in the order of the layers" {
+    var t = try TestLayers.init(
+        \\{"permissions":[{"tool":"shell","pattern":"python *","action":"allow"}],"permission_mode":"auto"}
+    ,
+        \\{"permissions":[{"tool":"edit","pattern":"gen/","action":"deny"},{"tool":"*","action":"allow"},{"tool":"web","action":"ask"}],"permission_mode":"auto"}
+    );
+    defer t.deinit();
+    try t.env.put("CX_CONFIG_CONTENT", "{\"permissions\":[{\"tool\":\"read\",\"action\":\"ask\"}]}");
+    var l = try t.load();
+    defer l.deinit();
+    try std.testing.expectEqual(@as(usize, 2), l.user_rules.len);
+    try std.testing.expectEqualStrings("python *", l.user_rules[0].pattern.?);
+    try std.testing.expectEqualStrings("CX_CONFIG_CONTENT", l.user_rules[1].source);
+    try std.testing.expectEqual(@as(usize, 2), l.project_rules.len);
+    try std.testing.expect(l.project_rules[0].action == .deny and l.project_rules[1].tool == .web);
+    try std.testing.expectEqualStrings("auto", l.value.permission_mode.?); // the user's
+    try std.testing.expectEqual(@as(usize, 2), l.warnings.len);
+    for (l.warnings) |w| try std.testing.expect(std.mem.indexOf(u8, w, "repo/cx.jsonc: ignored") != null);
+}
+
+test "R22: nothing in a project's permissions keeps cx from starting" {
+    const C = struct { []const u8, ?permissions.RuleTool };
+    var many: std.ArrayList(u8) = .empty;
+    defer many.deinit(std.testing.allocator);
+    try many.appendSlice(std.testing.allocator, "{\"permissions\":[");
+    for (0..permissions.max_rules) |_| try many.appendSlice(std.testing.allocator, "{\"tool\":\"read\",\"pattern\":\"x\",\"action\":\"ask\"},");
+    try many.appendSlice(std.testing.allocator, "{\"tool\":\"web\",\"action\":\"deny\"},{\"tool\":\"web\",\"action\":\"deny\"}]}");
+    for ([_]C{
+        .{ "{\"permissions\":1}", .any },
+        .{ "{\"permissions\":[1]}", .any },
+        .{ "{\"permissions\":[{\"tool\":\"shell\",\"action\":\"denny\"}]}", .shell },
+        .{ "{\"permissions\":[{\"tool\":\"shel\",\"action\":\"deny\"}]}", .any },
+        .{ "{\"permissions\":[{\"tool\":\"edit\",\"patern\":\"x\",\"action\":\"deny\"}]}", .edit },
+        .{ "{\"permissions\":[{\"tool\":\"edit\",\"pattern\":\"" ++ @as([1025]u8, @splat('a')) ++ "\",\"action\":\"deny\"}]}", .edit },
+        .{ "{\"permissions\":[{\"tool\":\"read\",\"pattern\":\"!x\",\"action\":\"ask\"}]}", .read },
+        .{ many.items, .web },
+        .{ "{\"permissions\":[{\"tool\":\"shel\",\"action\":\"allow\"}]}", null },
+        .{ "{\"permission_mode\":1}", null },
+        .{ "{\"permissions\":[{\"tool\":\"web\",\"tool\":\"read\",\"action\":\"deny\"}]}", .any },
+        .{ "{\"permissions\":[{\"tool\":\"web\",\"action\":\"deny\"}],\"permissions\":[]}", .any },
+    }) |c| {
+        errdefer std.debug.print("{s}\n", .{c[0][0..@min(c[0].len, 100)]});
+        var t = try TestLayers.init("", c[0]);
+        defer t.deinit();
+        var l = try t.load();
+        defer l.deinit();
+        try std.testing.expectEqual(@as(usize, 1), l.warnings.len);
+        if (c[1]) |tool| {
+            for (l.project_rules) |r| {
+                if (r.unclear and r.action == .deny and r.tool == tool) break;
+            } else return error.NoUnclearRule;
+        } else try std.testing.expectEqual(@as(usize, 0), l.project_rules.len);
+    }
+}
+
+test "R3, R22: what is wrong in the user's permissions is an error" {
+    for ([_][2][]const u8{
+        .{ "{\n\"permission_mode\":\"nope\"}", "config.jsonc:2:1 permission_mode: expected ask, accept-edits, auto or full-access" },
+        .{ "{\"permissions\":{}}", "permissions: expected array" },
+        .{ "{\"permissions\":[{\"tool\":\"read\",\"action\":\"ask\"},{\"tool\":\"shell\",\"pattern\":\"a 'b\",\"action\":\"deny\"}]}", "permissions: rule 2: pattern is not one that cx can compare" },
+        .{ "{\"permissions\":[{\"tool\":\"shell\",\"patern\":\"x\",\"action\":\"allow\"}]}", "rule 1: only tool, pattern and action are known" },
+    }) |c| {
+        var t = try TestLayers.init(c[0], "");
+        defer t.deinit();
+        try std.testing.expectError(error.ConfigInvalid, t.load());
+        errdefer std.debug.print("{s}\n", .{lastError()});
+        try std.testing.expect(std.mem.endsWith(u8, lastError(), c[1]));
+    }
+}
+
+test "R21: a star glued to a word of a shell rule gets a warning, in both configs, and the rule stays" {
+    var t = try TestLayers.init(
+        \\{"permissions":[{"tool":"shell","pattern":"git push*","action":"deny"},{"tool":"shell","pattern":"git push *","action":"ask"},{"tool":"edit","pattern":"src/*","action":"allow"}]}
+    ,
+        \\{"permissions":[{"tool":"*","pattern":"npm run*","action":"ask"},{"tool":"shell","pattern":"cc '*'","action":"deny"},{"tool":"shell","pattern":"cc *.c -o x","action":"deny"}]}
+    );
+    defer t.deinit();
+    var l = try t.load();
+    defer l.deinit();
+    try std.testing.expectEqual(@as(usize, 2), l.warnings.len);
+    try std.testing.expect(std.mem.endsWith(u8, l.warnings[0], "home/config.jsonc: in the permission \"git push*\" the last * is only that character when it is compared with a command, as it is not a word of its own; write \"git push *\" if any words may follow"));
+    try std.testing.expect(std.mem.indexOf(u8, l.warnings[1], "repo/cx.jsonc: ") != null and std.mem.indexOf(u8, l.warnings[1], "write \"npm run *\"") != null);
+    try std.testing.expectEqual(@as(usize, 3), l.user_rules.len);
+    try std.testing.expectEqualStrings("git push*", l.user_rules[0].pattern.?);
+    try std.testing.expectEqual(@as(usize, 3), l.project_rules.len);
+    try std.testing.expectEqualStrings("npm run*", l.project_rules[0].pattern.?);
+}
+
+test "R21: warnings about glued stars end after 20, with a line that says so, the user's first" {
+    const one = "{\"tool\":\"shell\",\"pattern\":\"a*\",\"action\":\"deny\"}";
+    for ([_][2]usize{ .{ 19, 20 }, .{ 31, 21 } }) |c| {
+        var project: std.ArrayList(u8) = .empty;
+        defer project.deinit(std.testing.allocator);
+        try project.appendSlice(std.testing.allocator, "{\"permissions\":[" ++ one);
+        for (1..c[0]) |_| try project.appendSlice(std.testing.allocator, "," ++ one);
+        try project.appendSlice(std.testing.allocator, "]}");
+        var t = try TestLayers.init("", project.items);
+        defer t.deinit();
+        try t.env.put("CX_CONFIG_CONTENT", "{\"permissions\":[" ++ one ++ "]}");
+        var l = try t.load();
+        defer l.deinit();
+        try std.testing.expectEqual(c[1], l.warnings.len);
+        try std.testing.expect(std.mem.startsWith(u8, l.warnings[0], "CX_CONFIG_CONTENT: "));
+        try std.testing.expectEqual(c[1] == 21, std.mem.endsWith(u8, l.warnings[l.warnings.len - 1], "only the first 20 are shown"));
+    }
 }
