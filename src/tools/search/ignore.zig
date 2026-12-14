@@ -5,7 +5,7 @@
 //! git's literal-prefix split), and last-match precedence across sources.
 
 const std = @import("std");
-const wildmatch = @import("wildmatch.zig");
+const wildmatch = @import("../../shared/shared.zig").wildmatch;
 
 const Allocator = std.mem.Allocator;
 

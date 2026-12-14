@@ -180,7 +180,6 @@ test {
     _ = @import("html_md.zig");
     _ = @import("search_tools.zig");
     _ = @import("search/regex.zig");
-    _ = @import("search/wildmatch.zig");
     _ = @import("search/ignore.zig");
     _ = @import("search/walk.zig");
     _ = @import("search/search_fuzz.zig");

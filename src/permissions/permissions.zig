@@ -1,5 +1,6 @@
 //! Permissions front door. M1 has only the built-in default; rulesets arrive in M2.
 const std = @import("std");
+pub const command = @import("command.zig");
 
 pub const Effect = enum { read, write, exec, net, meta };
 pub const Decision = enum { allow, ask, deny };

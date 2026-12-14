@@ -9,6 +9,7 @@ pub const deadlines = @import("deadlines.zig");
 pub const process = @import("process.zig");
 pub const sanitize = @import("sanitize.zig");
 pub const regular_file = @import("regular_file.zig");
+pub const wildmatch = @import("wildmatch.zig");
 
 test {
     std.testing.refAllDecls(@This());
@@ -22,4 +23,5 @@ test {
     _ = @import("process.zig");
     _ = @import("sanitize.zig");
     _ = @import("regular_file.zig");
+    _ = @import("wildmatch.zig");
 }
