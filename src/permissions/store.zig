@@ -10,6 +10,9 @@ pub const max_file_bytes = 1 << 20;
 pub const max_per_project = 1000;
 pub const file_name = "permissions.json";
 const lock_name = "permissions.lock";
+/// How long a change waits for another cx that holds the lock. It may be a stopped one.
+const lock_wait_ms = 1000;
+const lock_pause_ms = 20;
 
 const Permissions = std.Io.File.Permissions;
 const file_perm: Permissions = .fromMode(0o600);
@@ -104,8 +107,13 @@ pub const Store = struct {
         if (!std.unicode.utf8ValidateSlice(s.root)) return error.UnusableRoot;
         const cwd = std.Io.Dir.cwd();
         _ = try cwd.createDirPathStatus(s.io, s.home, dir_perm);
-        const lock = try cwd.createFile(s.io, try std.fs.path.join(arena, &.{ s.home, lock_name }), .{ .truncate = false, .lock = .exclusive, .permissions = file_perm });
+        const lock = try cwd.createFile(s.io, try std.fs.path.join(arena, &.{ s.home, lock_name }), .{ .truncate = false, .permissions = file_perm });
         defer lock.close(s.io);
+        const began = s.now();
+        while (!try lock.tryLock(s.io, .exclusive)) {
+            if (s.now() - began >= lock_wait_ms) return error.StoreBusy;
+            try s.io.sleep(.fromMilliseconds(lock_pause_ms), .awake);
+        }
         var f = try s.read(arena);
         const old = f.projects.map.get(s.root) orelse &.{};
         if (old.len > max_per_project) return error.Corrupt;
@@ -125,9 +133,13 @@ pub const Store = struct {
         }
         if (list.items.len > 0) try f.projects.map.put(arena, s.root, list.items) else _ = f.projects.map.orderedRemove(s.root);
         // Before the file is replaced: after that nothing may fail.
-        const now = try approvals(arena, list.items);
+        const after = try approvals(arena, list.items);
         try s.write(arena, f);
-        return now;
+        return after;
+    }
+
+    fn now(s: Store) i64 {
+        return std.Io.Timestamp.now(s.io, .awake).toMilliseconds();
     }
 
     fn write(s: Store, arena: std.mem.Allocator, f: File) !void {
@@ -166,6 +178,7 @@ pub fn errorText(e: anyerror) []const u8 {
         error.Corrupt => "permissions.json cannot be read; correct or delete it",
         error.StreamTooLong => "permissions.json is larger than 1 MiB; make it smaller or delete it",
         error.NotRegularFile, error.IsDir, error.SymLinkLoop => "permissions.json or permissions.lock is not a regular file",
+        error.StoreBusy => "another cx is using permissions.json; try again",
         error.TooManyApprovals => "there are too many approvals; remove some with /permissions",
         error.UnusableRoot => "the path of this project is not valid UTF-8, which permissions.json cannot hold",
         error.UnusableApproval => "permissions.json cannot hold this approval",
@@ -198,7 +211,7 @@ test "every error of the store has a text that says what is wrong" {
     try S.check(State.remember);
     try S.check(State.forget);
     const general = errorText(error.Unexpected);
-    for ([_]anyerror{ error.UnusableRoot, error.UnusableApproval, error.OnlyForSession, error.StreamTooLong, error.NotRegularFile, error.TooManyApprovals, error.AccessDenied }) |e| try std.testing.expect(!std.mem.eql(u8, general, errorText(e)));
+    for ([_]anyerror{ error.UnusableRoot, error.UnusableApproval, error.OnlyForSession, error.StreamTooLong, error.NotRegularFile, error.TooManyApprovals, error.AccessDenied, error.StoreBusy }) |e| try std.testing.expect(!std.mem.eql(u8, general, errorText(e)));
 }
 
 const TestHome = struct {
@@ -405,6 +418,44 @@ test "R18: processes that store at once keep each other's approvals" {
     for (&tasks, 0..) |*x, n| x.* = try io.concurrent(S.go, .{ t.store("/one"), n });
     for (&tasks) |*x| try x.await(io);
     try std.testing.expectEqual(@as(usize, 40), (try t.store("/one").load(t.arena.allocator())).len);
+}
+
+test "R18: a lock that another cx holds is waited for, but not for long, and a cancel ends the wait" {
+    const io = std.testing.io;
+    var t = try TestHome.init();
+    defer t.deinit();
+    const a = t.arena.allocator();
+    const one = t.store("/one");
+    const S = struct {
+        fn now() i64 {
+            return std.Io.Timestamp.now(std.testing.io, .awake).toMilliseconds();
+        }
+        fn hold(f: std.Io.File) void {
+            std.testing.io.sleep(.fromMilliseconds(200), .awake) catch {};
+            f.close(std.testing.io);
+        }
+        fn go(s: Store, arena: std.mem.Allocator) anyerror!void {
+            _ = try s.change(arena, .{ .add = .{ .site = "never" } });
+        }
+    };
+    const options: std.Io.Dir.CreateFileOptions = .{ .truncate = false, .lock = .exclusive };
+    const held = try t.tmp.dir.createFile(io, lock_name, options);
+    var began = S.now();
+    try std.testing.expectError(error.StoreBusy, one.change(a, .{ .add = .{ .site = "a" } }));
+    const took = S.now() - began;
+    try std.testing.expect(took >= 950 and took < 5000);
+    try std.testing.expectError(error.FileNotFound, t.tmp.dir.access(io, file_name, .{}));
+    began = S.now();
+    var task = try io.concurrent(S.go, .{ one, a });
+    io.sleep(.fromMilliseconds(100), .awake) catch {};
+    try std.testing.expectError(error.Canceled, task.cancel(io));
+    try std.testing.expect(S.now() - began < 900);
+    var holder = try io.concurrent(S.hold, .{held});
+    defer holder.await(io);
+    try std.testing.expectEqual(@as(usize, 1), (try one.change(a, .{ .add = .{ .site = "a" } })).len);
+    // And it holds the lock itself, until it is done.
+    const free = try t.tmp.dir.createFile(io, lock_name, .{ .truncate = false, .lock = .exclusive, .lock_nonblocking = true });
+    free.close(io);
 }
 
 test "fuzz: permission_store" {

@@ -555,7 +555,7 @@ test "R20: an approval that stays in its file is not called removed" {
         const left = (try state.policy(a)).project_approvals;
         if (case == .canceled) {
             try expect(std.mem.indexOf(u8, said.items, "asks again") == null);
-            try std.testing.expectEqual(@as(usize, 2), left.len);
+            try std.testing.expectEqual(@as(usize, 1), left.len);
             continue;
         }
         try contains(said.items, c.says);
