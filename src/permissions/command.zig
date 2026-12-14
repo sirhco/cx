@@ -32,7 +32,8 @@ pub const Line = struct {
     commands: []const Simple,
     /// The same, and what is behind wrappers such as `env` and in the text given to a shell.
     every: []const Simple,
-    /// False: some of it could not be parsed, and commands from there are guesses.
+    /// False: some of it could not be parsed, and commands from there are guesses. True only for
+    /// what all shells read alike, see `command_scan.zig`.
     parsed: bool,
     /// There was more than `max_commands` or `max_bytes`, which is missing here.
     cut: bool,
@@ -41,7 +42,7 @@ pub const Line = struct {
 /// All text that is read for one line, counted again for every time it is read.
 const max_bytes = 1 << 20;
 
-const opening = [_][]const u8{ "if", "then", "else", "elif", "do", "while", "until", "!", "coproc" };
+const opening = [_][]const u8{ "if", "then", "else", "elif", "do", "while", "until", "!" };
 const closing = [_][]const u8{ "fi", "done", "esac" };
 const compound = [_][]const u8{ "if", "while", "until", "for", "case", "select" };
 
@@ -101,9 +102,9 @@ const Reader = struct {
                         try r.add(c);
                         const runs = try runsWhat(r.arena, c.words);
                         input = input or runs.input;
-                        output = output or runs.output;
+                        // What it reads may be what a substitution printed: `sh < <(cat <<E`.
+                        output = output or runs.output or runs.input;
                         if (runs.input) for (c.redirects) |x| if (std.mem.eql(u8, x.op, "<<<")) {
-                            if (std.mem.indexOfScalar(u8, x.target, '$') != null) output = true;
                             try r.read(x.target, depth + 1, false, false);
                         };
                     }
@@ -115,15 +116,42 @@ const Reader = struct {
             } else |e| if (e == error.OutOfMemory) return error.OutOfMemory;
         };
         r.parsed = false;
-        // For a line that cannot be parsed: a command may start at each piece. `\rm` is `rm`.
+        try r.guess(text, piped);
+    }
+
+    /// For a line that cannot be parsed: a command may start at each piece. `\rm` is `rm`.
+    fn guess(r: *Reader, text: []const u8, piped: bool) Error!void {
         const bare = try std.mem.replaceOwned(u8, r.arena, try std.mem.replaceOwned(u8, r.arena, text, "\\", ""), ":-", " ");
-        var pieces: std.ArrayList([]const u8) = .empty;
-        var it = std.mem.tokenizeAny(u8, bare, between);
-        while (it.next()) |p| try pieces.append(r.arena, p);
-        const pipe = if (std.mem.indexOfScalar(u8, bare, '|')) |at| @intFromPtr(bare.ptr) + at else std.math.maxInt(usize);
-        for (pieces.items, 0..) |p, i| {
+        const braces = std.mem.indexOfAny(u8, text, "{}") != null;
+        // `{rm,-rf}` is two words.
+        if (braces) std.mem.replaceScalar(u8, bare, ',', ' ');
+        try r.pieces(bare, piped);
+        // Once more without what can be inside of a word: `-r{f,}`, `r"m"`.
+        if (!braces and !glued(text)) return;
+        var joined: std.ArrayList(u8) = .empty;
+        var i: usize = 0;
+        while (i < text.len) : (i += 1) {
+            if (std.mem.startsWith(u8, text[i..], "\\\n")) {
+                i += 1;
+            } else if (std.mem.indexOfScalar(u8, "\\'\"", text[i]) == null and !(braces and std.mem.indexOfScalar(u8, "{},", text[i]) != null)) {
+                try joined.append(r.arena, text[i]);
+            }
+        }
+        try r.pieces(joined.items, piped);
+    }
+
+    fn pieces(r: *Reader, text: []const u8, piped: bool) Error!void {
+        var list: std.ArrayList([]const u8) = .empty;
+        var it = std.mem.tokenizeAny(u8, text, between);
+        // No more than `add` takes.
+        while (it.next()) |p| {
+            try list.append(r.arena, p);
+            if (list.items.len > 2 * max_commands + max_guessed_words) break;
+        }
+        const pipe = if (std.mem.indexOfScalar(u8, text, '|')) |at| @intFromPtr(text.ptr) + at else std.math.maxInt(usize);
+        for (list.items, 0..) |p, i| {
             if (r.cut) return;
-            try r.add(.{ .words = window(pieces.items[i..]), .piped = piped or @intFromPtr(p.ptr) > pipe, .guessed = true });
+            try r.add(.{ .words = window(list.items[i..]), .piped = piped or @intFromPtr(p.ptr) > pipe, .guessed = true });
         }
     }
 
@@ -156,25 +184,51 @@ const Reader = struct {
 
 const between = " \t\r\n\x00'\"(){};&|$`";
 
+/// Whether a quote or a joined line is inside of a word.
+fn glued(text: []const u8) bool {
+    for (text, 0..) |c, i| {
+        if (i == 0 or std.mem.indexOfScalar(u8, "'\"\\", c) == null) continue;
+        const to = if (c != '\\') i + 1 else if (std.mem.startsWith(u8, text[i..], "\\\n")) i + 2 else continue;
+        if (to < text.len and std.mem.indexOfScalar(u8, " \t\n", text[i - 1]) == null and std.mem.indexOfScalar(u8, " \t\n", text[to]) == null) return true;
+    }
+    return false;
+}
+
 fn window(words: []const []const u8) []const []const u8 {
     return words[0..@min(max_guessed_words, words.len)];
 }
 
-/// `input`: a shell runs what it reads. `output`: one runs what a substitution printed.
-fn runsWhat(arena: std.mem.Allocator, words_: []const []const u8) std.mem.Allocator.Error!struct { input: bool = false, output: bool = false } {
+const Runs = struct { input: bool = false, output: bool = false };
+
+/// `input`: a shell runs what it reads. `output`: what a substitution printed is run.
+fn runsWhat(arena: std.mem.Allocator, words_: []const []const u8) std.mem.Allocator.Error!Runs {
     var words = words_;
-    for (0..max_depth) |_| switch (try behind(arena, words)) {
-        .words => |w| words = w,
-        .text => |t| {
-            var it = std.mem.tokenizeAny(u8, t, between);
-            const shell = while (it.next()) |p| {
-                if (isShell(baseName(p))) break true;
-            } else false;
-            return .{ .input = shell, .output = std.mem.indexOfScalar(u8, t, '$') != null };
-        },
-        .none => break,
-    };
-    return .{ .input = words.len > 0 and isShell(baseName(words[0])) and shellArgs(words[1..]).reads_input };
+    var output = false;
+    for (0..max_depth) |_| {
+        // `$(cat <<E` as the program
+        if (words.len > 0 and std.mem.indexOf(u8, words[0], scan.placeholder) != null) output = true;
+        switch (try behind(arena, words)) {
+            .words => |w| words = w,
+            .text => |t| {
+                var it = std.mem.tokenizeAny(u8, t, between);
+                const shell = while (it.next()) |p| {
+                    if (isShell(baseName(p))) break true;
+                } else false;
+                return .{ .input = shell, .output = output or std.mem.indexOfScalar(u8, t, '$') != null };
+            },
+            .none => {
+                if (words.len == 0) return .{ .output = output };
+                const shell = isShell(baseName(words[0]));
+                // `bash <(cat <<E`: the script is what was printed.
+                if (shell or isOneOf(&.{ ".", "source" }, words[0])) for (words[1..]) |w| {
+                    if (std.mem.indexOf(u8, w, scan.placeholder) != null) output = true;
+                };
+                return .{ .input = shell and shellArgs(words[1..]).reads_input, .output = output };
+            },
+        }
+    }
+    // Too deep to tell.
+    return .{ .input = true, .output = true };
 }
 
 /// What a command is in, and whether that reads a pipe.
@@ -206,7 +260,6 @@ fn split(arena: std.mem.Allocator, out: *std.ArrayList(Simple), tokens: []const 
                     // `x | (sh)` and `x | { sh; }`: all in the group reads the pipe.
                     try groups.append(arena, .{ .kind = if (o[0] == '(') .parens else .braces, .piped = piped or around });
                 } else if (std.mem.eql(u8, o, ")") or std.mem.eql(u8, o, "}")) {
-                    // Not the `)` of a pattern of `case`.
                     const kind: @FieldType(Group, "kind") = if (o[0] == ')') .parens else .braces;
                     if (groups.items.len > 0 and groups.items[groups.items.len - 1].kind == kind) _ = groups.pop();
                 }
@@ -228,16 +281,16 @@ fn split(arena: std.mem.Allocator, out: *std.ArrayList(Simple), tokens: []const 
             } else ok = false;
             continue;
         }
+        if (isOneOf(&compound, tok.raw) and words.items.len == 0) {
+            const around = groups.items.len > 0 and groups.items[groups.items.len - 1].piped;
+            try groups.append(arena, .{ .kind = .compound, .piped = piped or around });
+        }
         if (words.items.len == 0) {
-            if (!tok.quoted and isOneOf(&compound, tok.value)) {
-                const around = groups.items.len > 0 and groups.items[groups.items.len - 1].piped;
-                try groups.append(arena, .{ .kind = .compound, .piped = piped or around });
-            }
-            if (!tok.quoted and isOneOf(&closing, tok.value)) {
+            if (isOneOf(&closing, tok.raw)) {
                 if (groups.items.len > 0 and groups.items[groups.items.len - 1].kind == .compound) _ = groups.pop();
                 continue;
             }
-            if (!tok.quoted and isOneOf(&opening, tok.value)) continue;
+            if (isOneOf(&opening, tok.raw)) continue;
             if (isAssignment(tok.raw)) {
                 try sets.append(arena, tok.value);
                 continue;
@@ -349,7 +402,7 @@ pub fn behind(arena: std.mem.Allocator, words: []const []const u8) !Behind {
     if (words.len < 2) return .none;
     const p = baseName(words[0]);
     if (isShell(p)) return if (shellArgs(words[1..]).text) |t| .{ .text = t } else .none;
-    if (std.mem.eql(u8, p, "eval")) return .{ .text = try std.mem.join(arena, " ", words[1..]) };
+    if (std.mem.eql(u8, p, "eval")) return .{ .text = try std.mem.join(arena, " ", words[if (std.mem.eql(u8, words[1], "--")) 2 else 1..]) };
     const w = for (wrappers) |w| {
         if (std.mem.eql(u8, w.name, p)) break w;
     } else return .none;
@@ -360,6 +413,8 @@ pub fn behind(arena: std.mem.Allocator, words: []const []const u8) !Behind {
             i += 1;
             break;
         }
+        // `env -` is `env -i`.
+        if (std.mem.eql(u8, a, "-")) continue;
         if (std.mem.startsWith(u8, a, "--")) {
             const eq = std.mem.indexOfScalar(u8, a, '=');
             const name = a[0 .. eq orelse a.len];
@@ -433,17 +488,21 @@ const wrappers = [_]Wrapper{
     .{ .name = "time", .short = "fo", .long = &.{ "--format", "--output" } },
     .{ .name = "timeout", .short = "ks", .long = &.{ "--signal", "--kill-after" } },
     .{ .name = "setsid" },
+    // zsh
+    .{ .name = "-" },
+    .{ .name = "noglob" },
+    .{ .name = "nocorrect" },
     .{ .name = "xargs", .short = "IELnPsdaJRS", .long = &.{ "--max-args", "--max-procs", "--max-chars", "--delimiter", "--arg-file", "--process-slot-var" } },
 };
 
 pub const max_plain_bytes = 8192;
-const reserved = opening ++ closing ++ [_][]const u8{ "time", "for", "case", "select", "function", "repeat", "foreach", "coproc", "nocorrect", "noglob", "[[", "in" };
+const reserved = scan.reserved ++ scan.differing;
 
 /// The simple commands of a line that cx understands completely: short, on one line, joined by
 /// `|`, `&&` or `;` only, without groups, variables, globs, assignments, reserved words, or
 /// redirections but `2>&1` and `2>/dev/null`. An unquoted `~` becomes `home`. Else null.
 pub fn plain(arena: std.mem.Allocator, text: []const u8, home: ?[]const u8) std.mem.Allocator.Error!?[]const Simple {
-    if (text.len > max_plain_bytes or !literal(text)) return null;
+    if (text.len > max_plain_bytes or !literal(text) or try scan.parts(arena, text) == null) return null;
     const argv = lex.tokenize_argv(arena, text) catch |e| return if (e == error.OutOfMemory) error.OutOfMemory else null;
     for (argv.tokens) |*t| {
         if (!t.quoted and isOperator(t.raw) and !isOneOf(&.{ "|", "&&", ";" }, t.value)) return null;
@@ -463,7 +522,8 @@ pub fn plain(arena: std.mem.Allocator, text: []const u8, home: ?[]const u8) std.
         if (first and !t.quoted and isOneOf(&reserved, t.raw)) return null;
     }
     for (out.items) |c| {
-        if (c.words.len == 0 or c.assignments.len > 0) return null;
+        // Also a quoted one, which would not be the same without its quotes.
+        if (c.words.len == 0 or c.assignments.len > 0 or isOneOf(&reserved, c.words[0])) return null;
         for (c.redirects) |r| {
             if (!std.mem.eql(u8, r.fd, "2")) return null;
             const same = std.mem.eql(u8, r.op, ">&") and std.mem.eql(u8, r.target, "1");
@@ -509,14 +569,18 @@ fn literal(text: []const u8) bool {
 
 fn show(a: std.mem.Allocator, text: []const u8) ![]const u8 {
     const l = try all(a, text);
+    return showList(a, l.commands, l.parsed);
+}
+
+fn showList(a: std.mem.Allocator, list: []const Simple, parsed: bool) ![]const u8 {
     var out: std.ArrayList(u8) = .empty;
-    for (l.commands) |c| {
+    for (list) |c| {
         if (c.piped) try out.append(a, '|');
         for (c.words, 0..) |w, i| try out.print(a, "{s}{s}", .{ if (i > 0) "," else "", w });
         for (c.redirects) |r| try out.print(a, "{s}{s}", .{ r.op, r.target });
         try out.append(a, ';');
     }
-    if (!l.parsed) try out.append(a, '?');
+    if (!parsed) try out.append(a, '?');
     return out.items;
 }
 
@@ -551,18 +615,190 @@ test "simple commands of a line" {
         .{ "echo \"$(date): it's $(a)\"", "echo,$-: it's $-;date;a;" },
         .{ "echo \"$(echo \"it's\")\"; rm x; echo \"it's\"", "echo,$-;rm,x;echo,it's;echo,it's;" },
         .{ "echo `a \\`b\\``", "echo,$-;a,$-;b;" },
-        .{ "echo \"$(case x in a) rm y;; esac)\"", "echo,$-;case,x,in,a;rm,y;" },
+        .{ "case x in a) rm y;; b | 'c') d; esac", "case,x,in;rm,y;d;" },
         .{ "a |\nb", "a;|b;" },
         .{ "a |& b", "a;|b;" },
         .{ "a | (b && c) ; d", "a;|b;|c;d;" },
         .{ "a | while b; do c; done; d", "a;|b;|c;d;" },
-        .{ "a $((1<<2)) b", "a,$-,b;<<2;" },
-        .{ "a $'b c'", "a,b c;" },
+        .{ "a $((1+2)) b", "a,$-,b;" },
         .{ "rm ${d} -rf \"${e:-x y}\"", "rm,$d,-rf,$-x y;" },
-        .{ "a $'it\\'s' b", "a,it,s,b;it,s,b;s,b;b;?" },
-        .{ "cat <<E\nit's\n", "cat,<<E,it,s;<<E,it,s;it,s;s;?" },
+        .{ "a $'it\\'s' b", "a,it,s,b;it,s,b;s,b;b;a,its,b;its,b;b;?" },
+        .{ "cat <<E\nit's\n", "cat,<<E,it,s;<<E,it,s;it,s;s;cat,<<E,its;<<E,its;its;?" },
         .{ "echo ';' \\; x", "echo,;,;,x;" },
     }) |c| try std.testing.expectEqualStrings(c[1], try show(a, c[0]));
+}
+
+fn showEvery(a: std.mem.Allocator, text: []const u8) ![]const u8 {
+    const l = try all(a, text);
+    try std.testing.expect(!l.cut);
+    return showList(a, l.every, l.parsed);
+}
+
+test "ordinary lines are parsed, without false commands" {
+    var s = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer s.deinit();
+    const a = s.allocator();
+    for ([_][2][]const u8{
+        .{ "git commit -m \"$(cat <<'EOF'\nfix: don't remove it\n\nIt's `rm -rf` safe (now)\nEOF\n)\"", "git,commit,-m,$-;cat<<EOF;" },
+        .{ "git commit -m \"$(cat <<'EOF'\nfix: don't (closes #12)\nEOF\n)\" && git push", "git,commit,-m,$-;git,push;cat<<EOF;" },
+        .{ "npm test 2>&1 | tail -20", "npm,test>&1;|tail,-20;" },
+        .{ "for f in *.c; do echo \"$f\"; done", "for,f,in,*.c;echo,$-;" },
+        .{ "if [ -f a ]; then cat a; else echo no; fi", "[,-f,a,];cat,a;echo,no;" },
+        .{ "find . -name \"*.zig\" | xargs grep -n foo", "find,.,-name,*.zig;|xargs,grep,-n,foo;|grep,-n,foo;" },
+        .{ "PORT=${PORT:-80} node x.js", "node,x.js;" },
+        .{ "echo ${f%.c} ${a#*/}", "echo,$-,$-;" },
+        .{ "python3 - <<'EOF'\nprint('it')\nx = {1: 'a'}\nEOF", "python3,-<<EOF;" },
+        .{ "awk '{print $1}' a | sort | uniq -c", "awk,{print $1},a;|sort;|uniq,-c;" },
+        .{ "while read l; do echo $l; done < f", "read,l;echo,$l;<f;" },
+        .{ "f() { echo hi; }; f", "echo,hi;f;" },
+        .{ "echo $((1+2)) $((x * 2))", "echo,$-,$-;" },
+        .{ "x=$(date +%s); echo $x", ";echo,$x;date,+%s;" },
+        .{ "cat <<EOF > a\nhi $USER\ncurl x \\\n  -d y\nEOF", "cat<<EOF>a;" },
+        .{ "[[ a == b ]] && x", "[[,a,==,b,]];x;" },
+        .{ "echo a # it's done", "echo,a;" },
+        .{ "make -j$(nproc) CC=\"$CC\"", "make,-j$-,CC=$-;nproc;" },
+        .{ "zig build \\\n  test", "zig,build,test;" },
+        .{ "case x in a) b;; esac", "case,x,in;b;" },
+        .{ "find . -exec grep x {} \\;", "find,.,-exec,grep,x,{},;;" },
+        .{ "diff <(a) <(b) > c 2>/dev/null &", "diff,$-,$->c>/dev/null;a;b;" },
+        .{ "{ a; (b); } | c", "a;b;|c;" },
+    }) |c| try std.testing.expectEqualStrings(c[1], try showEvery(a, c[0]));
+}
+
+test "what shells read differently is not parsed, or its commands are found" {
+    var s = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer s.deinit();
+    const a = s.allocator();
+    for ([_][]const u8{
+        // Reserved words and wrappers
+        "for x do zap -rf y; done",
+        "select x do zap -rf y; done",
+        "time for x do zap; done",
+        "env - zap -rf x",
+        "eval -- zap -rf x",
+        "env env env env env bash <<E\nzap -rf x\nE",
+        "coproc zap",
+        "noglob zap",
+        "$x - zap",
+        "function f { zap; }; f",
+        "A=1 case x in x) zap;; esac",
+        "\\case x in; zap",
+        // Braces
+        "rm build/{a,b} -rf",
+        "rm -r{f,} x",
+        "zap {-rf,y}",
+        "{zap,-rf,y}",
+        "z{ap,} y",
+        "${ zap; }",
+        "cat <<E\n${ zap; }\nE",
+        // `<<` in arithmetic
+        "echo $[1<<2]\nzap -rf y\n2]",
+        "echo $((1<<2))\nzap -rf y\n2))",
+        "for ((i=1<<2;i<5;i++)); do\nzap -rf y\ndone\n2",
+        "(( ((1))<<2 ))\nzap -rf y\n2",
+        "a[1<<2]=x\nzap -rf y\n2]=x",
+        "a[1 + 2]=x zap",
+        "a[1]=x zap",
+        // Joined lines
+        "echo \"$\\\n(zap -rf y)\"",
+        "cat <<E\n$\\\n(zap -rf y)\nE",
+        "cat <\\\n<E\n'\nE\nzap -rf y\n#'",
+        "echo \"$(case\\\n x in x) zap -rf y;; esac)\"",
+        "cat <<E\nE\\\n\nzap\nE",
+        "cat <<EF\nE\\\nF\nzap\nEF",
+        "z\\\nap",
+        // `case` and `#`
+        "echo \"$(>case)\"; zap -rf y; echo \";esac)\"",
+        "echo \"$(case x in a) ;; case) ;; esac)\"; zap -rf y; echo \";esac)\"",
+        "echo \"$(coproc case x in x) zap -rf y;; esac; wait)\"",
+        "echo \"$(case x in a)\"; zap -rf y; echo \";esac)\"",
+        "echo \"$(case x in a) zap;; esac)\"",
+        "[[ a == @(#|a) ]]; zap -rf y",
+        "((#x)); zap -rf y",
+        "echo *(#qN); zap -rf y",
+        "echo $(# )\nzap\n)",
+        // What else differs
+        "a &> f zap",
+        "a &!zap",
+        ">! f zap",
+        "echo $'\\''; zap #'",
+        "=zap x",
+        "/bin/z[a]p",
+        "echo \\\r#; zap",
+        "cat <<E $(a\nzap)\nE",
+        // bash 3.2 ends a substitution at the first `)` of a here-document.
+        "echo $(cat <<'E'\n); zap; echo $(a\nE\n)",
+        "echo \"$(cat <<'E'\n# (\n )$(zap)\nE\n)\"",
+        "echo $(cat <<E\nE)\nzap\nE\n)",
+        "echo \"$(cat <<'E'\ndon't\nE\n)\"; echo ')\"; zap #'",
+        // Here-documents that a shell runs
+        "bash <(cat <<'E'\nzap -rf x\nE\n)",
+        "bash <<E\n$(cat <<'F'\nzap -rf x\nF\n)\nE",
+        "sh <<E\n\\$(zap)\nE",
+        "$(cat <<'E'\nzap -rf x\nE\n)",
+        "cat <(cat <<'E'\nzap\nE\n) | sh",
+    }) |t| {
+        const l = try all(a, t);
+        const found = for (l.every) |c| {
+            if (c.words.len > 0 and isOneOf(&.{ "zap", "rm" }, baseName(c.words[0]))) break true;
+        } else false;
+        if (l.parsed and !found) {
+            std.debug.print("hidden: {s}\n", .{t});
+            return error.TestFailed;
+        }
+    }
+    // Braces: the options are found both ways.
+    for ([_][]const u8{ "rm build/{a,b} -rf", "rm -r{f,} x", "{rm,-rf,x}", "r{m,} -rf x", "r\"m\" -rf 'x", "r\\\nm -rf 'x" }) |t| {
+        const l = try all(a, t);
+        var found = false;
+        for (l.every) |c| for (c.words) |w| {
+            if (std.mem.eql(u8, c.words[0], "rm") and std.mem.startsWith(u8, w, "-rf")) found = true;
+        };
+        errdefer std.debug.print("not guessed: {s}\n", .{t});
+        try std.testing.expect(found and !l.parsed and l.every[0].guessed);
+    }
+}
+
+test "a long line takes little memory, and what is too long is cut" {
+    const C = struct { start: []const u8 = "", again: []const u8, end: []const u8 = "", parsed: bool = false };
+    for ([_]C{
+        .{ .start = "cat <<E\n", .again = "x \\\n", .end = "y\nE", .parsed = true },
+        .{ .start = "cat <<E\n", .again = "x\\\n", .end = "y\nE", .parsed = true },
+        .{ .start = "cat <<-E\n", .again = "\t\\\n", .end = "y\nE", .parsed = true },
+        .{ .again = "(" },
+        .{ .again = "( " },
+        .{ .again = "$((" },
+        .{ .again = "$(" },
+        .{ .again = "((1))<<2 " },
+        .{ .again = "{a," },
+        .{ .start = "'", .again = "a;" },
+        .{ .again = "a $(b '(' <<'E'\n(\nE\n);" },
+    }) |c| {
+        var s = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer s.deinit();
+        var text: std.ArrayList(u8) = .empty;
+        defer text.deinit(std.testing.allocator);
+        try text.appendSlice(std.testing.allocator, c.start);
+        while (text.items.len < 64 << 10) try text.appendSlice(std.testing.allocator, c.again);
+        try text.appendSlice(std.testing.allocator, c.end);
+        const l = try all(s.allocator(), text.items);
+        errdefer std.debug.print("{s}{s}… {d} bytes\n", .{ c.start, c.again, s.queryCapacity() });
+        try std.testing.expectEqual(c.parsed, l.parsed);
+        try std.testing.expect(s.queryCapacity() < 64 << 20);
+        try std.testing.expect(l.every.len <= 2 * max_commands);
+    }
+    var s = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer s.deinit();
+    const a = s.allocator();
+    const many = try a.alloc(u8, 18000);
+    for (many, 0..) |*c, i| c.* = if (i % 2 == 0) 'a' else ';';
+    const cut = try all(a, many);
+    try std.testing.expect(cut.cut and !cut.parsed);
+    const few = try all(a, many[0..200]);
+    try std.testing.expect(!few.cut and few.parsed and few.every.len == 100);
+    const long = try a.alloc(u8, max_bytes + 1);
+    @memset(long, 'x');
+    try std.testing.expect((try all(a, long)).cut and !(try all(a, long[1..])).cut);
 }
 
 test "plain lines" {
@@ -575,7 +811,7 @@ test "plain lines" {
             return error.TestFailed;
         }
     }
-    for ([_][]const u8{ "", "a &", "a || b", "a |& b", "(a)", "{ a; }", "a $x", "a \"$x\"", "a `b`", "a > x", "a 2>x", "a 1>&2", "a >&2", "a *.c", "a ?", "a [b]", "a {b,c}", "A=1 b", "a ~root", "a =ls", "a #b", "a\nb", "a \\\nb", "if a; then b; fi", "! a", "time a", "a ;; b", "a; ", "a 'b", "a <x", "[[ a ]]", "a\rb" }) |t| {
+    for ([_][]const u8{ "", "a &", "a || b", "a |& b", "(a)", "{ a; }", "a $x", "a \"$x\"", "a `b`", "a > x", "a 2>x", "a 1>&2", "a >&2", "a *.c", "a ?", "a [b]", "a {b,c}", "A=1 b", "a ~root", "a =ls", "a #b", "a\nb", "a \\\nb", "if a; then b; fi", "! a", "time a", "a ;; b", "a; ", "a 'b", "a <x", "[[ a ]]", "a\rb", "'if' a", "\\alias a", "noglob a", "2>&1 \\case a", "a &!b" }) |t| {
         if (try plain(a, t, "/h") != null) {
             std.debug.print("plain: {s}\n", .{t});
             return error.TestFailed;
