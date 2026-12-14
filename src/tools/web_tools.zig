@@ -313,6 +313,29 @@ test "R24: a redirect to another site is not followed" {
     }) |c| try std.testing.expectEqual(c[2], try sameSite(t.ctx.arena, c[0], c[1]));
 }
 
+test "R24: a redirect to an address without a site is refused with the reason" {
+    const t = try TestEnv.init(32768);
+    defer t.deinit();
+    t.cfg.web_fetch.allow_private = true;
+    const io = t.ctx.io;
+    var dog = try io.concurrent(watchdog, .{io});
+    defer dog.cancel(io);
+    var lb = try shared.net.Loopback.listen(io);
+    defer lb.deinit(io);
+    var targets: [8]?[]u8 = @splat(null);
+    defer for (targets) |tg| if (tg) |x| std.testing.allocator.free(x);
+    const hop = try std.fmt.allocPrint(t.ctx.arena, "HTTP/1.1 302 Found\r\nLocation: http://user@127.0.0.1:{d}/next\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", .{lb.port()});
+    var fut = try io.concurrent(Script.serve, .{ &lb, io, &[_][]const u8{ hop, hop }, &targets });
+    defer fut.cancel(io);
+    const reg = Registry.init(&.{web_fetch});
+    const r = reg.execute(&t.ctx, .{ .id = "1", .name = "web_fetch", .args_json = try std.fmt.allocPrint(t.ctx.arena, "{{\"url\":\"http://127.0.0.1:{d}/\"}}", .{lb.port()}) });
+    try std.testing.expectEqual(chat.ToolStatus.failed, r.status);
+    try std.testing.expect(std.mem.indexOf(u8, r.content, "URLs with a user name or password are not fetched") != null);
+    try std.testing.expect(targets[0] != null and targets[1] == null);
+    // `sameSite` lets it go on to the hop that refuses it, also when the host is another one.
+    try std.testing.expect(try sameSite(t.ctx.arena, "http://a.com/", "http://user@b.com/"));
+}
+
 test "isHtml and resolveLocation" {
     try std.testing.expect(isHtml("Text/HTML; charset=utf-8", ""));
     try std.testing.expect(!isHtml("text/plain", "<html>"));
