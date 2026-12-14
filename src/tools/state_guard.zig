@@ -349,7 +349,10 @@ pub const Guard = struct {
             return false;
         }
         self.listed = home;
-        errdefer self.listed = null; // what is known now is not all
+        errdefer { // what is known now is not all
+            self.listed = null;
+            self.known_all = false;
+        }
         self.known_all = true;
         self.linked = false;
         self.known.clearRetainingCapacity();
@@ -1402,7 +1405,11 @@ test "R25: a search that can no longer check CX_HOME says that something was lef
     try plantState(t);
     for ([_][]const u8{ "a/x", "b/x" }) |f| try t.writeProjectFile(f, "");
     try t.tmp.dir.createDirPath(io, "repo/c");
-    try t.tmp.dir.hardLink("home/auth.json", t.tmp.dir, "repo/c/hard", io, .{});
+    for ([_][]const u8{ "repo/c/hard", "repo/c/twin" }) |to| try t.tmp.dir.hardLink("home/auth.json", t.tmp.dir, to, io, .{});
+    const c = try t.tmp.dir.openDir(io, "repo/c", .{ .iterate = true });
+    defer c.close(io);
+    var g = try Guard.init(t.ctx.arena, io, &t.env, &t.mounts);
+    const in = try g.folder(c);
     const walk = @import("search/walk.zig");
     var guard = try Guard.init(t.ctx.arena, io, &t.env, &t.mounts);
     var w = walk.Walker.init(t.ctx.arena, t.gpa, io, t.root, "");
@@ -1413,6 +1420,9 @@ test "R25: a search that can no longer check CX_HOME says that something was lef
     defer reopen(t, "home");
     while (try w.next()) |e| try std.testing.expectEqualStrings("a/x", e.rel);
     try std.testing.expect(w.skipped_unknown);
+    // In the middle of a folder: the first failure leaves nothing known of the next name.
+    var it = c.iterate();
+    while (try it.next(io)) |e| try std.testing.expectError(error.OwnFolder, g.hides(c, in, e, true));
 }
 
 test "R25: a session that cannot be looked into is named as the reason" {
