@@ -122,6 +122,7 @@ fn describe(ctx: *Context, url: []const u8, err: anyerror) !Output {
         error.PrivateAddress => failed(ctx, "refused {s}: the host is or resolves to a private, loopback, link-local or other non-public address (only the global config setting web_fetch.allow_private permits this)", .{url}),
         error.NonCanonicalAddress => failed(ctx, "refused {s}: a numeric host must be a plain dotted IPv4 address such as 93.184.216.34", .{url}),
         error.UnsupportedScheme => failed(ctx, "refused {s}: only http and https URLs can be fetched", .{url}),
+        error.BlankInUrl => failed(ctx, "refused {s}: the address has a blank or a control character in it; write a blank as %20", .{url}),
         error.CredentialsInUrl => failed(ctx, "refused {s}: URLs with a user name or password are not fetched", .{url}),
         // The registry turns both into a cancelled result.
         error.Canceled, error.Cancelled => err,
@@ -320,18 +321,28 @@ test "R24: a redirect to an address without a site is refused with the reason" {
     const io = t.ctx.io;
     var dog = try io.concurrent(watchdog, .{io});
     defer dog.cancel(io);
-    var lb = try shared.net.Loopback.listen(io);
-    defer lb.deinit(io);
-    var targets: [8]?[]u8 = @splat(null);
-    defer for (targets) |tg| if (tg) |x| std.testing.allocator.free(x);
-    const hop = try std.fmt.allocPrint(t.ctx.arena, "HTTP/1.1 302 Found\r\nLocation: http://user@127.0.0.1:{d}/next\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", .{lb.port()});
-    var fut = try io.concurrent(Script.serve, .{ &lb, io, &[_][]const u8{ hop, hop }, &targets });
-    defer fut.cancel(io);
     const reg = Registry.init(&.{web_fetch});
-    const r = reg.execute(&t.ctx, .{ .id = "1", .name = "web_fetch", .args_json = try std.fmt.allocPrint(t.ctx.arena, "{{\"url\":\"http://127.0.0.1:{d}/\"}}", .{lb.port()}) });
-    try std.testing.expectEqual(chat.ToolStatus.failed, r.status);
-    try std.testing.expect(std.mem.indexOf(u8, r.content, "URLs with a user name or password are not fetched") != null);
-    try std.testing.expect(targets[0] != null and targets[1] == null);
+    const blank = "the address has a blank or a control character in it";
+    for ([_][2][]const u8{
+        .{ "http://user@127.0.0.1:{port}/next", "URLs with a user name or password are not fetched" },
+        .{ "/a b", blank },
+        .{ "/a\tb", blank },
+        .{ "http://b.com/a b", blank },
+    }) |c| {
+        errdefer std.debug.print("{s}\n", .{c[0]});
+        var lb = try shared.net.Loopback.listen(io);
+        defer lb.deinit(io);
+        var targets: [8]?[]u8 = @splat(null);
+        defer for (targets) |tg| if (tg) |x| std.testing.allocator.free(x);
+        const hop = try std.fmt.allocPrint(t.ctx.arena, "HTTP/1.1 302 Found\r\nLocation: {s}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", .{c[0]});
+        var fut = try io.concurrent(Script.serve, .{ &lb, io, &[_][]const u8{ hop, "HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n" }, &targets });
+        defer fut.cancel(io);
+        const r = reg.execute(&t.ctx, .{ .id = "1", .name = "web_fetch", .args_json = try std.fmt.allocPrint(t.ctx.arena, "{{\"url\":\"http://127.0.0.1:{d}/\"}}", .{lb.port()}) });
+        errdefer std.debug.print("{s}\n", .{r.content});
+        try std.testing.expectEqual(chat.ToolStatus.failed, r.status);
+        try std.testing.expect(std.mem.indexOf(u8, r.content, c[1]) != null);
+        try std.testing.expect(targets[0] != null and targets[1] == null);
+    }
     // `sameSite` lets it go on to the hop that refuses it, also when the host is another one.
     try std.testing.expect(try sameSite(t.ctx.arena, "http://a.com/", "http://user@b.com/"));
 }

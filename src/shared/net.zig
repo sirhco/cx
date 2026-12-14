@@ -161,7 +161,7 @@ pub const WebResponse = struct {
     }
 };
 
-pub const WebError = error{ UnsupportedScheme, CredentialsInUrl, PrivateAddress, NonCanonicalAddress };
+pub const WebError = error{ BlankInUrl, UnsupportedScheme, CredentialsInUrl, PrivateAddress, NonCanonicalAddress };
 
 /// GETs `url` for `web_fetch`. Only http and https. Sends no credentials (a URL with
 /// userinfo is refused, `authorization` is omitted, there is no cookie jar) and asks for
@@ -225,6 +225,9 @@ const WebTarget = struct {
 
     /// The host may point into `buf`.
     fn of(url: []const u8, buf: *[std.Io.net.HostName.max_len]u8) !WebTarget {
+        // The client writes path and query as they are: a line break in them would end the
+        // request line, and a second request could follow, to another site.
+        for (url) |c| if (c <= ' ' or c == 0x7f) return error.BlankInUrl;
         const uri = try std.Uri.parse(url);
         // As `std.http.Client` compares it, which does not know `HTTP`.
         const protocol: std.http.Client.Protocol = if (std.mem.eql(u8, uri.scheme, "http")) .plain else if (std.mem.eql(u8, uri.scheme, "https")) .tls else return error.UnsupportedScheme;
@@ -1100,7 +1103,14 @@ test "R17: an address that fetchWeb refuses for itself has no site" {
         .{ "http://a.com../", error.InvalidHostName },
         .{ "http://a_b.com/", error.InvalidHostName },
         .{ "http://b\u{fc}cher.de/", error.InvalidHostName },
-        .{ "http://a.com /", error.InvalidHostName },
+        .{ "http://a.com /", error.BlankInUrl },
+        .{ " http://a.com/", error.BlankInUrl },
+        .{ "http://a.com/a b", error.BlankInUrl },
+        .{ "http://a.com/?a\tb", error.BlankInUrl },
+        .{ "http://a.com/\nx", error.BlankInUrl },
+        .{ "http://a.com/#\x00", error.BlankInUrl },
+        .{ "http://a.com/\x7f", error.BlankInUrl },
+        .{ "http://u@a.com/ HTTP/1.1\r\nHost: b.com\r\n\r\nGET http://b.com/", error.BlankInUrl },
         .{ "http://a%20b.com/", error.InvalidHostName },
         .{ "http://a%0Ab.com/", error.InvalidHostName },
         .{ "http://a.com%00/", error.InvalidHostName },
@@ -1124,6 +1134,48 @@ test "R17: an address that fetchWeb refuses for itself has no site" {
     for ([_][2][]const u8{ .{ "http://127.1/", "127.1" }, .{ "http://[fe80::1%25en0]:81/", "[fe80::1%en0]:81" } }) |t|
         try std.testing.expectEqualStrings(t[1], (try siteOf(arena.allocator(), t[0])).?);
     try std.testing.expectError(error.PrivateAddress, c.fetchWeb(gpa, "http://[fe80::1%25en0]:81/", .{ .limit = 1 }));
+}
+
+test "R17: an address cannot hold a second request" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var dog = try io.concurrent(watchdog, .{io});
+    defer dog.cancel(io);
+    var lb = try Loopback.listen(io);
+    defer lb.deinit(io);
+    const Server = struct {
+        /// Keeps the first bytes of the first connection.
+        fn serve(l: *Loopback, i: std.Io, into: []u8, got: *[]u8) void {
+            const s = l.server.accept(i) catch return;
+            defer s.close(i);
+            var r = s.reader(i, into);
+            while (std.mem.indexOf(u8, r.interface.buffered(), "\r\n\r\n") == null) r.interface.fillMore() catch return;
+            got.* = r.interface.buffered();
+            var w = s.writer(i, &.{});
+            w.interface.writeAll("HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n") catch {};
+        }
+    };
+    var buf: [2048]u8 = undefined;
+    var got: []u8 = &.{};
+    var f = try io.concurrent(Server.serve, .{ &lb, io, &buf, &got });
+    defer f.cancel(io);
+    var env: std.process.Environ.Map = .init(gpa);
+    defer env.deinit();
+    var c = try Client.init(gpa, io, &env);
+    defer c.deinit();
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const opts: WebOptions = .{ .limit = 64, .allow_private = true };
+    const two = try std.fmt.allocPrint(arena.allocator(), "http://127.0.0.1:{d}/ HTTP/1.1\r\nHost: b.com\r\n\r\nGET http://b.com/x", .{lb.port()});
+    try std.testing.expectError(error.BlankInUrl, c.fetchWeb(gpa, two, opts));
+    try std.testing.expectEqual(null, try siteOf(arena.allocator(), two));
+    // The listener still waits for its first connection. Escapes reach it as they are written.
+    const escaped = try std.fmt.allocPrint(arena.allocator(), "http://127%2E0.0.1:{d}/a%0d%0aX:%20y?b%0D%0A\u{e9}", .{lb.port()});
+    var res = try c.fetchWeb(gpa, escaped, opts);
+    defer res.deinit(gpa);
+    f.await(io);
+    const head = try std.fmt.allocPrint(arena.allocator(), "GET /a%0d%0aX:%20y?b%0D%0A\u{e9} HTTP/1.1\r\nhost: 127%2E0.0.1:{d}\r\n", .{lb.port()});
+    try std.testing.expectStringStartsWith(got, head);
 }
 
 test "a pinned connection goes to the checked address and keeps the host name" {
