@@ -25,6 +25,9 @@ pub const Simple = struct {
     piped: bool = false,
     /// A guess, see `Line`. The words after the first are the first ones of other guesses.
     guessed: bool = false,
+    /// Only in `Line.every`: the words when all that is expanded in them is empty. Null when
+    /// nothing is. `rm $x-rf` can be `rm -rf`.
+    bare: ?[]const []const u8 = null,
 };
 
 pub const Line = struct {
@@ -165,14 +168,17 @@ const Reader = struct {
     /// A command may start at each of `words`.
     fn guessWords(r: *Reader, words: []const []const u8, piped: bool) Error!void {
         if (words.len > 0) r.parsed = false;
+        const bare = try allWithoutExpansions(r.arena, words);
         for (0..words.len) |i| {
             if (r.cut) return;
-            try r.add(.{ .words = window(words[i..]), .piped = piped, .guessed = true });
+            try r.add(.{ .words = window(words[i..]), .piped = piped, .guessed = true, .bare = if (bare) |b| window(b[i..]) else null });
         }
     }
 
     /// Adds `c` and what is behind it.
-    fn follow(r: *Reader, c: Simple, depth: usize) Error!void {
+    fn follow(r: *Reader, c_: Simple, depth: usize) Error!void {
+        var c = c_;
+        if (!c.guessed and !r.cut) c.bare = try allWithoutExpansions(r.arena, c.words);
         try r.add(c);
         // What is behind a guess is another guess.
         if (c.guessed or c.words.len == 0 or r.cut) return;
@@ -188,6 +194,11 @@ const Reader = struct {
             // `sh -c '"$@"' _ a` runs `a`.
             const args = shellArgs(c.words[1..]);
             if (args.text) |t| if (std.mem.indexOfScalar(u8, t, '$') != null) try r.guessWords(args.rest, c.piped);
+        }
+        var started: Started = .{ .words = c.words };
+        while (started.next()) |w| {
+            if (r.cut) return;
+            try r.follow(.{ .words = w, .piped = c.piped }, depth + 1);
         }
         switch (try behind(r.arena, c.words)) {
             .none => {},
@@ -234,6 +245,9 @@ fn runsWhat(arena: std.mem.Allocator, words_: []const []const u8) std.mem.Alloca
     for (0..max_depth) |_| {
         // `$(cat <<E` as the program
         if (words.len > 0 and std.mem.indexOf(u8, words[0], scan.placeholder) != null) output = true;
+        // Which of the commands that `find` starts is the shell is not looked at.
+        var started: Started = .{ .words = words };
+        while (started.next()) |found| for (found) |w| if (namesShell(w)) return .{ .input = true, .output = true };
         switch (try behind(arena, words)) {
             .words => |w| words = w,
             .text => |t| {
@@ -390,6 +404,8 @@ pub fn shellArgs(args: []const []const u8) ShellArgs {
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
         const a = args[i];
+        // `$x` that was expanded to nothing
+        if (a.len == 0 and !runs_text) continue;
         if (a.len > 0 and (a[0] == '-' or a[0] == '+')) {
             if (std.mem.startsWith(u8, a, "--command=")) return .{ .text = a["--command=".len..], .rest = args[i + 1 ..] };
             if (std.mem.eql(u8, a, "-") or std.mem.eql(u8, a, "--")) {
@@ -474,6 +490,40 @@ pub fn behind(arena: std.mem.Allocator, words: []const []const u8) !Behind {
     // `env A=1 x`, `time while x; do …`
     while (i < words.len and (isOneOf(&opening, words[i]) or isAssignment(words[i]))) i += 1;
     return if (i < words.len) .{ .words = words[i..] } else .none;
+}
+
+/// The commands that `find` starts. The program is the first word.
+const Started = struct {
+    words: []const []const u8,
+    i: usize = 1,
+
+    fn next(s: *Started) ?[]const []const u8 {
+        if (s.words.len == 0 or !std.mem.eql(u8, baseName(s.words[0]), "find")) return null;
+        while (s.i < s.words.len) {
+            s.i += 1;
+            if (!isOneOf(&.{ "-exec", "-execdir", "-ok", "-okdir" }, s.words[s.i - 1])) continue;
+            const start = s.i;
+            // To a `;`, or a `+` after `{}`.
+            while (s.i < s.words.len) : (s.i += 1) {
+                const w = s.words[s.i];
+                if (std.mem.eql(u8, w, ";") or (std.mem.eql(u8, w, "+") and std.mem.eql(u8, s.words[s.i - 1], "{}"))) break;
+            }
+            if (s.i > start) return s.words[start..s.i];
+        }
+        return null;
+    }
+};
+
+/// Null when no word has an expansion. A word that is nothing else stays, as an empty one.
+fn allWithoutExpansions(arena: std.mem.Allocator, words: []const []const u8) !?[]const []const u8 {
+    for (words) |w| {
+        if (std.mem.indexOfScalar(u8, w, '$') != null) break;
+    } else return null;
+    const out = try arena.dupe([]const u8, words);
+    for (out) |*w| if (std.mem.indexOfScalar(u8, w.*, '$') != null) {
+        w.* = try withoutExpansions(arena, w.*);
+    };
+    return out;
 }
 
 fn withoutExpansions(arena: std.mem.Allocator, word: []const u8) ![]const u8 {
@@ -689,7 +739,11 @@ test "ordinary lines are parsed, without false commands" {
         .{ "make -j$(nproc) CC=\"$CC\"", "make,-j$-,CC=$-;nproc;" },
         .{ "zig build \\\n  test", "zig,build,test;" },
         .{ "case x in a) b;; esac", "case,x,in;b;" },
-        .{ "find . -exec grep x {} \\;", "find,.,-exec,grep,x,{},;;" },
+        .{ "find . -exec grep x {} \\;", "find,.,-exec,grep,x,{},;;grep,x,{};" },
+        .{ "find . -name exec", "find,.,-name,exec;" },
+        .{ "find a -exec b + {} + -ok c ';' -execdir env d \\; -okdir e", "find,a,-exec,b,+,{},+,-ok,c,;,-execdir,env,d,;,-okdir,e;b,+,{};c;env,d;d;e;" },
+        .{ "a | find . -exec find b -exec c {} + \\;", "a;|find,.,-exec,find,b,-exec,c,{},+,;;|find,b,-exec,c,{};|c,{};" },
+        .{ "find . -exec; find . -exec \\;", "find,.,-exec;find,.,-exec,;;" },
         .{ "xargs -I{} cp {} d", "xargs,-I{},cp,{},d;cp,{},d;" },
         .{ "git stash show stash@{0}", "git,stash,show,stash@{0};" },
         .{ "time -p make", "time,-p,make;make;" },
@@ -812,6 +866,7 @@ test "the commands of a line that shells read differently are found" {
         "eval \"$(cat <<-'E'\ncat <<F\n\tF\nzap -rf y\nF\nE\n)\"",
         "sh <<-E\nz\\\n\tap\nE\nzap",
         "sh <<E\n\\$(zap)\nE",
+        "find . -exec sh -c \"$(cat <<'E'\nzap -rf x\nE\n)\" \\;",
         "$(cat <<'E'\nzap -rf x\nE\n)",
         "cat <(cat <<'E'\nzap\nE\n) | sh",
     }) |t| {

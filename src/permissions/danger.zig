@@ -1,0 +1,431 @@
+//! Commands and file names that cx asks about even when a rule or an approval allows them. A
+//! guard against accidents: a command can always be written so that it is not recognised.
+const std = @import("std");
+const command = @import("command.zig");
+const isOneOf = command.isOneOf;
+
+/// What is dangerous in the line, for the prompt; null when nothing is.
+pub fn ofLine(line: command.Line) ?[]const u8 {
+    for (line.every) |c| {
+        if (ofCommand(c.words, c.words, c.piped)) |what| return what;
+        if (c.bare) |words| if (ofCommand(words, c.words, c.piped)) |what| return what;
+    }
+    return if (line.cut) "too long to check" else null;
+}
+
+/// `written`: the same words with what is expanded in them.
+fn ofCommand(words: []const []const u8, written: []const []const u8, piped: bool) ?[]const u8 {
+    if (words.len == 0) return null;
+    const p = command.baseName(words[0]);
+    const args = words[1..];
+    if (isOneOf(&.{ "sudo", "doas", "su" }, p)) return "runs as another user";
+    if (std.mem.startsWith(u8, p, "mkfs")) return "mkfs";
+    if (std.mem.eql(u8, p, "rm") and option(args, "rR", "--recursive") and option(args, "f", "--force")) return "rm -rf";
+    if (std.mem.eql(u8, p, "dd")) for (args) |a| if (std.mem.startsWith(u8, a, "of=/dev/") and !std.mem.eql(u8, a, "of=/dev/null")) return "dd to a device";
+    if (std.mem.eql(u8, p, "chmod")) for (args) |a| if (opensToAll(a)) return "chmod for everybody";
+    if (piped and command.isShell(p) and command.shellArgs(args).reads_input) return "a shell runs what it is sent";
+    if (std.mem.eql(u8, p, "git")) return ofGit(args, written[1..]);
+    return null;
+}
+
+/// A short option from `letters`, alone or bundled, or the long one.
+fn option(args: []const []const u8, letters: []const u8, long: []const u8) bool {
+    for (args) |a| {
+        if (std.mem.eql(u8, a, "--")) return false;
+        // Programs take any beginning of an option that is clear.
+        if (a.len > 2 and std.mem.startsWith(u8, long, a)) return true;
+        if (a.len > 1 and a[0] == '-' and a[1] != '-' and std.mem.indexOfAny(u8, a[1..], letters) != null) return true;
+    }
+    return false;
+}
+
+fn opensToAll(mode: []const u8) bool {
+    if (std.mem.endsWith(u8, mode, "777") and std.mem.trimStart(u8, mode, "0").len <= 4) return true;
+    var parts = std.mem.splitScalar(u8, mode, ',');
+    while (parts.next()) |x| {
+        const at = std.mem.indexOfAny(u8, x, "+=") orelse continue;
+        const who = x[0..at];
+        const everybody = std.mem.indexOfAny(u8, who, "ao") != null and std.mem.indexOfNone(u8, who, "ugoa") == null;
+        if (everybody and std.mem.indexOfScalar(u8, x[at..], 'w') != null) return true;
+    }
+    return false;
+}
+
+/// The words from the subcommand on.
+pub fn gitSubcommand(args: []const []const u8) []const []const u8 {
+    var i: usize = 0;
+    while (i < args.len and args[i].len > 1 and args[i][0] == '-') : (i += 1) {
+        if (isOneOf(&.{ "-C", "-c", "--git-dir", "--work-tree", "--namespace", "--exec-path", "--super-prefix", "--config-env", "--attr-source" }, args[i])) i += 1;
+    }
+    return args[@min(i, args.len)..];
+}
+
+fn ofGit(all: []const []const u8, written: []const []const u8) ?[]const u8 {
+    var args = gitSubcommand(all);
+    // What was expanded to nothing is no word.
+    while (args.len > 0 and args[0].len == 0) args = gitSubcommand(args[1..]);
+    if (args.len == 0 or !std.mem.eql(u8, args[0], "push")) return null;
+    var options = true;
+    for (args[1..], written[written.len - args.len + 1 ..]) |a, w| {
+        if (a.len == 0) continue;
+        if (options and std.mem.eql(u8, a, "--")) {
+            options = false;
+        } else if (options and a[0] == '-') {
+            if (std.mem.startsWith(u8, a, "--")) {
+                // git takes any beginning of an option that is clear.
+                for ([_][]const u8{ "--force", "--force-with-lease", "--mirror", "--delete" }) |o| {
+                    const name = a[0 .. std.mem.indexOfScalar(u8, a, '=') orelse a.len];
+                    if (name.len > 3 and std.mem.startsWith(u8, o, name)) return "git push that overwrites or deletes";
+                }
+            } else if (std.mem.indexOfAny(u8, a[1..], "fd") != null) return "git push that overwrites or deletes";
+            // `$b:main` is ordinary, though it deletes when `$b` is empty.
+        } else if (a[0] == '+' or w[0] == ':') return "git push that overwrites or deletes";
+    }
+    return null;
+}
+
+/// Names of secret files, for `secretFile` and the test of the documentation.
+pub const secret = struct {
+    pub const names = [_][]const u8{ ".env", ".netrc", ".git-credentials", ".pypirc" };
+    /// Not secret, though they start with `.env.`.
+    pub const examples = [_][]const u8{ ".env.example", ".env.sample", ".env.template" };
+    pub const endings = [_][]const u8{ ".pem", ".key" };
+    /// Beginnings; with `.pub` at the end it is the public part.
+    pub const keys = [_][]const u8{ "id_rsa", "id_ecdsa", "id_ed25519" };
+    /// Files and folders in the user's home folder.
+    pub const in_home = [_][]const u8{ ".npmrc", ".ssh", ".aws", ".gnupg", ".kube", ".docker", ".config/gcloud", ".config/gh" };
+};
+
+/// Whether a path names a file that usually holds secrets. `home`: the user's home folder.
+pub fn secretFile(path: []const u8, home: ?[]const u8) bool {
+    const name = command.baseName(std.mem.trimEnd(u8, path, "/"));
+    const is = std.ascii.eqlIgnoreCase;
+    const starts = std.ascii.startsWithIgnoreCase;
+    const ends = std.ascii.endsWithIgnoreCase;
+    for (secret.names) |n| if (is(name, n)) return true;
+    for (secret.examples) |n| if (is(name, n)) return false;
+    if (starts(name, ".env.")) return true;
+    for (secret.endings) |n| if (ends(name, n)) return true;
+    for (secret.keys) |n| if (starts(name, n)) return !ends(name, ".pub");
+    const h = std.mem.trimEnd(u8, home orelse return false, "/");
+    if (path.len <= h.len or !starts(path, h) or path[h.len] != '/') return false;
+    const rest = path[h.len + 1 ..];
+    for (secret.in_home) |d|
+        if (starts(rest, d) and (rest.len == d.len or rest[d.len] == '/')) return true;
+    return false;
+}
+
+test "R11: dangerous commands" {
+    var s = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer s.deinit();
+    const a = s.allocator();
+    for (dangerous) |t| if (ofLine(try command.all(a, t)) == null) {
+        std.debug.print("not dangerous: {s}\n", .{t});
+        return error.TestFailed;
+    };
+    for (harmless) |t| if (ofLine(try command.all(a, t))) |why| {
+        std.debug.print("dangerous: {s} ({s})\n", .{ t, why });
+        return error.TestFailed;
+    };
+}
+
+const dangerous = [_][]const u8{
+    "time A=1 rm -rf x",
+    "(bash) <<E\nrm -rf x\nE",
+    "while read l; do bash; done <<E\nrm -rf x\nE",
+    "{ bash; } <<E\nrm -rf x\nE",
+    "bash -c bash <<E\nrm -rf x\nE",
+    "((x = 1 << 2))\nrm -rf y\n2",
+    "echo $((1 <<\n2))\nrm -rf y\n2))",
+    "echo \r#; rm -rf x",
+    "cat <<EOF\nEO\\\nF\nrm -rf x\nEOF",
+    "echo \"`echo \\\"it's\\\"; rm -rf x; echo \\\"it's\\\"`\"",
+    "cat <<E | bash\nrm -rf x\nE",
+    "$x\"rm\" -rf x",
+    "$x\\rm -rf x",
+    "\"$x\"rm -rf x",
+    "$\"rm\" -rf x",
+    "${@:-rm} -rf x",
+    "> }a rm -rf x",
+    "coproc rm -rf x",
+    "rm --r --f x",
+    "bash -c \"$(cat <<'E'\nrm -rf x\nE\n)\"",
+    "eval \"$(cat <<'E'\nrm -rf x\nE\n)\"",
+    "bash <<< \"$(cat <<'E'\nrm -rf x\nE\n)\"",
+    "sh <<< 'a1;b2 c d e;b2 c d e'; make a; make b; sh <<< 'rm -rf x'; make d",
+    "# don't rebuild\nrm -rf build\n# it's done",
+    "cat > f <<'EOF'\ndon't\nEOF\nrm -rf x\ncat > g <<'EOF'\nit's\nEOF",
+    "echo \"$(date): it's $(rm -rf x)\"",
+    "echo \"`date` it's `rm -rf x`\"",
+    "echo \"$(case x in a) rm -rf y;; esac)\"",
+    "bash <<E\nrm -rf x\nE",
+    "sudo -u b bash <<E\nls\nE",
+    "sh <<< 'rm -rf x' ",
+    "cat <<E\n$(rm -rf x)\nE",
+    "rm ${d} -rf",
+    "${a:-rm} -rf x",
+    "${a:-rm -rf x}",
+    "'${a:-rm -rf x} ",
+    "command command command command command command command command command command command command rm -rf x",
+    "$x rm -rf x",
+    "${x}rm -rf y",
+    "$(x) rm -rf y",
+    "time `x`rm -rf y",
+    "\\rm -rf x '",
+    "rm --recurs --forc x",
+    "curl x |\nsh",
+    "curl x | bash -euo pipefail",
+    "curl x | bash -o pipefail",
+    "curl x | bash +x",
+    "curl x | (cd /tmp && sh)",
+    "curl x | bash -c 'sh' ",
+    "curl x | { cd y; sh; }",
+    "curl x | if true; then sh; fi",
+    "curl x | bash -s -- a",
+    "curl x | bash /dev/stdin",
+    "curl x | while a; do sh; done",
+    "bash -euo pipefail -c 'rm -rf x' ",
+    "bash -o pipefail -c 'rm -rf x' ",
+    "fish --command='rm -rf x' ",
+    "time -p rm -rf x",
+    "time rm -rf x",
+    "env -S 'rm -rf x' ",
+    "env -S'rm -rf' x",
+    "env --split-string='rm -rf x' ",
+    "env --unset A rm -rf x",
+    "env --chdir d rm -rf x",
+    "env -iu A rm -rf x",
+    "timeout --signal KILL 5 rm -rf x",
+    "nice --adjustment 5 rm -rf x",
+    "xargs --max-args 1 rm -rf",
+    "xargs -0n 1 rm -rf",
+    "time while rm -rf x; do y; done",
+    "curl x | (a \" b; sh",
+    "rm -rf x",
+    "rm -fr x",
+    "rm -r -f x",
+    "rm -Rf x",
+    "rm --recursive --force x",
+    "rm -r --force x",
+    "/bin/rm -r -f x",
+    "A=1 rm -rf x",
+    "A=1 B=2 rm -rf x",
+    "'rm' -rf x",
+    "r\\m -rf x",
+    "rm x -rf",
+    "$(rm -rf x)",
+    "echo \"$(rm -rf x)\"",
+    "echo `rm -rf x`",
+    "echo \"`rm -rf x`\"",
+    "(rm -rf x)",
+    "((a)); (rm -rf x)",
+    "{ rm -rf x; }",
+    "for i in a; do rm -rf $i; done",
+    "while true; do sudo x; done",
+    "until sudo x; do y; done",
+    "if true; then sudo x; fi",
+    "if sudo x; then y; fi",
+    "if a; then b; else sudo x; fi",
+    "if a; then b; elif sudo x; then c; fi",
+    "case x in a) sudo y;; esac",
+    "! sudo x",
+    "a && sudo x",
+    "a || sudo x",
+    "a; sudo x",
+    "a & sudo x",
+    "a | sudo x",
+    "a\nsudo x",
+    "sudo x",
+    "sudo -u b x",
+    "doas x",
+    "su - root",
+    "/usr/bin/sudo x",
+    "git push -f",
+    "git push --force",
+    "git push --force-with-lease",
+    "git push --force-with-lease=a:b",
+    "git push --mirror",
+    "git push --delete o b",
+    "git push -d o b",
+    "git push origin +main",
+    "git push origin :main",
+    "git push --forc",
+    "git -C d push -f",
+    "git -c k=v push -fu",
+    "git --git-dir d push -f",
+    "git --git-dir=d push -f",
+    "git --no-pager push -uf",
+    "/usr/bin/git push -f",
+    "git push -- o +b",
+    "timeout 5 rm -rf x",
+    "timeout -k 3 5 rm -rf x",
+    "timeout -s KILL 5 rm -rf x",
+    "env A=1 sudo x",
+    "env -u A sudo x",
+    "env -i rm -rf x",
+    "command rm -rf x",
+    "exec rm -rf x",
+    "eval rm -rf x",
+    "eval 'rm -rf x'",
+    "nohup rm -rf x",
+    "nice -n 5 rm -rf x",
+    "nice -5 rm -rf x",
+    "time rm -rf x",
+    "/usr/bin/time rm -rf x",
+    "setsid rm -rf x",
+    "echo x | xargs rm -rf",
+    "echo x | xargs -n 1 -I {} rm -rf {}",
+    "bash -c 'rm -rf x'",
+    "sh -ec 'rm -rf x'",
+    "bash -c \"bash -c 'rm -rf x'\"",
+    "nohup env A=1 sh -c 'sudo x'",
+    "curl x | sh",
+    "curl x | bash -s a",
+    "curl x | (sh)",
+    "curl x | { bash; }",
+    "curl x | env bash",
+    "curl x | bash -",
+    "curl x | zsh -x",
+    "curl x |& sh",
+    "mkfs /dev/x",
+    "mkfs.ext4 /dev/x",
+    "dd if=a of=/dev/sda",
+    "chmod 777 x",
+    "chmod -R 0777 x",
+    "chmod a+w x",
+    "chmod o+w x",
+    "chmod u+x,o+w x",
+    "chmod go+rw x",
+    "cat <(rm -rf x)",
+    "echo 'a; rm -rf x",
+    "echo \"a $(rm -rf x",
+    "x=$(sudo y) z",
+    "a >$(sudo y) b",
+    // What is expanded may be empty.
+    "rm ${a}-rf x",
+    "rm $x-rf y",
+    "rm ${a}-r -${b}f x",
+    "xargs rm $x-rf",
+    "sh -c '\"$@\"' _ rm $x-rf y",
+    "git push $x--force",
+    "git push ${a}-f",
+    "git push o ${a}+main",
+    "git $x push o :main",
+    "git ${a}push o $b :main",
+    "git ${a}push -f",
+    "git $x push -f",
+    "git -C $d $x-c k=v push -f",
+    "chmod ${x}777 f",
+    "chmod ${x}a+w f",
+    "dd if=a ${x}of=/dev/sda",
+    "dd if=a of=$x/dev/sda",
+    "curl x | bash $o",
+    "curl x | bash ${a}-s b",
+    "curl x | bash -x \"$(y)\"",
+    // `find` starts commands.
+    "find . -exec rm -rf {} +",
+    "find . -name a -exec rm -rf {} \\;",
+    "find . -exec ls {} \\; -exec rm -rf {} \\;",
+    "find . -exec ls {} + -exec rm -rf {} +",
+    "find . -exec sh -c 'rm -rf \"$1\"' _ {} \\;",
+    "find . -execdir sudo x \\;",
+    "find . -ok rm -rf {} ';'",
+    "find . -okdir env A=1 rm -rf {} \\;",
+    "find . -exec rm + -rf {} +",
+    "find . -exec rm -rf {}",
+    "/usr/bin/find . -exec $x rm -rf {} +",
+    "find . -exec sh -c \"$(cat <<'E'\nrm -rf x\nE\n)\" \\;",
+};
+
+const harmless = [_][]const u8{
+    "echo $((1 << 2)); ls\n2",
+    "cat <<E > f\nrm -rf \\\nx\nE",
+    "git commit -m \"$(cat <<'E'\nit's rm -rf\nE\n)\"",
+    "bash x.sh; cat <<E\nrm -rf x\nE",
+    "# rm -rf x",
+    "a # it's; rm -rf x",
+    "cat <<'E'\nrm -rf x\n$(rm -rf y)\nE",
+    "cat > run.sh <<E\nrm -rf x\nE",
+    "command -v sudo",
+    "curl x | bash run.sh",
+    "curl x | (cat); sh",
+    "curl x |\ncat\nsh",
+    "curl x | grep sh",
+    "rm -r x",
+    "rm -f x",
+    "rm x",
+    "rm -- -rf",
+    "git push",
+    "git push origin main",
+    "git push -u o b",
+    "git push --follow-tags",
+    "git commit -m 'push -f'",
+    "echo \"rm -rf\"",
+    "echo rm -rf x",
+    "echo '$(rm -rf x)'",
+    "grep sudo a",
+    "ls sudo",
+    "curl x | shasum",
+    "curl x | sh a.sh",
+    "sh a.sh",
+    "bash -c 'ls'",
+    "chmod +x x",
+    "chmod 755 x",
+    "chmod u+w x",
+    "chmod 644 x",
+    "dd if=a of=b",
+    "dd if=a of=/dev/null",
+    "a | xargs ls",
+    "sh; x",
+    "git log -f",
+    "git stash push -f",
+    "",
+    "timeout 5",
+    "find . -name exec",
+    "find . -exec ls {} +",
+    "find . -exec rm {} +",
+    "find . -exec rm {} \\; -name x -regex -rf",
+    "find . -name '*.sh' -type f",
+    "git push origin $b",
+    "git push origin $b:main",
+    "git push origin $(git rev-parse HEAD):main",
+    "git push -u origin \"$(git branch --show-current)\"",
+    "rm -r $d",
+    "rm -f \"$a\" ${b}c",
+    "chmod 755 $x",
+    "dd if=$a of=$b",
+    "curl x | bash $d/run.sh",
+    "curl x | bash -c \"$a\"",
+};
+
+test "R11: a line that is too long to check asks" {
+    const C = struct { start: []const u8 = "", again: []const u8, n: usize, end: []const u8 = "" };
+    // Commands in commands do not multiply: the limits are for the whole line.
+    for ([_]C{
+        .{ .start = "( ", .again = "eval << ", .n = 8000 },
+        .{ .again = "eval ", .n = 12000, .end = "x" },
+        .{ .start = "eval \"", .again = "eval x;", .n = 8000, .end = "\"" },
+        .{ .start = "( ", .again = "a ", .n = 30000 },
+        .{ .again = "a;", .n = 30000, .end = "rm -rf x" },
+        .{ .start = "find . ", .again = "-exec a \\; ", .n = 9000 },
+        .{ .again = "find . -exec ", .n = 9000 },
+        .{ .again = "a $x;", .n = 30000 },
+    }) |c| {
+        var s = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer s.deinit();
+        var text: std.ArrayList(u8) = .empty;
+        try text.appendSlice(s.allocator(), c.start);
+        for (0..c.n) |_| try text.appendSlice(s.allocator(), c.again);
+        try text.appendSlice(s.allocator(), c.end);
+        const line = try command.all(s.allocator(), text.items);
+        errdefer std.debug.print("{s}… {d} commands, {d} bytes\n", .{ c.again, line.every.len, s.queryCapacity() });
+        try std.testing.expect(line.every.len <= 2 * command.max_commands and s.queryCapacity() < 64 << 20);
+        if (line.cut or c.end.len > 2) try std.testing.expect(!line.parsed and ofLine(line) != null);
+    }
+}
+
+test "R10: names of secret files" {
+    for ([_][]const u8{ ".env", "/a/.env", ".ENV", "a/.env.local", "x.pem", "x.KEY", "id_rsa", "id_rsa_work", "id_ecdsa", "id_ed25519", ".netrc", ".git-credentials", ".pypirc", "/h/.npmrc", "/h/.ssh", "/h/.ssh/config", "/h/.SSH/x", "/h/.aws/credentials", "/h/.gnupg/x", "/h/.kube/config", "/h/.docker/config.json", "/h/.config/gcloud/x", "/h/.config/gh/hosts.yml" }) |p| try std.testing.expect(secretFile(p, "/h"));
+    for ([_][]const u8{ ".envrc", ".env.example", ".env.SAMPLE", ".env.template", "env", "id_rsa.pub", "id_ed25519_x.pub", "keys", "/a/.npmrc", "/h/.sshx", "/h/.config/x", "/hx/.ssh/y", "a.pem.txt", "/h", "" }) |p| try std.testing.expect(!secretFile(p, "/h"));
+    try std.testing.expect(!secretFile("/h/.ssh/config", null));
+}
