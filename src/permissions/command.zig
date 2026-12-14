@@ -532,6 +532,16 @@ pub fn behind(arena: std.mem.Allocator, words: []const []const u8) !Behind {
     return if (i < words.len) .{ .words = words[i..] } else .none;
 }
 
+/// When word `i` of a `find` starts a command: where that ends, which is a `;`, a `+` after
+/// `{}`, or the end.
+pub fn findCommandEnd(words: []const []const u8, i: usize) ?usize {
+    if (i >= words.len or !isOneOf(&.{ "-exec", "-execdir", "-ok", "-okdir" }, words[i])) return null;
+    for (words[i + 1 ..], i + 1..) |w, k| {
+        if (std.mem.eql(u8, w, ";") or (std.mem.eql(u8, w, "+") and std.mem.eql(u8, words[k - 1], "{}"))) return k;
+    }
+    return words.len;
+}
+
 /// The commands that `find` starts. The program is the first word.
 const Started = struct {
     words: []const []const u8,
@@ -541,13 +551,8 @@ const Started = struct {
         if (s.words.len == 0 or !std.mem.eql(u8, baseName(s.words[0]), "find")) return null;
         while (s.i < s.words.len) {
             s.i += 1;
-            if (!isOneOf(&.{ "-exec", "-execdir", "-ok", "-okdir" }, s.words[s.i - 1])) continue;
             const start = s.i;
-            // To a `;`, or a `+` after `{}`.
-            while (s.i < s.words.len) : (s.i += 1) {
-                const w = s.words[s.i];
-                if (std.mem.eql(u8, w, ";") or (std.mem.eql(u8, w, "+") and std.mem.eql(u8, s.words[s.i - 1], "{}"))) break;
-            }
+            s.i = findCommandEnd(s.words, start - 1) orelse continue;
             if (s.i > start) return s.words[start..s.i];
         }
         return null;

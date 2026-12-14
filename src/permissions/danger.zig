@@ -26,7 +26,31 @@ fn ofCommand(words: []const []const u8, written: []const []const u8, piped: bool
     // Only as written: `x | while read f; do bash "$f"; done` is ordinary.
     if (piped and words.ptr == written.ptr and command.isShell(p) and command.shellArgs(args).reads_input) return "a shell runs what it is sent";
     if (std.mem.eql(u8, p, "git")) return ofGit(args, written[1..]);
+    if (std.mem.eql(u8, p, "find") and findDeletes(args)) return "find -delete";
     return null;
+}
+
+/// What takes the next word in every `find` that knows it; also `-newerXY`.
+const find_values = [_][]const u8{
+    "-amin",  "-anewer", "-atime",  "-Bmin",       "-Bnewer",    "-Btime",     "-cmin",      "-cnewer",   "-ctime",
+    "-flags", "-fls",    "-fprint", "-fprint0",    "-fstype",    "-gid",       "-group",     "-ilname",   "-iname",
+    "-inum",  "-ipath",  "-iregex", "-iwholename", "-links",     "-lname",     "-maxdepth",  "-mindepth", "-mmin",
+    "-mtime", "-name",   "-path",   "-perm",       "-printf",    "-regex",     "-regextype", "-samefile", "-size",
+    "-type",  "-uid",    "-used",   "-user",       "-wholename", "-xattrname", "-xtype",
+};
+
+fn findDeletes(args: []const []const u8) bool {
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        const a = args[i];
+        if (std.mem.eql(u8, a, "-delete")) return true;
+        if (isOneOf(&find_values, a) or std.mem.startsWith(u8, a, "-newer")) {
+            i += 1;
+        } else if (std.mem.eql(u8, a, "-fprintf")) {
+            i += 2;
+        } else if (command.findCommandEnd(args, i)) |end| i = end; // a command, judged by itself
+    }
+    return false;
 }
 
 /// Whether `a` can be short options of a program that has the options `all`. `$tmp-files`
@@ -88,7 +112,12 @@ fn ofGit(all: []const []const u8, written: []const []const u8) ?[]const u8 {
     var args = gitSubcommand(all);
     // What was expanded to nothing is no word.
     while (args.len > 0 and args[0].len == 0) args = gitSubcommand(args[1..]);
-    if (args.len == 0 or !std.mem.eql(u8, args[0], "push")) return null;
+    if (args.len == 0) return null;
+    if (std.mem.eql(u8, args[0], "clean")) {
+        const deletes = cleansUnforced(all[0 .. all.len - args.len]) or cleanForced(args[1..], written[written.len - args.len + 1 ..]);
+        return if (deletes) "git clean -f" else null;
+    }
+    if (!std.mem.eql(u8, args[0], "push")) return null;
     var options = true;
     for (args[1..], written[written.len - args.len + 1 ..]) |a, w| {
         if (a.len == 0) continue;
@@ -110,6 +139,43 @@ fn ofGit(all: []const []const u8, written: []const []const u8) ?[]const u8 {
         } else if (a[0] == '+' or w[0] == ':') return "git push that overwrites or deletes";
     }
     return null;
+}
+
+/// `-n` beside it makes no difference here: a later `--no-dry-run` takes it back.
+fn cleanForced(args: []const []const u8, written: []const []const u8) bool {
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        const a = args[i];
+        if (std.mem.eql(u8, a, "--")) return false;
+        if (std.mem.startsWith(u8, a, "--")) {
+            // git takes any beginning of an option that is clear.
+            if (std.mem.startsWith(u8, "--force", a)) return true;
+            if (std.mem.startsWith(u8, "--exclude", a)) i += 1;
+        } else if (isShort(a, written[i], "dfinqxXe")) {
+            // What follows `e` is its value, or else the next word is.
+            const e = std.mem.indexOfScalar(u8, a, 'e') orelse a.len;
+            if (std.mem.indexOfScalar(u8, a[0..e], 'f') != null) return true;
+            if (e + 1 == a.len) i += 1;
+        }
+    }
+    return false;
+}
+
+/// Whether git's options before `clean` let it delete without `-f`.
+fn cleansUnforced(options: []const []const u8) bool {
+    for (options, 0..) |o, i| {
+        const key = "clean.requireForce=";
+        const next = if (i + 1 < options.len) options[i + 1] else "";
+        if (std.mem.eql(u8, o, "-c") and std.ascii.startsWithIgnoreCase(next, key)) {
+            for ([_][]const u8{ "true", "yes", "on", "1" }) |v| {
+                if (std.ascii.eqlIgnoreCase(next[key.len..], v)) break;
+            } else return true;
+        }
+        // The value is in a variable.
+        const from_env = if (std.mem.eql(u8, o, "--config-env")) next else if (std.mem.cutPrefix(u8, o, "--config-env=")) |v| v else "";
+        if (std.ascii.startsWithIgnoreCase(from_env, key)) return true;
+    }
+    return false;
 }
 
 /// Names of secret files, for `secretFile` and the test of the documentation.
@@ -372,9 +438,105 @@ const dangerous = [_][]const u8{
     "find . -exec rm -rf {}",
     "/usr/bin/find . -exec $x rm -rf {} +",
     "find . -exec sh -c \"$(cat <<'E'\nrm -rf x\nE\n)\" \\;",
+    "find . -delete",
+    "find -delete",
+    "find . -name x -delete",
+    "find . -delete -name x",
+    "find . '(' -name a -o -delete ')'",
+    "find . \\( -type f -delete \\)",
+    "find . ! -name a -delete",
+    "find . -name -name -delete",
+    "find . -name -exec -delete",
+    "find . -depth -delete",
+    "find . -fprintf a b -delete",
+    "find . -newermt 2020-01-01 -delete",
+    "find . -exec ls {} \\; -delete",
+    "find . -exec ls {} + -delete",
+    "find . -name $x -delete",
+    "find . -name \"$(x)\" -delete",
+    "find . $x-delete",
+    "/usr/bin/find . -delete",
+    "env A=1 find . -delete",
+    "echo a | xargs find -delete",
+    "bash -c 'find . -delete'",
+    "find . -exec find {} -delete \\;",
+    "a && $(find . -delete)",
+    "git clean -f",
+    "git clean -fd",
+    "git clean -xdf",
+    "git clean -d -x -f",
+    "git clean --force",
+    "git clean --forc",
+    "git clean --f",
+    "git clean a -f",
+    "git clean -qf -- a",
+    "git clean -e a -f",
+    "git clean -ea -f",
+    "git clean --exclude a -f",
+    "git clean --exclude=a -f",
+    "git clean -fe a",
+    "git clean -e $x -f",
+    "git clean -e$x -f",
+    "git clean $x-f",
+    "git clean $x -f",
+    "git $x clean -f",
+    "git ${a}clean -f",
+    "/usr/bin/git clean -f",
+    "git -C d clean -f",
+    "git --git-dir d --work-tree=e clean -fd",
+    "git -c a.b=c clean -f",
+    // git deletes nothing with both, but for a later `--no-dry-run`.
+    "git clean -nf",
+    "git clean -n -f --no-dry-run",
+    "git -c clean.requireForce=false clean",
+    "git -c CLEAN.requireforce=0 clean -d",
+    "git -c clean.requireForce= clean",
+    "git -c clean.requireForce=$x clean",
+    "git -C d -c a=b -c clean.requireForce=no clean x",
+    "git --config-env=clean.requireForce=X clean",
+    "git --config-env clean.requireForce=X clean",
+    "timeout 5 git clean -f",
+    "nohup env A=1 git clean -f",
+    "echo a | xargs git clean -f",
+    "find . -exec git clean -f {} +",
+    "sh -c 'git clean -fdx'",
 };
 
 const harmless = [_][]const u8{
+    "find . -name -delete",
+    "find . -path -delete -print",
+    "find . -newer -delete",
+    "find . -fprintf -delete -delete",
+    "find . -exec echo -delete \\;",
+    "find . -exec echo -delete {} +",
+    "find . -name x-delete",
+    "find . -name $x-delete",
+    "find delete",
+    "find . -name '*.o' -print",
+    "grep -delete a",
+    "echo find . -delete",
+    "git clean",
+    "git clean -n",
+    "git clean -nd",
+    "git clean --dry-run",
+    "git clean -dxn a",
+    "git clean -- -f",
+    "git clean -n -- --force",
+    "git clean -e f",
+    "git clean -ef",
+    "git clean -ne -f",
+    "git clean -e -f",
+    "git clean --exclude -f",
+    "git clean --exc --force",
+    "git clean -n $USER-files",
+    "git -c clean.requireForce=true clean",
+    "git -c clean.requireForce clean",
+    "git -c clean.requireForceX=false clean",
+    "git -c clean.requireForce=false status",
+    "git -C clean.requireForce=false clean",
+    "git checkout clean -f",
+    "git commit -m 'clean -f'",
+    "git log clean -f",
     "echo $((1 << 2)); ls\n2",
     "cat <<E > f\nrm -rf \\\nx\nE",
     "git commit -m \"$(cat <<'E'\nit's rm -rf\nE\n)\"",
