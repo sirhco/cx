@@ -145,11 +145,7 @@ pub fn cut(arena: std.mem.Allocator, spans: []const Span, width: usize) !Row {
 
 /// Safe text without line breaks and tabs.
 pub fn oneLine(arena: std.mem.Allocator, text: []const u8) ![]const u8 {
-    const t = try shared.sanitize.strip(arena, text);
-    for (t) |*b| if (b.* == '\n' or b.* == '\t') {
-        b.* = ' ';
-    };
-    return t;
+    return shared.sanitize.line(arena, text);
 }
 
 /// The best matches of `pattern` among `texts`, best first, at most `out.len`. Equal ones keep

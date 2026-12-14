@@ -166,7 +166,7 @@ pub fn execute(ctx: Ctx, a: AskArgs, out: *std.Io.Writer, err: *std.Io.Writer) !
 
     const rt = runtime.Runtime.initWith(gpa, ctx.io, ctx.env, ctx.cwd, err) catch |e| {
         if (e == error.ConfigInvalid) {
-            try fail(err, config.lastError());
+            try fail(gpa, err, config.lastError());
         } else try err.print("cx: could not start: {t}\n", .{e});
         return 1;
     };
@@ -177,7 +177,7 @@ pub fn execute(ctx: Ctx, a: AskArgs, out: *std.Io.Writer, err: *std.Io.Writer) !
     // then config, then CX_MODEL. A new session needs one before it is created.
     const fallback_model = rt.cfg.model orelse nonEmpty(ctx.env.get("CX_MODEL"));
     if (!resumed and a.model == null and fallback_model == null) {
-        try fail(err, no_model_text);
+        try fail(gpa, err, no_model_text);
         return 1;
     }
 
@@ -189,7 +189,7 @@ pub fn execute(ctx: Ctx, a: AskArgs, out: *std.Io.Writer, err: *std.Io.Writer) !
     defer if (conv_open) conv.close();
 
     const model = a.model orelse (if (resumed) nonEmpty(conv.recorded_model) else null) orelse fallback_model orelse {
-        try fail(err, no_model_text);
+        try fail(gpa, err, no_model_text);
         return 1;
     };
     if (resumed) loadConversation(conv, err) catch |e| switch (e) {
@@ -264,11 +264,11 @@ fn nonEmpty(s: ?[]const u8) ?[]const u8 {
     return if (v.len == 0) null else v;
 }
 
-/// Prints `cx: <msg>` with control bytes as '?' (messages may quote repo text).
-fn fail(err: *std.Io.Writer, msg: []const u8) !void {
-    try err.writeAll("cx: ");
-    for (msg) |c| try err.writeByte(if (c < 0x20 or c == 0x7f) '?' else c);
-    try err.writeByte('\n');
+/// Prints `cx: <msg>` in one line, safe for a terminal: messages may quote repo text.
+fn fail(gpa: std.mem.Allocator, err: *std.Io.Writer, msg: []const u8) !void {
+    const safe = try shared.sanitize.line(gpa, msg);
+    defer gpa.free(safe);
+    try err.print("cx: {s}\n", .{safe});
 }
 
 /// The words, then stdin (its trailing newlines trimmed) on a new line. Stdin that is
@@ -287,7 +287,7 @@ fn openConversation(rt: *runtime.Runtime, a: AskArgs, model: []const u8, err: *s
     var diag: runtime.conversation.Diag = .{};
     const choice: runtime.Conversation.Choice = if (a.cont) .newest else if (a.resume_id) |id| .{ .id = id } else .{ .new = model };
     return runtime.Conversation.open(&rt.store, rt.root, choice, &diag) catch |e| {
-        if (e == error.Reported) try fail(err, diag.text);
+        if (e == error.Reported) try fail(rt.gpa, err, diag.text);
         return e;
     };
 }
@@ -295,7 +295,7 @@ fn openConversation(rt: *runtime.Runtime, a: AskArgs, model: []const u8, err: *s
 fn loadConversation(conv: *runtime.Conversation, err: *std.Io.Writer) !void {
     var diag: runtime.conversation.Diag = .{};
     conv.load(&diag) catch |e| {
-        if (e == error.Reported) try fail(err, diag.text);
+        if (e == error.Reported) try fail(conv.gpa, err, diag.text);
         return e;
     };
 }
@@ -447,4 +447,11 @@ test "SIGINT, SIGTERM and SIGHUP set the cancel flag once installed, and restore
 
 test {
     _ = @import("ask_test.zig");
+}
+
+test "an error is one line without controls of the terminal" {
+    var buf: [100]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    try fail(std.testing.allocator, &w, "a\u{9b}2Jb\u{202e}c\nd\te");
+    try std.testing.expectEqualStrings("cx: abc d e\n", w.buffered());
 }

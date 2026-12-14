@@ -4,7 +4,7 @@
 //! that may match, so that the user is asked.
 const std = @import("std");
 const permissions = @import("../permissions/permissions.zig");
-const shared = @import("../shared/shared.zig");
+const keys = @import("keys.zig");
 const Rule = permissions.Rule;
 
 /// For a config error: the key, and what is wrong.
@@ -35,7 +35,7 @@ pub fn takeUser(a: std.mem.Allocator, layer: *std.json.Value, source: []const u8
             return error.Invalid;
         }
         var why: []const u8 = "";
-        const r = parse(item, source, &why) orelse {
+        const r = try parse(a, item, source, &why) orelse {
             problem.text = try std.fmt.allocPrint(a, "rule {d}: {s}", .{ n, why });
             return error.Invalid;
         };
@@ -62,7 +62,7 @@ pub fn takeProject(a: std.mem.Allocator, layer: *std.json.Value, source: []const
             continue;
         }
         var why: []const u8 = "";
-        const r = parse(item, source, &why);
+        const r = try parse(a, item, source, &why);
         if (r != null and count(rules.items) < permissions.max_rules) {
             try rules.append(a, r.?);
             continue;
@@ -77,7 +77,8 @@ pub fn takeProject(a: std.mem.Allocator, layer: *std.json.Value, source: []const
         try unclear(a, rules, if (r) |x| x.tool else toolOf(item) orelse .any, source);
     }
     if (allows > 0) try warn(a, warnings, source, "ignored {d} \"allow\" in permissions (not allowed in project config)", .{allows});
-    if (broken > 0) try warn(a, warnings, source, "permissions has {d} rules that cx does not understand (the first is rule {d}: {s}); cx will ask before the calls they could deny", .{ broken, first, first_why });
+    if (broken == 1) try warn(a, warnings, source, "permissions has 1 rule that cx does not understand (rule {d}: {s}); cx will ask before the calls it could deny", .{ first, first_why });
+    if (broken > 1) try warn(a, warnings, source, "permissions has {d} rules that cx does not understand (the first is rule {d}: {s}); cx will ask before the calls they could deny", .{ broken, first, first_why });
     if (surplus) try warn(a, warnings, source, "more than {d} permissions in the project; cx will ask before the calls that the others could deny", .{permissions.max_rules});
 }
 
@@ -89,10 +90,15 @@ pub fn warnOfStars(a: std.mem.Allocator, lists: []const []const Rule, warnings: 
     for (lists) |rules| for (rules) |r| {
         if (r.tool != .shell and r.tool != .any) continue;
         const pattern = r.pattern orelse continue;
-        const apart = try permissions.patterns.starApart(a, pattern) orelse continue;
+        const glued = try permissions.patterns.starApart(a, pattern) orelse continue;
+        // As a path the `*` means something, and apart from its word the rule would lose files.
+        if (r.tool == .any and glued.path_like) continue;
         n += 1;
         if (n > max_star_warnings) return warn(a, warnings, r.source, "more permissions end with such a *; only the first {d} are shown", .{max_star_warnings});
-        try warn(a, warnings, r.source, "in the permission \"{s}\" the last * is only that character when it is compared with a command, as it is not a word of its own; write \"{s}\" if any words may follow", .{ pattern, apart });
+        const p = try keys.shown(a, pattern);
+        if (r.tool == .any) {
+            try warn(a, warnings, r.source, "in the permission \"{s}\" for \"*\" the last * is only that character when it is compared with a command, as it is not a word of its own; the pattern still works for paths, and commands need a rule of their own for \"shell\"", .{p});
+        } else try warn(a, warnings, r.source, "in the permission \"{s}\" the last * is only that character, as it is not a word of its own; write \"{s}\" if any words may follow", .{ p, try keys.shown(a, glued.apart) });
     };
 }
 
@@ -127,7 +133,7 @@ fn toolOf(v: std.json.Value) ?permissions.RuleTool {
     return null;
 }
 
-fn parse(v: std.json.Value, source: []const u8, why: *[]const u8) ?Rule {
+fn parse(a: std.mem.Allocator, v: std.json.Value, source: []const u8, why: *[]const u8) error{OutOfMemory}!?Rule {
     if (v != .object) {
         why.* = "expected object";
         return null;
@@ -148,8 +154,12 @@ fn parse(v: std.json.Value, source: []const u8, why: *[]const u8) ?Rule {
     };
     var pattern: ?[]const u8 = null;
     if (v.object.get("pattern")) |x| {
-        if (x != .string or !permissions.patterns.valid(tool, x.string)) {
-            why.* = "pattern is not one that cx can compare";
+        if (x != .string) {
+            why.* = "pattern must be a string";
+            return null;
+        }
+        if (permissions.patterns.problem(tool, x.string)) |p| {
+            why.* = try std.fmt.allocPrint(a, "pattern {s}", .{p});
             return null;
         }
         pattern = x.string;
@@ -179,8 +189,15 @@ test "fuzz: permission_rules" {
             try warnOfStars(a, &.{rules.items}, &warnings);
             try std.testing.expect(warnings.items.len <= before + max_star_warnings + 1);
             for (rules.items) |r| if (r.pattern) |p| if (try permissions.patterns.starApart(a, p)) |apart| {
-                try std.testing.expect(!permissions.patterns.validWords(p) or (permissions.patterns.validWords(apart) and try permissions.patterns.starApart(a, apart) == null));
+                try std.testing.expect(!permissions.patterns.validWords(p) or (permissions.patterns.validWords(apart.apart) and try permissions.patterns.starApart(a, apart.apart) == null));
             };
         }
     }.one, .{ .corpus = &.{@import("fuzz_seed").slice("[{\"tool\":\"shell\",\"pattern\":\"git push *\",\"action\":\"deny\"},{\"tool\":\"edit\",\"action\":\"ask\"},{\"tool\":\"*\",\"action\":\"allow\"},1]")} });
+}
+
+test "R29: the limits and modes in the schema are those of the permissions" {
+    const types = @import("types.zig");
+    try std.testing.expectEqual(permissions.max_rules, types.max_rules);
+    try std.testing.expectEqual(permissions.max_pattern_bytes, types.max_pattern_bytes);
+    for (types.modes, permissions.Mode.names) |x, y| try std.testing.expectEqualStrings(y, x);
 }

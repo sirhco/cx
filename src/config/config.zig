@@ -19,5 +19,6 @@ test {
     _ = @import("types.zig");
     _ = @import("load.zig");
     _ = @import("permission_rules.zig");
+    _ = @import("keys.zig");
     _ = @import("schema.zig");
 }

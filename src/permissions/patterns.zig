@@ -58,37 +58,52 @@ fn ofPath(r: types.Rule, p: Target.Path, at: Places) Match {
     return if (a == .maybe or b == .maybe) .maybe else .no;
 }
 
-/// Whether cx can compare paths with `pattern`: as in `.gitignore`, without `!`, and either
-/// relative, absolute or with `~/` at its start.
-pub fn validPath(pattern: []const u8) bool {
-    if (pattern.len == 0 or pattern[0] == '!' or pattern[pattern.len - 1] == '\\') return false;
-    if (std.mem.indexOfScalar(u8, pattern, 0) != null) return false;
-    if (pattern[0] == '~' and !std.mem.startsWith(u8, pattern, "~/")) return false;
+/// Whether `pattern` can be compared with what `tool` touches.
+pub fn valid(tool: types.Tool, pattern: []const u8) bool {
+    return problem(tool, pattern) == null;
+}
+
+/// Why `pattern` cannot be compared with what `tool` touches, to follow the word "pattern".
+pub fn problem(tool: types.Tool, pattern: []const u8) ?[]const u8 {
+    if (pattern.len > types.max_pattern_bytes) return std.fmt.comptimePrint("is longer than {d} bytes", .{types.max_pattern_bytes});
+    if (pattern.len == 0) return "is empty";
+    return switch (tool) {
+        .read, .edit => pathProblem(pattern),
+        .shell => wordsProblem(pattern),
+        .web => siteProblem(pattern),
+        .any => pathProblem(pattern) orelse wordsProblem(pattern),
+    };
+}
+
+/// As in `.gitignore`, without `!`, and either relative, absolute or with `~/` at its start.
+fn pathProblem(pattern: []const u8) ?[]const u8 {
+    if (pattern[0] == '!') return "may not start with !";
+    if (pattern[pattern.len - 1] == '\\') return "may not end with \\";
+    if (std.mem.indexOfScalar(u8, pattern, 0) != null) return "has a NUL byte";
+    if (pattern[0] == '~' and !std.mem.startsWith(u8, pattern, "~/")) return "is a path, where a ~ at the start needs a / after it";
     const body = if (pattern[0] == '/') pattern[1..] else pattern;
     const inner = if (std.mem.endsWith(u8, body, "/")) body[0 .. body.len - 1] else body;
     // These would never match, as paths do not have them.
     var parts = std.mem.splitScalar(u8, inner, '/');
-    while (parts.next()) |p| if (command.isOneOf(&.{ "", ".", ".." }, p)) return false;
-    return true;
+    while (parts.next()) |p| {
+        if (p.len == 0) return "is a path, and a path may not have empty parts";
+        if (command.isOneOf(&.{ ".", ".." }, p)) return "is a path, and a path may not have . or .. as a part, such as ./ or ../";
+    }
+    return null;
 }
 
 /// A host, with or without a port, or `*.` and a domain.
-pub fn validSite(pattern: []const u8) bool {
+fn siteProblem(pattern: []const u8) ?[]const u8 {
+    if (std.mem.indexOf(u8, pattern, "://") != null) return "is a site, which is a host without https://";
     const host = if (std.mem.startsWith(u8, pattern, "*.")) pattern[2..] else pattern;
-    if (host.len == 0 or host[0] == '.' or host[host.len - 1] == '.') return false;
-    for (host) |c| if (c <= 0x20 or c == 0x7f or std.mem.indexOfScalar(u8, "*/?#@", c) != null) return false;
-    return std.mem.indexOf(u8, host, "..") == null;
-}
-
-/// Whether `pattern` can be compared with what `tool` touches.
-pub fn valid(tool: types.Tool, pattern: []const u8) bool {
-    if (pattern.len > types.max_pattern_bytes) return false;
-    return switch (tool) {
-        .read, .edit => validPath(pattern),
-        .shell => validWords(pattern),
-        .web => validSite(pattern),
-        .any => validPath(pattern) and validWords(pattern),
+    for (host) |c| switch (c) {
+        '/', '?', '#' => return "is a site, which is a host without a path",
+        '*' => return "may have a * only at the start of a site, as in *.example.com",
+        0...0x20, 0x7f, '@' => return "is a site, which has no spaces, control characters or @",
+        else => {},
     };
+    if (host.len == 0 or host[0] == '.' or host[host.len - 1] == '.' or std.mem.indexOf(u8, host, "..") != null) return "is a site, whose host has an empty part";
+    return null;
 }
 
 fn hasGlob(pattern: []const u8) bool {
@@ -229,39 +244,53 @@ fn bareSubcommand(args: []const []const u8, gone: bool) []const []const u8 {
 
 /// Whether `text` can be read as the words of a rule.
 pub fn validWords(text: []const u8) bool {
+    return wordsProblem(text) == null;
+}
+
+fn wordsProblem(text: []const u8) ?[]const u8 {
     var it: Words = .{ .text = text };
     var n: usize = 0;
     while (it.next()) |_| n += 1;
-    return n > 0 and !it.broken;
+    return it.broken orelse if (n == 0) "has no words" else null;
 }
 
+pub const Glued = struct {
+    /// The pattern with a word of its own for the `*`.
+    apart: []const u8,
+    /// The pattern is one word, or a `/` is in the last one.
+    path_like: bool,
+};
+
 /// Null, unless the last word of `pattern` ends with a `*` that is glued to it, such as
-/// `git push*`, and so is only that character. Then the pattern with a word of its own for it.
-pub fn starApart(a: std.mem.Allocator, pattern: []const u8) error{OutOfMemory}!?[]const u8 {
+/// `git push*`, and so is only that character.
+pub fn starApart(a: std.mem.Allocator, pattern: []const u8) error{OutOfMemory}!?Glued {
     var it: Words = .{ .text = pattern };
     var last: Words.Word = .{ .raw = "", .only_star = false };
     var end: usize = 0;
-    while (it.next()) |w| {
+    var n: usize = 0;
+    while (it.next()) |w| : (n += 1) {
         last = w;
         end = it.at;
     }
-    if (last.only_star or it.broken) return null;
+    if (last.only_star or it.broken != null) return null;
     var word = std.mem.trimEnd(u8, last.raw, "*");
     const escaped = (word.len - std.mem.trimEnd(u8, word, "\\").len) % 2 == 1;
     if (escaped and word.len < last.raw.len) word = last.raw[0 .. word.len + 1];
     if (word.len == last.raw.len) return null;
     const before = pattern[0 .. end - last.raw.len];
-    if (word.len == 0) return try std.mem.concat(a, u8, &.{ before, "*" });
+    const path_like = n == 1 or std.mem.indexOfScalar(u8, last.raw, '/') != null;
+    if (word.len == 0) return .{ .apart = try std.mem.concat(a, u8, &.{ before, "*" }), .path_like = path_like };
     // `npm run test:*` is how other agents write `npm run test *`.
     if (word.len > 1 and word[word.len - 1] == ':' and word[word.len - 2] != '\\') word.len -= 1;
-    return try std.mem.concat(a, u8, &.{ before, word, " *" });
+    return .{ .apart = try std.mem.concat(a, u8, &.{ before, word, " *" }), .path_like = path_like };
 }
 
 /// The words of a pattern, with quotes as in a shell.
 const Words = struct {
     text: []const u8,
     at: usize = 0,
-    broken: bool = false,
+    /// What is wrong with the text, as `problem` says it.
+    broken: ?[]const u8 = null,
     /// `rest` passes over empty words that the pattern does not have.
     skips_empty: bool = false,
 
@@ -305,14 +334,14 @@ const Words = struct {
         while (it.at < it.text.len) : (it.at += 1) {
             const c = it.text[it.at];
             if (c == '\\' and quote != '\'') {
-                if (it.at + 1 == it.text.len) it.broken = true else it.at += 1;
+                if (it.at + 1 == it.text.len) it.broken = "may not end with \\" else it.at += 1;
             } else if (quote != 0) {
                 if (c == quote) quote = 0;
             } else if (c == '\'' or c == '"') {
                 quote = c;
             } else if (lex.is_whitespace(c)) break;
         }
-        if (quote != 0) it.broken = true;
+        if (quote != 0) it.broken = "has a quote that is not closed";
         const raw = it.text[from..it.at];
         return .{ .raw = raw, .only_star = std.mem.eql(u8, raw, "*") };
     }

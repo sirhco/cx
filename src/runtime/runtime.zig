@@ -55,7 +55,7 @@ pub const Runtime = struct {
     pub fn initWith(gpa: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.Map, cwd_abs: []const u8, warn: *std.Io.Writer) !*Runtime {
         var loaded = try config.load(gpa, io, env, cwd_abs);
         errdefer loaded.deinit();
-        for (loaded.warnings) |text| writeWarning(warn, text) catch {};
+        for (loaded.warnings) |text| writeWarning(gpa, warn, text) catch {};
         warn.flush() catch {};
 
         const rt = try gpa.create(Runtime);
@@ -112,10 +112,11 @@ pub const Runtime = struct {
 };
 
 /// Warnings quote repo-sourced text (keys, instruction paths): control bytes become '?'.
-fn writeWarning(w: *std.Io.Writer, text: []const u8) !void {
-    try w.writeAll("cx: warning: ");
-    for (text) |c| try w.writeByte(if (c < 0x20 or c == 0x7f) '?' else c);
-    try w.writeByte('\n');
+/// `text` may quote a repository.
+fn writeWarning(gpa: std.mem.Allocator, w: *std.Io.Writer, text: []const u8) !void {
+    const safe = try shared.sanitize.line(gpa, text);
+    defer gpa.free(safe);
+    try w.print("cx: warning: {s}\n", .{safe});
 }
 
 test "initWith loads project config, finds the root, and deinit frees everything" {
@@ -156,6 +157,13 @@ test "initWith loads project config, finds the root, and deinit frees everything
     // Sessions land under the runtime's home.
     const s = try rt.store.create(rt.root, "fake/m");
     s.close();
+}
+
+test "a warning is one line without controls of the terminal" {
+    var buf: [100]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    try writeWarning(std.testing.allocator, &w, "a\u{9b}2Jb\u{202e}c\nd\te");
+    try std.testing.expectEqualStrings("cx: warning: abc d e\n", w.buffered());
 }
 
 test "initWith reports a broken config as ConfigInvalid" {

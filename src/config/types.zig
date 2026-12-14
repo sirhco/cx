@@ -44,11 +44,26 @@ pub const Config = struct {
     /// For the schema only. Always empty after loading: the rules are in `Loaded`, where the
     /// user's and the project's are apart.
     permissions: []const PermissionRule = &.{},
+
+    /// What the types do not say, for the schema.
+    pub const schema_more = struct {
+        pub const permission_mode = "\"enum\":[\"" ++ modes[0] ++ "\",\"" ++ modes[1] ++ "\",\"" ++ modes[2] ++ "\",\"" ++ modes[3] ++ "\"]";
+        pub const permissions = std.fmt.comptimePrint("\"maxItems\":{d}", .{max_rules});
+    };
 };
+
+// Those of `permissions`, which the program that writes the schema cannot import.
+pub const modes = [_][]const u8{ "ask", "accept-edits", "auto", "full-access" };
+pub const max_rules = 500;
+pub const max_pattern_bytes = 1024;
 
 pub const PermissionRule = struct {
     tool: enum { read, edit, shell, web, @"*" },
     /// Without it, the rule is for everything the tool does.
     pattern: ?[]const u8 = null,
     action: enum { allow, ask, deny },
+
+    pub const schema_more = struct {
+        pub const pattern = std.fmt.comptimePrint("\"maxLength\":{d}", .{max_pattern_bytes});
+    };
 };

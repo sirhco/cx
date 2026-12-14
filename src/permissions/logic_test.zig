@@ -318,6 +318,20 @@ test "R21: patterns that cx can compare" {
         errdefer std.debug.print("{s}\n", .{c[1]});
         try std.testing.expectEqual(c[2], patterns.valid(c[0], c[1]));
     }
+    const long = @as([t.max_pattern_bytes + 1]u8, @splat('a'));
+    for ([_]struct { t.Tool, []const u8, []const u8 }{
+        .{ .shell, &long, "longer than 1024 bytes" },                                          .{ .read, "", "empty" },                                                         .{ .any, "", "empty" },
+        .{ .read, "!x", "may not start with !" },                                              .{ .read, "x\\", "may not end with \\" },                                        .{ .edit, "a\x00", "has a NUL byte" },
+        .{ .read, "~x", "a ~ at the start needs a / after it" },                               .{ .read, "./x", "a path may not have . or .. as a part, such as ./ or ../" },   .{ .read, "a/..", "a path may not have . or .. as a part, such as ./ or ../" },
+        .{ .read, "a//b", "a path may not have empty parts" },                                 .{ .read, "/", "a path may not have empty parts" },                              .{ .shell, " ", "has no words" },
+        .{ .shell, "a 'b", "has a quote that is not closed" },                                 .{ .shell, "a \"b\\", "has a quote that is not closed" },                        .{ .shell, "a \\", "may not end with \\" },
+        .{ .any, "a 'b", "has a quote that is not closed" },                                   .{ .web, "https://a.com", "is a site, which is a host without https://" },       .{ .web, "a.com/x", "is a site, which is a host without a path" },
+        .{ .web, "a.*.com", "may have a * only at the start of a site, as in *.example.com" }, .{ .web, "*", "may have a * only at the start of a site, as in *.example.com" }, .{ .web, "u@a.com", "is a site, which has no spaces, control characters or @" },
+        .{ .web, "a..com", "is a site, whose host has an empty part" },                        .{ .web, "", "empty" },
+    }) |c| {
+        errdefer std.debug.print("{s}\n", .{c[1]});
+        try std.testing.expect(std.mem.indexOf(u8, patterns.problem(c[0], c[1]) orelse "", c[2]) != null);
+    }
 }
 
 /// One target for each row of the table in R1, and what the modes decide about it, in the
@@ -490,7 +504,7 @@ test "R21: a star glued to the last word of a command is seen, and how to set it
         .{ "a :*", "a : *" },
     }) |c| {
         errdefer std.debug.print("{s}\n", .{c[0]});
-        const got = (try patterns.starApart(a, c[0])) orelse return error.NotSeen;
+        const got = ((try patterns.starApart(a, c[0])) orelse return error.NotSeen).apart;
         try std.testing.expectEqualStrings(c[1], got);
         try std.testing.expect(patterns.validWords(got) and try patterns.starApart(a, got) == null);
     }
