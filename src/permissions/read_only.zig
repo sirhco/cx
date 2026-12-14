@@ -175,7 +175,7 @@ fn gitOption(sub: []const u8, a: []const u8) bool {
     if (isOneOf(&diff_options, a) or number(a, "-U") or number(a, "--unified=") or value(a, "--diff-filter=") != null) return true;
     if (is(u8, sub, "diff")) return isOneOf(&diff_only, a);
     if (isOneOf(&show_options, a) or value(a, "--date=") != null) return true;
-    for ([_][]const u8{ "--format=", "--pretty=" }) |o| if (value(a, o)) |f| return !checksSignatures(f);
+    for ([_][]const u8{ "--format=", "--pretty=" }) |o| if (value(a, o)) |f| return plainFormat(f);
     if (!is(u8, sub, "log")) return false;
     if (isOneOf(&log_options, a) or number(a, "-") or number(a, "--max-count=") or number(a, "--skip=")) return true;
     for ([_][]const u8{ "--since=", "--until=", "--author=", "--grep=", "-S", "-G" }) |o| if (value(a, o) != null) return true;
@@ -188,6 +188,14 @@ fn value(a: []const u8, option: []const u8) ?[]const u8 {
 
 fn number(a: []const u8, option: []const u8) bool {
     return isNumber(value(a, option) orelse return false);
+}
+
+/// git's own names. Another one, or the start of one, can be a `pretty.<name>` of the user's
+/// settings, which may check signatures.
+const formats = [_][]const u8{ "oneline", "short", "medium", "full", "fuller", "reference", "email", "mboxrd", "raw" };
+
+fn plainFormat(f: []const u8) bool {
+    return isOneOf(&formats, f) or (std.mem.indexOfScalar(u8, f, '%') != null and !checksSignatures(f));
 }
 
 /// `%G?` and its like start gpg.
@@ -253,27 +261,31 @@ pub const reading = [_][]const u8{
     "grep -e a -e b a.c",     "grep -E 'a|b' a.c",            "cat a.c 2>/dev/null",           "cat a.c 2>&1 | wc -l",             "ls; pwd",
     "git status",             "git status -s -b",             "git status --porcelain=v2",     "git diff",                         "git diff --cached --stat",
     "git diff HEAD~1 -- a.c", "git diff a..b",                "git diff a...b",                "git diff -U5",                     "git show",
-    "git show HEAD:a.c",      "git show --format=%H",         "git show '--format=%%G'",       "git log",                          "git log --oneline -n 5",
+    "git show HEAD:a.c",      "git show --format=%H",         "git log --format=oneline",      "git log --pretty=short",           "git log --pretty=medium",
+    "git log --pretty=full",  "git log --pretty=fuller",      "git log --pretty=reference",    "git log --pretty=email",           "git log --pretty=mboxrd",
+    "git show --pretty=raw",  "git log '--format=format:%h'", "git show '--format=%%G'",       "git log",                          "git log --oneline -n 5",
     "git log -5",             "git log --max-count=3 a.c",    "git log -Sfoo",                 "git log --author=x --since=1.day", "git log '--pretty=%h %s'",
     "git rev-parse HEAD",     "git rev-parse --short=7 HEAD", "git rev-parse --show-toplevel", "git branch",                       "git branch -vv",
     "git branch --list 'a'",  "git branch --show-current",    "git status | head -n 3",        "git log --all --graph --decorate",
 };
 
 pub const other = [_][]const u8{
-    "",                                   "rm x",                   "ls > x",                        "ls *.c",                  "echo $HOME",               "echo \"$(id)\"",
-    "tail -f x",                          "tail -F x",              "grep -r x .",                   "grep -f p a",             "grep --file=p a",          "file -C",
-    "file -f x",                          "file -m x a",            "wc --files0-from=x",            "/bin/ls",                 "./ls",                     "ls --color",
-    "ls -Z",                              "cat < x",                "cat a &",                       "cat a || b",              "A=1 ls",                   "head -n",
-    "head -n x a",                        "head -n5x a",            "sort a",                        "find . -delete",          "sed -i x a",               "awk x",
-    "env",                                "xargs ls",               "ls | xargs rm",                 "ls && rm x",              "pwd x",                    "uname x",
-    "true x",                             "echo a > b",             "echo a 2>b",                    "cat ~root/x",             "date",                     "tee x",
-    "ls; ls; ls; ls; ls; ls; ls; ls; ls", "python x",               "zig build",                     "cat ''",                  "git",                      "git push",
-    "git commit -m x",                    "git -C d status",        "git -c a=b status",             "git --no-pager log",      "git status -x",            "git diff --output=x",
-    "git diff --ext-diff",                "git diff --textconv",    "git diff --no-index a b",       "git diff /etc/passwd",    "git diff ../x",            "git diff a/../../x",
-    "git diff ~/x",                       "git diff :x",            "git log --format=%GK",          "git log '--format=%+G?'", "git log '--format=%-GS'",  "git log '--pretty=% G?'",
-    "git log --show-signature",           "git log --output=x",     "git log -n",                    "git log -O x",            "git branch x",             "git branch -d x",
-    "git branch -D x",                    "git branch -m a b",      "git branch --edit-description", "git show --output=x",     "git rev-parse --parseopt", "git rev-parse --git-path x",
-    "git stash",                          "git fetch",              "git checkout x",                "git config a b",          "git grep -O x",            "git blame a",
-    "git archive x",                      "git diff --cached=x",    "git status --cached",           "git rev-parse --short=x", "git show a:../x",          "git bisect",
-    "git branch x -- --list",             "git branch -- x --list",
+    "",                                   "rm x",                               "ls > x",                         "ls *.c",                   "echo $HOME",                    "echo \"$(id)\"",
+    "tail -f x",                          "tail -F x",                          "grep -r x .",                    "grep -f p a",              "grep --file=p a",               "file -C",
+    "file -f x",                          "file -m x a",                        "wc --files0-from=x",             "/bin/ls",                  "./ls",                          "ls --color",
+    "ls -Z",                              "cat < x",                            "cat a &",                        "cat a || b",               "A=1 ls",                        "head -n",
+    "head -n x a",                        "head -n5x a",                        "sort a",                         "find . -delete",           "sed -i x a",                    "awk x",
+    "env",                                "xargs ls",                           "ls | xargs rm",                  "ls && rm x",               "pwd x",                         "uname x",
+    "true x",                             "echo a > b",                         "echo a 2>b",                     "cat ~root/x",              "date",                          "tee x",
+    "ls; ls; ls; ls; ls; ls; ls; ls; ls", "python x",                           "zig build",                      "cat ''",                   "git",                           "git push",
+    "git commit -m x",                    "git -C d status",                    "git -c a=b status",              "git --no-pager log",       "git status -x",                 "git diff --output=x",
+    "git diff --ext-diff",                "git diff --textconv",                "git diff --no-index a b",        "git diff /etc/passwd",     "git diff ../x",                 "git diff a/../../x",
+    "git diff ~/x",                       "git diff :x",                        "git log --format=%GK",           "git log '--format=%+G?'",  "git log '--format=%-GS'",       "git log '--pretty=% G?'",
+    "git log --show-signature",           "git log --format=mine",              "git log --pretty=mine",          "git show --format=m",      "git show --pretty=format:x",    "git log --format=onelin",
+    "git log --format=Oneline",           "git log '--format=format:%G?'",      "git log '--format=tformat:%G?'", "git log '--format=%+%G?'", "git log --pretty",              "git log --format=",
+    "git branch --format=x",              "git branch '--format=%(signature)'", "git branch --sort=signature",    "git log --output=x",       "git log -n",                    "git log -O x",
+    "git branch x",                       "git branch -d x",                    "git branch -D x",                "git branch -m a b",        "git branch --edit-description", "git show --output=x",
+    "git rev-parse --parseopt",           "git rev-parse --git-path x",         "git stash",                      "git fetch",                "git checkout x",                "git config a b",
+    "git grep -O x",                      "git blame a",                        "git archive x",                  "git diff --cached=x",      "git status --cached",           "git rev-parse --short=x",
+    "git show a:../x",                    "git bisect",                         "git branch x -- --list",         "git branch -- x --list",
 };

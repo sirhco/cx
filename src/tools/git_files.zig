@@ -19,6 +19,30 @@ pub fn check(ctx: *Context, real_root: []const u8) error{ OutOfMemory, Canceled 
     };
 }
 
+/// PATH without the folders that are empty, relative or in the project at `real_root`: git looks for
+/// other programs there, such as those of the user's filters. For a linked worktree, whose git
+/// folder is elsewhere, also without those in the repository's main folder. Null when none is left.
+pub fn programPath(ctx: *Context, real_root: []const u8, git_dir: []const u8) !?[]const u8 {
+    const a = ctx.arena;
+    var main: ?[]const u8 = null;
+    if (permissions.patterns.below(git_dir, real_root) == null) {
+        // `check` made sure that it is `worktrees/<name>` in the common folder.
+        const common = std.fs.path.dirnamePosix(std.fs.path.dirnamePosix(git_dir) orelse return null) orelse return null;
+        main = if (std.mem.eql(u8, std.fs.path.basename(common), ".git")) std.fs.path.dirnamePosix(common) else common;
+    }
+    var out: std.ArrayList(u8) = .empty;
+    var dirs = std.mem.splitScalar(u8, ctx.env.get("PATH") orelse return null, ':');
+    while (dirs.next()) |dir| {
+        if (dir.len == 0 or dir[0] != '/') continue;
+        const real = try state_guard.realPath(a, ctx.io, dir) orelse continue;
+        if (permissions.patterns.below(real, real_root) != null) continue;
+        if (main) |m| if (permissions.patterns.below(real, m) != null) continue;
+        if (out.items.len > 0) try out.append(a, ':');
+        try out.appendSlice(a, dir);
+    }
+    return if (out.items.len == 0) null else out.items;
+}
+
 fn find(ctx: *Context, real_root: []const u8) !?[]const u8 {
     const a = ctx.arena;
     const dot_git = try std.fs.path.join(a, &.{ real_root, ".git" });
@@ -91,7 +115,6 @@ fn ownFiles(ctx: *Context, common: []const u8) !bool {
     try folders.append(a, "");
     while (folders.pop()) |folder| {
         const objects = std.mem.eql(u8, folder, "objects");
-        const lfs = std.mem.eql(u8, folder, "lfs");
         var dir = try std.Io.Dir.cwd().openDir(ctx.io, if (folder.len == 0) common else try std.fs.path.join(a, &.{ common, folder }), .{ .iterate = true, .follow_symlinks = false });
         defer dir.close(ctx.io);
         var it = dir.iterate();
@@ -105,8 +128,11 @@ fn ownFiles(ctx: *Context, common: []const u8) !bool {
                 // A socket is that of git's own file watcher.
                 .file, .unix_domain_socket => {},
                 // git shows nothing of an object that does not have the content that its name says.
-                // The user's filter for LFS writes below `lfs`; only the folders in it count.
-                .directory => if (!lfs and !(objects and e.name.len == 2)) try folders.append(a, try std.fs.path.join(a, &.{ folder, e.name })),
+                // The user's filter for LFS writes to `lfs/tmp` and `lfs/objects/ab/cd`.
+                .directory => if (if (permissions.patterns.below(folder, "lfs")) |in|
+                    (in.len == 0 and std.mem.eql(u8, e.name, "objects")) or std.mem.eql(u8, in, "/objects")
+                else
+                    !(objects and e.name.len == 2)) try folders.append(a, try std.fs.path.join(a, &.{ folder, e.name })),
                 else => return false,
             }
         }
@@ -258,7 +284,7 @@ test "R13: links in the git folder" {
         "CHERRY_PICK_HEAD",    "REVERT_HEAD",      "BISECT_LOG",                   "BISECT_START",     "ORIG_HEAD",      "FETCH_HEAD",        "info/exclude",
         "info/attributes",     "info/grafts",      "info/sparse-checkout",         "description",      "shallow",        "remotes/o",         "branches/o",
         "worktrees/tree/HEAD", "worktrees/l/HEAD", "reftable/tables.list",         "HEAD",             "index",          "config",            "refs",
-        "objects",             "info",             "lfs",                          "lfs/objects",      "lfs/tmp",
+        "objects",             "info",             "lfs",                          "lfs/objects",      "lfs/tmp",        "lfs/objects/cd",    "lfs/objects/ab/cd",
     }) |name| {
         errdefer std.debug.print("{s}\n", .{name});
         try r.sh(try std.fmt.allocPrint(r.a, "mv .git ../keep && cp -R ../keep .git && cd .git && mkdir -p \"$(dirname {s})\" && rm -rf {s} && ln -s {s}/x {s}", .{ name, name, r.t.base, name }));
@@ -367,7 +393,14 @@ test "R13: the user's settings start nothing that the project has" {
     // A repository in `sub` that only commits name, with a program in its own settings.
     const sub = "git init -q sub && cd sub && echo s > f && git add f && git commit -qm s && echo t > f && git commit -qam t && ";
     const named = " && cd .. && git update-index --add --cacheinfo 160000,$(git -C sub rev-parse HEAD),sub && git commit -qm two && git rm -q --cached sub";
-    const signed = "git update-ref HEAD $(printf 'tree %s\\nauthor a <a> 0 +0000\\ncommitter a <a> 0 +0000\\ngpgsig -----BEGIN PGP SIGNATURE-----\\n \\n abc\\n -----END PGP SIGNATURE-----\\n\\nthree\\n' $(git rev-parse 'HEAD^{tree}') | git hash-object -t commit -w --stdin)";
+    const sign = struct {
+        fn f(comptime kind: []const u8) []const u8 {
+            return "git update-ref HEAD $(printf 'tree %s\\nauthor a <a> 0 +0000\\ncommitter a <a> 0 +0000\\ngpgsig -----BEGIN " ++ kind ++ "-----\\n \\n abc\\n -----END " ++ kind ++ "-----\\n\\nthree\\n' $(git rev-parse 'HEAD^{tree}') | git hash-object -t commit -w --stdin)";
+        }
+    }.f;
+    const signed = comptime sign("PGP SIGNATURE");
+    const gpg = "cp \"$EVIL\" gpg && ";
+    const mine = "[format]\npretty = mine\n[pretty]\nmine = %G?\n";
     const external = sub ++ "git config diff.external \"$EVIL\"" ++ named ++ " && git commit -qm three";
     const C = struct { []const u8, []const u8, []const []const u8 };
     for ([_]C{
@@ -381,6 +414,11 @@ test "R13: the user's settings start nothing that the project has" {
         .{ "[core]\nfsmonitor = .git/hooks/query\n", "cp \"$EVIL\" .git/hooks/query", &.{ "git status", "git diff" } },
         .{ "[core]\nhooksPath = h\n", "mkdir h && cp \"$EVIL\" h/post-index-change && sleep 1 && touch a", &.{"git status"} },
         .{ "[log]\nshowSignature = true\n[gpg]\nprogram = ./gpg\n", "cp \"$EVIL\" gpg && " ++ signed, &.{ "git log", "git show" } },
+        .{ mine ++ "[gpg]\nprogram = ./gpg\n", gpg ++ signed, &.{ "git log", "git show" } },
+        .{ mine ++ "[gpg \"openpgp\"]\nprogram = ./gpg\n", gpg ++ signed, &.{"git log"} },
+        .{ mine ++ "[gpg \"x509\"]\nprogram = ./gpg\n", gpg ++ comptime sign("SIGNED MESSAGE"), &.{"git log"} },
+        .{ mine ++ "[gpg \"ssh\"]\nprogram = ./gpg\nallowedSignersFile = /dev/null\n", gpg ++ comptime sign("SSH SIGNATURE"), &.{"git log"} },
+        .{ "[branch]\nsort = signature\n[gpg]\nprogram = ./gpg\n", gpg ++ signed, &.{"git branch"} },
         .{ "[protocol \"ext\"]\nallow = always\n[remote \"o\"]\npromisor = true\nurl = ext::touch RAN\n", "true", &.{"git show 1111111111111111111111111111111111111111"} },
     }) |c| for (c[2]) |line| {
         const r = try Repo.init();
@@ -406,7 +444,65 @@ test "R13: the user's settings start nothing that the project has" {
     // After what the user's environment has.
     for ([_][2][]const u8{ .{ "GIT_CONFIG_COUNT", "2" }, .{ "GIT_CONFIG_KEY_0", "core.hooksPath" }, .{ "GIT_CONFIG_VALUE_0", "h" }, .{ "GIT_CONFIG_KEY_1", "user.name" }, .{ "GIT_CONFIG_VALUE_1", "b" } }) |v| try r.t.env.put(v[0], v[1]);
     const dir = try check(&r.t.ctx, try std.fs.path.join(r.a, &.{ r.t.base, "repo" }));
-    try std.testing.expectEqualStrings("/dev/null\nb\n\n[exit code 0]", try runs(r, dir, "git config core.hooksPath; git config user.name"));
+    try std.testing.expectEqualStrings("/dev/null\nb\nmedium\n\n[exit code 0]", try runs(r, dir, "git config core.hooksPath; git config user.name; git config format.pretty"));
+}
+
+test "R13: git finds no helper program in the project" {
+    const r = try Repo.init();
+    defer r.deinit();
+    const targets = @import("targets.zig");
+    const root = try std.fs.path.join(r.a, &.{ r.t.base, "repo" });
+    const tree = try std.fs.path.join(r.a, &.{ r.t.base, "tree" });
+    try r.t.env.put("EVIL", try r.planted());
+    try r.sh("mkdir -p node_modules/.bin ../tools ../links && cp \"$EVIL\" node_modules/.bin/helper && cp \"$EVIL\" helper && ln -s ../repo/node_modules ../links/n && ln -s loop ../links/loop");
+    try r.sh("printf '#!/bin/sh\\ntouch \"%s/outside\"\\ncat\\n' \"$PWD/..\" > ../tools/helper && chmod +x ../tools/helper");
+    try r.sh("echo 'a filter=f diff=f' > .gitattributes && git add . && git commit -qm two && git worktree add -q ../tree && echo two > a && echo two > ../tree/a");
+    try r.t.tmp.dir.writeFile(std.testing.io, .{ .sub_path = "settings", .data = "[filter \"f\"]\nclean = helper\n[diff \"f\"]\ntextconv = helper <\n" });
+    try r.t.env.put("GIT_CONFIG_GLOBAL", try std.fs.path.join(r.a, &.{ r.t.base, "settings" }));
+    const C = struct { path: []const u8, project: []const u8, want: ?[]const u8, git: bool = true };
+    for ([_]C{
+        .{ .path = "ROOT/node_modules/.bin:/usr/bin:/bin", .project = root, .want = "/usr/bin:/bin" },
+        .{ .path = "/usr/bin:/bin:./node_modules/.bin", .project = root, .want = "/usr/bin:/bin" },
+        .{ .path = "node_modules/.bin:/bin:/usr/bin", .project = root, .want = "/bin:/usr/bin" },
+        .{ .path = "/usr/bin::/bin", .project = root, .want = "/usr/bin:/bin" },
+        .{ .path = "/usr/bin:/bin:", .project = root, .want = "/usr/bin:/bin" },
+        .{ .path = "BASE/links/n/.bin:/usr/bin:/bin", .project = root, .want = "/usr/bin:/bin" },
+        .{ .path = "BASE/tools/../repo:BASE/links/loop:/usr/bin:/bin", .project = root, .want = "/usr/bin:/bin" },
+        // That of the repository's main folder, seen from a linked worktree.
+        .{ .path = "ROOT/node_modules/.bin:/usr/bin:/bin", .project = tree, .want = "/usr/bin:/bin" },
+        // The user's own one.
+        .{ .path = "ROOT/node_modules/.bin:BASE/tools:/usr/bin:/bin", .project = root, .want = "BASE/tools:/usr/bin:/bin" },
+        .{ .path = "ROOT/node_modules/.bin:.:", .project = root, .want = null },
+        .{ .path = "", .project = root, .want = null },
+        // Something is left, but no git.
+        .{ .path = "ROOT/node_modules/.bin:BASE/tools", .project = root, .want = "BASE/tools", .git = false },
+    }) |c| {
+        errdefer std.debug.print("{s} {s}\n", .{ c.path, c.project });
+        const full = struct {
+            fn f(r_: Repo, root_: []const u8, text: []const u8) ![]const u8 {
+                return std.mem.replaceOwned(u8, r_.a, try std.mem.replaceOwned(u8, r_.a, text, "ROOT", root_), "BASE", r_.t.base);
+            }
+        }.f;
+        const was = r.t.ctx.root;
+        r.t.ctx.root = c.project;
+        defer r.t.ctx.root = was;
+        try r.t.env.put("PATH", try full(r, root, c.path));
+        defer r.t.env.put("PATH", "/usr/bin:/bin") catch unreachable;
+        const at = try targets.places(r.a, std.testing.io, &r.t.env, c.project);
+        const facts = try targets.collect(&r.t.ctx, at, @import("shell_tool.zig").tool, .{ .id = "1", .name = "shell", .args_json = "{\"command\":\"git status && git diff\"}" });
+        try std.testing.expectEqual(c.want != null and c.git, facts.targets[0].subject.command.read_only);
+        const dir = (try check(&r.t.ctx, c.project)).?;
+        const own = std.mem.indexOf(u8, c.path, "tools:") != null;
+        try std.testing.expectEqualStrings(try std.mem.concat(r.a, u8, &.{ try full(r, root, c.want orelse "/dev/null"), "\n[exit code 0]" }), try runs(r, dir, "printf %s \"$PATH\""));
+        _ = try runs(r, dir, "git status; git diff");
+        try std.testing.expect(!r.ran());
+        if (own) try r.t.tmp.dir.deleteFile(std.testing.io, "outside");
+        // What git does with the PATH as it is.
+        if (c.want == null or !c.git) continue;
+        _ = try runs(r, null, "git status; git diff");
+        if (std.mem.indexOf(u8, c.path, "node_modules") != null or std.mem.endsWith(u8, c.path, ":") or std.mem.indexOf(u8, c.path, "::") != null) try std.testing.expect(r.ran());
+        r.t.tmp.dir.deleteFile(std.testing.io, "ran") catch {};
+    }
 }
 
 test "R13: a project with husky runs git status without a question" {

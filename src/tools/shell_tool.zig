@@ -5,6 +5,8 @@ const std = @import("std");
 const shared = @import("../shared/shared.zig");
 const tool_mod = @import("tool.zig");
 const shell_jobs = @import("shell_jobs.zig");
+const git_files = @import("git_files.zig");
+const state_guard = @import("state_guard.zig");
 const chat = shared.chat;
 
 const Context = tool_mod.Context;
@@ -118,8 +120,14 @@ const git_settings = [_][2][]const u8{
     // These run git in a submodule, also in one that only a commit names.
     .{ "diff.submodule", "short" },
     .{ "status.submoduleSummary", "false" },
-    // It starts `gpg.program` with what is in a commit.
+    // These start the programs for signatures, which nothing that runs unasked needs.
     .{ "log.showSignature", "false" },
+    .{ "format.pretty", "medium" },
+    // So does `branch.sort`, and a setting cannot clear that.
+    .{ "gpg.program", "/dev/null" },
+    .{ "gpg.openpgp.program", "/dev/null" },
+    .{ "gpg.x509.program", "/dev/null" },
+    .{ "gpg.ssh.program", "/dev/null" },
 };
 
 /// The environment in which git uses the repository that was checked, whatever it would find by
@@ -139,6 +147,9 @@ fn gitEnv(ctx: *Context, git_dir: []const u8) !std.process.Environ.Map {
     try m.put("GIT_DIR", git_dir);
     try m.put("GIT_WORK_TREE", ctx.root);
     try m.put("GIT_OPTIONAL_LOCKS", "0");
+    // Nothing is found in `/dev/null`. An empty PATH would be the current folder for some programs.
+    const root = try state_guard.realPath(ctx.arena, ctx.io, ctx.root);
+    try m.put("PATH", if (root) |r| try git_files.programPath(ctx, r, git_dir) orelse "/dev/null" else "/dev/null");
     // git would start a transport for an object that is missing.
     try m.put("GIT_NO_LAZY_FETCH", "1");
     // After the settings that the user's environment already has.

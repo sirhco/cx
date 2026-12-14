@@ -379,9 +379,13 @@ pub const Collector = struct {
             if (!try c.examine(p.text, &kind)) return false;
             if (kind) |k| if (k != .file and !(k == .directory and p.folder_allowed)) return false;
         }
-        for (f.programs) |name| if (!try c.programOutside(name)) return false;
         if (!try c.startUpOutside()) return false;
-        if (f.git) c.git_dir = try git_files.check(c.ctx, c.at.real_root) orelse return false;
+        var search = c.ctx.env.get("PATH") orelse return false;
+        const git_dir = if (f.git) try git_files.check(c.ctx, c.at.real_root) orelse return false else null;
+        // The PATH that a line with git gets.
+        if (git_dir) |d| search = try git_files.programPath(c.ctx, c.at.real_root, d) orelse return false;
+        for (f.programs) |name| if (!try c.programOutside(search, name)) return false;
+        c.git_dir = git_dir;
         return true;
     }
 
@@ -397,10 +401,10 @@ pub const Collector = struct {
         return true;
     }
 
-    /// Whether the shell finds the program `name`, and not in the project.
-    fn programOutside(c: *Collector, name: []const u8) !bool {
+    /// Whether the shell finds the program `name` in the folders of `search`, and not in the project.
+    fn programOutside(c: *Collector, search: []const u8, name: []const u8) !bool {
         const a = c.ctx.arena;
-        var dirs = std.mem.splitScalar(u8, c.ctx.env.get("PATH") orelse return false, ':');
+        var dirs = std.mem.splitScalar(u8, search, ':');
         while (dirs.next()) |dir| {
             if (dir.len == 0 or dir[0] != '/') return false; // depends on the folder it runs in
             const file = try std.fs.path.join(a, &.{ dir, name });
