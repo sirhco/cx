@@ -252,33 +252,46 @@ pub fn usable(io: std.Io, env: *const std.process.Environ.Map) bool {
     return in and (std.Io.File.stdout().isTty(io) catch false);
 }
 
-/// For the panic hook and the second signal: never blocks, allocates or fails, and makes only
-/// calls that are allowed in a signal handler.
+/// For the panic hook and the second signal: never allocates or fails, waits a moment at most,
+/// and makes only calls that are allowed in a signal handler.
 pub fn emergencyRestore() void {
     if (state.load(.seq_cst) == .closed) return;
     restoreSettings();
     // Not with `stopBlocking` and `restoreFlags`: another thread may be in one of them, and what
     // they share would mix.
     const other = restorer.cmpxchgStrong(.none, .emergency, .seq_cst, .seq_cst) orelse .none;
-    // `restoreFlags` runs, or the signal interrupted it: `leave_text` is written by then.
+    // Otherwise `restoreFlags` runs, or the signal interrupted it. `restore` has written
+    // `leave_text` by then; an `open` that fails has not, which only a panic can meet.
     if (other != .normal) {
         setFlags(shared_out, shared_open_flags | nonblock);
-        // Not asked first whether it is writable: macOS says no while earlier output is unread.
-        if (!writeLast()) {
-            dropOutput(shared_out); // full: makes room, as `recover` does
-            _ = writeLast();
-        }
+        writeLast();
     }
     setFlags(shared_out, shared_open_flags);
     if (other == .none) restorer.store(.none, .seq_cst);
     state.store(.closed, .seq_cst);
 }
 
-/// Whether the terminal took all of it.
-fn writeLast() bool {
+/// Only while `shared_out` does not block. Not asked first whether it is writable: macOS says
+/// no while earlier output is unread. Tries for about 50 ms.
+fn writeLast() void {
     const text = "\r\n" ++ leave_text;
-    const rc = posix.system.write(shared_out, text, text.len);
-    return posix.errno(rc) == .SUCCESS and rc == text.len;
+    for (1..51) |i| {
+        const rc = posix.system.write(shared_out, text, text.len);
+        const full = switch (posix.errno(rc)) {
+            .SUCCESS => if (rc == text.len) return else true,
+            .INTR => continue,
+            // While another thread writes, Linux says this and "not writable" too. That ends
+            // soon, and its output must stay; a full terminal remains so.
+            .AGAIN => i % 10 == 5 and !writableNow(shared_out),
+            else => return,
+        };
+        if (full) {
+            dropOutput(shared_out); // makes room, as `recover` does
+        } else {
+            var none: [0]posix.pollfd = .{};
+            _ = posix.system.poll(&none, 0, 1);
+        }
+    }
 }
 
 fn restoreSettings() void {
@@ -308,7 +321,7 @@ fn stopBlocking(fd: posix.fd_t) void {
 fn restoreFlags() void {
     const flags = shared_flags.load(.seq_cst);
     if (flags < 0) return;
-    // Never long: what `emergencyRestore` does meanwhile on another thread does not block.
+    // Never long: `emergencyRestore` on another thread waits a moment at most.
     while (restorer.cmpxchgWeak(.none, .normal, .seq_cst, .monotonic) != null) std.Thread.yield() catch {};
     defer restorer.store(.none, .seq_cst);
     setFlags(shared_out, @intCast(flags));
