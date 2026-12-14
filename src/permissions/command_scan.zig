@@ -33,8 +33,8 @@ pub fn parts(arena: std.mem.Allocator, text: []const u8) std.mem.Allocator.Error
 const leading = [_][]const u8{ "if", "then", "else", "elif", "do", "while", "until" };
 const closing = [_][]const u8{ "fi", "done" };
 pub const reserved = leading ++ closing ++ [_][]const u8{ "!", "time", "for", "case", "esac", "in", "[[", "]]", "{", "}" };
-/// Reserved in some shells only, or they change how the next lines are read.
-pub const differing = [_][]const u8{ "select", "function", "coproc", "repeat", "foreach", "end", "always", "namespace", "nocorrect", "noglob", "-", "alias" };
+/// Reserved in some shells only.
+pub const differing = [_][]const u8{ "select", "function", "coproc", "repeat", "foreach", "end", "always", "namespace", "nocorrect", "noglob", "-" };
 
 const blanks = " \t";
 const delimiters = " \t\n;&|()<>";
@@ -59,6 +59,8 @@ const Scan = struct {
         plain: bool,
         /// It has an unquoted `*`, `?` or `[`.
         glob: bool,
+        /// It has `{}` or `{1}`, which is kept in quotes.
+        pair: bool = false,
 
         fn is(w: Word, text: []const u8) bool {
             return std.mem.eql(u8, w.raw, text);
@@ -69,6 +71,8 @@ const Scan = struct {
         start,
         /// After an assignment or a redirection: the program is still to come.
         prefix,
+        /// The same after `time`, which has options.
+        time,
         args,
         /// After `)`, `}`, `fi` and the like: only an operator or a redirection can follow.
         closed,
@@ -149,11 +153,9 @@ const Scan = struct {
             if (std.mem.indexOfScalar(u8, delimiters, c) == null or process) {
                 const w = try s.word();
                 if (s.nesting > 0 and command.isOneOf(&.{ "case", "esac" }, w.raw)) return error.Unclear;
-                if (w.is("{}")) {
-                    // Only as an operand: `find -exec a {} \;`.
+                if (w.pair) {
+                    // Only in an operand: `xargs -I{} a {}`, `stash@{0}`.
                     if (pos != .args or target != .none or head != .none or in_test) return error.Unclear;
-                    s.forget(w.out);
-                    try s.put("'{}'");
                     continue;
                 }
                 const brace = command.isOneOf(&.{ "{", "}" }, w.raw);
@@ -213,7 +215,10 @@ const Scan = struct {
                 switch (pos) {
                     .args => continue,
                     .closed => return error.Unclear,
-                    .prefix => if (command.isOneOf(&reserved, w.raw)) return error.Unclear,
+                    .prefix, .time => {
+                        if (command.isOneOf(&reserved, w.raw)) return error.Unclear;
+                        if (pos == .time and w.raw[0] == '-' and w.raw.len > 1) continue;
+                    },
                     .start => {
                         if (command.isOneOf(&leading, w.raw)) continue;
                         if (command.isOneOf(&closing, w.raw)) {
@@ -224,7 +229,7 @@ const Scan = struct {
                             switch (w.raw[0]) {
                                 '!' => if (!s.before(blanks)) return error.Unclear,
                                 // Only with a simple command after it.
-                                't' => pos = .prefix,
+                                't' => pos = .time,
                                 'f' => head = .for_name,
                                 'c' => head = .case_word,
                                 '[' => in_test = true,
@@ -351,6 +356,7 @@ const Scan = struct {
         var plain = true;
         var glob = false;
         var bracket = false;
+        var pair = false;
         // zsh: `=a` is where the program `a` is.
         if (s.at("=") and !(s.peek(1) == '=' or std.mem.indexOfScalar(u8, " \t\n\x00", s.peek(1)) != null)) return error.Unclear;
         if (s.at("<(") or s.at(">(")) {
@@ -384,10 +390,17 @@ const Scan = struct {
                     try s.dollar(false);
                 },
                 '{', '}' => {
+                    var to = s.i + 1;
+                    while (to < s.text.len and std.ascii.isDigit(s.text[to])) to += 1;
+                    if (!pair and s.at("{") and to < s.text.len and s.text[to] == '}') {
+                        pair = true;
+                        try s.put("'");
+                        try s.keep(to + 1 - s.i);
+                        try s.put("'");
+                        continue;
+                    }
                     try s.keep(1);
-                    const raw = s.text[from..s.i];
-                    if (std.mem.eql(u8, raw, "{") and s.at("}")) continue;
-                    if (!command.isOneOf(&.{ "{", "}", "{}" }, raw) or !s.before(delimiters)) return error.Unclear;
+                    if (s.i - from > 1 or !s.before(delimiters)) return error.Unclear;
                 },
                 '[', ']', '*', '?' => |c| {
                     if (c == '[') bracket = true;
@@ -403,7 +416,7 @@ const Scan = struct {
         const raw = s.text[from..s.i];
         // In `a[1 + 2]=x` and `a[1<<2]=x` the word is longer for some shells.
         if (bracket and !command.isOneOf(&.{ "[", "[[" }, raw)) return error.Unclear;
-        return .{ .raw = raw, .out = out, .plain = plain, .glob = glob };
+        return .{ .raw = raw, .out = out, .plain = plain, .glob = glob, .pair = pair };
     }
 
     /// Past the next pattern of a `case` and its `)`, of which nothing is kept. False: past `esac`.
@@ -416,6 +429,7 @@ const Scan = struct {
             const w = try s.word();
             const last = std.mem.eql(u8, w.raw, "esac");
             s.forget(out);
+            if (w.pair) return error.Unclear;
             if (last) {
                 if (!first) return error.Unclear;
                 try s.put("\nesac");
@@ -605,6 +619,8 @@ const Scan = struct {
             const bare = if (d.tabs) std.mem.trimStart(u8, l, "\t") else l;
             const is_end = std.mem.eql(u8, bare, d.end);
             const continues = !d.literal and stop < s.text.len and endsInBackslash(l);
+            // Tabs after a joined line are removed by some.
+            if (joins and d.tabs and std.mem.startsWith(u8, l, "\t") and std.mem.indexOfScalar(u8, blanks, s.text[start - 3]) == null) return error.Unclear;
             if (joins or continues) {
                 for (l[0 .. l.len - @intFromBool(continues)]) |c| {
                     if (run.items.len > d.end.len) break;
@@ -623,10 +639,22 @@ const Scan = struct {
             }
             const body = s.text[from..start];
             if (s.nesting > 0) return if (countable(body, s.text[s.i..])) {} else error.Unclear;
-            if (d.literal) return s.documents.append(s.arena, body);
-            return s.expanded(body);
+            const read = if (d.tabs) try s.withoutTabs(body) else body;
+            if (d.literal) return s.documents.append(s.arena, read);
+            return s.expanded(read);
         }
         return error.Unclear;
+    }
+
+    /// What `<<-` removes.
+    fn withoutTabs(s: *Scan, body: []const u8) Error![]const u8 {
+        var out: std.ArrayList(u8) = .empty;
+        var lines = std.mem.splitScalar(u8, body, '\n');
+        while (lines.next()) |l| {
+            try out.appendSlice(s.arena, std.mem.trimStart(u8, l, "\t"));
+            if (lines.index != null) try out.append(s.arena, '\n');
+        }
+        return out.items;
     }
 
     /// The text of a here-document in which quotes mean nothing, but substitutions do.
