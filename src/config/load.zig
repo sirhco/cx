@@ -105,14 +105,21 @@ fn mergeText(a: std.mem.Allocator, merged: *std.json.Value, path: []const u8, te
     var diag: std.json.Diagnostics = .{};
     var scanner = std.json.Scanner.initCompleteInput(a, json);
     scanner.enableDiagnostics(&diag);
-    var v = std.json.parseFromTokenSourceLeaky(std.json.Value, a, &scanner, .{}) catch |e| twice: {
+    var v = std.json.parseFromTokenSourceLeaky(std.json.Value, a, &scanner, .{}) catch |first| twice: {
+        var e = first;
         // A project may not keep cx from starting with a key that is there twice, for example
         // in `permissions`. What the first one said is lost, so cx asks.
         if (e == error.DuplicateField and layer == .project) {
-            try permission_rules.unclear(a, &rules.project, .any, path);
-            try warnings.append(a, try std.fmt.allocPrint(a, "{s}: a key is there twice; the last one counts, and cx will ask before every call", .{path}));
-            break :twice try std.json.parseFromSliceLeaky(std.json.Value, a, json, .{ .duplicate_field_behavior = .use_last });
+            diag = .{};
+            scanner = .initCompleteInput(a, json);
+            scanner.enableDiagnostics(&diag);
+            if (std.json.parseFromTokenSourceLeaky(std.json.Value, a, &scanner, .{ .duplicate_field_behavior = .use_last })) |again| {
+                try permission_rules.unclear(a, &rules.project, .any, path);
+                try warnings.append(a, try std.fmt.allocPrint(a, "{s}: a key is there twice; the last one counts, and cx will ask before every call", .{path}));
+                break :twice again;
+            } else |second| e = second;
         }
+        if (e == error.OutOfMemory) return error.OutOfMemory;
         setError("{s}:{d}:{d}: {t}", .{ path, diag.getLine(), diag.getColumn(), e });
         return error.ConfigInvalid;
     };
@@ -743,4 +750,42 @@ test "R21: warnings about glued stars end after 20, with a line that says so, th
         try std.testing.expect(std.mem.startsWith(u8, l.warnings[0], "CX_CONFIG_CONTENT: "));
         try std.testing.expectEqual(c[1] == 21, std.mem.endsWith(u8, l.warnings[l.warnings.len - 1], "only the first 20 are shown"));
     }
+}
+
+test "R22: a key that is there twice does not hide where a file is broken" {
+    const broken = "{\"max_steps\":1,\"max_steps\":2,";
+    for ([_]struct { [3][]const u8, []const u8 }{
+        .{ .{ "", broken, "" }, "repo/cx.jsonc:1:30: UnexpectedEndOfInput" },
+        .{ .{ "", "{\"max_steps\":1,\n\"max_steps\":2} x", "" }, "repo/cx.jsonc:2:16: SyntaxError" },
+        .{ .{ broken, "", "" }, "home/config.jsonc:1:29: DuplicateField" },
+        .{ .{ "", "", broken }, "CX_CONFIG_CONTENT:1:29: DuplicateField" },
+    }) |c| {
+        errdefer std.debug.print("want {s}, got {s}\n", .{ c[1], lastError() });
+        var t = try TestLayers.init(c[0][0], c[0][1]);
+        defer t.deinit();
+        if (c[0][2].len > 0) try t.env.put("CX_CONFIG_CONTENT", c[0][2]);
+        try std.testing.expectError(error.ConfigInvalid, t.load());
+        try std.testing.expect(std.mem.endsWith(u8, lastError(), c[1]));
+    }
+}
+
+test "R22: too little memory for a project file with a key twice is no config error" {
+    const text = "{\"max_steps\":1,\"max_steps\":2}";
+    var buf: [16 << 10]u8 = undefined;
+    var failed: usize = 0;
+    for (0..buf.len) |size| {
+        var fba: std.heap.FixedBufferAllocator = .init(buf[0..size]);
+        _ = jsonc.toJson(fba.allocator(), text) catch continue;
+        fba.reset();
+        var merged: std.json.Value = .{ .object = .empty };
+        var rules: Rules = .{};
+        var warnings: std.ArrayList([]const u8) = .empty;
+        mergeText(fba.allocator(), &merged, "cx.jsonc", text, .project, &rules, &warnings) catch |e| {
+            try std.testing.expectEqual(error.OutOfMemory, e);
+            failed += 1;
+            continue;
+        };
+        break;
+    } else return error.NeverEnough;
+    try std.testing.expect(failed > 0);
 }
