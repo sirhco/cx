@@ -17,6 +17,8 @@ pub const search_tools = @import("search_tools.zig");
 pub const shell_tool = @import("shell_tool.zig");
 pub const web_tools = @import("web_tools.zig");
 pub const html_md = @import("html_md.zig");
+pub const targets = @import("targets.zig");
+pub const Mounts = tool.Mounts;
 pub const projectFiles = @import("file_list.zig").projectFiles;
 
 pub const Context = tool.Context;
@@ -28,6 +30,9 @@ pub const ReadTracker = tool.ReadTracker;
 pub const ShellJobs = tool.ShellJobs;
 pub const FetchJobs = tool.FetchJobs;
 pub const decodeArgs = tool.decodeArgs;
+pub const sanitized = tool.sanitized;
+pub const private_state = @import("state_guard.zig").private_state;
+pub const Guard = @import("state_guard.zig").Guard;
 pub const Registry = registry.Registry;
 pub const outputHandle = registry.outputHandle;
 
@@ -38,6 +43,9 @@ pub const State = struct {
     todos: TodoList,
     shells: ShellJobs,
     fetches: FetchJobs,
+    mounts: tool.Mounts = .{},
+    /// Of the last warning about instruction files: see `isNew`.
+    told: u64 = 0,
 
     pub fn init(gpa: std.mem.Allocator) State {
         return .{
@@ -62,7 +70,15 @@ pub const State = struct {
         self.reads = ReadTracker.init(gpa);
         self.todos.items = .empty;
         _ = self.todos.arena.reset(.free_all);
+        self.told = 0;
         return running;
+    }
+
+    /// Whether the user has not just been told `text` in this session: the same would be said in every turn.
+    pub fn isNew(self: *State, text: []const u8) bool {
+        const hash = std.hash.Wyhash.hash(1, text);
+        defer self.told = hash;
+        return self.told != hash;
     }
 
     /// Kills every background job's process group, waits for abandoned fetches, then frees
@@ -170,6 +186,10 @@ test {
     _ = @import("edit_apply.zig");
     _ = @import("file_tools.zig");
     _ = @import("state_guard.zig");
+    _ = @import("targets.zig");
+    _ = @import("command_reads.zig");
+    _ = @import("git_files.zig");
+    _ = @import("real_shell_test.zig");
     _ = @import("file_list.zig");
     _ = @import("patch.zig");
     _ = @import("preview.zig");
@@ -180,7 +200,6 @@ test {
     _ = @import("html_md.zig");
     _ = @import("search_tools.zig");
     _ = @import("search/regex.zig");
-    _ = @import("search/wildmatch.zig");
     _ = @import("search/ignore.zig");
     _ = @import("search/walk.zig");
     _ = @import("search/search_fuzz.zig");

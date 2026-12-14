@@ -1,8 +1,9 @@
 //! `cx ask`: one headless agent turn. Output is NDJSON (`--json`) or plain text (see
-//! `sinks.zig`); nobody can answer a permission prompt, so a tool that needs one is
-//! denied unless `--yes` was given, and the exit code says so.
+//! `sinks.zig`); nobody can answer a permission prompt, so a call that needs one is denied,
+//! and the exit code says so. `--yes` approves such calls, except those that are dangerous or
+//! that a "deny" rule may cover.
 //!
-//! Exit codes: 0 done, 2 a tool was denied for want of `--yes`, 1 anything else
+//! Exit codes: 0 done, 2 a call was denied as nobody could be asked, 1 anything else
 //! (failed, cancelled, usage or setup error).
 const std = @import("std");
 const shared = @import("../shared/shared.zig");
@@ -10,11 +11,11 @@ const agent = @import("../agent/agent.zig");
 const runtime = @import("../runtime/runtime.zig");
 const config = @import("../config/config.zig");
 const gateway = @import("../gateway/gateway.zig");
-const tools = @import("../tools/tools.zig");
+const permissions = @import("../permissions/permissions.zig");
 const sinks = @import("sinks.zig");
 const chat = shared.chat;
 
-pub const usage_text = "usage: cx ask [flags] <prompt>";
+pub const usage_text = "usage: cx ask [--json] [--model <p/m>] [--mode <mode>] [--yes] [-c | -r <id>] <prompt>";
 pub const no_model_text = "no model configured: pass --model provider/model or set \"model\" in ~/.cx/config.jsonc";
 /// Most bytes of the prompt words joined with spaces.
 pub const max_prompt_words_bytes = 64 * 1024;
@@ -28,12 +29,13 @@ pub const AskArgs = struct {
     help: bool = false,
     resume_id: ?[]const u8 = null,
     model: ?[]const u8 = null,
+    mode: ?permissions.Mode = null,
     /// Positional words joined with single spaces. Points into a static buffer that
     /// the next `parseAskArgs` call overwrites.
     prompt_words_joined: []const u8 = "",
 };
 
-pub const ParseError = error{ MissingValue, UnknownFlag, PromptTooLong, ConflictingFlags };
+pub const ParseError = error{ MissingValue, UnknownFlag, PromptTooLong, ConflictingFlags, UnknownMode };
 
 var joined_buf: [max_prompt_words_bytes]u8 = undefined;
 
@@ -64,6 +66,10 @@ pub fn parseAskArgs(args: []const []const u8) ParseError!AskArgs {
                 i += 1;
                 if (i == args.len) return error.MissingValue;
                 a.model = args[i];
+            } else if (eql(arg, "--mode")) {
+                i += 1;
+                if (i == args.len) return error.MissingValue;
+                a.mode = permissions.Mode.parse(args[i]) orelse return error.UnknownMode;
             } else return error.UnknownFlag;
             continue;
         }
@@ -144,8 +150,9 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer
 
 fn usageError(err: *std.Io.Writer, e: ParseError) !u8 {
     switch (e) {
-        error.MissingValue => try err.writeAll("cx: --model and --resume need a value\n"),
+        error.MissingValue => try err.writeAll("cx: --model, --mode and --resume need a value\n"),
         error.UnknownFlag => try err.writeAll("cx: unknown flag\n"),
+        error.UnknownMode => try err.writeAll("cx: --mode must be ask, accept-edits, auto or full-access\n"),
         error.PromptTooLong => try err.print("cx: prompt longer than {d} bytes; pipe long input on stdin\n", .{max_prompt_words_bytes}),
         error.ConflictingFlags => try err.writeAll("cx: use --continue or --resume, not both\n"),
     }
@@ -166,18 +173,19 @@ pub fn execute(ctx: Ctx, a: AskArgs, out: *std.Io.Writer, err: *std.Io.Writer) !
 
     const rt = runtime.Runtime.initWith(gpa, ctx.io, ctx.env, ctx.cwd, err) catch |e| {
         if (e == error.ConfigInvalid) {
-            try fail(err, config.lastError());
+            try fail(gpa, err, config.lastError());
         } else try err.print("cx: could not start: {t}\n", .{e});
         return 1;
     };
     defer rt.deinit();
+    if (a.mode) |m| rt.permissions.setMode(m);
 
     const resumed = a.cont or a.resume_id != null;
     // Model precedence: --model, then (when resuming) the session's recorded model,
     // then config, then CX_MODEL. A new session needs one before it is created.
     const fallback_model = rt.cfg.model orelse nonEmpty(ctx.env.get("CX_MODEL"));
     if (!resumed and a.model == null and fallback_model == null) {
-        try fail(err, no_model_text);
+        try fail(gpa, err, no_model_text);
         return 1;
     }
 
@@ -189,7 +197,7 @@ pub fn execute(ctx: Ctx, a: AskArgs, out: *std.Io.Writer, err: *std.Io.Writer) !
     defer if (conv_open) conv.close();
 
     const model = a.model orelse (if (resumed) nonEmpty(conv.recorded_model) else null) orelse fallback_model orelse {
-        try fail(err, no_model_text);
+        try fail(gpa, err, no_model_text);
         return 1;
     };
     if (resumed) loadConversation(conv, err) catch |e| switch (e) {
@@ -197,7 +205,7 @@ pub fn execute(ctx: Ctx, a: AskArgs, out: *std.Io.Writer, err: *std.Io.Writer) !
         else => |x| return x,
     };
 
-    var ui: Ui = if (a.json) .{ .json = .{ .w = out } } else .{ .plain = .{ .out = out, .err = err, .hold = if (ctx.stdout_tty) null else gpa } };
+    var ui: Ui = if (a.json) .{ .json = .{ .w = out, .err = err } } else .{ .plain = .{ .out = out, .err = err, .hold = if (ctx.stdout_tty) null else gpa } };
     defer switch (ui) {
         .plain => |*p| p.deinit(),
         .json => {},
@@ -219,6 +227,7 @@ pub fn execute(ctx: Ctx, a: AskArgs, out: *std.Io.Writer, err: *std.Io.Writer) !
         .cwd = rt.cwd,
         .yes = a.yes,
         .tool_state = &rt.tool_state,
+        .permissions = &rt.permissions,
         .net = &rt.net,
     };
 
@@ -264,11 +273,11 @@ fn nonEmpty(s: ?[]const u8) ?[]const u8 {
     return if (v.len == 0) null else v;
 }
 
-/// Prints `cx: <msg>` with control bytes as '?' (messages may quote repo text).
-fn fail(err: *std.Io.Writer, msg: []const u8) !void {
-    try err.writeAll("cx: ");
-    for (msg) |c| try err.writeByte(if (c < 0x20 or c == 0x7f) '?' else c);
-    try err.writeByte('\n');
+/// Prints `cx: <msg>` in one line, safe for a terminal: messages may quote repo text.
+fn fail(gpa: std.mem.Allocator, err: *std.Io.Writer, msg: []const u8) !void {
+    const safe = try shared.sanitize.line(gpa, msg);
+    defer gpa.free(safe);
+    try err.print("cx: {s}\n", .{safe});
 }
 
 /// The words, then stdin (its trailing newlines trimmed) on a new line. Stdin that is
@@ -287,7 +296,7 @@ fn openConversation(rt: *runtime.Runtime, a: AskArgs, model: []const u8, err: *s
     var diag: runtime.conversation.Diag = .{};
     const choice: runtime.Conversation.Choice = if (a.cont) .newest else if (a.resume_id) |id| .{ .id = id } else .{ .new = model };
     return runtime.Conversation.open(&rt.store, rt.root, choice, &diag) catch |e| {
-        if (e == error.Reported) try fail(err, diag.text);
+        if (e == error.Reported) try fail(rt.gpa, err, diag.text);
         return e;
     };
 }
@@ -295,7 +304,7 @@ fn openConversation(rt: *runtime.Runtime, a: AskArgs, model: []const u8, err: *s
 fn loadConversation(conv: *runtime.Conversation, err: *std.Io.Writer) !void {
     var diag: runtime.conversation.Diag = .{};
     conv.load(&diag) catch |e| {
-        if (e == error.Reported) try fail(err, diag.text);
+        if (e == error.Reported) try fail(conv.gpa, err, diag.text);
         return e;
     };
 }
@@ -312,6 +321,7 @@ pub const Ui = union(enum) {
             .onToolStartFn = onToolStart,
             .onToolResultFn = onToolResult,
             .askPermissionFn = askPermission,
+            .onNoticeFn = onNotice,
             .wants_previews = false,
             .asker = null,
         };
@@ -337,8 +347,13 @@ pub const Ui = union(enum) {
             .plain => |*p| try p.toolResult(r),
         }
     }
+    fn onNotice(ctx: *anyopaque, text: []const u8) void {
+        switch (of(ctx).*) {
+            inline else => |s| sinks.warning(s.err, text) catch {},
+        }
+    }
     /// Headless: nobody can answer. (`--yes` approves before this is asked.)
-    fn askPermission(_: *anyopaque, _: chat.ToolCall, _: ?tools.Preview) agent.Decision {
+    fn askPermission(_: *anyopaque, _: agent.Ask) agent.Decision {
         return .deny_noninteractive;
     }
 };
@@ -389,6 +404,13 @@ test "parseAskArgs handles flags and joins the prompt" {
     try std.testing.expectError(error.MissingValue, parseAskArgs(&.{"--model"}));
     const r = try parseAskArgs(&.{ "-r", "abc", "go" });
     try std.testing.expectEqualStrings("abc", r.resume_id.?);
+}
+
+test "R3: parseAskArgs takes a mode by its name" {
+    try std.testing.expectEqual(null, (try parseAskArgs(&.{"x"})).mode);
+    for (permissions.Mode.names) |n| try std.testing.expectEqualStrings(n, (try parseAskArgs(&.{ "--mode", n, "x" })).mode.?.name());
+    for ([_][]const u8{ "", "nope", "full_access", "Auto" }) |n| try std.testing.expectError(error.UnknownMode, parseAskArgs(&.{ "--mode", n, "x" }));
+    try std.testing.expectError(error.MissingValue, parseAskArgs(&.{ "x", "--mode" }));
 }
 
 test "parseAskArgs: --continue, --, unknown flags, conflicts, and the 64 KiB cap" {
@@ -447,4 +469,18 @@ test "SIGINT, SIGTERM and SIGHUP set the cancel flag once installed, and restore
 
 test {
     _ = @import("ask_test.zig");
+}
+
+test "an error is one line without controls of the terminal" {
+    var buf: [100]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    try fail(std.testing.allocator, &w, "a\u{9b}2Jb\u{202e}c\nd\te");
+    try std.testing.expectEqualStrings("cx: abc d e\n", w.buffered());
+}
+
+test "R3, R29: the usage line names every option that the help names" {
+    for ([_][]const u8{ "--json", "--model <p/m>", "--mode <mode>", "--yes", "-c", "-r <id>", "<prompt>" }) |o| {
+        try std.testing.expect(std.mem.indexOf(u8, usage_text, o) != null);
+        if (o[0] == '-') try std.testing.expect(std.mem.indexOf(u8, @import("help.zig").text, o) != null);
+    }
 }

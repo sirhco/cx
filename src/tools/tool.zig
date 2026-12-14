@@ -11,6 +11,7 @@ const chat = shared.chat;
 pub const ReadTracker = @import("read_tracker.zig").ReadTracker;
 pub const ShellJobs = @import("shell_jobs.zig").ShellJobs;
 pub const FetchJobs = @import("fetch_jobs.zig").FetchJobs;
+pub const Mounts = @import("state_guard.zig").Mounts;
 
 /// Asks the interactive user a question. The asker owns the answer it returns, which is valid
 /// only until it is asked again: a tool copies it before it returns. An asker that returns an
@@ -50,13 +51,32 @@ pub const Context = struct {
     net: *shared.net.Client,
     shells: *ShellJobs,
     fetches: *FetchJobs,
+    mounts: *Mounts,
     asker: ?Asker,
+    /// The paths that a decision was made about, as they were then. A file tool fails when
+    /// it opens something else under one of them.
+    decided: []const Decided = &.{},
+    /// The call was let through without a decision, as the tool will not accept its arguments.
+    refused: bool = false,
+    /// What a walk must respect; null outside of turns.
+    policy: ?*const permissions.decide.Policy = null,
+    /// The repository that was checked, for a git command that runs because it only reads.
+    git_dir: ?[]const u8 = null,
     /// Set by `Registry.execute` when the tool ended with `error.Canceled`, and by a tool that
     /// got it and returns a result all the same: the task that ran it was cancelled, and
     /// `std.Io` will not report that again.
     task_canceled: bool = false,
     /// Set by `decodeArgs` (or a tool) before returning `error.InvalidArguments`.
     arg_error: []const u8 = "",
+};
+
+pub const Decided = struct {
+    /// As `file_tools.resolve` gives it.
+    abs: []const u8,
+    /// With symlinks resolved. Null when that could not be done.
+    real: ?[]const u8,
+    /// The same, but for a symlink at the end: what a delete removes.
+    place: ?[]const u8,
 };
 
 pub const Output = struct {
@@ -83,16 +103,22 @@ pub fn outputCap(ctx: *const Context) usize {
 }
 
 /// Parses `args` into `T` (unknown fields ignored). Strings in the result may point into
-/// `args`. On failure sets `ctx.arg_error` and returns `error.InvalidArguments`.
+/// `args`. Sets `ctx.arg_error` and returns `error.InvalidArguments` when they do not fit, which
+/// is never said of a lack of memory: `targets.collect` lets such a call through to its refusal.
 pub fn decodeArgs(comptime T: type, ctx: *Context, args: std.json.Value) !T {
     return std.json.parseFromValueLeaky(T, ctx.arena, args, .{ .ignore_unknown_fields = true }) catch |e|
-        return invalid(ctx, "invalid arguments ({t}); call the tool again with arguments matching its schema", .{e});
+        return if (e == error.OutOfMemory) error.OutOfMemory else invalid(ctx, "invalid arguments ({t}); call the tool again with arguments matching its schema", .{e});
 }
 
 /// Sets `ctx.arg_error` to the formatted message and returns `error.InvalidArguments`.
 pub fn invalid(ctx: *Context, comptime fmt: []const u8, args: anytype) error{InvalidArguments} {
     ctx.arg_error = std.fmt.allocPrint(ctx.arena, fmt, args) catch "invalid arguments";
     return error.InvalidArguments;
+}
+
+/// For a tool without paths, before it does anything: the second guard of `Context.refused`.
+pub fn checkRefused(ctx: *Context) error{PathDenied}!void {
+    if (ctx.refused) return denied(ctx, "denied: cx did not understand the arguments when it decided about this call; try again", .{});
 }
 
 /// Sets `ctx.arg_error` to the formatted message and returns `error.PathDenied`; the

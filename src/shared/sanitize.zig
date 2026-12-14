@@ -151,6 +151,14 @@ pub fn strip(gpa: std.mem.Allocator, bytes: []const u8) ![]u8 {
     return out.toOwnedSlice(gpa);
 }
 
+/// `strip` for one line: line breaks and tabs become spaces. Caller owns it.
+pub fn line(gpa: std.mem.Allocator, bytes: []const u8) ![]u8 {
+    const out = try strip(gpa, bytes);
+    std.mem.replaceScalar(u8, out, '\n', ' ');
+    std.mem.replaceScalar(u8, out, '\t', ' ');
+    return out;
+}
+
 /// `bytes` with control and reordering characters written out (`\x1b`, `\u{202e}`), and bytes
 /// that are not UTF-8 as `\xff`. Line breaks and tabs stay: cx lays them out itself, and code
 /// is full of them. Nothing is left out. Caller owns it.
@@ -307,4 +315,10 @@ test "fuzz: sanitize_terminal" {
         "\x1b]" ++ repeat("日", 1500),
         "\u{9b}\u{202e}\u{85}",
     }) ++ @import("fuzz_corpus").sanitize_terminal.*) });
+}
+
+test "a line has no line breaks, tabs, controls or reordering" {
+    const got = try line(std.testing.allocator, "a\nb\tc\r\u{9b}2Jd\u{202e}e\x1b[1mf\x7fé");
+    defer std.testing.allocator.free(got);
+    try std.testing.expectEqualStrings("a b cdefé", got);
 }

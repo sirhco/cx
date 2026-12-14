@@ -172,6 +172,18 @@ const StdinLines = struct {
 
 pub const google_client_missing = "cx auth login google-cloud needs CX_GOOGLE_CLOUD_CLIENT_ID and CX_GOOGLE_CLOUD_CLIENT_SECRET (or build with -Dgoogle-cloud-client-id/-secret). Alternatively run: gcloud auth application-default login — cx uses those credentials automatically.\n";
 
+/// Says so when the sign-in server could be asked only through a proxy. Before the sign-in: a
+/// code that the user fetched could not be used.
+fn proxyInTheWay(client: *shared.net.Client, url: []const u8, err: *std.Io.Writer) !bool {
+    client.check(url) catch |e| {
+        if (e != error.HttpsProxyUnsupported) return e;
+        var buf: [512]u8 = undefined;
+        try err.print("cx: {s}\n", .{shared.net.httpsProxyMessage(&buf, url)});
+        return true;
+    };
+    return false;
+}
+
 fn loginGoogleCloud(ctx: Ctx, st: *auth.Store, no_browser: bool, out: *std.Io.Writer, err: *std.Io.Writer) anyerror!u8 {
     const client = auth.credentials.googleOAuthClient(ctx.env);
     const client_id = client.id orelse {
@@ -193,6 +205,7 @@ fn loginGoogleCloud(ctx: Ctx, st: *auth.Store, no_browser: bool, out: *std.Io.Wr
     };
     var net_client = try shared.net.Client.init(ctx.gpa, ctx.io, ctx.env);
     defer net_client.deinit();
+    if (try proxyInTheWay(&net_client, gc.token_endpoint, err)) return 1;
     var lines: StdinLines = .{ .r = ctx.stdin };
     const tr = try auth.oauth.login(ctx.gpa, ctx.io, ctx.env, &net_client, flow, no_browser, out, .{ .ctx = &lines, .readLineFn = StdinLines.readLine });
     defer tr.deinit();
@@ -215,7 +228,7 @@ const oauth_logins = [_]struct {
     .{ .id = auth.github_device.store_key, .run = loginCopilot },
 };
 
-fn loginChatgpt(ctx: Ctx, st: *auth.Store, no_browser: bool, out: *std.Io.Writer, _: *std.Io.Writer) anyerror!u8 {
+fn loginChatgpt(ctx: Ctx, st: *auth.Store, no_browser: bool, out: *std.Io.Writer, err: *std.Io.Writer) anyerror!u8 {
     const cg = auth.chatgpt;
     try st.check();
     const flow: auth.oauth.Flow = .{
@@ -228,6 +241,7 @@ fn loginChatgpt(ctx: Ctx, st: *auth.Store, no_browser: bool, out: *std.Io.Writer
     };
     var net_client = try shared.net.Client.init(ctx.gpa, ctx.io, ctx.env);
     defer net_client.deinit();
+    if (try proxyInTheWay(&net_client, ctx.endpoints.chatgpt_token, err)) return 1;
     var lines: StdinLines = .{ .r = ctx.stdin };
     const tr = try auth.oauth.login(ctx.gpa, ctx.io, ctx.env, &net_client, flow, no_browser, out, .{ .ctx = &lines, .readLineFn = StdinLines.readLine });
     defer tr.deinit();
@@ -244,6 +258,7 @@ fn loginCopilot(ctx: Ctx, st: *auth.Store, no_browser: bool, out: *std.Io.Writer
     try st.check();
     var net_client = try shared.net.Client.init(ctx.gpa, ctx.io, ctx.env);
     defer net_client.deinit();
+    if (try proxyInTheWay(&net_client, ctx.endpoints.device, err)) return 1;
     const token = gd.login(ctx.gpa, ctx.io, ctx.env, &net_client, out, .{
         .client_id = auth.credentials.copilotClientId(ctx.env),
         .no_browser = no_browser,
@@ -675,6 +690,26 @@ fn refusedLogin(h: *TestHome, id: []const u8) !struct { r: TestHome.Result, aske
     h.endpoints = .{ .chatgpt_token = url, .device = url, .device_token = url, .second_ms = 1 };
     const r = try h.call("pasted-code\n", &.{ "login", id, "--no-browser" });
     return .{ .r = r, .asked = srv.last_len > 0 };
+}
+
+test "https through a proxy is refused before the sign-in, with the way out" {
+    for ([_][2][]const u8{ .{ "chatgpt", "auth.test" }, .{ "copilot", "auth.test" }, .{ "google-cloud", "oauth2.googleapis.com" } }) |c| {
+        var h = try TestHome.init();
+        defer h.deinit();
+        try h.env.put("HTTPS_PROXY", "http://user:hunter2@127.0.0.1:1");
+        try h.env.put("CX_GOOGLE_CLOUD_CLIENT_ID", "id");
+        try h.env.put("CX_GOOGLE_CLOUD_CLIENT_SECRET", "dummy");
+        const url = "https://auth.test/x";
+        h.endpoints = .{ .chatgpt_token = url, .device = url, .device_token = url, .second_ms = 1 };
+        const r = try h.call("pasted\n", &.{ "login", c[0], "--no-browser" });
+        defer freeResult(r);
+        errdefer std.debug.print("{s}: {s}{s}\n", .{ c[0], r.out, r.err });
+        try std.testing.expectEqual(@as(u8, 1), r.code);
+        try std.testing.expectEqualStrings("", r.out);
+        var want: [128]u8 = undefined;
+        try std.testing.expect(std.mem.indexOf(u8, r.err, try std.fmt.bufPrint(&want, "add {s} to NO_PROXY", .{c[1]})) != null);
+        try std.testing.expect(std.mem.indexOf(u8, r.err, "hunter2") == null and std.mem.indexOf(u8, r.err, "127.0.0.1") == null);
+    }
 }
 
 test "a store problem shows before the sign-in, not after it" {

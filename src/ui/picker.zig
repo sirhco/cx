@@ -9,7 +9,14 @@ const Span = style.Span;
 
 pub const max_filter_bytes = 256;
 
-pub const Item = struct { label: []const u8, detail: []const u8 = "" };
+/// Typing searches the label only. `lead` is shown before it.
+pub const Item = struct {
+    label: []const u8,
+    detail: []const u8 = "",
+    lead: []const u8 = "",
+    /// A long label loses its middle, not its end.
+    both_ends: bool = false,
+};
 
 pub const Outcome = union(enum) {
     open,
@@ -26,6 +33,10 @@ pub const Picker = struct {
     arena: std.heap.ArenaAllocator,
     title: []const u8,
     items: []const Item,
+    /// Typing narrows the list. If not, only the arrow keys, Enter and Esc do something.
+    filters: bool = true,
+    /// The first item stays there, and is the chosen one, whatever is typed.
+    keeps_first: bool = false,
     filter: std.ArrayList(u8) = .empty,
     /// Indices into `items`, best first.
     matches: std.ArrayList(u32) = .empty,
@@ -37,7 +48,7 @@ pub const Picker = struct {
         errdefer p.deinit();
         const a = p.arena.allocator();
         const copy = try a.alloc(Item, items.len);
-        for (items, copy) |i, *c| c.* = .{ .label = try oneLine(a, i.label), .detail = try oneLine(a, i.detail) };
+        for (items, copy) |i, *c| c.* = .{ .label = try oneLine(a, i.label), .detail = try oneLine(a, i.detail), .lead = try oneLine(a, i.lead), .both_ends = i.both_ends };
         p.items = copy;
         try p.update();
         return p;
@@ -51,6 +62,10 @@ pub const Picker = struct {
     }
 
     pub fn key(p: *Picker, k: keys.Key) !Outcome {
+        if (!p.filters) switch (k.code) {
+            .up, .down, .enter, .esc => {},
+            else => return .ignored,
+        };
         switch (k.code) {
             .esc => return .closed,
             .enter, .tab => return if (p.selected < p.matches.items.len) .{ .chosen = p.matches.items[p.selected] } else .open,
@@ -85,7 +100,7 @@ pub const Picker = struct {
         p.selected = 0;
         p.matches.clearRetainingCapacity();
         for (p.items, scores, 0..) |item, *s, i| {
-            s.* = if (p.filter.items.len == 0) 0 else score(p.filter.items, item.label) orelse continue;
+            s.* = if (p.filter.items.len == 0) 0 else if (i == 0 and p.keeps_first) std.math.maxInt(i32) else score(p.filter.items, item.label) orelse continue;
             p.matches.appendAssumeCapacity(@intCast(i));
         }
         std.mem.sort(u32, p.matches.items, @as([]const i32, scores), struct {
@@ -99,7 +114,7 @@ pub const Picker = struct {
     pub fn rows(p: *const Picker, arena: std.mem.Allocator, width: usize, max_rows: usize) ![]const Row {
         if (max_rows == 0) return &.{};
         var out: std.ArrayList(Row) = .empty;
-        const typed = if (p.filter.items.len > 0) p.filter.items else "type to filter";
+        const typed = if (p.filter.items.len > 0) p.filter.items else if (p.filters) "type to filter" else "";
         try out.append(arena, try cut(arena, &.{
             .{ .text = p.title, .style = .{ .bold = true } },
             .{ .text = "  " },
@@ -120,9 +135,13 @@ pub fn listRows(arena: std.mem.Allocator, items: []const Item, selected: usize, 
     const out = try arena.alloc(Row, n);
     for (out, items[top..][0..n], top..) |*r, item, i| {
         const on = i == selected;
+        const room = width -| (2 + width_mod.columns(item.lead));
+        // With less room there is more to see without it.
+        const label = if (item.both_ends and room >= 30) try shorten(arena, item.label, room) else item.label;
         r.* = try cut(arena, &.{
             .{ .text = if (on) "❯ " else "  ", .style = .{ .fg = .cyan } },
-            .{ .text = item.label, .style = if (on) .{ .fg = .cyan } else .{} },
+            .{ .text = item.lead, .style = if (on) .{ .fg = .cyan } else .{} },
+            .{ .text = label, .style = if (on) .{ .fg = .cyan } else .{} },
             .{ .text = if (item.detail.len > 0) "  " else "" },
             .{ .text = item.detail, .style = .{ .fg = .gray } },
         }, width);
@@ -143,13 +162,20 @@ pub fn cut(arena: std.mem.Allocator, spans: []const Span, width: usize) !Row {
     return .{ .spans = out.items, .cols = cols };
 }
 
+/// At most `max` columns, or no more than how much is left out: then that is in the middle, as two
+/// of them can differ at the end only. Not with `…`, which stands for more words in an approval.
+pub fn shorten(arena: std.mem.Allocator, shown: []const u8, max: usize) ![]const u8 {
+    if (width_mod.columns(shown) <= max) return shown;
+    const longest = std.fmt.count("[{d} more bytes]", .{shown.len});
+    const room = max -| longest;
+    const start = width_mod.prefix(shown, (room + 1) / 2);
+    const end = width_mod.suffix(shown[start.len..], room - width_mod.columns(start));
+    return std.fmt.allocPrint(arena, "{s}[{d} more bytes]{s}", .{ start, shown.len - start.len - end.len, end });
+}
+
 /// Safe text without line breaks and tabs.
 pub fn oneLine(arena: std.mem.Allocator, text: []const u8) ![]const u8 {
-    const t = try shared.sanitize.strip(arena, text);
-    for (t) |*b| if (b.* == '\n' or b.* == '\t') {
-        b.* = ' ';
-    };
-    return t;
+    return shared.sanitize.line(arena, text);
 }
 
 /// The best matches of `pattern` among `texts`, best first, at most `out.len`. Equal ones keep

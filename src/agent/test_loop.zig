@@ -6,6 +6,7 @@ const config = @import("../config/config.zig");
 const gateway = @import("../gateway/gateway.zig");
 const tools = @import("../tools/tools.zig");
 const session = @import("../session/session.zig");
+const permissions = @import("../permissions/permissions.zig");
 const surface = @import("surface.zig");
 const Turn = @import("loop.zig").Turn;
 const chat = shared.chat;
@@ -34,9 +35,9 @@ pub const RecordingSurface = struct {
     pub fn onToolResult(ctx: *anyopaque, _: chat.ToolResult) anyerror!void {
         of(ctx).tool_results += 1;
     }
-    pub fn ask(ctx: *anyopaque, _: chat.ToolCall, preview: ?tools.Preview) surface.Decision {
+    pub fn ask(ctx: *anyopaque, q: surface.Ask) surface.Decision {
         of(ctx).asks += 1;
-        of(ctx).previews += @intFromBool(preview != null);
+        of(ctx).previews += @intFromBool(q.preview != null);
         return of(ctx).decision;
     }
     pub fn get(self: *RecordingSurface) surface.Surface {
@@ -65,6 +66,7 @@ pub const LoopHarness = struct {
     history: std.ArrayList(chat.Message),
     registry: tools.Registry,
     tool_state: tools.State,
+    permissions: permissions.State,
     cancel: std.atomic.Value(bool),
     surface_state: RecordingSurface,
     yes: bool,
@@ -103,6 +105,7 @@ pub const LoopHarness = struct {
         h.history = .empty;
         h.registry = tools.Registry.init(list);
         h.tool_state = tools.State.init(gpa);
+        h.permissions = .init(gpa, io, .{ .home = home, .places = try tools.targets.places(a, io, &h.env, h.root) });
         h.cancel = std.atomic.Value(bool).init(false);
         h.surface_state = .{};
         h.yes = false;
@@ -113,6 +116,7 @@ pub const LoopHarness = struct {
 
     pub fn deinit(h: *LoopHarness) void {
         if (h.canceller) |*f| f.cancel(h.io);
+        h.permissions.deinit();
         h.tool_state.deinit(h.io);
         h.sess.close();
         h.gw.deinit();
@@ -145,6 +149,7 @@ pub const LoopHarness = struct {
             .cwd = h.root,
             .yes = h.yes,
             .tool_state = &h.tool_state,
+            .permissions = &h.permissions,
             .net = &h.net,
         };
         return &h.t;
@@ -178,5 +183,61 @@ pub const LoopHarness = struct {
         const hist = try session.replay.load(arena.allocator(), try h.sessionLog());
         try std.testing.expectEqual(@as(usize, 0), hist.repaired);
         try std.testing.expectEqual(h.history.items.len, hist.messages.len);
+    }
+};
+
+/// Counts what is held, and fails one allocation, the one after `left` others. Nothing grows in place, so
+/// that all that needs more memory allocates.
+pub const TestMemory = struct {
+    child: std.mem.Allocator,
+    left: usize = std.math.maxInt(usize),
+    failed: bool = false,
+    held: usize = 0,
+    /// The most that was held at one time.
+    peak: usize = 0,
+    mutex: std.Io.Mutex = .init,
+
+    pub fn allocator(self: *TestMemory) std.mem.Allocator {
+        return .{ .ptr = self, .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = free } };
+    }
+    fn of(ctx: *anyopaque) *TestMemory {
+        return @ptrCast(@alignCast(ctx));
+    }
+    fn alloc(ctx: *anyopaque, len: usize, a: std.mem.Alignment, ra: usize) ?[*]u8 {
+        const self = of(ctx);
+        {
+            self.mutex.lockUncancelable(std.testing.io);
+            defer self.mutex.unlock(std.testing.io);
+            if (self.left == 0 and !self.failed) {
+                self.failed = true;
+                return null;
+            }
+            self.left -|= 1;
+            self.held += len;
+            self.peak = @max(self.peak, self.held);
+        }
+        return self.child.rawAlloc(len, a, ra);
+    }
+    fn resize(ctx: *anyopaque, m: []u8, a: std.mem.Alignment, n: usize, ra: usize) bool {
+        const self = of(ctx);
+        if (n > m.len or !self.child.rawResize(m, a, n, ra)) return false;
+        self.less(m.len - n);
+        return true;
+    }
+    fn remap(ctx: *anyopaque, m: []u8, a: std.mem.Alignment, n: usize, ra: usize) ?[*]u8 {
+        const self = of(ctx);
+        const at = if (n <= m.len) self.child.rawRemap(m, a, n, ra) orelse return null else return null;
+        self.less(m.len - n);
+        return at;
+    }
+    fn free(ctx: *anyopaque, m: []u8, a: std.mem.Alignment, ra: usize) void {
+        const self = of(ctx);
+        self.child.rawFree(m, a, ra);
+        self.less(m.len);
+    }
+    fn less(self: *TestMemory, n: usize) void {
+        self.mutex.lockUncancelable(std.testing.io);
+        defer self.mutex.unlock(std.testing.io);
+        self.held -= n;
     }
 };

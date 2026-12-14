@@ -23,6 +23,8 @@ pub const Walk = struct {
         env: *const std.process.Environ.Map,
         root: []const u8,
         cwd: []const u8,
+        /// The same one for every list. Only one list runs at a time.
+        mounts: *tools.Mounts,
         tty: *const Tty,
         /// `list`, unless a test replaces it.
         run: *const fn (*Walk) anyerror!void,
@@ -62,7 +64,7 @@ pub const Walk = struct {
 
     pub fn list(w: *Walk) anyerror!void {
         const a = w.arena.allocator();
-        const all = try tools.projectFiles(a, w.in.gpa, w.in.io, w.in.env, w.in.root, w.in.cwd, &w.cancel);
+        const all = try tools.projectFiles(a, w.in.gpa, w.in.io, w.in.env, w.in.root, w.in.cwd, w.in.mounts, &w.cancel);
         var kept: std.ArrayList([]const u8) = try .initCapacity(a, all.len);
         for (all) |f| if (try typeable(w.in.gpa, f)) kept.appendAssumeCapacity(f);
         w.files = kept.items;
@@ -97,8 +99,9 @@ test "R26, R8: names that could steer the terminal or break the line are not off
     const root = try tmp.dir.realPathFileAlloc(io, ".", a);
     var env: std.process.Environ.Map = .init(a);
     try env.put("CX_HOME", try std.fs.path.join(a, &.{ root, "home" }));
+    var mounts: tools.Mounts = .{};
     var w: Walk = .{
-        .in = .{ .gpa = std.testing.allocator, .io = io, .env = &env, .root = root, .cwd = root, .tty = undefined, .run = Walk.list },
+        .in = .{ .gpa = std.testing.allocator, .io = io, .env = &env, .root = root, .cwd = root, .mounts = &mounts, .tty = undefined, .run = Walk.list },
         .arena = .init(std.testing.allocator),
     };
     defer w.arena.deinit();
@@ -122,6 +125,7 @@ const Slow = struct {
 
     fn run(w: *Walk) anyerror!void {
         while (!go.load(.acquire)) try w.in.io.sleep(.fromMilliseconds(1), .awake);
+        w.in.mounts.walks += 1;
         const a = w.arena.allocator();
         const files = try a.alloc([]const u8, names.len);
         for (files, names) |*f, n| f.* = if (n.len > 0) try a.dupe(u8, n) else return error.DiskFailed;
@@ -226,5 +230,16 @@ test "R26: new files, or none after a failed walk, take the place of the old one
         if (c.len > 1) try t.typed("\x1b[B\x1b[A\x1b[B", 1);
         try ui.paint();
         _ = try t.written();
+    }
+}
+
+test "R26: every list of the UI gets the same memory of mounts" {
+    const t = try TestUi.init("");
+    defer t.deinit();
+    for (1..4) |n| {
+        Slow.start(t, &.{"main"});
+        try Slow.end(t);
+        t.ui.takeFiles();
+        try std.testing.expectEqual(n, t.ui.mounts.walks);
     }
 }

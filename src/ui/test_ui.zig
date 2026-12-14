@@ -26,8 +26,14 @@ pub const Harness = struct {
     pub fn typed(h: *Harness, input: []const u8) !void {
         var d: keys.Decoder = .{};
         var left = input;
-        while (d.next(&left)) |ev| try h.app.input(ev, h.now);
-        while (d.escPending()) if (d.flush()) |ev| try h.app.input(ev, h.now);
+        while (d.next(&left)) |ev| {
+            h.app.together = d.textFollows(left) == .text;
+            try h.app.input(ev, h.now);
+        }
+        while (d.escPending()) if (d.flush()) |ev| {
+            h.app.together = d.textFollows("") == .text;
+            try h.app.input(ev, h.now);
+        };
     }
     pub fn event(h: *Harness, what: bridge.What) !void {
         var item: bridge.Item = .{ .arena = .init(std.testing.allocator), .what = what };
@@ -92,6 +98,11 @@ pub const TestUi = struct {
 
     /// Loads with one turn's `script`.
     pub fn init(script: []const u8) !*TestUi {
+        return initWith(script, "{\"model\":\"fake/m\"}", null);
+    }
+
+    /// The same with another config and `--mode`.
+    pub fn initWith(script: []const u8, config: []const u8, mode: @FieldType(run.Options, "mode")) !*TestUi {
         const gpa = std.testing.allocator;
         const io = std.testing.io;
         const t = try gpa.create(TestUi);
@@ -110,11 +121,11 @@ pub const TestUi = struct {
             .{ "CX_HOME", try std.fs.path.join(a, &.{ base, "home" }) },
             .{ "CX_NO_KEYCHAIN", "1" },
             .{ "CX_FAKE_SCRIPT", try std.fs.path.join(a, &.{ base, "script.jsonl" }) },
-            .{ "CX_CONFIG_CONTENT", "{\"model\":\"fake/m\"}" },
+            .{ "CX_CONFIG_CONTENT", config },
         }) |v| try t.env.put(v[0], v[1]);
         t.pty = try Pty.open(80, 24);
         errdefer t.pty.close();
-        try t.ui.init(.{ .gpa = gpa, .io = io, .env = &t.env, .in = t.pty.slave, .out = t.pty.slave, .cwd = try std.fs.path.join(a, &.{ base, "repo" }), .walk = null });
+        try t.ui.init(.{ .gpa = gpa, .io = io, .env = &t.env, .in = t.pty.slave, .out = t.pty.slave, .cwd = try std.fs.path.join(a, &.{ base, "repo" }), .walk = null, .mode = mode });
         errdefer _ = t.leave();
         t.ui.load.tty = &t.ui.tty;
         run.Load.task(&t.ui.load);
@@ -147,7 +158,14 @@ pub const TestUi = struct {
         return t.pty.output(t.arena.allocator());
     }
 
+    /// Typed, and then a pause.
     pub fn typed(t: *TestUi, bytes: []const u8, at: i64) !void {
+        try t.piece(bytes, at);
+        if (!t.ui.decoder.escPending()) try t.ui.release(false);
+    }
+
+    /// The same, but more may follow at once.
+    pub fn piece(t: *TestUi, bytes: []const u8, at: i64) !void {
         try t.pty.write(bytes);
         while ((try t.ui.tty.poll(0)).input) try t.ui.readInput(at, at);
     }

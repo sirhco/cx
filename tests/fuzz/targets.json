@@ -22,5 +22,12 @@
   {"name": "sse_frames", "module": "cx", "test": "fuzz: sse_frames", "iterations": 500000},
   {"name": "sanitize_terminal", "module": "cx", "test": "fuzz: sanitize_terminal", "iterations": 300000},
   {"name": "key_decode", "module": "cx", "test": "fuzz: key_decode", "iterations": 300000},
-  {"name": "markdown_render", "module": "cx", "test": "fuzz: markdown_render", "iterations": 200000}
+  {"name": "markdown_render", "module": "cx", "test": "fuzz: markdown_render", "iterations": 200000},
+  {"name": "permission_command", "module": "cx", "test": "fuzz: permission_command", "iterations": 200000},
+  {"name": "permission_patterns", "module": "cx", "test": "fuzz: permission_patterns", "iterations": 200000},
+  {"name": "git_config", "module": "cx", "test": "fuzz: git_config", "iterations": 200000},
+  {"name": "git_index", "module": "cx", "test": "fuzz: git_index", "iterations": 200000},
+  {"name": "permission_store", "module": "cx", "test": "fuzz: permission_store", "iterations": 100000},
+  {"name": "permission_rules", "module": "cx", "test": "fuzz: permission_rules", "iterations": 100000},
+  {"name": "web_address", "module": "cx", "test": "fuzz: web_address", "iterations": 200000}
 ] }

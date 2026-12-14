@@ -48,7 +48,7 @@ Or run one turn without it:
 cx ask --model anthropic/claude-sonnet-5-5 "explain src/main.zig"
 ```
 
-`--yes` approves every permission prompt, and `--json` writes the events to stdout as NDJSON:
+`--yes` runs what would ask, but not dangerous commands, calls that name a secret file, or what a "deny" rule may cover, and `--json` writes the events to stdout as NDJSON:
 
 ```sh
 cx ask --yes --model anthropic/claude-sonnet-5-5 "fix the failing test"
@@ -67,13 +67,17 @@ Piped stdin is appended to the prompt:
 git diff | cx ask --model anthropic/claude-haiku-5-5 "review this diff"
 ```
 
-Without `--yes`, `cx ask` denies a tool call that needs permission, because nobody can answer the prompt. Exit codes: `0` done, `2` a tool was denied for want of `--yes`, `1` anything else.
+Without `--yes`, `cx ask` denies a tool call that needs permission, because nobody can answer the prompt. Exit codes: `0` done, `2` a tool was denied because nobody could allow it, `1` anything else.
 
-Set a default model in `~/.cx/config.jsonc` (`{"model": "anthropic/claude-sonnet-5-5"}`) to drop `--model`. Project config goes in `cx.jsonc` or `.cx/config.jsonc`. It cannot set credentials, provider endpoints or Google Cloud projects, or `full-access` mode.
+`--mode` chooses what runs without asking: `ask`, `accept-edits`, `auto` or `full-access`. [docs/permissions.md](docs/permissions.md) explains the modes, rules and approvals.
+
+Set a default model in `~/.cx/config.jsonc` (`{"model": "anthropic/claude-sonnet-5-5"}`) to drop `--model`. Project config goes in `cx.jsonc` or `.cx/config.jsonc`. It cannot set credentials, provider endpoints, Google Cloud projects or the permission mode, and its permission rules can only ask or deny.
 
 ## Privacy
 
 cx has no telemetry, analytics, crash reporting, or update checks. It connects only to the model providers you configure (and their sign-in endpoints) and to URLs a `web_fetch` tool call asks for.
+
+cx refuses `https` through a proxy (`HTTPS_PROXY` or `ALL_PROXY`, also in lower case) and says so, because the standard library of this Zig version would send the request without encryption. Unset the variable for cx, or put the host in `NO_PROXY`. Earlier versions of cx did send such requests unencrypted: if you used one with a proxy for `https`, replace your API keys and sign in again.
 
 ## Development
 

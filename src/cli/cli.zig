@@ -1,4 +1,5 @@
 const std = @import("std");
+const shared = @import("../shared/shared.zig");
 pub const help = @import("help.zig");
 pub const auth_cmd = @import("auth_cmd.zig");
 pub const ask_cmd = @import("ask_cmd.zig");
@@ -29,6 +30,8 @@ pub fn run(init: std.process.Init) !u8 {
     const io = init.io;
     var it = init.minimal.args.iterate();
     _ = it.next(); // argv[0]
+    // When that fails, what needs the folder fails later and says so.
+    shared.paths.makeHomeAbsolute(init.gpa, io, init.environ_map) catch {};
     const first = it.next() orelse return if (ui_cmd.usable(init)) ui_cmd.run(init, .{}) else printOut(io, help.text, 0);
     if (std.mem.eql(u8, first, "--version") or std.mem.eql(u8, first, "-V")) {
         return printOut(io, help.version ++ "\n", 0);

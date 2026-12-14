@@ -5,6 +5,8 @@ const std = @import("std");
 const shared = @import("../shared/shared.zig");
 const tool_mod = @import("tool.zig");
 const shell_jobs = @import("shell_jobs.zig");
+const git_files = @import("git_files.zig");
+const state_guard = @import("state_guard.zig");
 const chat = shared.chat;
 
 const Context = tool_mod.Context;
@@ -32,7 +34,7 @@ pub const tool: Tool = .{
     .run = run,
 };
 
-const Args = struct {
+pub const Args = struct {
     command: ?[]const u8 = null,
     timeout_ms: ?i64 = null,
     background: bool = false,
@@ -72,6 +74,7 @@ fn run(ctx: *Context, args: std.json.Value) anyerror!Output {
     const command = a.command orelse return tool_mod.invalid(ctx, "invalid arguments: command is required", .{});
     if (command.len == 0) return tool_mod.invalid(ctx, "invalid arguments: command is empty", .{});
     if (command.len > max_command_bytes) return tool_mod.invalid(ctx, "invalid arguments: command is longer than {d} bytes", .{max_command_bytes});
+    try tool_mod.checkRefused(ctx);
     const shell = shellPath(ctx.env);
     const argv: []const []const u8 = &.{ shell, "-c", command };
 
@@ -83,11 +86,13 @@ fn run(ctx: *Context, args: std.json.Value) anyerror!Output {
         return .{ .text = try std.fmt.allocPrint(ctx.arena, "started job {d}; use shell action=status id={d} to see its output, action=stop id={d} to end it", .{ id, id, id }) };
     }
 
+    var git_env: ?std.process.Environ.Map = if (ctx.git_dir) |d| try gitEnv(ctx, d) else null;
+    defer if (git_env) |*m| m.deinit();
     const timeout: u64 = @intCast(std.math.clamp(a.timeout_ms orelse default_timeout_ms, 1, max_timeout_ms));
     const r = try shared.process.run(ctx.gpa, ctx.io, .{
         .argv = argv,
         .cwd = ctx.root,
-        .env = ctx.env,
+        .env = if (git_env) |*m| m else ctx.env,
         .timeout_ms = timeout,
         .cancel = ctx.cancel,
         .max_output_bytes = max_output_bytes,
@@ -107,8 +112,59 @@ fn run(ctx: *Context, args: std.json.Value) anyerror!Output {
     };
 }
 
+/// The user's own settings count, so those are set here that would make git start a program that
+/// the project has: its own one by a relative name, or one that the settings of a submodule name.
+const git_settings = [_][2][]const u8{
+    .{ "diff.autoRefreshIndex", "false" },
+    .{ "core.fsmonitor", "false" },
+    .{ "core.hooksPath", "/dev/null" },
+    // These run git in a submodule, also in one that only a commit names.
+    .{ "diff.submodule", "short" },
+    .{ "status.submoduleSummary", "false" },
+    // These start the programs for signatures, which nothing that runs unasked needs.
+    .{ "log.showSignature", "false" },
+    .{ "format.pretty", "medium" },
+    // So does `branch.sort`, and a setting cannot clear that.
+    .{ "gpg.program", "/dev/null" },
+    .{ "gpg.openpgp.program", "/dev/null" },
+    .{ "gpg.x509.program", "/dev/null" },
+    .{ "gpg.ssh.program", "/dev/null" },
+};
+
+/// The environment in which git uses the repository that was checked, whatever it would find by
+/// itself, and writes nothing to it.
+fn gitEnv(ctx: *Context, git_dir: []const u8) !std.process.Environ.Map {
+    var m = try ctx.env.clone(ctx.gpa);
+    errdefer m.deinit();
+    // They choose other repositories, objects, settings, programs and files to write to. Only what
+    // stands for the user's own settings files stays.
+    for (ctx.env.keys()) |k| {
+        if (!std.mem.startsWith(u8, k, "GIT_")) continue;
+        const own = for ([_][]const u8{ "GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM", "GIT_CONFIG_NOSYSTEM", "GIT_CONFIG_COUNT", "GIT_ATTR_NOSYSTEM" }) |x| {
+            if (std.mem.eql(u8, k, x)) break true;
+        } else std.mem.startsWith(u8, k, "GIT_CONFIG_KEY_") or std.mem.startsWith(u8, k, "GIT_CONFIG_VALUE_");
+        if (!own) _ = m.swapRemove(k);
+    }
+    try m.put("GIT_DIR", git_dir);
+    try m.put("GIT_WORK_TREE", ctx.root);
+    try m.put("GIT_OPTIONAL_LOCKS", "0");
+    // Nothing is found in `/dev/null`. An empty PATH would be the current folder for some programs.
+    const root = try state_guard.realPath(ctx.arena, ctx.io, ctx.root);
+    try m.put("PATH", if (root) |r| try git_files.programPath(ctx, r, git_dir) orelse "/dev/null" else "/dev/null");
+    // git would start a transport for an object that is missing.
+    try m.put("GIT_NO_LAZY_FETCH", "1");
+    // After the settings that the user's environment already has.
+    const n: u32 = std.fmt.parseInt(u16, ctx.env.get("GIT_CONFIG_COUNT") orelse "0", 10) catch 0;
+    for (git_settings, n..) |s, i| {
+        try m.put(try std.fmt.allocPrint(ctx.arena, "GIT_CONFIG_KEY_{d}", .{i}), s[0]);
+        try m.put(try std.fmt.allocPrint(ctx.arena, "GIT_CONFIG_VALUE_{d}", .{i}), s[1]);
+    }
+    try m.put("GIT_CONFIG_COUNT", try std.fmt.allocPrint(ctx.arena, "{d}", .{n + git_settings.len}));
+    return m;
+}
+
 /// `$SHELL` when it is an absolute path, else `/bin/sh`.
-fn shellPath(env: *const std.process.Environ.Map) []const u8 {
+pub fn shellPath(env: *const std.process.Environ.Map) []const u8 {
     const s = env.get("SHELL") orelse return "/bin/sh";
     return if (s.len > 0 and s[0] == '/') s else "/bin/sh";
 }

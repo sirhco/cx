@@ -2,6 +2,7 @@
 //! (`prompt.build`), and the interface a UI implements (`surface.Surface`).
 const std = @import("std");
 pub const loop = @import("loop.zig");
+pub const gate = @import("gate.zig");
 pub const prompt = @import("prompt.zig");
 pub const surface = @import("surface.zig");
 
@@ -10,9 +11,12 @@ pub const TurnResult = loop.TurnResult;
 pub const runTurn = loop.runTurn;
 pub const Surface = surface.Surface;
 pub const Decision = surface.Decision;
+pub const Ask = surface.Ask;
+pub const storeErrorText = gate.storeErrorText;
 
 test {
     std.testing.refAllDecls(@This());
+    _ = @import("gate.zig");
     _ = @import("loop.zig");
     _ = @import("prompt.zig");
     _ = @import("surface.zig");

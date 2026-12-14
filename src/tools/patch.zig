@@ -824,11 +824,13 @@ fn summary(w: *std.Io.Writer, op: Op) !void {
 fn stopped(ctx: *Context, steps: []const Step, i: usize, err: anyerror, moved: bool) !Output {
     var out: std.Io.Writer.Allocating = .init(ctx.arena);
     const w = &out.writer;
+    const refused = err == error.PathDenied;
+    const why = if (refused and ctx.arg_error.len > 0) ctx.arg_error else @errorName(err);
     try w.print("apply_patch stopped at operation {d} ({s}): ", .{ i + 1, opPath(steps[i].op) });
     if (moved) {
-        try w.print("wrote {s} but could not remove the original ({t})", .{ steps[i].op.update.move_to.?, err });
+        try w.print("wrote {s} but could not remove the original ({s})", .{ steps[i].op.update.move_to.?, why });
     } else {
-        try w.print("{t}", .{err});
+        try w.writeAll(why);
     }
     try w.writeAll("; earlier operations stay applied (no rollback)\napplied:");
     const done = if (moved) i + 1 else i;
@@ -844,7 +846,7 @@ fn stopped(ctx: *Context, steps: []const Step, i: usize, err: anyerror, moved: b
         try w.writeByte('\n');
         try summary(w, s.op);
     }
-    if (err != error.Canceled) return .{ .text = out.written(), .status = .failed };
+    if (err != error.Canceled) return .{ .text = out.written(), .status = if (refused) .denied else .failed };
     ctx.task_canceled = true;
     return .{ .text = out.written(), .status = .cancelled };
 }

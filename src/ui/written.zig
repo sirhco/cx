@@ -80,6 +80,15 @@ pub fn name(arena: std.mem.Allocator, bytes: []const u8) ![]const u8 {
     return std.fmt.allocPrint(arena, "\"{s}\"", .{try text(arena, escaped.items)});
 }
 
+/// What an approval covers (`permissions.suggest.text`), on one line that can be read in one way
+/// only: as it is, or, when something in it is written out, quoted as a whole like a `name`. The
+/// text of an approval never starts with `"`.
+pub fn oneWay(arena: std.mem.Allocator, bytes: []const u8) ![]const u8 {
+    const shown = try text(arena, bytes);
+    const same = std.mem.eql(u8, shown, bytes) and std.mem.indexOfAny(u8, bytes, "\n\t") == null;
+    return if (same) shown else name(arena, bytes);
+}
+
 fn isPlain(bytes: []const u8) bool {
     for (bytes) |b| if ((b < 0x20 and b != '\n' and b != '\t') or b >= 0x7f) return false;
     return true;
@@ -198,6 +207,20 @@ test "R14: whatever the bytes, every character of the result has columns or goes
         }
         try std.testing.expectEqualStrings(in.items, back.items);
     }
+}
+
+test "R14: the line of an approval is as it is, or quoted as a whole, and never the same for two" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    for ([_][2][]const u8{
+        .{ "touch 'a b' …", "touch 'a b' …" },
+        .{ "touch '\\x1b'", "touch '\\x1b'" },
+        .{ "touch '\x1b'", "\"touch '\\x1b'\"" },
+        .{ "touch '\x1b\\x1b'", "\"touch '\\x1b\\\\x1b'\"" },
+        .{ "touch 'a\nb'", "\"touch 'a\\nb'\"" },
+        .{ "touch 'a\tb'", "\"touch 'a\\tb'\"" },
+        .{ "touch '\u{202e}\u{200b}'", "\"touch '\\u{202e}\\u{200b}'\"" },
+    }) |c| try std.testing.expectEqualStrings(c[1], try oneWay(arena.allocator(), c[0]));
 }
 
 test "long runs of invisible characters take time in proportion" {

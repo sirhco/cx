@@ -8,6 +8,9 @@ test {
     _ = @import("auth/jwt.zig");
     _ = @import("auth/github_device.zig");
     _ = @import("config/jsonc.zig");
+    _ = @import("config/permission_rules.zig");
+    _ = @import("permissions/permissions_fuzz.zig");
+    _ = @import("permissions/store.zig");
     _ = @import("gateway/sse.zig");
     _ = @import("gateway/recovery.zig");
     _ = @import("gateway/fake.zig");
@@ -21,6 +24,7 @@ test {
     _ = @import("tools/patch.zig");
     _ = @import("tools/search/search_fuzz.zig");
     _ = @import("tools/html_md.zig");
+    _ = @import("tools/web_tools.zig");
     _ = @import("shared/sanitize.zig");
     _ = @import("ui/keys.zig");
     _ = @import("ui/markdown.zig");

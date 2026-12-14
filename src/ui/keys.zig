@@ -39,6 +39,11 @@ pub const Key = struct {
     pub fn plain(k: Key) bool {
         return !k.ctrl and !k.alt and !k.shift;
     }
+
+    /// What a line break in pasted text can come as.
+    pub fn breaksLine(k: Key) bool {
+        return (k.code == .enter and k.plain()) or k.isCtrl('j');
+    }
 };
 
 pub const Event = union(enum) {
@@ -50,6 +55,10 @@ pub const Event = union(enum) {
 };
 
 const paste_end_marker = "\x1b[201~";
+
+/// What comes behind a key, see `Decoder.textFollows`.
+/// `nothing`: none yet, so it is not known.
+pub const Follows = enum { text, other, nothing };
 
 pub const Decoder = struct {
     state: State = .ground,
@@ -73,6 +82,17 @@ pub const Decoder = struct {
     /// The next event of `in`, which loses the bytes it used. Null: all of `in` is used.
     pub fn next(d: *Decoder, in: *[]const u8) ?Event {
         return d.replay() orelse d.decode(in);
+    }
+
+    /// What the next event of `in` is, or the first one after line breaks. Uses up nothing.
+    pub fn textFollows(d: *const Decoder, in: []const u8) Follows {
+        var peek = d.*;
+        var rest = in;
+        while (peek.next(&rest)) |ev| {
+            if (ev != .key) return .other;
+            if (!ev.key.breaksLine()) return if (ev.key.code == .char and !ev.key.ctrl and !ev.key.alt) .text else .other;
+        }
+        return .nothing;
     }
 
     /// The next event of held bytes that were typed. They hold no sequence, except that the last
@@ -561,4 +581,21 @@ test "fuzz: key_decode" {
         "\x1b\x1b[\x1b[A",        "\x1b]11;rgb:1/2/3\x1b\\x\x1b]a\r",
         "\x1bP>|x\x07\x1b[M yyz",
     }) ++ @import("fuzz_corpus").key_decode.*) });
+}
+
+test "R15: whether text comes right behind a key" {
+    for ([_]struct { []const u8, Follows }{
+        .{ "y", .nothing },       .{ "yes", .text },       .{ "y\r", .nothing },   .{ "y\x1b", .nothing },  .{ "y\x1b[A", .other }, .{ "y\x03e", .other },
+        .{ "yé", .text },
+        .{ "y\xc3", .nothing },   .{ "y\rrest", .text },   .{ "y\nrest", .text },  .{ "y\r\nrest", .text }, .{ "y\n", .nothing },   .{ "y\x1b[200~a", .other },
+        .{ "y\r\x1b[A", .other }, .{ "y\r\x03e", .other }, .{ "y\x1b[Is", .text }, .{ "y\x1be", .other },
+    }) |c| {
+        errdefer std.debug.print("{x}\n", .{c[0]});
+        var d: Decoder = .{};
+        var left = c[0];
+        try std.testing.expectEqual(@as(u21, 'y'), d.next(&left).?.key.code.char);
+        const before = left;
+        try std.testing.expectEqual(c[1], d.textFollows(left));
+        try std.testing.expectEqual(before.ptr, left.ptr);
+    }
 }

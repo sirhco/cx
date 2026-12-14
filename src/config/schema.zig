@@ -15,6 +15,11 @@ pub fn generate(gpa: std.mem.Allocator) ![]u8 {
 fn writeTypeBody(w: *std.Io.Writer, comptime T: type) !void {
     switch (@typeInfo(T)) {
         .bool => try w.writeAll("\"type\":\"boolean\""),
+        .@"enum" => |e| {
+            try w.writeAll("\"enum\":[");
+            inline for (e.field_names, 0..) |name, i| try w.print("{s}\"{s}\"", .{ if (i > 0) "," else "", name });
+            try w.writeByte(']');
+        },
         .int => try w.writeAll("\"type\":\"integer\",\"minimum\":0"),
         .optional => |o| try writeTypeBody(w, o.child),
         .pointer => |p| if (p.child == u8) try w.writeAll("\"type\":\"string\"") else {
@@ -34,9 +39,16 @@ fn writeTypeBody(w: *std.Io.Writer, comptime T: type) !void {
                 if (i > 0) try w.writeByte(',');
                 try w.print("\"{s}\":{{", .{name});
                 try writeTypeBody(w, FT);
+                if (@hasDecl(T, "schema_more") and @hasDecl(T.schema_more, name)) try w.writeAll("," ++ @field(T.schema_more, name));
                 try w.writeByte('}');
             }
             try w.writeByte('}');
+            var required: usize = 0;
+            inline for (s.field_names, s.field_attrs) |name, attrs| if (attrs.default_value_ptr == null) {
+                try w.print("{s}\"{s}\"", .{ if (required == 0) ",\"required\":[" else ",", name });
+                required += 1;
+            };
+            if (required > 0) try w.writeByte(']');
         },
         else => @compileError("schema: unsupported type " ++ @typeName(T)),
     }
@@ -55,4 +67,21 @@ test "schema covers every top-level Config field" {
     defer v.deinit();
     const props = v.value.object.get("properties").?.object;
     inline for (@typeInfo(types.Config).@"struct".field_names) |name| try std.testing.expect(props.get(name) != null);
+}
+
+test "R29: the schema has the modes, what a rule needs, and its limits" {
+    const s = try generate(std.testing.allocator);
+    defer std.testing.allocator.free(s);
+    const v = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, s, .{});
+    defer v.deinit();
+    for ([_][]const u8{
+        "\"permission_mode\":{\"type\":\"string\",\"enum\":[\"ask\",\"accept-edits\",\"auto\",\"full-access\"]}",
+        "\"required\":[\"tool\",\"action\"]",
+        "\"pattern\":{\"type\":\"string\",\"maxLength\":1024}",
+        "\"maxItems\":500}",
+    }) |part| {
+        errdefer std.debug.print("{s}\n", .{part});
+        try std.testing.expect(std.mem.indexOf(u8, s, part) != null);
+    }
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, s, "\"required\""));
 }

@@ -9,6 +9,7 @@ const std = @import("std");
 const shared = @import("../shared/shared.zig");
 const agent = @import("../agent/agent.zig");
 const gateway = @import("../gateway/gateway.zig");
+const permissions = @import("../permissions/permissions.zig");
 const tools = @import("../tools/tools.zig");
 const cards = @import("cards.zig");
 const chat = shared.chat;
@@ -43,11 +44,13 @@ pub const What = union(enum) {
     /// The reply starts over.
     retry: gateway.event.Retry,
     failure: []const u8,
+    notice: []const u8,
     tool_start: struct { id: []const u8, name: []const u8, arg: []const u8 },
     tool_end: ToolEnd,
     usage: struct { record: chat.Usage, context_tokens: u64 },
     /// Waits for `answer` with this `seq`.
-    permission: struct { seq: u64, call: chat.ToolCall, preview: ?tools.Preview },
+    /// `reason`, `session` and `project` as in `agent.Ask`.
+    permission: struct { seq: u64, call: chat.ToolCall, preview: ?tools.Preview, reason: []const u8 = "", session: ?[]const u8 = null, project: ?[]const u8 = null },
     question: struct { seq: u64, text: []const u8, options: []const []const u8 },
 };
 
@@ -78,7 +81,8 @@ pub const Outcome = union(enum) {
     err: anyerror,
 };
 
-pub const Answer = union(enum) { allow, deny, text: []const u8 };
+/// `allow_session` and `allow_project` also remember what the request offered.
+pub const Answer = union(enum) { allow, deny, allow_session, allow_project, text: []const u8 };
 
 pub const Wake = struct {
     ctx: *anyopaque,
@@ -135,6 +139,7 @@ pub const Bridge = struct {
             .onToolFinishFn = onToolFinish,
             .onUsageFn = onUsage,
             .askPermissionFn = askPermission,
+            .onNoticeFn = onNotice,
             .asker = .{ .ctx = b, .askFn = askQuestion },
         };
     }
@@ -253,36 +258,51 @@ pub const Bridge = struct {
         b.push(&item) catch item.deinit();
     }
 
-    fn askPermission(ctx: *anyopaque, call: chat.ToolCall, preview: ?tools.Preview) agent.Decision {
+    fn onNotice(ctx: *anyopaque, text: []const u8) void {
+        const b = of(ctx);
+        var item = b.new();
+        item.what = .{ .notice = dupeCut(item.arena.allocator(), text) catch return item.deinit() };
+        b.push(&item) catch item.deinit();
+    }
+
+    fn askPermission(ctx: *anyopaque, q: agent.Ask) agent.Decision {
         const b = of(ctx);
         // A cancel is reported once, and any wait uses it up, even an allocator's lock. Only
         // `wait` lets it through; one that comes later stays for the turn.
         const was = b.io.swapCancelProtection(.blocked);
         defer _ = b.io.swapCancelProtection(was);
         b.forgetAllowed();
-        const a = b.permission(call, preview) catch |e| {
+        const a = b.permission(q) catch |e| {
             // Without memory for the question nobody can allow the call.
             if (e == error.Canceled) b.cancel.store(true, .release);
             return .deny;
         };
-        if (a != .allow) return .deny;
-        if (preview) |p| b.rememberAllowed(call.id, p) catch {};
-        return .allow;
+        const decision: agent.Decision = switch (a) {
+            .allow => .allow,
+            .allow_session => .allow_session,
+            .allow_project => .allow_project,
+            .deny, .text => return .deny,
+        };
+        if (q.preview) |p| b.rememberAllowed(q.call.id, p) catch {};
+        return decision;
     }
 
-    fn permission(b: *Bridge, call: chat.ToolCall, preview: ?tools.Preview) !Answer {
-        try b.pushPermission(call, preview);
+    fn permission(b: *Bridge, q: agent.Ask) !Answer {
+        try b.pushPermission(q);
         return b.wait();
     }
 
-    fn pushPermission(b: *Bridge, call: chat.ToolCall, preview: ?tools.Preview) !void {
+    fn pushPermission(b: *Bridge, q: agent.Ask) !void {
         var item = b.new();
         errdefer item.deinit();
         const a = item.arena.allocator();
         item.what = .{ .permission = .{
             .seq = b.request(.permission),
-            .call = .{ .id = try a.dupe(u8, call.id), .name = try a.dupe(u8, call.name), .args_json = try a.dupe(u8, call.args_json) },
-            .preview = if (preview) |p| copy: {
+            .call = .{ .id = try a.dupe(u8, q.call.id), .name = try a.dupe(u8, q.call.name), .args_json = try a.dupe(u8, q.call.args_json) },
+            .reason = try a.dupe(u8, q.reason),
+            .session = if (q.session) |t| try a.dupe(u8, t) else null,
+            .project = if (q.project) |t| try a.dupe(u8, t) else null,
+            .preview = if (q.preview) |p| copy: {
                 const files = try a.dupe(tools.preview_mod.File, p.files);
                 for (files) |*f| inline for (.{ "path", "to", "real", "real_to", "old", "new" }) |n| {
                     @field(f, n) = try a.dupe(u8, @field(f, n));
@@ -613,7 +633,7 @@ test "R14, R16: answers reach the one that asked, and only that one" {
     const call: chat.ToolCall = .{ .id = "7", .name = "edit", .args_json = "{\"path\":\"f\"}" };
     const preview: tools.Preview = .{ .files = &.{.{ .kind = .changed, .path = "f", .real = "/r", .old = "a\n", .new = "b\n", .replaces = true, .link_only = true }} };
 
-    var ask = try io.concurrent(agent.Surface.askPermission, .{ s, call, preview });
+    var ask = try io.concurrent(agent.Surface.askPermission, .{ s, agent.Ask{ .call = call, .preview = preview } });
     try h.until(1);
     const p = h.got.items[0].what.permission;
     try std.testing.expectEqualStrings("b\n", p.preview.?.files[0].new);
@@ -638,12 +658,33 @@ test "R14, R16: answers reach the one that asked, and only that one" {
     }
 }
 
+test "R14, R18: what would be remembered is shown, its answers reach the turn, and so do notices" {
+    const h = try Harness.init();
+    defer h.deinit();
+    const s = h.b.surface();
+    const io = std.testing.io;
+    const q: agent.Ask = .{ .call = .{ .id = "1", .name = "shell", .args_json = "{}" }, .reason = "why", .session = "one", .project = "two" };
+    for ([_]Answer{ .allow_session, .allow_project }, [_]agent.Decision{ .allow_session, .allow_project }, 0..) |answer, decision, n| {
+        var ask = try io.concurrent(agent.Surface.askPermission, .{ s, q });
+        try h.until(n + 1);
+        const p = h.got.items[n].what.permission;
+        try std.testing.expectEqualStrings("why", p.reason);
+        try std.testing.expectEqualStrings("one", p.session.?);
+        try std.testing.expectEqualStrings("two", p.project.?);
+        try std.testing.expect(try h.b.answer(p.seq, answer));
+        try std.testing.expectEqual(decision, ask.await(io));
+    }
+    s.onNotice("told");
+    try h.until(3);
+    try std.testing.expectEqualStrings("told", h.got.items[2].what.notice);
+}
+
 test "R11: a cancel ends the wait for an answer" {
     const h = try Harness.init();
     defer h.deinit();
     const s = h.b.surface();
     const io = std.testing.io;
-    var ask = try io.concurrent(agent.Surface.askPermission, .{ s, chat.ToolCall{ .id = "1", .name = "shell", .args_json = "{}" }, null });
+    var ask = try io.concurrent(agent.Surface.askPermission, .{ s, agent.Ask{ .call = .{ .id = "1", .name = "shell", .args_json = "{}" } } });
     try h.until(1);
     h.cancel.store(true, .release);
     try std.testing.expectEqual(agent.Decision.deny, ask.await(io));
@@ -652,7 +693,7 @@ test "R11: a cancel ends the wait for an answer" {
 
     // The task itself is cancelled: the turn has to hear of it.
     h.cancel.store(false, .release);
-    var again = try io.concurrent(agent.Surface.askPermission, .{ s, chat.ToolCall{ .id = "1", .name = "shell", .args_json = "{}" }, null });
+    var again = try io.concurrent(agent.Surface.askPermission, .{ s, agent.Ask{ .call = .{ .id = "1", .name = "shell", .args_json = "{}" } } });
     try h.until(3);
     try std.testing.expectEqual(agent.Decision.deny, again.cancel(io));
     try std.testing.expect(h.cancel.load(.acquire));
@@ -686,7 +727,7 @@ test "R11: a cancel that comes while a question is prepared or its answer is kep
         /// Whether the turn hears of the cancel.
         fn permission(h: *Harness) bool {
             const preview: tools.Preview = .{ .files = &.{.{ .kind = .changed, .path = "f", .old = "a\n", .new = "b\n" }} };
-            _ = h.b.surface().askPermission(.{ .id = "1", .name = "edit", .args_json = "{}" }, preview);
+            _ = h.b.surface().askPermission(.{ .call = .{ .id = "1", .name = "edit", .args_json = "{}" }, .preview = preview });
             io.checkCancel() catch return true;
             return h.cancel.load(.acquire);
         }
@@ -773,7 +814,7 @@ test "a call that uses an earlier call's id does not get its diff" {
         const h = try Harness.init();
         defer h.deinit();
         const s = h.b.surface();
-        var ask = try io.concurrent(agent.Surface.askPermission, .{ s, edit, preview });
+        var ask = try io.concurrent(agent.Surface.askPermission, .{ s, agent.Ask{ .call = edit, .preview = preview } });
         try h.until(1);
         try std.testing.expect(try h.b.answer(1, .allow));
         try std.testing.expectEqual(agent.Decision.allow, ask.await(io));
@@ -795,7 +836,7 @@ test "a permission request takes no text" {
     const h = try Harness.init();
     defer h.deinit();
     const io = std.testing.io;
-    var ask = try io.concurrent(agent.Surface.askPermission, .{ h.b.surface(), chat.ToolCall{ .id = "1", .name = "shell", .args_json = "{}" }, null });
+    var ask = try io.concurrent(agent.Surface.askPermission, .{ h.b.surface(), agent.Ask{ .call = .{ .id = "1", .name = "shell", .args_json = "{}" } } });
     defer _ = ask.cancel(io);
     try h.until(1);
     try std.testing.expect(!try h.b.answer(1, .{ .text = "yes" }));
@@ -810,7 +851,7 @@ test "a request takes one answer, also while it ends" {
     const Ask = struct {
         fn go(s: agent.Surface, done: *std.atomic.Value(bool)) agent.Decision {
             defer done.store(true, .release);
-            return s.askPermission(.{ .id = "1", .name = "shell", .args_json = "{}" }, null);
+            return s.askPermission(.{ .call = .{ .id = "1", .name = "shell", .args_json = "{}" } });
         }
     };
     for (1..200) |seq| {
@@ -858,6 +899,8 @@ test "R16: each of two questions in one reply keeps its own answer" {
     var state = tools.State.init(gpa);
     defer state.deinit(io);
     const registry = tools.Registry.init(&tools.meta_tools.list);
+    var perms: permissions.State = .init(gpa, io, .{ .home = base, .places = try tools.targets.places(a, io, &env, base) });
+    defer perms.deinit();
     var history: std.ArrayList(chat.Message) = .empty;
 
     const h = try Harness.init();
@@ -879,6 +922,7 @@ test "R16: each of two questions in one reply keeps its own answer" {
         .cwd = base,
         .yes = false,
         .tool_state = &state,
+        .permissions = &perms,
         .net = &net,
     };
     const answers = [_][]const u8{ "the-first-answer-is-blue", "the-second-answer-is-red" };
