@@ -117,14 +117,61 @@ test "fuzz: git_config" {
     }.one, .{ .corpus = &(seeds ++ @import("fuzz_corpus").git_config.*) });
 }
 
+/// The start of an index with one file.
+fn entry(comptime version: u8, comptime name: *const [3]u8) []const u8 {
+    const zero: [24]u8 = @splat(0);
+    return "DIRC\x00\x00\x00" ++ [_]u8{version} ++ "\x00\x00\x00\x01" ++ zero ++ "\x00\x00\x81\xa4" ++ zero[0..12] ++ zero[0..20] ++ "\x00\x03" ++
+        (if (version == 4) "\x00" else "") ++ name ++ (if (version == 4) "\x00" else zero[0..7]);
+}
+
 test "fuzz: git_index" {
     const hash: [20]u8 = @splat(0);
-    const seeds = fuzz_seed.slices([_][]const u8{ "DIRC\x00\x00\x00\x02\x00\x00\x00\x00" ++ hash, "DIRC\x00\x00\x00\x02\x00\x00\x00\x00link\x00\x00\x00\x00" ++ hash });
+    const seeds = fuzz_seed.slices([_][]const u8{ "DIRC\x00\x00\x00\x02\x00\x00\x00\x00" ++ hash, "DIRC\x00\x00\x00\x02\x00\x00\x00\x00link\x00\x00\x00\x00" ++ hash, entry(2, "a/b") ++ hash, entry(4, "a/b") ++ hash, entry(2, "../") ++ hash, entry(4, "../") ++ hash });
     try testing.fuzz({}, struct {
         fn one(_: void, smith: *testing.Smith) !void {
             var buf: [2048]u8 = undefined;
             const bytes = buf[0..smith.slice(&buf)];
-            for ([_]git_repo.ObjectFormat{ .sha1, .sha256 }) |f| if (git_repo.index(bytes, f)) try testing.expectEqualStrings("DIRC", bytes[0..4]);
+            for ([_]git_repo.ObjectFormat{ .sha1, .sha256 }) |f| if (git_repo.index(bytes, f)) {
+                try testing.expectEqualStrings("DIRC", bytes[0..4]);
+                try namesStay(bytes, if (f == .sha1) 20 else 32);
+            };
+        }
+
+        /// Reads the names once more, in another way.
+        fn namesStay(bytes: []const u8, hash_len: usize) !void {
+            var r: std.Io.Reader = .fixed(bytes);
+            _ = try r.take(4);
+            const version = try r.takeInt(u32, .big);
+            const count = try r.takeInt(u32, .big);
+            var name: std.ArrayList(u8) = .empty;
+            defer name.deinit(testing.allocator);
+            for (0..count) |_| {
+                const start = r.seek;
+                _ = try r.take(40 + hash_len);
+                if (try r.takeInt(u16, .big) & 0x4000 != 0) _ = try r.take(2);
+                if (version == 4) {
+                    var b = try r.takeByte();
+                    var gone: usize = b & 0x7f;
+                    while (b & 0x80 != 0) {
+                        b = try r.takeByte();
+                        gone = ((gone + 1) << 7) | (b & 0x7f);
+                    }
+                    name.shrinkRetainingCapacity(name.items.len - gone);
+                } else name.clearRetainingCapacity();
+                try name.appendSlice(testing.allocator, (try r.takeDelimiter(0)).?);
+                if (version != 4) while ((r.seek - start) % 8 != 0) {
+                    _ = try r.takeByte();
+                };
+                try testing.expect(name.items.len <= 4096);
+                const clean = try std.fs.path.resolvePosix(testing.allocator, &.{ "/p", name.items });
+                defer testing.allocator.free(clean);
+                try testing.expect(clean.len == "/p/".len + name.items.len and std.mem.endsWith(u8, clean, name.items));
+                var lower: [4096]u8 = undefined;
+                for ([_][]const u8{ "/.git/", "/.git" }, [_]bool{ false, true }) |part, at_end| {
+                    const low = std.ascii.lowerString(&lower, clean[2..][0..@min(clean.len - 2, lower.len)]);
+                    try testing.expect(!(if (at_end) std.mem.endsWith(u8, low, part) else std.mem.indexOf(u8, low, part) != null));
+                }
+            }
         }
     }.one, .{ .corpus = &(seeds ++ @import("fuzz_corpus").git_index.*) });
 }

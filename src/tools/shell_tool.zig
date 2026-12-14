@@ -114,6 +114,15 @@ fn run(ctx: *Context, args: std.json.Value) anyerror!Output {
 fn gitEnv(ctx: *Context, git_dir: []const u8) !std.process.Environ.Map {
     var m = try ctx.env.clone(ctx.gpa);
     errdefer m.deinit();
+    // They choose other repositories, objects, settings, programs and files to write to. Only what
+    // stands for the user's own settings files stays.
+    for (ctx.env.keys()) |k| {
+        if (!std.mem.startsWith(u8, k, "GIT_")) continue;
+        const own = for ([_][]const u8{ "GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM", "GIT_CONFIG_NOSYSTEM", "GIT_CONFIG_COUNT", "GIT_ATTR_NOSYSTEM" }) |x| {
+            if (std.mem.eql(u8, k, x)) break true;
+        } else std.mem.startsWith(u8, k, "GIT_CONFIG_KEY_") or std.mem.startsWith(u8, k, "GIT_CONFIG_VALUE_");
+        if (!own) _ = m.swapRemove(k);
+    }
     try m.put("GIT_DIR", git_dir);
     try m.put("GIT_WORK_TREE", ctx.root);
     try m.put("GIT_OPTIONAL_LOCKS", "0");

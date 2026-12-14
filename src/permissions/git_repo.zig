@@ -4,6 +4,8 @@ const std = @import("std");
 
 pub const max_config_bytes = 256 << 10;
 pub const max_index_bytes = 32 << 20;
+/// Of a file in the index.
+pub const max_name_bytes = 4096;
 
 pub const ObjectFormat = enum { sha1, sha256 };
 
@@ -87,8 +89,8 @@ fn header(line: []const u8) ?struct { section: []const u8, names: []const []cons
     return null;
 }
 
-/// Whether the index was read to its end and has only files and links: no submodule, whose
-/// settings git would use, and no part that is in another file.
+/// Whether the index was read to its end and has only files and links of the project: no name that
+/// leaves it, no submodule, whose settings git would use, and no part that is in another file.
 pub fn index(bytes: []const u8, format: ObjectFormat) bool {
     const hash: usize = if (format == .sha1) 20 else 32;
     if (bytes.len > max_index_bytes or bytes.len < 12 + hash) return false;
@@ -98,6 +100,8 @@ pub fn index(bytes: []const u8, format: ObjectFormat) bool {
     const count = std.mem.readInt(u32, bytes[8..12], .big);
     const end = bytes.len - hash;
     var at: usize = 12;
+    // git compares what is under such a name with the index, and `git diff` shows it.
+    var name_buf: [max_name_bytes]u8 = undefined;
     var name_len: usize = 0;
     for (0..count) |_| {
         const start = at;
@@ -128,7 +132,11 @@ pub fn index(bytes: []const u8, format: ObjectFormat) bool {
             name_len -= gone;
         } else name_len = 0;
         const nul = std.mem.indexOfScalarPos(u8, bytes[0..end], at, 0) orelse return false;
-        name_len += nul - at;
+        const end_of_name = bytes[at..nul];
+        if (end_of_name.len > max_name_bytes - name_len) return false;
+        @memcpy(name_buf[name_len..][0..end_of_name.len], end_of_name);
+        name_len += end_of_name.len;
+        if (!staysInside(name_buf[0..name_len])) return false;
         // git goes by the length that the entry states, up to 0xfff.
         if (flags & 0xfff != @min(name_len, 0xfff)) return false;
         at = if (version == 4) nul + 1 else start + ((nul - start + 8) & ~@as(usize, 7));
@@ -144,6 +152,15 @@ pub fn index(bytes: []const u8, format: ObjectFormat) bool {
         at += 8;
         if (end - at < size) return false;
         at += size;
+    }
+    return true;
+}
+
+/// As git checks a name before it takes it into the index, but not when it reads the index.
+fn staysInside(name: []const u8) bool {
+    var parts = std.mem.splitScalar(u8, name, '/');
+    while (parts.next()) |p| {
+        if (p.len == 0 or std.mem.eql(u8, p, ".") or std.mem.eql(u8, p, "..") or std.ascii.eqlIgnoreCase(p, ".git")) return false;
     }
     return true;
 }
@@ -240,7 +257,8 @@ test "R13: the index, as git writes it" {
         try git(d, &.{ "git", "update-index", "--add", "--cacheinfo", if (want == .sha1) "100644,1111111111111111111111111111111111111111," ++ long else "100644,1111111111111111111111111111111111111111111111111111111111111111," ++ long });
         const with_long = try d.readFileAlloc(io, ".git/index", gpa, .limited(max_index_bytes));
         defer gpa.free(with_long);
-        try std.testing.expect(index(with_long, want));
+        try std.testing.expect(!index(with_long, want));
+        try git(d, &.{ "git", "rm", "-q", "--cached", &long });
         // Only written when the user asks for it.
         try git(d, &.{ "git", "-c", "index.recordEndOfIndexEntries=true", "update-index", "--force-write-index" });
         const offsets = try d.readFileAlloc(io, ".git/index", gpa, .limited(max_index_bytes));
@@ -251,6 +269,63 @@ test "R13: the index, as git writes it" {
         defer gpa.free(three);
         try std.testing.expect(!index(three, want));
     };
+}
+
+/// An index as git writes it, with a file for each name, all with the content `blob`. For tests.
+pub fn testIndex(a: std.mem.Allocator, version: u32, blob: [20]u8, names: []const []const u8) ![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    try out.appendSlice(a, "DIRC");
+    for ([_]u32{ version, @intCast(names.len) }) |n| try out.appendSlice(a, &std.mem.toBytes(std.mem.nativeToBig(u32, n)));
+    var before: []const u8 = "";
+    for (names) |name| {
+        const start = out.items.len;
+        try out.appendNTimes(a, 0, 24);
+        try out.appendSlice(a, &.{ 0, 0, 0x81, 0xa4 });
+        try out.appendNTimes(a, 0, 12);
+        try out.appendSlice(a, &blob);
+        try out.appendSlice(a, &std.mem.toBytes(std.mem.nativeToBig(u16, @intCast(@min(name.len, 0xfff)))));
+        if (version == 4) {
+            const same = std.mem.indexOfDiff(u8, before, name) orelse name.len;
+            const gone = before.len - same;
+            if (gone > 127) try out.append(a, @intCast(0x80 | ((gone >> 7) - 1)));
+            try out.append(a, @intCast(gone & 0x7f));
+            try out.appendSlice(a, name[same..]);
+            try out.append(a, 0);
+        } else {
+            try out.appendSlice(a, name);
+            try out.appendNTimes(a, 0, 8 - (out.items.len - start) % 8);
+        }
+        before = name;
+    }
+    var sum: [20]u8 = undefined;
+    std.crypto.hash.Sha1.hash(out.items, &sum, .{});
+    try out.appendSlice(a, &sum);
+    return out.items;
+}
+
+test "R13: names in the index that leave the project" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const blob: [20]u8 = @splat(0x11);
+    const long: [4096]u8 = @splat('x');
+    for ([_]u32{ 2, 4 }) |version| {
+        for ([_][]const []const u8{ &.{}, &.{"a"}, &.{ "...", "..a", ".a", ".gitignore", "a..", "a/b", "a/b.git", "a/bc" }, &.{&long}, &.{ &long, "y" } }) |names| {
+            errdefer std.debug.print("{d}: {s}\n", .{ version, if (names.len > 0) names[0] else "" });
+            try std.testing.expect(index(try testIndex(a, version, blob, names), .sha1));
+        }
+        for ([_][]const u8{
+            "../a",       "..",    "a/../../b", "/etc/passwd", "a//b",   "a/",              "",         ".",
+            "./a",        "a/./b", "a/.",       ".git/config", ".GIT/x", "sub/.Git/config", "sub/.git", "a/..",
+            &long ++ "x",
+        }) |name| {
+            errdefer std.debug.print("{d}: {s}\n", .{ version, name });
+            try std.testing.expect(!index(try testIndex(a, version, blob, &.{name}), .sha1));
+        }
+        // In version 4 the second name is stored as `./b`, one letter after the first one.
+        for ([_][]const []const u8{ &.{ ".-", "../b" }, &.{ ".g", ".git/x" }, &.{ "a/.-", "a/../../b" } }) |names|
+            try std.testing.expect(!index(try testIndex(a, version, blob, names), .sha1));
+    }
 }
 
 test "R13: a submodule behind a NUL in a name" {

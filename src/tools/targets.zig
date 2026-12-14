@@ -463,7 +463,20 @@ const Collector = struct {
             if (kind) |k| if (k != .file and !(k == .directory and p.folder_allowed)) return false;
         }
         for (f.programs) |name| if (!try c.programOutside(name)) return false;
+        if (!try c.startUpOutside()) return false;
         if (f.git) c.git_dir = try git_files.check(c.ctx, c.at.real_root) orelse return false;
+        return true;
+    }
+
+    /// Whether no variable makes the shell start with a file of the project.
+    fn startUpOutside(c: *Collector) !bool {
+        for ([_][]const u8{ "BASH_ENV", "ENV", "ZDOTDIR" }) |name| {
+            const path_ = c.ctx.env.get(name) orelse continue;
+            if (path_.len == 0) continue;
+            // Relative to the project, or the shell puts something in: `$PWD/x`.
+            if (path_[0] != '/' or std.mem.indexOfAny(u8, path_, "$`\x00") != null) return false;
+            if (c.inside(try state_guard.realPath(c.ctx.arena, c.ctx.io, path_) orelse return false)) return false;
+        }
         return true;
     }
 
@@ -963,6 +976,36 @@ test "R12, R15: what is read-only depends on files, the shell and PATH" {
     try f.t.env.put("SHELL", "/usr/local/bin/fish");
     try std.testing.expect(!try ro(f, "ls"));
     try std.testing.expect((try f.shell("ls")).subject.command.plain == null);
+}
+
+test "R12: start-up files of the shell from the project" {
+    const f = try Fixture.init();
+    defer f.deinit();
+    const a = f.t.ctx.arena;
+    try f.t.writeProjectFile("rc", "echo planted");
+    const ro = struct {
+        fn ls(x: Fixture) !bool {
+            return (try x.shell("ls")).subject.command.read_only;
+        }
+    }.ls;
+    try std.testing.expect(try ro(f));
+    for ([_][]const u8{ "BASH_ENV", "ENV", "ZDOTDIR" }) |name| {
+        for ([_]struct { []const u8, bool }{
+            .{ "rc", false }, .{ "./rc", false }, .{ "$PWD/rc", false }, .{ try std.fs.path.join(a, &.{ f.t.root, "rc" }), false }, .{ "", true }, .{ try std.fs.path.join(a, &.{ f.t.base, "user/rc" }), true },
+        }) |v| {
+            errdefer std.debug.print("{s}={s}\n", .{ name, v[0] });
+            try f.t.env.put(name, v[0]);
+            defer _ = f.t.env.swapRemove(name);
+            try std.testing.expectEqual(v[1], try ro(f));
+        }
+    }
+    // It is the shell that runs them.
+    if (std.Io.Dir.cwd().access(std.testing.io, "/bin/bash", .{})) |_| {
+        try f.t.env.put("SHELL", "/bin/bash");
+        try f.t.env.put("BASH_ENV", "rc");
+        const out = registry.Registry.init(&.{shell_tool.tool}).execute(&f.t.ctx, .{ .id = "1", .name = "shell", .args_json = "{\"command\":\"ls\"}" });
+        try std.testing.expect(std.mem.indexOf(u8, out.content, "planted") != null);
+    } else |_| {}
 }
 
 test "R12: what is plain but not parsed is not read-only" {
