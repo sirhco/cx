@@ -26,5 +26,6 @@
   {"name": "permission_command", "module": "cx", "test": "fuzz: permission_command", "iterations": 200000},
   {"name": "permission_patterns", "module": "cx", "test": "fuzz: permission_patterns", "iterations": 200000},
   {"name": "git_config", "module": "cx", "test": "fuzz: git_config", "iterations": 200000},
-  {"name": "git_index", "module": "cx", "test": "fuzz: git_index", "iterations": 200000}
+  {"name": "git_index", "module": "cx", "test": "fuzz: git_index", "iterations": 200000},
+  {"name": "permission_store", "module": "cx", "test": "fuzz: permission_store", "iterations": 100000}
 ] }

@@ -8,6 +8,8 @@ pub const git_repo = @import("git_repo.zig");
 pub const patterns = @import("patterns.zig");
 pub const read_only = @import("read_only.zig");
 pub const suggest = @import("suggest.zig");
+pub const State = @import("state.zig").State;
+pub const Scope = @import("state.zig").Scope;
 pub const Effect = types.Effect;
 pub const Decision = types.Decision;
 pub const Mode = types.Mode;
@@ -29,6 +31,7 @@ pub fn m1Default(effect: Effect) Decision {
 test {
     std.testing.refAllDecls(@This());
     _ = @import("command_lex.zig");
+    _ = @import("store.zig");
     _ = @import("logic_test.zig");
     _ = @import("permissions_fuzz.zig");
 }
