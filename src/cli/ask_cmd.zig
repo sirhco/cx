@@ -1,8 +1,9 @@
 //! `cx ask`: one headless agent turn. Output is NDJSON (`--json`) or plain text (see
-//! `sinks.zig`); nobody can answer a permission prompt, so a tool that needs one is
-//! denied unless `--yes` was given, and the exit code says so.
+//! `sinks.zig`); nobody can answer a permission prompt, so a call that needs one is denied,
+//! and the exit code says so. `--yes` approves such calls, except those that are dangerous or
+//! that a "deny" rule may cover.
 //!
-//! Exit codes: 0 done, 2 a tool was denied for want of `--yes`, 1 anything else
+//! Exit codes: 0 done, 2 a call was denied as nobody could be asked, 1 anything else
 //! (failed, cancelled, usage or setup error).
 const std = @import("std");
 const shared = @import("../shared/shared.zig");

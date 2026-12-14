@@ -228,13 +228,21 @@ fn withWholeArgs(a: std.mem.Allocator, calls: []const chat.ToolCall) ![]const ch
 }
 
 const Slot = struct {
+    /// For the result.
     arena: std.heap.ArenaAllocator,
+    /// For `judged`, which can be megabytes: freed when the call has its result.
+    facts: std.heap.ArenaAllocator,
     result: chat.ToolResult = undefined,
     /// Set when a call that runs in the group has ended.
     ended: std.Io.Event = .unset,
     in_group: bool = false,
-    /// In `arena`. Null for a tool that cx does not know.
+    /// In `facts`. Null for a tool that cx does not know, and when `facts` is freed.
     judged: ?gate.Judged = null,
+
+    fn freeFacts(s: *Slot) void {
+        s.judged = null;
+        _ = s.facts.reset(.free_all);
+    }
 };
 
 /// Decides and runs `calls`, returning one result per call in call order, allocated in
@@ -243,9 +251,12 @@ fn runBatch(t: *Turn, calls: []const chat.ToolCall, result: *TurnResult) ![]chat
     var batch_arena = std.heap.ArenaAllocator.init(t.gpa);
     defer batch_arena.deinit();
     const slots = try batch_arena.allocator().alloc(Slot, calls.len);
-    for (slots) |*s| s.* = .{ .arena = .init(t.gpa) };
+    for (slots) |*s| s.* = .{ .arena = .init(t.gpa), .facts = .init(t.gpa) };
     // Runs after the group is drained below (defers run in reverse).
-    defer for (slots) |*s| s.arena.deinit();
+    defer for (slots) |*s| {
+        s.arena.deinit();
+        s.facts.deinit();
+    };
 
     var group: std.Io.Group = .init;
     // Every exit, error paths included, waits for running tools: they use the session
@@ -325,8 +336,9 @@ fn runInGroup(t: *Turn, call: chat.ToolCall, slot: *Slot) void {
     slot.ended.set(t.io);
 }
 
-/// Gives a call that does not run its result.
+/// Gives a call that does not run its result. `text`: not in `Slot.facts`.
 fn settle(t: *Turn, call: chat.ToolCall, slot: *Slot, status: chat.ToolStatus, text: []const u8) void {
+    slot.freeFacts();
     slot.result = fixed(call, status, text);
     t.surface.onToolFinish(call, slot.result, 0);
 }
@@ -341,7 +353,7 @@ fn concurrentSafe(tool: tools.Tool) bool {
 fn judge(t: *Turn, tool: tools.Tool, call: chat.ToolCall, slot: *Slot) ?gate.Judged {
     const was = t.io.swapCancelProtection(.unblocked);
     defer _ = t.io.swapCancelProtection(was);
-    var ctx = context(t, slot.arena.allocator());
+    var ctx = context(t, slot.facts.allocator());
     const j = gate.judge(t.permissions, &ctx, tool, call) catch |e| {
         if (e == error.Canceled) keepCanceled(t);
         return null;
@@ -356,9 +368,10 @@ fn keepCanceled(t: *Turn) void {
     t.io.recancel();
 }
 
-/// Null when the call may run, or when `Turn.cancel` is set; otherwise the text of its denied result.
+/// Null when the call may run, or when `Turn.cancel` is set; otherwise the text of its denied
+/// result, in the arena of the slot or static.
 fn ask(t: *Turn, call: chat.ToolCall, slot: *Slot, j: *const gate.Judged, result: *TurnResult) ?[]const u8 {
-    // Previews hold whole files: freed as soon as the question is answered.
+    // Previews hold whole files, and an offer the whole command: freed when the question is answered.
     var arena = std.heap.ArenaAllocator.init(t.gpa);
     defer arena.deinit();
     var ctx = context(t, arena.allocator());
@@ -371,7 +384,7 @@ fn ask(t: *Turn, call: chat.ToolCall, slot: *Slot, j: *const gate.Judged, result
     const answer = answer: {
         const was = t.io.swapCancelProtection(.unblocked);
         defer _ = t.io.swapCancelProtection(was);
-        break :answer gate.settle(slot.arena.allocator(), t.permissions, t.surface, t.yes, j, call, preview) catch |e| {
+        break :answer gate.settle(arena.allocator(), t.permissions, t.surface, t.yes, j, call, preview) catch |e| {
             if (e == error.OutOfMemory) return gate.out_of_memory_text;
             t.cancel.store(true, .release);
             return null;
@@ -379,7 +392,7 @@ fn ask(t: *Turn, call: chat.ToolCall, slot: *Slot, j: *const gate.Judged, result
     };
     switch (answer) {
         .run => return null,
-        .denied => |text| return text,
+        .denied => |text| return slot.arena.allocator().dupe(u8, text) catch gate.out_of_memory_text,
         .nobody => |text| {
             result.status = .denied_noninteractive;
             return text;
@@ -393,6 +406,8 @@ fn runOne(t: *Turn, call: chat.ToolCall, slot: *Slot) void {
     if (slot.judged) |*j| j.apply(&ctx);
     const start = nowMs(t.io);
     slot.result = t.registry.execute(&ctx, call);
+    // `ctx` points into them, the result does not.
+    slot.freeFacts();
     if (ctx.task_canceled) t.cancel.store(true, .release);
     t.surface.onToolFinish(call, slot.result, @intCast(@max(0, nowMs(t.io) - start)));
 }
@@ -559,7 +574,7 @@ const test_tools = [_]tools.Tool{
 
 const RecordingSurface = @import("test_loop.zig").RecordingSurface;
 const LoopHarness = @import("test_loop.zig").LoopHarness;
-const FailOnce = @import("test_loop.zig").FailOnce;
+const TestMemory = @import("test_loop.zig").TestMemory;
 
 test "R12: stops at the step cap and the final request has no tools" {
     const h = try LoopHarness.init(
@@ -1389,7 +1404,7 @@ test "an allocation that fails once never makes a call run that asks or is denie
             errdefer std.debug.print("{s} {s}: allocation {d}\n", .{ c[0], c[1], n });
             var arena = std.heap.ArenaAllocator.init(h.gpa);
             defer arena.deinit();
-            var mem: FailOnce = .{ .child = arena.allocator(), .left = n };
+            var mem: TestMemory = .{ .child = arena.allocator(), .left = n };
             var ctx = context(h.turn(), mem.allocator());
             const j = gate.judge(&h.permissions, &ctx, tool, .{ .id = "1", .name = c[0], .args_json = c[1] }) catch |e| {
                 try std.testing.expectEqual(error.OutOfMemory, e);
@@ -1398,7 +1413,6 @@ test "an allocation that fails once never makes a call run that asks or is denie
             try std.testing.expectEqual(c[2], j.verdict.decision);
             if (!mem.failed) break;
         }
-        // All the mode "ask" looks at is at least read from the arguments.
         try std.testing.expect(n > 5);
     }
 }
@@ -1416,7 +1430,7 @@ test "an allocation that fails once during a turn makes no command run that the 
             const h = try LoopHarness.init(script, 10, tools.builtin(&.{}));
             defer h.deinit();
             h.surface_state.decision = .deny;
-            var mem: FailOnce = .{ .child = h.gpa, .left = n };
+            var mem: TestMemory = .{ .child = h.gpa, .left = n };
             const t = h.turn();
             t.gpa = mem.allocator();
             const ended = runTurn(t, "go");
@@ -1427,5 +1441,46 @@ test "an allocation that fails once during a turn makes no command run that the 
                 break;
             }
         }
+    }
+}
+
+test "what was found out about a call is freed when it has its result" {
+    const line = "{\"command\":\"" ++ shared.text.repeat("x y;", 1000) ++ "\"}";
+    const S = struct {
+        fn run(_: *tools.Context, _: std.json.Value) anyerror!tools.Output {
+            return .{ .text = "ran" };
+        }
+        fn fail(_: *tools.Context, _: std.json.Value) anyerror!tools.Output {
+            return error.Broken;
+        }
+    };
+    const rules = [_]permissions.Rule{.{ .tool = .shell, .pattern = "x *", .action = .deny }};
+    const C = struct { surface.Decision, []const permissions.Rule, *const fn (*tools.Context, std.json.Value) anyerror!tools.Output, []const u8 };
+    for ([_]C{
+        .{ .deny, &.{}, S.run, gate.denied_by_user_text },
+        .{ .deny_noninteractive, &.{}, S.run, gate.denied_noninteractive_text },
+        .{ .allow, &rules, S.run, "permission denied by a rule in this project's config (deny shell: x *): this call did not run" },
+        .{ .allow, &.{}, S.run, "ran" },
+        .{ .allow, &.{}, S.fail, "shell failed: Broken" },
+    }) |c| {
+        errdefer std.debug.print("{s}\n", .{c[3]});
+        const h = try LoopHarness.init("", 10, &.{.{ .name = "shell", .description = "", .schema_json = "{}", .effect = .exec, .run = c[2] }});
+        defer h.deinit();
+        h.surface_state.decision = c[0];
+        h.permissions.project_rules = c[1];
+        const t = h.turn();
+        var peaks: [2]usize = undefined;
+        for (&peaks, [_]usize{ 2, 12 }) |*peak, n| {
+            var mem: TestMemory = .{ .child = h.gpa };
+            t.gpa = mem.allocator();
+            const calls: [12]chat.ToolCall = @splat(.{ .id = "1", .name = "shell", .args_json = line });
+            var result: TurnResult = .{ .status = .done, .steps = 0, .usage = .{} };
+            for (try runBatch(t, calls[0..n], &result)) |r| try std.testing.expectEqualStrings(c[3], r.content);
+            try std.testing.expectEqual(@as(usize, 0), mem.held);
+            peak.* = mem.peak;
+        }
+        errdefer std.debug.print("{d} bytes with 2 calls, {d} with 12\n", .{ peaks[0], peaks[1] });
+        try std.testing.expect(peaks[0] > 300_000);
+        try std.testing.expect(peaks[1] < peaks[0] + peaks[0] / 2);
     }
 }

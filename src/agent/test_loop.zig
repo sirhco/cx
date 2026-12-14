@@ -186,18 +186,21 @@ pub const LoopHarness = struct {
     }
 };
 
-/// Fails one allocation, the one after `left` others, and no later one. Nothing grows in place, so
+/// Counts what is held, and fails one allocation, the one after `left` others. Nothing grows in place, so
 /// that all that needs more memory allocates.
-pub const FailOnce = struct {
+pub const TestMemory = struct {
     child: std.mem.Allocator,
-    left: usize,
+    left: usize = std.math.maxInt(usize),
     failed: bool = false,
+    held: usize = 0,
+    /// The most that was held at one time.
+    peak: usize = 0,
     mutex: std.Io.Mutex = .init,
 
-    pub fn allocator(self: *FailOnce) std.mem.Allocator {
+    pub fn allocator(self: *TestMemory) std.mem.Allocator {
         return .{ .ptr = self, .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = free } };
     }
-    fn of(ctx: *anyopaque) *FailOnce {
+    fn of(ctx: *anyopaque) *TestMemory {
         return @ptrCast(@alignCast(ctx));
     }
     fn alloc(ctx: *anyopaque, len: usize, a: std.mem.Alignment, ra: usize) ?[*]u8 {
@@ -210,16 +213,31 @@ pub const FailOnce = struct {
                 return null;
             }
             self.left -|= 1;
+            self.held += len;
+            self.peak = @max(self.peak, self.held);
         }
         return self.child.rawAlloc(len, a, ra);
     }
     fn resize(ctx: *anyopaque, m: []u8, a: std.mem.Alignment, n: usize, ra: usize) bool {
-        return n <= m.len and of(ctx).child.rawResize(m, a, n, ra);
+        const self = of(ctx);
+        if (n > m.len or !self.child.rawResize(m, a, n, ra)) return false;
+        self.less(m.len - n);
+        return true;
     }
     fn remap(ctx: *anyopaque, m: []u8, a: std.mem.Alignment, n: usize, ra: usize) ?[*]u8 {
-        return if (n <= m.len) of(ctx).child.rawRemap(m, a, n, ra) else null;
+        const self = of(ctx);
+        const at = if (n <= m.len) self.child.rawRemap(m, a, n, ra) orelse return null else return null;
+        self.less(m.len - n);
+        return at;
     }
     fn free(ctx: *anyopaque, m: []u8, a: std.mem.Alignment, ra: usize) void {
-        of(ctx).child.rawFree(m, a, ra);
+        const self = of(ctx);
+        self.child.rawFree(m, a, ra);
+        self.less(m.len);
+    }
+    fn less(self: *TestMemory, n: usize) void {
+        self.mutex.lockUncancelable(std.testing.io);
+        defer self.mutex.unlock(std.testing.io);
+        self.held -= n;
     }
 };

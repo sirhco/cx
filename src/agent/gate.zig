@@ -14,7 +14,8 @@ pub const storeErrorText = permissions.storeErrorText;
 
 pub const denied_by_user_text = "permission denied by user: this call did not run";
 pub const denied_noninteractive_text = "permission required: rerun with --yes to approve tools in headless mode, or with another --mode (denied by policy: no one could approve this call, so it did not run)";
-pub const denied_danger_text = "permission required: this call is dangerous or touches secret files, which --yes does not approve; only --mode full-access or the user can allow it, so it did not run";
+pub const denied_rule_asks_text = "permission required: a rule in the config asks before this call; rerun with --yes to approve it (denied by policy: no one could approve this call, so it did not run)";
+pub const denied_danger_text = "permission required: this call is dangerous or touches secret files, which --yes does not approve, and no one could be asked, so it did not run";
 pub const denied_unverified_text = "permission required: a \"deny\" rule may cover this call and cx cannot tell; only the user can allow it, so it did not run";
 pub const denied_by_user_rule_text = "permission denied by a rule in the user's config: this call did not run";
 pub const out_of_memory_text = "not run: out of memory while checking the permission";
@@ -22,7 +23,7 @@ pub const out_of_memory_text = "not run: out of memory while checking the permis
 const max_shown_pattern = 200;
 
 /// A call with everything found out about it. All of it lives in the arena given to `judge`,
-/// which must live as long as the call runs.
+/// which must live as long as the call runs, and needs to no longer: no result points into it.
 pub const Judged = struct {
     facts: tools.targets.Facts,
     policy: *permissions.decide.Policy,
@@ -90,6 +91,7 @@ pub fn settle(arena: std.mem.Allocator, state: *permissions.State, s: surface.Su
         .deny_noninteractive => return .{ .nobody = switch (v.why) {
             .danger => denied_danger_text,
             .unverified => denied_unverified_text,
+            .user_rule, .project_rule => denied_rule_asks_text,
             else => denied_noninteractive_text,
         } },
         .allow_session => .session,
@@ -99,7 +101,8 @@ pub fn settle(arena: std.mem.Allocator, state: *permissions.State, s: surface.Su
     state.remember(scope, approval) catch |e| {
         if (e == error.Canceled) return error.Canceled;
         // The user allowed the call, whatever became of the rest.
-        s.onNotice(std.fmt.allocPrint(arena, "not remembered: {s}", .{storeErrorText(e)}) catch "not remembered: out of memory");
+        const instead = if (e == error.UnusableRoot or e == error.UnusableApproval) "; allow it for the session instead" else "";
+        s.onNotice(std.fmt.allocPrint(arena, "not remembered: {s}{s}", .{ storeErrorText(e), instead }) catch "not remembered: out of memory");
     };
     return .run;
 }
@@ -212,12 +215,31 @@ test "R18: a call runs even when its approval cannot be stored, and the user is 
     try h.tmp.dir.access(h.io, "repo/a", .{});
 }
 
-test "R6, R8, R23: --yes does not run what is dangerous, refused or unclear" {
-    const Case = struct { command: []const u8, rules: []const permissions.Rule = &.{}, user: []const permissions.Rule = &.{}, mode: permissions.Mode = .ask, status: loop.TurnResult.Status = .done, says: []const u8 };
+test "R18: what the file cannot hold can be allowed for the session, and the user is told" {
+    const h = try LoopHarness.init(toolCall("shell", "{\"command\":\"touch a\"}") ++ done_line, 10, tools.builtin(&.{}));
+    defer h.deinit();
+    h.permissions.store.root = "/\xff";
+    var q: Asked = .{ .answers = &.{.allow_project} };
+    _ = try loop.runTurn(q.install(h.turn()), "go");
+    try std.testing.expectEqualStrings("not remembered: the path of this project is not valid UTF-8, which permissions.json cannot hold; allow it for the session instead", q.notice_buf[0..q.notice_len]);
+}
+
+test "R6, R8, R23: what runs with --yes, and what is said when nobody can be asked" {
+    const Case = struct { yes: bool = true, command: []const u8, rules: []const permissions.Rule = &.{}, user: []const permissions.Rule = &.{}, mode: permissions.Mode = .ask, status: loop.TurnResult.Status = .done, says: []const u8 };
     const deny_push = [_]permissions.Rule{.{ .tool = .shell, .pattern = "git push *", .action = .deny }};
+    const ask_touch = [_]permissions.Rule{.{ .tool = .shell, .pattern = "touch *", .action = .ask }};
+    const by_rule = "a rule in the config asks before this call; rerun with --yes";
+    const by_danger = "--yes does not approve, and no one could be asked";
     for ([_]Case{
         .{ .command = "touch a", .says = "[exit code 0]" },
-        .{ .command = "rm -rf nothing", .status = .denied_noninteractive, .says = denied_danger_text },
+        .{ .command = "touch a", .rules = &ask_touch, .user = &ask_touch, .mode = .full_access, .says = "[exit code 0]" },
+        .{ .yes = false, .command = "touch a", .status = .denied_noninteractive, .says = denied_noninteractive_text },
+        .{ .yes = false, .command = "touch a", .rules = &ask_touch, .mode = .full_access, .status = .denied_noninteractive, .says = by_rule },
+        .{ .yes = false, .command = "touch a", .user = &ask_touch, .mode = .full_access, .status = .denied_noninteractive, .says = by_rule },
+        .{ .yes = false, .command = "rm -rf nothing", .status = .denied_noninteractive, .says = by_danger },
+        .{ .yes = false, .command = "echo $(git push", .rules = &deny_push, .mode = .full_access, .status = .denied_noninteractive, .says = denied_unverified_text },
+        .{ .command = "rm -rf $(git push", .rules = &deny_push, .status = .denied_noninteractive, .says = by_danger },
+        .{ .command = "rm -rf nothing", .status = .denied_noninteractive, .says = by_danger },
         .{ .command = "rm -rf nothing", .mode = .full_access, .says = "[exit code 0]" },
         .{ .command = "git push x", .rules = &deny_push, .mode = .full_access, .says = "(deny shell: git push *)" },
         .{ .command = "git push x", .user = &deny_push, .mode = .full_access, .says = denied_by_user_rule_text },
@@ -228,14 +250,16 @@ test "R6, R8, R23: --yes does not run what is dangerous, refused or unclear" {
         defer std.testing.allocator.free(script);
         const h = try LoopHarness.init(script, 10, tools.builtin(&.{}));
         defer h.deinit();
-        h.yes = true;
+        h.yes = c.yes;
+        h.surface_state.decision = .deny_noninteractive;
         h.permissions.project_rules = c.rules;
         h.permissions.user_rules = c.user;
         h.permissions.setMode(c.mode);
         const r = try loop.runTurn(h.turn(), "go");
         try std.testing.expectEqual(c.status, r.status);
-        try std.testing.expectEqual(@as(u32, 0), h.surface_state.asks);
+        if (c.yes) try std.testing.expectEqual(@as(u32, 0), h.surface_state.asks);
         const said = h.history.items[2].tool_result.?.content;
+        errdefer std.debug.print("{s}\n", .{said});
         try std.testing.expect(std.mem.indexOf(u8, said, c.says) != null);
     }
 }

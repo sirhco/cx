@@ -45,7 +45,8 @@ pub fn places(arena: std.mem.Allocator, io: std.Io, env: *const std.process.Envi
 }
 
 /// No targets for a call that only keeps books, and for one whose arguments the tool will
-/// refuse: `Facts.without` says which, and nothing else comes without one. Fails only with `error.OutOfMemory` and `error.Canceled`.
+/// refuse: `Facts.without` says which, and nothing else comes without one.
+/// Fails only with `error.OutOfMemory` and `error.Canceled`.
 pub fn collect(ctx: *Context, at: Places, t: tool.Tool, call: chat.ToolCall) error{ OutOfMemory, Canceled }!Facts {
     const facts = collectAny(ctx, at, t, call) catch |e| return switch (e) {
         error.OutOfMemory => error.OutOfMemory,

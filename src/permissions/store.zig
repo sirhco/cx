@@ -167,8 +167,8 @@ pub fn errorText(e: anyerror) []const u8 {
         error.StreamTooLong => "permissions.json is larger than 1 MiB; make it smaller or delete it",
         error.NotRegularFile, error.IsDir, error.SymLinkLoop => "permissions.json or permissions.lock is not a regular file",
         error.TooManyApprovals => "there are too many approvals; remove some with /permissions",
-        error.UnusableRoot => "the path of this project is not valid UTF-8; allow it for the session instead",
-        error.UnusableApproval => "permissions.json cannot hold this approval; allow it for the session instead",
+        error.UnusableRoot => "the path of this project is not valid UTF-8, which permissions.json cannot hold",
+        error.UnusableApproval => "permissions.json cannot hold this approval",
         error.OnlyForSession => "this can be allowed for the session only",
         error.AccessDenied, error.PermissionDenied => "cx has no permission to read or change permissions.json in its folder",
         error.ReadOnlyFileSystem => "the folder of permissions.json is on a read-only disk",
@@ -186,6 +186,8 @@ test "every error of the store has a text that says what is wrong" {
                 const text = errorText(@field(anyerror, name));
                 errdefer std.debug.print("{s}: {s}\n", .{ name, text });
                 try std.testing.expect(std.mem.indexOf(u8, text, name) == null);
+                // Reading the file can fail with it too.
+                try std.testing.expect(std.mem.indexOf(u8, text, "instead") == null);
                 // Only a file with mistakes in it can be corrected.
                 const wrong = std.mem.indexOf(u8, text, "correct or delete it") != null;
                 try std.testing.expectEqual(std.mem.eql(u8, name, "Corrupt"), wrong);

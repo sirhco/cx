@@ -93,7 +93,7 @@ This is the first of three parts of milestone M2 (M2a permissions and modes, M2b
 
   A call gets the strictest result of its targets: deny, then ask, then run. Among asks, the reason "danger" is reported before "unverified", and both before any other.
 - R7. A decision is a pure function of its inputs: rules, approvals, mode, and the facts about the call. Everything read from disk is collected before.
-- R8. A denied result tells the model what denied the call: the user; the user's rule; the project's rule with its pattern, sanitized and cut to 200 bytes; nobody to ask (rerun with `--yes` or another mode); danger or "unverified" under `--yes` (only `--mode full-access`, or the user, can allow it; for "unverified" only the user); or lack of memory.
+- R8. A denied result tells the model what denied the call: the user; the user's rule; the project's rule with its pattern, sanitized and cut to 200 bytes; nobody to ask (rerun with `--yes` or another mode; only `--yes` when a rule asks); nobody to ask about a danger (`--yes` does not approve it) or about "unverified" (only the user can allow it), with `--yes` or without; or lack of memory.
 - R9. When a path cannot be resolved, so that cx cannot tell whether it is inside the project, it counts as outside. The file tools take `..` out of a path by its text and open what is left. A command, git, and the text of a symlink reach the system as they are, which follows a symlink before a `..` after it; their paths are judged the same way.
 
 **Dangerous**
