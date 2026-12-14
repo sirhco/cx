@@ -20,6 +20,10 @@ pub const State = struct {
     project_rules: []const types.Rule,
     places: patterns.Places,
     store: store_mod.Store,
+    /// Held from reading the project's file to having its list in `project`, so that the last
+    /// list is the one of the file. It waits for the disk: only `load` and `change` take it,
+    /// before `mutex`.
+    changing: std.Io.Mutex = .init,
     mutex: std.Io.Mutex = .init,
     // Under `mutex`:
     mode: types.Mode,
@@ -59,6 +63,8 @@ pub const State = struct {
 
     /// Reads the project's approvals. On an error there are none.
     pub fn load(s: *State) !void {
+        try s.changing.lock(s.io);
+        defer s.changing.unlock(s.io);
         var arena = std.heap.ArenaAllocator.init(s.gpa);
         errdefer arena.deinit();
         const list = try s.store.load(arena.allocator());
@@ -127,6 +133,8 @@ pub const State = struct {
     }
 
     fn change(s: *State, c: store_mod.Change) !void {
+        try s.changing.lock(s.io);
+        defer s.changing.unlock(s.io);
         var arena = std.heap.ArenaAllocator.init(s.gpa);
         errdefer arena.deinit();
         const list = try s.store.change(arena.allocator(), c);
@@ -229,5 +237,68 @@ test "R18: a stored folder for edits that holds the project does not cover the p
     }) |c| {
         const t: types.Target = .{ .subject = .{ .edit = .{ .given = c[0], .real = c[0], .inside = c[1], .guarded = c[2] } }, .text = "" };
         try std.testing.expectEqual(c[3], decide_mod.decide(p, &.{t}).decision);
+    }
+}
+
+test "R18: without valid UTF-8 an approval is only for the session" {
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try tmp.dir.realPathFileAlloc(std.testing.io, ".", gpa);
+    defer gpa.free(home);
+    for ([_]struct { []const u8, Approval, anyerror }{
+        .{ "/p\xff", .{ .site = "a.com" }, error.UnusableRoot },
+        .{ "/p", .{ .command = .{ .words = &.{ "x", "\xff" }, .start = false } }, error.UnusableApproval },
+    }) |c| {
+        var s: State = .init(gpa, std.testing.io, .{ .home = home, .places = .{ .root = c[0], .real_root = c[0], .home = null } });
+        defer s.deinit();
+        try s.load();
+        try std.testing.expectError(c[2], s.remember(.project, c[1]));
+        try s.remember(.session, c[1]);
+        var arena = std.heap.ArenaAllocator.init(gpa);
+        defer arena.deinit();
+        const p = try s.policy(arena.allocator());
+        try std.testing.expectEqual(@as(usize, 0), p.project_approvals.len);
+        try std.testing.expect(p.session_approvals[0].eql(c[1]));
+    }
+}
+
+test "R18, R20: changes at the same time end with what the file has" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(home);
+    var s: State = .init(gpa, io, .{ .home = home, .places = .{ .root = "/p", .real_root = "/p", .home = null } });
+    defer s.deinit();
+    const S = struct {
+        fn go(state: *State, n: usize, failed: *std.atomic.Value(bool)) void {
+            work(state, n) catch failed.store(true, .release);
+        }
+        fn work(state: *State, n: usize) !void {
+            const sites = [_][]const u8{ "a", "b", "c", "d" };
+            for (0..3) |i| {
+                try state.remember(.project, .{ .site = sites[n] });
+                try state.forget(.project, .{ .site = sites[(n + i) % sites.len] });
+            }
+        }
+    };
+    for (0..40) |_| {
+        var failed: std.atomic.Value(bool) = .init(false);
+        {
+            var threads: [4]std.Thread = undefined;
+            var started: usize = 0;
+            defer for (threads[0..started]) |x| x.join();
+            for (&threads, 0..) |*x, n| {
+                x.* = try std.Thread.spawn(.{}, S.go, .{ &s, n, &failed });
+                started += 1;
+            }
+        }
+        try std.testing.expect(!failed.load(.acquire));
+        var arena = std.heap.ArenaAllocator.init(gpa);
+        defer arena.deinit();
+        const in_file = try s.store.load(arena.allocator());
+        try std.testing.expectEqualDeep(in_file, (try s.policy(arena.allocator())).project_approvals);
     }
 }

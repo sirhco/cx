@@ -44,11 +44,13 @@ fn approvals(arena: std.mem.Allocator, list: []const Entry) error{ OutOfMemory, 
     return out.items;
 }
 
-/// Null for an approval that is too wide or makes no sense. It is not used, but `change` keeps it
-/// in the file.
+/// Null for an approval that is too wide or makes no sense, or is not UTF-8. It is not used, but
+/// `change` keeps it in the file.
 fn fromEntry(e: Entry) error{Corrupt}!?Approval {
     const set = @as(u8, @intFromBool(e.command != null)) + @intFromBool(e.read != null) + @intFromBool(e.edit != null) + @intFromBool(e.site != null);
     if (set != 1 or (e.start and e.command == null)) return error.Corrupt;
+    for ([_]?[]const u8{ e.read, e.edit, e.site }) |x| if (x) |t| if (!std.unicode.utf8ValidateSlice(t)) return null;
+    for (e.command orelse &.{}) |w| if (!std.unicode.utf8ValidateSlice(w)) return null;
     if (e.command) |w| return if (w.len > 0 and w[0].len > 0) .{ .command = .{ .words = w, .start = e.start } } else null;
     if (e.site) |s| return if (s.len > 0) .{ .site = s } else null;
     const path = e.read orelse e.edit.?;
@@ -98,12 +100,15 @@ pub const Store = struct {
     /// Returns the approvals of the project after the change.
     /// Nothing of the result points into `c`, whose memory may end with the call it is about.
     pub fn change(s: Store, arena: std.mem.Allocator, c: Change) ![]const Approval {
+        // As a name in JSON it would make the file unreadable for every project.
+        if (!std.unicode.utf8ValidateSlice(s.root)) return error.UnusableRoot;
         const cwd = std.Io.Dir.cwd();
         _ = try cwd.createDirPathStatus(s.io, s.home, dir_perm);
         const lock = try cwd.createFile(s.io, try std.fs.path.join(arena, &.{ s.home, lock_name }), .{ .truncate = false, .lock = .exclusive, .permissions = file_perm });
         defer lock.close(s.io);
         var f = try s.read(arena);
         const old = f.projects.map.get(s.root) orelse &.{};
+        if (old.len > max_per_project) return error.Corrupt;
         var list: std.ArrayList(Entry) = .empty;
         const it = switch (c) {
             .add, .remove => |a| a,
@@ -119,8 +124,10 @@ pub const Store = struct {
             try list.append(arena, new);
         }
         if (list.items.len > 0) try f.projects.map.put(arena, s.root, list.items) else _ = f.projects.map.orderedRemove(s.root);
+        // Before the file is replaced: after that nothing may fail.
+        const now = try approvals(arena, list.items);
         try s.write(arena, f);
-        return approvals(arena, list.items);
+        return now;
     }
 
     fn write(s: Store, arena: std.mem.Allocator, f: File) !void {
@@ -252,6 +259,75 @@ test "R18: an approval that would not be used is not stored" {
         try std.testing.expectError(error.UnusableApproval, t.store("/one").change(a, .{ .add = x }));
     }
     try std.testing.expectError(error.FileNotFound, t.tmp.dir.access(std.testing.io, file_name, .{}));
+}
+
+test "R18: text that is not UTF-8 is refused, and the file stays as it was" {
+    const io = std.testing.io;
+    var t = try TestHome.init();
+    defer t.deinit();
+    const a = t.arena.allocator();
+    const good: Approval = .{ .site = "a.com" };
+    try std.testing.expectError(error.UnusableRoot, t.store("/o\xffne").change(a, .{ .add = good }));
+    try std.testing.expectError(error.FileNotFound, t.tmp.dir.access(io, file_name, .{}));
+    _ = try t.store("/one").change(a, .{ .add = good });
+    const before = try t.tmp.dir.readFileAlloc(io, file_name, a, .limited(1000));
+    for ([_]Approval{
+        .{ .command = .{ .words = &.{"\xff"}, .start = false } },
+        .{ .command = .{ .words = &.{ "x", "a\xc3" }, .start = true } },
+        .{ .folder = .{ .path = "/a\xff", .edit = false } },
+        .{ .folder = .{ .path = "/a\xed\xa0\x80", .edit = true } },
+        .{ .site = "\x80.com" },
+    }) |x| try std.testing.expectError(error.UnusableApproval, t.store("/one").change(a, .{ .add = x }));
+    for ([_]Change{ .{ .add = good }, .{ .remove = good } }) |c| try std.testing.expectError(error.UnusableRoot, t.store("/o\xffne").change(a, c));
+    try std.testing.expectEqualStrings(before, try t.tmp.dir.readFileAlloc(io, file_name, a, .limited(1000)));
+}
+
+test "R18: what is stored is read back as it was" {
+    var t = try TestHome.init();
+    defer t.deinit();
+    const a = t.arena.allocator();
+    var ascii: [128]u8 = undefined;
+    for (&ascii, 0..) |*c, i| c.* = @intCast(i);
+    const odd = [_][]const u8{ &ascii, "\"", "\\", "\\u0000", "\\\"", "\n\r\t\x00\x1b\x7f", "é \u{2028}\u{feff}\u{fffd}\u{10ffff}", "{\"projects\":{}}" };
+    for (odd) |text| {
+        const path = try std.mem.concat(a, u8, &.{ "/d", text });
+        const one = t.store(path);
+        const all = [_]Approval{
+            .{ .command = .{ .words = &.{ text, "", text }, .start = true } },
+            .{ .command = .{ .words = &.{text}, .start = false } },
+            .{ .folder = .{ .path = path, .edit = false } },
+            .{ .folder = .{ .path = path, .edit = true } },
+            .{ .site = text },
+        };
+        for (all) |x| _ = try one.change(a, .{ .add = x });
+        try std.testing.expectEqualDeep(@as([]const Approval, &all), try one.load(a));
+    }
+}
+
+test "R18: a list that could not be read back is not written" {
+    const io = std.testing.io;
+    var t = try TestHome.init();
+    defer t.deinit();
+    const a = t.arena.allocator();
+    const one = t.store("/one");
+    // Each byte takes six in the file.
+    const long = try a.alloc(u8, max_file_bytes / 6 / 2);
+    @memset(long, 1);
+    _ = try one.change(a, .{ .add = .{ .site = long } });
+    const before = try t.tmp.dir.readFileAlloc(io, file_name, a, .limited(max_file_bytes));
+    for ([_][]const u8{ "/one", "/two" }) |root| try std.testing.expectError(error.TooManyApprovals, t.store(root).change(a, .{ .add = .{ .command = .{ .words = &.{long}, .start = false } } }));
+    try std.testing.expectEqualStrings(before, try t.tmp.dir.readFileAlloc(io, file_name, a, .limited(max_file_bytes)));
+    try std.testing.expectEqual(@as(usize, 1), (try one.load(a)).len);
+
+    // More than cx writes: broken, so a removal does not write it either.
+    var text: std.ArrayList(u8) = .empty;
+    try text.appendSlice(a, "{\"projects\":{\"/one\":[");
+    for (0..max_per_project + 2) |i| try text.print(a, "{s}{{\"site\":\"{d}\"}}", .{ if (i > 0) "," else "", i });
+    try text.appendSlice(a, "]}}");
+    try t.tmp.dir.writeFile(io, .{ .sub_path = file_name, .data = text.items });
+    try std.testing.expectError(error.Corrupt, one.load(a));
+    try std.testing.expectError(error.Corrupt, one.change(a, .{ .remove = .{ .site = "0" } }));
+    try std.testing.expectEqualStrings(text.items, try t.tmp.dir.readFileAlloc(io, file_name, a, .limited(max_file_bytes)));
 }
 
 test "R18: the number of approvals and the size of the file are limited" {
