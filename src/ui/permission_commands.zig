@@ -67,14 +67,14 @@ pub fn entryItems(arena: std.mem.Allocator, list: []const Entry) ![]const picker
     out[0] = .{ .label = "keep all" };
     for (list, out[1..]) |e, *o| o.* = .{
         .lead = if (e.scope == .session) "this session · " else "this project · ",
-        .label = try line(arena, try permissions.suggest.text(arena, e.approval)),
+        .label = try written.oneWay(arena, try permissions.suggest.text(arena, e.approval)),
     };
     return out;
 }
 
 /// For a message, so a long one is cut.
 pub fn entryText(arena: std.mem.Allocator, e: Entry) ![]const u8 {
-    return std.fmt.allocPrint(arena, "{s} ({s})", .{ try shorten(arena, try line(arena, try permissions.suggest.text(arena, e.approval)), 120), scopeText(e.scope) });
+    return std.fmt.allocPrint(arena, "{s} ({s})", .{ try shorten(arena, try written.oneWay(arena, try permissions.suggest.text(arena, e.approval)), 120), scopeText(e.scope) });
 }
 
 fn scopeText(s: permissions.Scope) []const u8 {
@@ -114,7 +114,7 @@ fn text(arena: std.mem.Allocator, p: permissions.decide.Policy, width: usize) ![
     for ([_][]const Approval{ p.session_approvals, p.project_approvals }, [_][]const u8{ "allowed in this session", "allowed in this project" }) |list, title| {
         try out.print(arena, "\n{s}:{s}", .{ title, if (list.len == 0) " nothing" else "" });
         for (list[0..@min(list.len, max_listed)]) |a| {
-            try out.print(arena, "\n  {s}", .{try shorten(arena, try line(arena, try permissions.suggest.text(arena, a)), room - 2)});
+            try out.print(arena, "\n  {s}", .{try shorten(arena, try written.oneWay(arena, try permissions.suggest.text(arena, a)), room - 2)});
         }
         if (list.len > max_listed) try out.print(arena, "\n  and {d} more, in the list below", .{list.len - max_listed});
     }
@@ -136,7 +136,7 @@ fn text(arena: std.mem.Allocator, p: permissions.decide.Policy, width: usize) ![
     return out.items;
 }
 
-/// What a config or an approval holds, with all that a terminal would not show written out. With
+/// What a config holds, with all that a terminal would not show written out. With
 /// line breaks or tabs in it, it is quoted.
 fn line(arena: std.mem.Allocator, bytes: []const u8) ![]const u8 {
     return if (std.mem.indexOfAny(u8, bytes, "\n\t") != null) written.name(arena, bytes) else written.text(arena, bytes);
@@ -373,7 +373,7 @@ test "R20: a prompt that opens before the list was asked for is answered first, 
     try expect(h.action().? == .list_permissions);
     try h.event(may_run);
     try h.app.showPermissions(two_approvals);
-    try h.has("Allow shell?\n  ls\ny allow");
+    try h.has("Allow shell?\n  ls\ny once");
     h.now += 2000;
     // Nothing for the list that nobody can see, nor an answer.
     try h.typed("\r\t" ++ down ++ "\r" ++ back_tab);
@@ -606,10 +606,10 @@ test "R20: what a config or an approval holds steers no terminal and passes for 
         "\n  ask shell: \"" ++ shown ++ "\"  (y\\x1b[31m\\u{202e})\n",
         "\n  deny read: y\\x1b[31m\\u{202e}  (\"" ++ shown ++ "\")\n",
         "\n  *: not understood, so cx asks  (\"" ++ shown ++ "\")\n",
-        "\n  \"web pages of " ++ shown ++ "\"\n",
+        "\n  \"web pages of '" ++ shown ++ "'\"\n",
         "\n  \"zig '" ++ shown ++ "' …\"\n",
-        "\n  this session · \"web pages of " ++ shown ++ "\"\n",
-        "\n  this project · \"edit everything in /" ++ shown ++ "\"\n",
+        "\n  this session · \"web pages of '" ++ shown ++ "'\"\n",
+        "\n  this project · \"edit everything in '/" ++ shown ++ "'\"\n",
     }) |want| try contains(s, want);
     for ([_][]const u8{ "\x1b", "\u{202e}", "\t", "\nmode: full" }) |bad| try expect(std.mem.indexOf(u8, s, bad) == null);
     // Nor with the place where a long one is broken.

@@ -1,6 +1,8 @@
 //! Modes, rules and remembered approvals, through `cx ask` and the interactive UI.
 const std = @import("std");
 const H = @import("harness.zig");
+const ui = @import("ui.zig");
+const term = @import("term.zig");
 
 const expect = std.testing.expect;
 const expectEqual = std.testing.expectEqual;
@@ -63,4 +65,181 @@ test "R3: an unknown mode" {
     const config = try p.run(&.{ "ask", "x" }, null);
     try expectEqual(@as(u8, 1), config.code);
     try expect(contains(config.stderr, "home/config.jsonc"));
+}
+
+test "R4, R5: the mode changes in a running turn, and /clear keeps it" {
+    const p = try H.Project.init(call("write", "{\"path\":\"a\",\"content\":\"x\"}") ++ call("write", "{\"path\":\"b\",\"content\":\"x\"}") ++ done);
+    defer p.deinit();
+    const t = try ui.open(p, &.{});
+    defer t.deinit();
+    try t.send("go\r");
+    try t.see("Allow write?");
+    try t.send("\x1b[Z"); // not while it asks
+    try ui.quiet();
+    try t.send("a");
+    try t.see("all edits in this project");
+    try ui.quiet();
+    try t.send("y");
+    try t.see("Finished.");
+    try ui.settle(); // Enter does nothing right after an answer
+    try expect(try p.fileExists("a") and try p.fileExists("b"));
+    for ([_][]const u8{ "accept-edits", "auto", "ask", "accept-edits" }) |mode| {
+        try t.send("\x1b[Z");
+        try t.see(try std.fmt.allocPrint(p.arena.allocator(), "fake/m · {s} · ", .{mode}));
+    }
+    try t.send("/clear\r");
+    try t.see("new session");
+    try t.see("fake/m · accept-edits · ");
+    try ui.quit(t);
+}
+
+test "R14, R18, R20: a project's approval is stored after its own y, holds for later sessions, and can be removed" {
+    const touch = call("shell", "{\"command\":\"touch made\"}");
+    const p = try H.Project.init(touch ++ done ++ touch ++ done ++ touch ++ done ++ touch ++ done);
+    defer p.deinit();
+    const a = p.arena.allocator();
+    const store = try std.fs.path.join(a, &.{ p.home, "permissions.json" });
+    {
+        const t = try ui.open(p, &.{});
+        defer t.deinit();
+        try t.send("go\r");
+        try t.see("y once · a this session · p this project · n no");
+        try ui.quiet();
+        try t.send("p");
+        try t.see("Allow from now on in this project?");
+        try t.see("touch …");
+        try ui.quiet();
+        try t.send("n");
+        try t.see("Allow shell?");
+        try ui.quiet();
+        try t.send("n");
+        try t.see("Finished.");
+        try expect(!try p.fileExists("made"));
+        try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(p.io, store, .{}));
+        try ui.idle(t);
+        try ui.quiet();
+        try t.send("again\r");
+        try t.see("Allow shell?");
+        try ui.quiet();
+        try t.send("p");
+        try t.see("y remember and run · n back");
+        try ui.quiet();
+        try t.send("y");
+        try t.see("✓ shell  touch made");
+        try ui.idle(t);
+        try ui.quit(t);
+    }
+    // Another process and session.
+    const next = try p.run(&.{ "ask", "x" }, null);
+    try expectEqual(@as(u8, 0), next.code);
+    const t = try ui.open(p, &.{});
+    defer t.deinit();
+    try t.send("/permissions\r");
+    try t.see("❯ keep all");
+    try t.send("\x1b[B");
+    try t.see("❯ this project · touch …");
+    try t.send("\r");
+    try t.see("removed: touch … (this project)");
+    try t.send("go\r");
+    try t.see("Allow shell?");
+    try t.send("\x1b");
+    try t.gone("Allow shell?");
+    try ui.quit(t);
+}
+
+test "R2, R16: all edits of the session, but not those that change what git does" {
+    const p = try H.Project.init(call("write", "{\"path\":\"one.txt\",\"content\":\"1\\n\"}") ++
+        call("write", "{\"path\":\"sub/two.txt\",\"content\":\"2\\n\"}") ++
+        call("write", "{\"path\":\".git/info/attributes\",\"content\":\"3\\n\"}") ++ done);
+    defer p.deinit();
+    const t = try ui.open(p, &.{});
+    defer t.deinit();
+    try t.send("go\r");
+    try t.see("y once · a this session · n no"); // `p` is not offered for an edit
+    try ui.quiet();
+    try t.send("a");
+    try t.see("Allow from now on in this session?");
+    try t.see("all edits in this project");
+    try ui.quiet();
+    try t.send("y");
+    // The second file needs no answer, the third does.
+    try t.see("attributes");
+    try t.see("y once · n no");
+    try expect(try p.fileExists("one.txt") and try p.fileExists("sub/two.txt"));
+    try ui.quiet();
+    try t.send("n");
+    try t.see("Finished.");
+    try expect(!try p.fileExists(".git/info/attributes"));
+    try ui.quit(t);
+}
+
+test "R18: two processes that store at once keep both approvals" {
+    const p = try H.Project.init("");
+    defer p.deinit();
+    const a = p.arena.allocator();
+    var terms: [2]*term.Term = undefined;
+    for (&terms, [_][]const u8{ "one", "two" }) |*t, name| {
+        const script = try std.fmt.allocPrint(a, "{{\"tool_calls\":[{{\"name\":\"shell\",\"args\":{{\"command\":\"mkfifo {s}\"}}}}]}}\n{s}", .{ name, done });
+        const file = try std.fmt.allocPrint(a, "script-{s}.jsonl", .{name});
+        try p.tmp.dir.writeFile(p.io, .{ .sub_path = file, .data = script });
+        try p.env.put("CX_FAKE_SCRIPT", try std.fs.path.join(a, &.{ p.base, file }));
+        try p.env.put("CX_FAKE_STATE", try std.fmt.allocPrint(a, "{s}/state-{s}", .{ p.base, name }));
+        t.* = try ui.open(p, &.{});
+        try t.*.send("go\r");
+        try t.*.see("Allow shell?");
+    }
+    defer for (terms) |t| t.deinit();
+    try ui.quiet();
+    for (terms) |t| try t.send("p");
+    for (terms) |t| try t.see("y remember and run");
+    try ui.quiet();
+    for (terms) |t| try t.send("y");
+    for (terms) |t| try t.see("Finished.");
+    const bytes = try p.tmp.dir.readFileAlloc(p.io, "home/permissions.json", a, .limited(1 << 20));
+    try expect(contains(bytes, "\"one\"") and contains(bytes, "\"two\""));
+    for (terms) |t| try ui.quit(t);
+}
+
+test "R14: keys that are fast, held down or pasted remember nothing and run nothing" {
+    const p = try H.Project.init(call("shell", "{\"command\":\"touch made\"}") ++ done);
+    defer p.deinit();
+    const store = try std.fs.path.join(p.arena.allocator(), &.{ p.home, "permissions.json" });
+    const t = try ui.open(p, &.{});
+    defer t.deinit();
+    try t.send("go\r");
+    for ([_][]const u8{ "Allow shell?", "Allow from now on in this project?" }) |question| {
+        try t.see(question);
+        // In one piece, and as a paste. The notice says that they were read.
+        try ui.quiet();
+        try t.send("pay");
+        try t.see("y went to the draft");
+        try ui.quiet();
+        try t.send("\x1b[200~y\x1b[201~");
+        try t.see("the paste went to your draft");
+        try t.see(question);
+        // Held down: a pause, then 30 times a second. In the question it opens the second step.
+        try ui.quiet();
+        try t.send("p");
+        try t.see("Allow from now on in this project?");
+        try std.testing.io.sleep(.fromMilliseconds(400), .awake);
+        for (0..40) |_| {
+            try t.send("p");
+            try std.testing.io.sleep(.fromMilliseconds(30), .awake);
+        }
+        try t.send("y");
+        try std.testing.io.sleep(.fromMilliseconds(30), .awake);
+        try t.see("y remember and run · n back");
+        try expect(!try p.fileExists("made"));
+        try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(p.io, store, .{}));
+    }
+    try ui.quiet();
+    try t.send("y");
+    try t.see("Finished.");
+    try expect(try p.fileExists("made"));
+    try std.Io.Dir.cwd().access(p.io, store, .{});
+    try ui.idle(t);
+    try t.see("> payy");
+    try t.send("\x03");
+    try t.gone("> payy");
+    try ui.quit(t);
 }

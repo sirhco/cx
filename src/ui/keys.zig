@@ -75,6 +75,14 @@ pub const Decoder = struct {
         return d.replay() orelse d.decode(in);
     }
 
+    /// Whether the next event of `in` is a key that types text. Uses up nothing.
+    pub fn textFollows(d: *const Decoder, in: []const u8) bool {
+        var peek = d.*;
+        var rest = in;
+        const ev = peek.next(&rest) orelse return false;
+        return ev == .key and ev.key.code == .char and !ev.key.ctrl and !ev.key.alt;
+    }
+
     /// The next event of held bytes that were typed. They hold no sequence, except that the last
     /// one can be an `ESC` that starts one.
     fn replay(d: *Decoder) ?Event {
@@ -561,4 +569,21 @@ test "fuzz: key_decode" {
         "\x1b\x1b[\x1b[A",        "\x1b]11;rgb:1/2/3\x1b\\x\x1b]a\r",
         "\x1bP>|x\x07\x1b[M yyz",
     }) ++ @import("fuzz_corpus").key_decode.*) });
+}
+
+test "R15: whether text comes right behind a key" {
+    for ([_]struct { []const u8, bool }{
+        .{ "y", false },           .{ "yes", true }, .{ "y\r", false }, .{ "y\x1b", false }, .{ "y\x1b[A", false }, .{ "y\x03e", false },
+        .{ "yé", true },
+        .{ "y\x1b[200~a", false },
+    }) |c| {
+        errdefer std.debug.print("{x}\n", .{c[0]});
+        var d: Decoder = .{};
+        var left = c[0];
+        try std.testing.expectEqual(@as(u21, 'y'), d.next(&left).?.key.code.char);
+        const before = left;
+        try std.testing.expectEqual(c[1], d.textFollows(left));
+        try std.testing.expectEqual(before.ptr, left.ptr);
+        if (c[1]) try std.testing.expect(d.next(&left).?.key.code == .char);
+    }
 }

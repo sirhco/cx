@@ -16,7 +16,7 @@ fn contains(hay: []const u8, needle: []const u8) bool {
 }
 
 /// Starts cx and waits until it can run turns.
-fn open(p: *H.Project, args: []const []const u8) !*Term {
+pub fn open(p: *H.Project, args: []const []const u8) !*Term {
     const t = try Term.start(p, args);
     errdefer t.deinit();
     try t.see(ready);
@@ -24,12 +24,12 @@ fn open(p: *H.Project, args: []const []const u8) !*Term {
 }
 
 /// Until no turn runs: every turn shows what it does, or asks.
-fn idle(t: *Term) !void {
+pub fn idle(t: *Term) !void {
     try t.gone("• ");
 }
 
 /// Ctrl-D, and the terminal is as it was.
-fn quit(t: *Term) !void {
+pub fn quit(t: *Term) !void {
     try idle(t);
     try t.send("\x04");
     try std.testing.expectEqual(@as(u8, 0), try t.exit());
@@ -450,12 +450,12 @@ test "R28: going on with a session shows its last exchange" {
 }
 
 /// Waits until `y` and `n` answer again: long enough after the last key for a new one.
-fn quiet() !void {
+pub fn quiet() !void {
     try io.sleep(.fromMilliseconds(1100), .awake);
 }
 
 /// Waits out the time in which a new prompt takes no answer, or Enter does nothing after one.
-fn settle() !void {
+pub fn settle() !void {
     try io.sleep(.fromMilliseconds(350), .awake);
 }
 
@@ -756,13 +756,13 @@ test "R14, R15: a window that is too small for the call takes no y until it has 
     defer t.deinit();
     try t.see(ready);
     try t.send("go\r");
-    try t.see("window too small · n deny");
+    try t.see("window too small · n no");
     try quiet();
     try t.send("y");
     try quiet();
     try expect(!try p.fileExists("made"));
     try t.resize(60, 24);
-    try t.see("y allow · n deny");
+    try t.see("y once · n no");
     try quiet();
     try t.send("y");
     try t.see("Finished.");

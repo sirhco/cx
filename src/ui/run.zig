@@ -298,6 +298,7 @@ pub const Ui = struct {
         }
         var left: []const u8 = buf[0..n];
         while (ui.decoder.next(&left)) |ev| {
+            ui.app.together = ui.decoder.textFollows(left);
             try ui.app.input(ev, t);
             if (ui.app.changesSession()) try ui.act();
         }

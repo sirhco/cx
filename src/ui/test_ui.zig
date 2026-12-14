@@ -26,7 +26,10 @@ pub const Harness = struct {
     pub fn typed(h: *Harness, input: []const u8) !void {
         var d: keys.Decoder = .{};
         var left = input;
-        while (d.next(&left)) |ev| try h.app.input(ev, h.now);
+        while (d.next(&left)) |ev| {
+            h.app.together = d.textFollows(left);
+            try h.app.input(ev, h.now);
+        }
         while (d.escPending()) if (d.flush()) |ev| try h.app.input(ev, h.now);
     }
     pub fn event(h: *Harness, what: bridge.What) !void {

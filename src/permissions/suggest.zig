@@ -48,13 +48,20 @@ fn candidate(p: decide_mod.Policy, t: Target) ?Approval {
     }
 }
 
-/// What will be allowed, in one line. Words are quoted so that the line can be read in one way
-/// only. So is the first one of a command when the text of another approval starts with it.
+/// Every site of a call is. One in the file can have been changed by hand.
+fn isSite(s: []const u8) bool {
+    for (s) |c| if (!std.ascii.isAlphanumeric(c) and std.mem.indexOfScalar(u8, ".-_:[]", c) == null) return false;
+    return s.len > 0;
+}
+
+/// What will be allowed, in one line. Words, folders and sites are quoted so that the line can be
+/// read in one way only. So is the first word of a command when the text of another approval
+/// starts with it. What a terminal would not show is in it as it is.
 pub fn text(arena: std.mem.Allocator, a: Approval) std.mem.Allocator.Error![]const u8 {
     switch (a) {
         .edits => return "all edits in this project",
-        .site => |s| return std.fmt.allocPrint(arena, "web pages of {s}", .{s}),
-        .folder => |f| return std.fmt.allocPrint(arena, "{s} everything in {s}", .{ if (f.edit) "edit" else "read", f.path }),
+        .site => |s| return std.fmt.allocPrint(arena, "web pages of {s}", .{if (isSite(s)) s else try lex.quoteWord(arena, s)}),
+        .folder => |f| return std.fmt.allocPrint(arena, "{s} everything in {s}", .{ if (f.edit) "edit" else "read", try lex.quoteWord(arena, f.path) }),
         .command => |c| {
             var out: std.ArrayList(u8) = .empty;
             for (c.words, 0..) |w, i| {
@@ -85,4 +92,24 @@ test "R20: the text of a command is never that of another approval" {
         try std.testing.expect(!std.mem.eql(u8, got, try text(a, c[0])));
     }
     try std.testing.expectEqualStrings("zig read …", try text(a, .{ .command = .{ .words = &.{ "zig", "read" }, .start = true } }));
+}
+
+test "R14, R20: no name of a folder or word of a command changes what the line says" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for ([_]struct { Approval, []const u8 }{
+        .{ .{ .command = .{ .words = &.{"touch"}, .start = true } }, "touch …" },
+        .{ .{ .command = .{ .words = &.{ "touch", "…" }, .start = false } }, "touch '…'" },
+        .{ .{ .command = .{ .words = &.{ "touch", "…" }, .start = true } }, "touch '…' …" },
+        .{ .{ .command = .{ .words = &.{"touch …"}, .start = false } }, "'touch …'" },
+        .{ .{ .folder = .{ .path = "/d/a_b-c.d", .edit = true } }, "edit everything in /d/a_b-c.d" },
+        .{ .{ .folder = .{ .path = "/d e", .edit = false } }, "read everything in '/d e'" },
+        .{ .{ .folder = .{ .path = "/d and everything in /e", .edit = false } }, "read everything in '/d and everything in /e'" },
+        .{ .{ .folder = .{ .path = "/d …", .edit = true } }, "edit everything in '/d …'" },
+        .{ .{ .folder = .{ .path = "/d'", .edit = true } }, "edit everything in '/d'\\'''" },
+        .{ .{ .site = "a-b.com:8080" }, "web pages of a-b.com:8080" },
+        .{ .{ .site = "[::1]:80" }, "web pages of [::1]:80" },
+        .{ .{ .site = "a.com and b.com" }, "web pages of 'a.com and b.com'" },
+    }) |c| try std.testing.expectEqualStrings(c[1], try text(a, c[0]));
 }

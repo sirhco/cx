@@ -309,7 +309,7 @@ test "R27: the chosen row stays on the screen in any window, and a prompt comes 
     // As with the lists of `/mode` and `/permissions` while a turn runs.
     h.app.phase = .running;
     try h.event(.{ .permission = .{ .seq = 1, .call = .{ .id = "1", .name = "shell", .args_json = "{\"command\":\"ls\"}" }, .preview = null } });
-    try h.has("Allow shell?\n  ls\ny allow");
+    try h.has("Allow shell?\n  ls\ny once");
     h.now += 2000;
     try h.typed("y");
     try expect(h.action().?.answer.answer == .allow);

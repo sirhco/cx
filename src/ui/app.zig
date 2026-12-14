@@ -140,6 +140,8 @@ pub const App = struct {
     paste_to: ?u64 = null,
     /// Set by the loop: the input may have been typed as early as this, though it is read later.
     typed_from: i64 = std.math.maxInt(i64),
+    /// Set by the loop: more text came right behind this key, so it is part of a word.
+    together: bool = false,
     /// The call that ended last, for Ctrl-O.
     last_call: ?LastCall = null,
     /// What Ctrl-O asked for is not on the terminal yet. Until then it does nothing, so that a
@@ -234,7 +236,7 @@ pub const App = struct {
     fn key(app: *App, k: keys.Key, now: i64) !void {
         // Judged by the key before this one, and as if this one was typed as early as it can be.
         const t = @min(now, app.typed_from);
-        const quiet = t - app.text_at >= prompt_mod.quiet_ms;
+        const quiet = !app.together and t - app.text_at >= prompt_mod.quiet_ms;
         if (prompt_mod.isPrintable(k)) app.text_at = now;
         if (app.prompt != null) return app.promptKey(k, t, quiet, now);
         // It was meant to confirm the answer. The draft that came back may be half a sentence.
@@ -280,22 +282,34 @@ pub const App = struct {
     /// after any other.
     fn promptKey(app: *App, k: keys.Key, t: i64, quiet: bool, now: i64) !void {
         const p = &app.prompt.?;
+        if (k.code == .esc and p.step != .ask) {
+            app.forgetEarly();
+            return p.goTo(.ask);
+        }
         if (k.code == .esc or k.isCtrl('c')) {
             // Too early for the prompt, so it was meant for the list that was there before.
-            const early = if (p.shown_at) |since| t - since < prompt_mod.guard_ms else true;
+            const early = !p.used and if (p.shown_at) |since| t - since < prompt_mod.guard_ms else true;
             return if (app.list != null and early) app.closeList() else app.stop(now);
         }
         if (!p.takes(k, t, quiet)) {
             p.early_at = now;
             if (!prompt_mod.isPrintable(k)) return;
-            if (p.meant(k)) |answer| {
-                const text = if (answer == .allow) "y went to the draft · wait a second, press it again" else "n went to the draft · wait a second, press it again";
+            if (p.meant(k)) |c| {
+                const text = switch (c) {
+                    inline 'y', 'n', 'a', 'p' => |x| [_]u8{x} ++ " went to the draft · wait a second, press it again",
+                    else => unreachable,
+                };
                 app.notice = .{ .text = text, .until = now + notice_ms, .early = true };
             }
             return app.edited(try app.editor.key(k), now); // that it does not fit matters more
         }
         const answer: bridge.Answer = switch (try p.key(k)) {
             .nothing => return,
+            // What it asks now is read before it is answered, so this key was no typing.
+            .step => {
+                if (p.step != .ask) app.text_at = t - prompt_mod.quiet_ms;
+                return app.forgetEarly();
+            },
             .too_long => return app.say(too_long_text, now),
             .show_all => {
                 if (app.printing) return;
@@ -305,6 +319,8 @@ pub const App = struct {
             },
             .allow => .allow,
             .deny => .deny,
+            .allow_session => .allow_session,
+            .allow_project => .allow_project,
             .text => |text| .{ .text = try shared.sanitize.strip(app.gpa, text) },
         };
         errdefer if (answer == .text) app.gpa.free(answer.text);
@@ -312,6 +328,11 @@ pub const App = struct {
         try app.actions.append(app.gpa, .{ .answer = .{ .seq = p.seq, .answer = answer } });
         if (answer != .text or app.list != null) app.answered_at = now;
         app.closePrompt();
+        app.forgetEarly();
+    }
+
+    /// The notice about a key that came too early is about what was asked then.
+    fn forgetEarly(app: *App) void {
         if (app.notice) |n| if (n.early) {
             app.notice = null;
         };
@@ -1230,7 +1251,7 @@ test "R14, R15, R25: early input goes to the draft, and the answer comes later" 
     const call: shared.chat.ToolCall = .{ .id = "1", .name = "shell", .args_json = "{\"command\":\"rm \\u001b[8mx\"}" };
     try h.event(.{ .permission = .{ .seq = 9, .call = call, .preview = null } });
     try h.typed("y\r"); // before it is painted
-    try h.has("Allow shell?\n  rm \\x1b[8mx\ny allow");
+    try h.has("Allow shell?\n  rm \\x1b[8mx\ny once");
     h.now += 299;
     try h.typed("y\r");
     try std.testing.expectEqual(null, h.action());
@@ -1303,7 +1324,7 @@ test "R14, R15: a prompt that went off the screen cannot be answered" {
     try h.typed("y");
     try std.testing.expectEqual(null, h.action());
     h.app.size = .{ .cols = 20, .rows = 6 };
-    try h.has("Allow shell?\n  l\n60 more lines, Ctrl\nwindow too small · ");
+    try h.has("Allow shell?\n  l\n60 more lines, Ctrl\ntoo small · n no\n");
     h.now += 1000;
     try h.typed("\x0f"); // Ctrl-O
     _ = try h.screen();
@@ -1312,7 +1333,7 @@ test "R14, R15: a prompt that went off the screen cannot be answered" {
     try h.typed("y");
     try std.testing.expectEqual(null, h.action());
     h.app.size = .{ .cols = 20, .rows = 7 };
-    try h.has("Allow shell?\n  l\n  l\n59 more lines, Ctrl\ny allow");
+    try h.has("Allow shell?\n  l\n  l\n59 more lines, Ctrl\ny once");
     h.now += 299;
     try h.typed("y");
     try std.testing.expectEqual(null, h.action());
