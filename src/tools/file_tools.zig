@@ -26,7 +26,7 @@ pub const list = [_]Tool{ read, write, edit, patch.apply_patch };
 
 /// The absolute, normalized form of the model-supplied `path` (`.` and `..` resolved
 /// lexically; symlinks are not followed). A relative path is joined to `ctx.root`. Paths
-/// outside the root are allowed in M1a, except cx's private state (`state_guard`), which
+/// outside the root need a decision (`targets.zig`); cx's private state is never allowed (`state_guard`): it
 /// gives `error.PathDenied` even through symlinks. Empty paths, paths with a NUL byte,
 /// and paths longer than the OS limit are invalid arguments. The result lives in `ctx.arena`.
 pub fn resolve(ctx: *Context, path: []const u8) ![]const u8 {
@@ -63,7 +63,22 @@ pub fn open(ctx: *Context, abs: []const u8, path: []const u8) !std.Io.File {
     errdefer file.close(ctx.io);
     var guard = try state_guard.Guard.init(ctx.arena, ctx.io, ctx.env, ctx.mounts);
     guard.checkOpened(file) catch |e| return refusePrivate(ctx, &guard, path, e);
+    try checkDecided(ctx, abs, path, .real, file);
     return file;
+}
+
+/// Fails when a path that was decided about leads somewhere else by now. `opened`: the file.
+pub fn checkDecided(ctx: *Context, abs: []const u8, path: []const u8, comptime as: enum { real, place }, opened: std.Io.File) !void {
+    if (ctx.decided.len == 0) return;
+    var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    return sameAsDecided(ctx, abs, path, @tagName(as), buf[0..try opened.realPath(ctx.io, &buf)]);
+}
+
+fn sameAsDecided(ctx: *Context, abs: []const u8, path: []const u8, comptime as: []const u8, now: []const u8) !void {
+    for (ctx.decided) |d| if (std.mem.eql(u8, d.abs, abs)) {
+        if (@field(d, as)) |then| if (std.mem.eql(u8, then, now)) return;
+        return tool.denied(ctx, "denied: {s} leads to another file than when this call was allowed; try again", .{tool.sanitized(ctx.arena, path, 512)});
+    };
 }
 
 /// Like `regular_file.readAlloc`, with the check of `open`.
@@ -97,7 +112,10 @@ pub fn writeFileAtomic(ctx: *Context, abs_path: []const u8, data: []const u8) !v
         if (st.kind == .sym_link) target = std.Io.Dir.realPathFileAbsoluteAlloc(io, abs_path, arena) catch |e| switch (e) {
             error.FileNotFound => return error.DanglingSymlink,
             else => return e,
-        };
+        } else if (st.kind == .file) {
+            // `READ.ME` may be `Read.me`: it keeps its name, the one that was decided about.
+            target = try state_guard.realPath(arena, io, abs_path) orelse abs_path;
+        }
     } else |e| switch (e) {
         error.FileNotFound => {},
         else => return e,
@@ -121,7 +139,7 @@ pub fn writeFileAtomic(ctx: *Context, abs_path: []const u8, data: []const u8) !v
     }
 
     const base = std.fs.path.basenamePosix(target);
-    const dir = try openTarget(ctx, dir_path, base, abs_path);
+    const dir = try openTarget(ctx, dir_path, base, abs_path, "real");
     defer dir.close(io);
     var rnd: [8]u8 = undefined;
     io.random(&rnd);
@@ -144,18 +162,23 @@ pub fn writeFileAtomic(ctx: *Context, abs_path: []const u8, data: []const u8) !v
 }
 
 /// Opens the folder `dir_path` to write or delete `base` in it, unless that is private.
-fn openTarget(ctx: *Context, dir_path: []const u8, base: []const u8, path: []const u8) !std.Io.Dir {
+fn openTarget(ctx: *Context, dir_path: []const u8, base: []const u8, path: []const u8, comptime as: []const u8) !std.Io.Dir {
     const dir = try state_guard.openFolder(dir_path);
     errdefer dir.close(ctx.io);
     var guard = try state_guard.Guard.init(ctx.arena, ctx.io, ctx.env, ctx.mounts);
     guard.checkTarget(dir, base) catch |e| return refusePrivate(ctx, &guard, path, e);
+    if (ctx.decided.len > 0) {
+        var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        const now = buf[0..try dir.realPath(ctx.io, &buf)];
+        try sameAsDecided(ctx, path, path, as, try std.fs.path.join(ctx.arena, &.{ now, base }));
+    }
     return dir;
 }
 
 /// Deletes the file or symlink at `abs_path`, with the check of `writeFileAtomic`.
 pub fn deleteFile(ctx: *Context, abs_path: []const u8) !void {
     const base = std.fs.path.basenamePosix(abs_path);
-    const dir = try openTarget(ctx, std.fs.path.dirnamePosix(abs_path) orelse "/", base, abs_path);
+    const dir = try openTarget(ctx, std.fs.path.dirnamePosix(abs_path) orelse "/", base, abs_path, "place");
     defer dir.close(ctx.io);
     return dir.deleteFile(ctx.io, base);
 }

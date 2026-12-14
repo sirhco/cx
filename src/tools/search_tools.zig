@@ -5,6 +5,7 @@
 //! cap, the regex work budget, or `ctx.cancel`.
 const std = @import("std");
 const shared = @import("../shared/shared.zig");
+const permissions = @import("../permissions/permissions.zig");
 const tool = @import("tool.zig");
 const file_tools = @import("file_tools.zig");
 const regex = @import("search/regex.zig");
@@ -98,6 +99,40 @@ fn display(base: Base, e: walk.Entry) []const u8 {
     return if (base.in_root) e.rel else e.abs;
 }
 
+/// Leaves out what `Context.policy` says, and for `grep` files with a secret's name.
+const Rules = struct {
+    ctx: *Context,
+    /// Where the walk starts, as given and with symlinks resolved.
+    start: []const u8,
+    real: []const u8,
+    contents: bool,
+    left_out: usize = 0,
+
+    fn init(ctx: *Context, abs: []const u8, path: []const u8, contents: bool) !Rules {
+        const dir = try std.Io.Dir.cwd().openDir(ctx.io, abs, .{});
+        defer dir.close(ctx.io);
+        try file_tools.checkDecided(ctx, abs, path, .real, .{ .handle = dir.handle, .flags = .{ .nonblocking = false } });
+        var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        return .{ .ctx = ctx, .start = abs, .real = try ctx.arena.dupe(u8, buf[0..try dir.realPath(ctx.io, &buf)]), .contents = contents };
+    }
+
+    fn hide(r: *Rules, e: walk.Entry) !bool {
+        const p = r.ctx.policy orelse return false;
+        // Nothing below the start is a symlink.
+        const rest = std.mem.trimStart(u8, e.abs[r.start.len..], "/");
+        var buf: [2 * std.Io.Dir.max_path_bytes]u8 = undefined;
+        const real = std.fmt.bufPrint(&buf, "{s}/{s}", .{ std.mem.trimEnd(u8, r.real, "/"), rest }) catch return true;
+        const secret = r.contents and (permissions.danger.secretFile(e.abs, p.places.home) or permissions.danger.secretFile(real, p.places.real_home));
+        const hidden = secret or permissions.decide.leavesOut(p.*, .{ .given = e.abs, .real = real, .inside = true, .folder = e.kind == .dir }, r.contents);
+        if (hidden) r.left_out += 1;
+        return hidden;
+    }
+
+    fn note(r: *const Rules, wr: *std.Io.Writer) !void {
+        if (r.left_out > 0) try wr.print("[left out: {d} {s}]\n", .{ r.left_out, if (r.contents) "secret files, or files that a permission rule covers; read one by its name to ask the user" else "paths that a permission rule denies" });
+    }
+};
+
 fn cancelled(ctx: *Context) bool {
     return ctx.cancel.load(.monotonic);
 }
@@ -143,6 +178,7 @@ fn globWith(ctx: *Context, args: std.json.Value, limits: Limits) anyerror!Output
     w.cancel = ctx.cancel;
     w.max_ignore_work = limits.ignore_work;
     w.guard = &guard;
+    var rules = try Rules.init(ctx, abs, shown_path, false);
     var gm: GlobMeter = .{ .limit = limits.glob_work };
     var hits: std.ArrayList(Hit) = .empty;
     const cwd = std.Io.Dir.cwd();
@@ -151,6 +187,7 @@ fn globWith(ctx: *Context, args: std.json.Value, limits: Limits) anyerror!Output
             if (gm.over) break;
             continue;
         }
+        if (try rules.hide(e)) continue;
         const mtime: i96 = if (cwd.statFile(ctx.io, e.abs, .{ .follow_symlinks = false })) |s| s.mtime.nanoseconds else |err| if (err == error.Canceled) return err else 0;
         const shown = display(base, e);
         const p = if (e.kind == .dir) try std.fmt.allocPrint(ctx.arena, "{s}/", .{shown}) else try ctx.arena.dupe(u8, shown);
@@ -169,6 +206,7 @@ fn globWith(ctx: *Context, args: std.json.Value, limits: Limits) anyerror!Output
     if (hits.items.len > shown_n) try out.writer.print("[{d} more not shown]\n", .{hits.items.len - shown_n});
     if (hits.items.len == 0 and !gm.over) try out.writer.print("no paths match {s}\n", .{a.pattern});
     if (gm.over) try out.writer.writeAll(glob_limit_note);
+    try rules.note(&out.writer);
     try walkNotes(&out.writer, &w);
     if (w.cancelled) return .{ .text = out.written(), .status = .cancelled };
     return .{ .text = out.written() };
@@ -230,11 +268,11 @@ const Search = struct {
     }
 
     /// Searches one file; skips it if unreadable, too large, or binary. `state_guard.Error` for
-    /// one that is private.
-    fn file(s: *Search, abs: []const u8, shown: []const u8) !void {
+    /// one that is private. `named`: the path, when the call named the file itself.
+    fn file(s: *Search, abs: []const u8, shown: []const u8, named: ?[]const u8) !void {
         const gpa = s.ctx.gpa;
-        const bytes = (walk.readFileNoFollow(s.ctx.io, abs, gpa, max_grep_file_bytes, s.guard) catch |e| switch (e) {
-            error.OutOfMemory, error.Canceled, error.PrivateState, error.Undecided, error.OwnFolder => return e,
+        const bytes = (s.read(abs, named) catch |e| switch (e) {
+            error.OutOfMemory, error.Canceled, error.PrivateState, error.Undecided, error.OwnFolder, error.PathDenied => return e,
             else => return,
         }) orelse return;
         defer gpa.free(bytes);
@@ -263,6 +301,14 @@ const Search = struct {
             s.results += 1;
             if (s.done()) return;
         }
+    }
+
+    fn read(s: *Search, abs: []const u8, named: ?[]const u8) !?[]u8 {
+        if (named == null) return walk.readFileNoFollow(s.ctx.io, abs, s.ctx.gpa, max_grep_file_bytes, s.guard);
+        var f = try shared.regular_file.open(s.ctx.io, abs, .{ .follow_symlinks = false });
+        defer f.close(s.ctx.io);
+        try file_tools.checkDecided(s.ctx, abs, named.?, .real, f);
+        return walk.readOpenFile(s.ctx.io, f, s.ctx.gpa, max_grep_file_bytes, s.guard);
     }
 
     fn lowered(s: *Search, line: []const u8) ![]const u8 {
@@ -352,19 +398,22 @@ fn grepWith(ctx: *Context, args: std.json.Value, limits: Limits) anyerror!Output
     defer s.line_buf.deinit(ctx.gpa);
 
     var w: ?walk.Walker = null;
+    var rules: ?Rules = null;
     if (st.kind == .directory) {
         const base = baseOf(ctx, abs);
         w = walk.Walker.init(ctx.arena, ctx.gpa, ctx.io, base.walk_root, base.sub);
         w.?.cancel = ctx.cancel;
         w.?.max_ignore_work = limits.ignore_work;
         w.?.guard = &guard;
+        rules = try Rules.init(ctx, abs, shown_path, true);
         while (try w.?.next()) |e| {
             if (e.kind != .file) continue;
             if (a.include) |inc| if (!includeMatches(&gm, inc, relToStart(base, e.rel))) {
                 if (gm.over) break;
                 continue;
             };
-            s.file(e.abs, display(base, e)) catch |err| switch (err) {
+            if (try rules.?.hide(e)) continue;
+            s.file(e.abs, display(base, e), null) catch |err| switch (err) {
                 error.PrivateState => w.?.skipped_private = true,
                 error.Undecided, error.OwnFolder => w.?.skipped_unknown = true,
                 else => return err,
@@ -376,13 +425,14 @@ fn grepWith(ctx: *Context, args: std.json.Value, limits: Limits) anyerror!Output
         return file_tools.notRegular(ctx, shown_path);
     } else {
         const shown = if (baseOf(ctx, abs).in_root) baseOf(ctx, abs).sub else abs;
-        s.file(abs, shown) catch |e| return file_tools.refusePrivate(ctx, &guard, shown_path, e);
+        s.file(abs, shown, shown_path) catch |e| return file_tools.refusePrivate(ctx, &guard, shown_path, e);
     }
 
     if (gm.over) try out.writer.writeAll(glob_limit_note);
     if (s.results == 0 and !s.was_cancelled and !s.out_of_budget and !gm.over) try out.writer.print("no matches for {s}\n", .{a.pattern});
     if (s.results >= s.max_results) try out.writer.print("[stopped at {d} results; narrow the pattern or path, or raise max_results]\n", .{s.max_results});
     if (s.out_of_budget) try out.writer.writeAll("[search stopped: regex work limit reached; use a simpler pattern or a narrower path]\n");
+    if (rules) |*r| try r.note(&out.writer);
     if (w) |*wk| try limitNotes(&out.writer, wk);
     if (s.was_cancelled) {
         try out.writer.writeAll("[cancelled]\n");
@@ -508,7 +558,7 @@ test "grep stops when the regex work budget runs out or the call is cancelled" {
     var s: Search = .{ .ctx = &t.ctx, .guard = &guard, .re = &re, .fold = false, .max_results = 10, .out = &out.writer, .budget = 1000 };
     defer s.line_buf.deinit(t.ctx.gpa);
     const abs = try std.fs.path.join(t.ctx.arena, &.{ t.root, "a.txt" });
-    try s.file(abs, "a.txt");
+    try s.file(abs, "a.txt", null);
     try std.testing.expect(s.out_of_budget and !s.was_cancelled);
 
     t.cancel.store(true, .monotonic);
@@ -587,7 +637,7 @@ test "a cancel that meets a file does not skip it" {
             var guard = try state_guard.Guard.init(ctx.arena, ctx.io, ctx.env, ctx.mounts);
             var s: Search = .{ .ctx = ctx, .guard = &guard, .re = &re, .fold = false, .max_results = 1, .out = &out.writer };
             defer s.line_buf.deinit(ctx.gpa);
-            try s.file(try std.fs.path.join(ctx.arena, &.{ ctx.root, "a.txt" }), "a.txt");
+            try s.file(try std.fs.path.join(ctx.arena, &.{ ctx.root, "a.txt" }), "a.txt", null);
         }
     };
     try std.testing.expectError(error.Canceled, registry.runCanceled(S.go, .{&t.ctx}));

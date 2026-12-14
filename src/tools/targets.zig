@@ -1,0 +1,685 @@
+//! What a tool call touches, and all that has to be known about it for a decision: real paths,
+//! whether they are secret or private, what a command would do. Everything is read from disk
+//! here, so that `permissions.decide` needs no I/O.
+const std = @import("std");
+const builtin = @import("builtin");
+const shared = @import("../shared/shared.zig");
+const permissions = @import("../permissions/permissions.zig");
+const tool = @import("tool.zig");
+const patch = @import("patch.zig");
+const registry = @import("registry.zig");
+const shell_tool = @import("shell_tool.zig");
+const state_guard = @import("state_guard.zig");
+const git_files = @import("git_files.zig");
+const chat = shared.chat;
+const command = permissions.command;
+const danger = permissions.danger;
+const Context = tool.Context;
+const Target = permissions.Target;
+const Places = permissions.patterns.Places;
+
+pub const Facts = struct {
+    targets: []const Target = &.{},
+    /// For `Context.decided`.
+    paths: []const tool.Decided = &.{},
+    /// For `Context.git_dir`, when the command runs because it is read-only.
+    git_dir: ?[]const u8 = null,
+};
+
+/// Most words of a command whose files are looked at; of all others only the name counts.
+const max_looked_at = 4096;
+
+/// The project and the user's home folder, with symlinks resolved. All in `arena`.
+pub fn places(arena: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.Map, root: []const u8) !Places {
+    const home = if (env.get("HOME")) |h| (if (h.len > 0 and h[0] == '/') try std.fs.path.resolvePosix(arena, &.{h}) else null) else null;
+    return .{
+        .root = try arena.dupe(u8, root),
+        .real_root = try state_guard.realPath(arena, io, root) orelse try arena.dupe(u8, root),
+        .home = home,
+        .real_home = if (home) |h| try state_guard.realPath(arena, io, h) orelse h else null,
+    };
+}
+
+/// No targets for a call that only keeps books, and for one whose arguments the tool will
+/// refuse. Fails only with `error.OutOfMemory` and `error.Canceled`.
+pub fn collect(ctx: *Context, at: Places, t: tool.Tool, call: chat.ToolCall) error{ OutOfMemory, Canceled }!Facts {
+    return collectAny(ctx, at, t, call) catch |e| switch (e) {
+        error.OutOfMemory => error.OutOfMemory,
+        error.Canceled => error.Canceled,
+        // The arguments: the tool tells what is wrong with them.
+        error.InvalidArguments, error.InvalidPatch => .{},
+        // Not known what it touches: that is for the user to decide, whatever is allowed.
+        else => .{ .targets = try ctx.arena.dupe(Target, &.{.{
+            .text = t.name,
+            .danger = try std.fmt.allocPrint(ctx.arena, "cx cannot tell what it touches ({t})", .{e}),
+            .subject = .other,
+        }}) },
+    };
+}
+
+fn collectAny(ctx: *Context, at: Places, t: tool.Tool, call: chat.ToolCall) !Facts {
+    var c: Collector = .{ .ctx = ctx, .at = at, .guard = try state_guard.Guard.init(ctx.arena, ctx.io, ctx.env, ctx.mounts) };
+    if (call.args_json.len > registry.max_args_bytes) return .{};
+    const args = std.json.parseFromSliceLeaky(std.json.Value, ctx.arena, call.args_json, .{}) catch |e| return if (e == error.OutOfMemory) e else .{};
+    if (args != .object) return .{};
+    const is = struct {
+        fn f(x: tool.Tool, names: []const []const u8) bool {
+            return command.isOneOf(names, x.name);
+        }
+    }.f;
+    if (is(t, &.{"read"})) {
+        try c.path(false, (try tool.decodeArgs(struct { path: []const u8 }, ctx, args)).path, true);
+    } else if (is(t, &.{ "glob", "grep" })) {
+        try c.path(false, (try tool.decodeArgs(struct { path: ?[]const u8 = null }, ctx, args)).path orelse ".", true);
+    } else if (is(t, &.{ "write", "edit" })) {
+        try c.path(true, (try tool.decodeArgs(struct { path: []const u8 }, ctx, args)).path, true);
+    } else if (is(t, &.{"apply_patch"})) {
+        const text = (try tool.decodeArgs(struct { patch: []const u8 }, ctx, args)).patch;
+        if (text.len > patch.max_patch_bytes) return .{};
+        var diag: patch.Diag = .{};
+        for (try patch.parseDiag(ctx.arena, text, &diag)) |op| switch (op) {
+            .add => |x| try c.path(true, x.path, true),
+            .delete => |p| try c.path(true, p, false),
+            .update => |x| {
+                try c.path(true, x.path, x.move_to == null);
+                if (x.move_to) |to| try c.path(true, to, true);
+            },
+        };
+    } else if (is(t, &.{"shell"})) {
+        const a = try tool.decodeArgs(shell_tool.Args, ctx, args);
+        if (!std.mem.eql(u8, a.action, "run")) return .{};
+        const text = a.command orelse return .{};
+        if (text.len == 0 or text.len > shell_tool.max_command_bytes) return .{};
+        try c.line(text, a.background);
+    } else if (is(t, &.{ "web_fetch", "web_search" })) {
+        const url = if (args.object.get("url")) |u| (if (u == .string) u.string else "") else "";
+        try c.targets.append(ctx.arena, .{ .text = url, .subject = .{ .web = try shared.net.siteOf(ctx.arena, url) orelse "" } });
+    } else switch (t.effect) {
+        .read, .meta => {},
+        .write, .exec, .net => try c.targets.append(ctx.arena, .{ .text = t.name, .subject = .other }),
+    }
+    return .{ .targets = c.targets.items, .paths = c.paths.items, .git_dir = c.git_dir };
+}
+
+const Collector = struct {
+    ctx: *Context,
+    at: Places,
+    guard: state_guard.Guard,
+    targets: std.ArrayList(Target) = .empty,
+    paths: std.ArrayList(tool.Decided) = .empty,
+    git_dir: ?[]const u8 = null,
+    looked_at: usize = 0,
+
+    /// `through`: a symlink at the end is followed. False when the link itself is removed.
+    fn path(c: *Collector, edit: bool, text: []const u8, through: bool) !void {
+        const a = c.ctx.arena;
+        // As `file_tools.resolve` refuses them.
+        if (text.len == 0 or text.len > std.Io.Dir.max_path_bytes or std.mem.indexOfScalar(u8, text, 0) != null) return error.InvalidArguments;
+        const abs = try c.absolute(text);
+        if (abs.len > std.Io.Dir.max_path_bytes) return error.InvalidArguments;
+        const followed = try state_guard.realPath(a, c.ctx.io, abs);
+        const folder = try state_guard.realPath(a, c.ctx.io, std.fs.path.dirnamePosix(abs) orelse "/");
+        const place = if (folder) |f| try std.fs.path.join(a, &.{ f, std.fs.path.basenamePosix(abs) }) else null;
+        const real = if (through) followed else try c.itself(abs, place, followed);
+        var p: Target.Path = .{ .given = abs, .real = real orelse abs, .inside = false };
+        if (real) |r| p.inside = c.inside(r) and !(edit and c.homeIsProject());
+        if (edit) p.guarded = permissions.patterns.guarded(abs) or permissions.patterns.guarded(p.real);
+        if (std.Io.Dir.cwd().statFile(c.ctx.io, abs, .{})) |st| {
+            p.folder = st.kind == .directory;
+        } else |e| if (e == error.Canceled) return e;
+        // A link that is removed leaves the file that it leads to alone, but a move reads it.
+        const is_secret = c.secret(abs) or c.secret(p.real) or (if (followed) |f| c.secret(f) else false);
+        try c.targets.append(a, .{
+            .text = text,
+            .danger = if (is_secret) "secret file" else null,
+            .subject = if (edit) .{ .edit = p } else .{ .read = p },
+        });
+        try c.paths.append(a, .{ .abs = abs, .real = followed, .place = place });
+    }
+
+    /// What is at `abs`, which can be a symlink, with its name as the disk has it: a pattern of a
+    /// rule may have that one. `place`: the name as given, for what does not exist.
+    fn itself(c: *Collector, abs: []const u8, place: ?[]const u8, followed: ?[]const u8) !?[]const u8 {
+        const io = c.ctx.io;
+        const st = std.Io.Dir.cwd().statFile(io, abs, .{ .follow_symlinks = false }) catch |e| return switch (e) {
+            error.Canceled => e,
+            error.FileNotFound, error.NotDir => place,
+            else => null,
+        };
+        if (st.kind != .sym_link) return followed;
+        var flags: std.posix.O = .{ .CLOEXEC = true };
+        if (builtin.os.tag == .linux) {
+            flags.PATH = true;
+            flags.NOFOLLOW = true;
+        } else flags.SYMLINK = true;
+        const link: std.Io.File = .{ .handle = std.posix.openat(std.posix.AT.FDCWD, abs, flags, 0) catch return null, .flags = .{ .nonblocking = false } };
+        defer link.close(io);
+        var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        const n = link.realPath(io, &buf) catch |e| return if (e == error.Canceled) e else null;
+        return try c.ctx.arena.dupe(u8, buf[0..n]);
+    }
+
+    fn absolute(c: *Collector, text: []const u8) ![]const u8 {
+        return std.fs.path.resolvePosix(c.ctx.arena, &.{ c.ctx.root, text });
+    }
+
+    fn inside(c: *const Collector, real: []const u8) bool {
+        return permissions.patterns.below(real, c.at.real_root) != null;
+    }
+
+    /// The project is the home folder or one above it.
+    fn homeIsProject(c: *const Collector) bool {
+        if (std.mem.eql(u8, c.at.real_root, "/")) return true;
+        return c.inside(c.at.real_home orelse return false);
+    }
+
+    fn secret(c: *const Collector, abs: []const u8) bool {
+        return danger.secretFile(abs, c.at.home) or danger.secretFile(abs, c.at.real_home);
+    }
+
+    fn line(c: *Collector, text: []const u8, background: bool) !void {
+        const a = c.ctx.arena;
+        const all = try command.all(a, text);
+        const known_shell = command.isOneOf(&.{ "sh", "bash", "dash", "ksh", "zsh" }, command.baseName(shell_tool.shellPath(c.ctx.env)));
+        const plain = if (known_shell) try command.plain(a, text, c.at.home) else null;
+        var why = danger.ofLine(all);
+        if (why == null) why = for (all.every) |x| {
+            if (try c.namesPrivate(x)) |w| break w;
+        } else null;
+        // `plain` has the home folder in place of `~`.
+        if (why == null) if (plain) |list| for (list) |x| if (try c.namesPrivate(x)) |w| {
+            why = w;
+            break;
+        };
+        var out: Target.Command = .{ .all = all.every, .parsed = all.parsed };
+        if (plain) |list| {
+            if (list.len == 1) {
+                out.plain = list[0].words;
+                out.operands_inside = try c.operandsInside(list[0]);
+            }
+            if (all.parsed and why == null and !background) out.read_only = try c.readOnly(list);
+        }
+        try c.targets.append(a, .{ .text = text, .danger = why, .subject = .{ .command = out } });
+    }
+
+    fn namesPrivate(c: *Collector, x: command.Simple) !?[]const u8 {
+        for (x.words) |w| if (try c.wordPrivate(w)) |why| return why;
+        for (x.assignments) |w| if (try c.wordPrivate(w)) |why| return why;
+        for (x.redirects) |r| if (try c.wordPrivate(r.target)) |why| return why;
+        return null;
+    }
+
+    /// The word, and each part of it after a `:` or `=`.
+    fn wordPrivate(c: *Collector, word: []const u8) !?[]const u8 {
+        var rest = word;
+        while (true) {
+            if (try c.namePrivate(rest)) |why| return why;
+            const at = std.mem.indexOfAny(u8, rest, ":=") orelse return null;
+            rest = rest[at + 1 ..];
+        }
+    }
+
+    fn namePrivate(c: *Collector, name_: []const u8) !?[]const u8 {
+        if (name_.len == 0) return null;
+        const a = c.ctx.arena;
+        const name = name: {
+            const home = c.at.home orelse break :name name_;
+            for ([_][]const u8{ "~", "$HOME" }) |h| if (std.mem.startsWith(u8, name_, h)) {
+                const rest = name_[h.len..];
+                if (rest.len > 0 and rest[0] == '/') break :name try std.mem.concat(a, u8, &.{ home, rest });
+            };
+            break :name name_;
+        };
+        if (c.secret(name)) return "secret file";
+        // Not a path that the system would open.
+        if (name.len > std.Io.Dir.max_path_bytes or std.mem.indexOfScalar(u8, name, 0) != null) return null;
+        if (c.looked_at == max_looked_at) return null;
+        c.looked_at += 1;
+        const abs = try c.absolute(name);
+        if (c.secret(abs)) return "secret file";
+        if (try state_guard.realPath(a, c.ctx.io, abs)) |r| if (c.secret(r)) return "secret file";
+        const private = c.guard.covers(abs) catch |e| switch (e) {
+            error.OutOfMemory, error.Canceled => return e,
+            // Any file may be one of its private ones.
+            error.OwnFolder => return try std.fmt.allocPrint(a, "cx cannot check its own folder ({t})", .{c.guard.reason}),
+            else => false, // a commit message, for example
+        };
+        return if (private) state_guard.private_state else null;
+    }
+
+    /// Whether `text` is in the project. `what`: null when it is not there or cannot be examined.
+    fn examine(c: *Collector, text: []const u8, what: *?std.Io.File.Kind) !bool {
+        what.* = null;
+        const abs = try c.absolute(text);
+        const real = try state_guard.realPath(c.ctx.arena, c.ctx.io, abs) orelse return false;
+        if (!c.inside(real)) return false;
+        if (std.Io.Dir.cwd().statFile(c.ctx.io, abs, .{})) |st| {
+            what.* = st.kind;
+            return true;
+        } else |e| return switch (e) {
+            error.Canceled => e,
+            error.FileNotFound, error.NotDir => true,
+            else => false,
+        };
+    }
+
+    /// For the approval of a program with any files of the project.
+    fn operandsInside(c: *Collector, x: command.Simple) !bool {
+        var kind: ?std.Io.File.Kind = null;
+        // Knows which operand of `grep` is the pattern.
+        if (try permissions.read_only.judge(c.ctx.arena, &.{x})) |f| if (!f.git) {
+            for (f.paths) |p| if (!try c.examine(p.text, &kind)) return false;
+            return true;
+        };
+        var operands = false;
+        var only_operands = false;
+        for (x.words[1..]) |w| {
+            const option = w.len > 1 and w[0] == '-' and !only_operands;
+            if (option and std.mem.eql(u8, w, "--")) {
+                only_operands = true;
+                if (!operands) continue;
+            } else if (option) {
+                // A value that is part of the word: `-flist`, `--file=list`.
+                const from = if (w[1] == '-') (std.mem.indexOfScalar(u8, w, '=') orelse w.len - 1) + 1 else 2;
+                const to = if (w[1] == '-') @min(from + 1, w.len) else w.len;
+                for (from..to) |k| if (!try c.examine(w[k..], &kind)) return false;
+                // `-f/etc/x`, `--file=/etc/x`, and a file with the names of others.
+                if (std.mem.indexOfScalar(u8, w, '/') != null or std.mem.startsWith(u8, w, "--files0")) return false;
+                if (std.mem.indexOf(u8, w, "..") != null) return false;
+                // Some systems read no options after the first operand.
+                if (!operands) continue;
+            }
+            operands = true;
+            if (!try c.examine(w, &kind)) return false;
+        }
+        return true;
+    }
+
+    fn readOnly(c: *Collector, list: []const command.Simple) !bool {
+        const f = try permissions.read_only.judge(c.ctx.arena, list) orelse return false;
+        for (f.paths) |p| {
+            var kind: ?std.Io.File.Kind = null;
+            if (!try c.examine(p.text, &kind)) return false;
+            if (kind) |k| if (k != .file and !(k == .directory and p.folder_allowed)) return false;
+        }
+        for (f.programs) |name| if (!try c.programOutside(name)) return false;
+        if (f.git) c.git_dir = try git_files.check(c.ctx, c.at.real_root) orelse return false;
+        return true;
+    }
+
+    /// Whether the shell finds the program `name`, and not in the project.
+    fn programOutside(c: *Collector, name: []const u8) !bool {
+        const a = c.ctx.arena;
+        var dirs = std.mem.splitScalar(u8, c.ctx.env.get("PATH") orelse return false, ':');
+        while (dirs.next()) |dir| {
+            if (dir.len == 0 or dir[0] != '/') return false; // depends on the folder it runs in
+            const file = try std.fs.path.join(a, &.{ dir, name });
+            std.Io.Dir.cwd().access(c.ctx.io, file, .{ .execute = true }) catch |e| if (e == error.Canceled) return e else continue;
+            const real = try state_guard.realPath(a, c.ctx.io, file) orelse return false;
+            const real_dir = try state_guard.realPath(a, c.ctx.io, dir) orelse return false;
+            return !c.inside(real) and !c.inside(real_dir);
+        }
+        return false;
+    }
+};
+
+// ---------------------------------------------------------------- tests
+
+const TestEnv = registry.TestEnv;
+const decide = permissions.decide;
+
+const Fixture = struct {
+    t: *TestEnv,
+    at: Places,
+
+    /// A project `repo` next to the user's home folder `user`.
+    fn init() !Fixture {
+        const t = try TestEnv.init(32768);
+        errdefer t.deinit();
+        try t.tmp.dir.createDirPath(std.testing.io, "user");
+        try t.env.put("HOME", try std.fs.path.join(t.ctx.arena, &.{ t.base, "user" }));
+        try t.env.put("SHELL", "/bin/sh");
+        return .{ .t = t, .at = try places(t.ctx.arena, std.testing.io, &t.env, t.root) };
+    }
+    fn deinit(f: Fixture) void {
+        f.t.deinit();
+    }
+    fn facts(f: Fixture, name: []const u8, args: []const u8) !Facts {
+        const t = for (@import("tools.zig").builtin(&f.t.cfg)) |x| {
+            if (std.mem.eql(u8, x.name, name)) break x;
+        } else unreachable;
+        return collect(&f.t.ctx, f.at, t, .{ .id = "1", .name = name, .args_json = args });
+    }
+    fn one(f: Fixture, name: []const u8, key: []const u8, value: []const u8) !Target {
+        const x = try f.facts(name, try std.fmt.allocPrint(f.t.ctx.arena, "{{\"{s}\":{f}}}", .{ key, std.json.fmt(value, .{}) }));
+        try std.testing.expectEqual(@as(usize, 1), x.targets.len);
+        return x.targets[0];
+    }
+    fn shell(f: Fixture, text: []const u8) !Target {
+        return f.one("shell", "command", text);
+    }
+    fn link(f: Fixture, to: []const u8, at: []const u8) !void {
+        try f.t.tmp.dir.symLink(std.testing.io, to, at, .{});
+    }
+};
+
+test "R2, R9, R10: what is known about a path" {
+    const f = try Fixture.init();
+    defer f.deinit();
+    const a = f.t.ctx.arena;
+    try f.t.writeProjectFile("src/a.zig", "");
+    try f.t.writeProjectFile(".env", "X=1");
+    try f.t.writeProjectFile(".git/config", "");
+    try f.link(".env", "repo/notes");
+    try f.link(".git/config", "repo/settings");
+    try f.link("../user", "repo/out");
+    try f.link("loop", "repo/loop");
+    const C = struct { []const u8, enum { in, out }, enum { plain, secret }, enum { free, guarded } };
+    for ([_]C{
+        .{ "src/a.zig", .in, .plain, .free },   .{ "new/x", .in, .plain, .free },             .{ "../x", .out, .plain, .free },
+        .{ "out/new", .out, .plain, .free },    .{ ".env", .in, .secret, .free },             .{ "notes", .in, .secret, .free },
+        .{ "settings", .in, .plain, .guarded }, .{ ".GIT/config", .in, .plain, .guarded },    .{ "loop/x", .out, .plain, .free },
+        .{ "/etc/hosts", .out, .plain, .free }, .{ "out/.ssh/config", .out, .secret, .free },
+    }) |c| {
+        errdefer std.debug.print("{s}\n", .{c[0]});
+        const x = try f.one("write", "path", c[0]);
+        try std.testing.expectEqual(c[1] == .in, x.subject.edit.inside);
+        try std.testing.expectEqual(c[2] == .secret, x.danger != null);
+        try std.testing.expectEqual(c[3] == .guarded, x.subject.edit.guarded);
+    }
+    try std.testing.expect((try f.one("grep", "path", "src")).subject.read.folder);
+    // No path: the project.
+    try std.testing.expect((try f.facts("grep", "{\"pattern\":\"x\"}")).targets[0].subject.read.inside);
+    // Every file of a patch.
+    const x = try f.facts("apply_patch", "{\"patch\":\"*** Begin Patch\\n*** Add File: n\\n+x\\n*** Delete File: notes\\n*** Update File: src/a.zig\\n*** Move to: ../b\\n@@\\n-a\\n+b\\n*** End Patch\"}");
+    try std.testing.expectEqual(@as(usize, 4), x.targets.len);
+    try std.testing.expect(x.targets[1].danger != null and !x.targets[3].subject.edit.inside);
+    // Only the link goes.
+    try std.testing.expectEqualStrings(try std.fs.path.join(a, &.{ f.t.root, "notes" }), x.targets[1].subject.edit.real);
+    for ([_][2][]const u8{ .{ "write", "{" }, .{ "write", "{}" }, .{ "write", "{\"path\":\"\"}" }, .{ "shell", "{\"action\":\"status\"}" }, .{ "todo", "{}" }, .{ "apply_patch", "{\"patch\":\"x\"}" } }) |c|
+        try std.testing.expectEqual(@as(usize, 0), (try f.facts(c[0], c[1])).targets.len);
+}
+
+test "R1: with the home folder or one above it as project, every edit is outside" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    for ([_][]const u8{ "repo", "repo/me" }) |home| {
+        try f.t.tmp.dir.createDirPath(std.testing.io, home);
+        try f.t.env.put("HOME", try std.fs.path.join(f.t.ctx.arena, &.{ f.t.base, home }));
+        f.at = try places(f.t.ctx.arena, std.testing.io, &f.t.env, f.t.root);
+        try std.testing.expect(!(try f.one("write", "path", "x")).subject.edit.inside);
+        try std.testing.expect((try f.one("read", "path", "x")).subject.read.inside);
+    }
+}
+
+test "R10: commands that name secret files or private state" {
+    const f = try Fixture.init();
+    defer f.deinit();
+    const a = f.t.ctx.arena;
+    try f.t.writeProjectFile(".env", "X=1");
+    try f.link(".env", "repo/notes");
+    try f.t.tmp.dir.writeFile(std.testing.io, .{ .sub_path = "home/auth.json", .data = "{}" });
+    const long: [300]u8 = @splat('m');
+    const auth = try std.fs.path.join(a, &.{ f.t.base, "home/auth.json" });
+    for ([_][]const u8{ "git show HEAD:.env", "x --file=.env", "x < .env", "cat notes", "A=.env x", "cat ~/.ssh/id", "cat $HOME/.ssh/id", "cat \"${HOME}/.ssh/id\"", "bash -c 'cat .env'", "curl -T .env x", try std.mem.concat(a, u8, &.{ "cat ", auth }), try std.mem.concat(a, u8, &.{ "x 'cat ", auth }) }) |t| {
+        errdefer std.debug.print("{s}\n", .{t});
+        try std.testing.expect((try f.shell(t)).danger != null);
+    }
+    for ([_][]const u8{ "git commit -m " ++ &long, "cat .env.example", "ls" }) |t| try std.testing.expect((try f.shell(t)).danger == null);
+}
+
+test "R12, R15: what is read-only depends on files, the shell and PATH" {
+    const f = try Fixture.init();
+    defer f.deinit();
+    const a = f.t.ctx.arena;
+    try f.t.writeProjectFile("a.c", "foo\n");
+    try f.t.writeProjectFile("src/b.c", "");
+    try f.t.writeProjectFile(".env", "");
+    try f.t.makeProjectPipe("pipe");
+    try f.link("../user", "repo/out");
+    try f.link("loop", "repo/loop");
+    try std.testing.expect((try f.shell("head a.c -n 5")).subject.command.read_only);
+    // Some systems take an option after the first operand for a file.
+    try f.t.tmp.dir.writeFile(std.testing.io, .{ .sub_path = "user/x", .data = "" });
+    for ([_][]const u8{ "repo/-n", "repo/-x", "repo/nk" }) |at| try f.link("../user/x", at);
+    const ro = struct {
+        fn check(x: Fixture, t: []const u8) !bool {
+            return (try x.shell(t)).subject.command.read_only;
+        }
+    }.check;
+    for ([_][]const u8{ "grep 'foo$' a.c", "cat a.c | head -n 5", "ls -la src && pwd", "ls", "echo hi", "cat missing" }) |t| {
+        errdefer std.debug.print("{s}\n", .{t});
+        try std.testing.expect(try ro(f, t));
+    }
+    for ([_][]const u8{ "cat .env", "cat /etc/passwd", "cat out/x", "ls out", "cat ~/x", "cat src", "cat pipe", "cat loop/x", "grep /etc/passwd -e root", "git status", "cat a.c -n", "head a.c -n 5 -- a.c", "grep foo a.c -n" }) |t| {
+        errdefer std.debug.print("{s}\n", .{t});
+        try std.testing.expect(!try ro(f, t));
+    }
+    try std.testing.expect(!(try f.facts("shell", "{\"command\":\"ls\",\"background\":true}")).targets[0].subject.command.read_only);
+    const inside = struct {
+        fn check(x: Fixture, t: []const u8) !bool {
+            return (try x.shell(t)).subject.command.operands_inside;
+        }
+    }.check;
+    for ([_][]const u8{ "cat a.c", "grep -rn x src", "grep /x a.c", "head -n 5 a.c", "mkdir -p x/y" }) |t| try std.testing.expect(try inside(f, t));
+    for ([_][]const u8{ "cat /etc/passwd", "grep -f /etc/passwd .", "grep -f/etc/passwd .", "grep --file=/etc/x .", "wc --files0-from=a.c", "touch ../x", "cat out/x", "du -- -x", "du src -x", "grep -fnk .", "grep --file=nk .", "grep x a.c -f/etc/passwd", "grep x a.c --file=/etc/passwd", "grep x a.c -fnk", "touch a.c -r/etc/x", "wc a.c --files0-from=/etc/x" }) |t| {
+        errdefer std.debug.print("{s}\n", .{t});
+        try std.testing.expect(!try inside(f, t));
+    }
+    // A program of the project with the name of one that only reads.
+    try f.t.writeProjectFile("bin/ls", "#!/bin/sh\n");
+    const planted = try std.fs.path.join(a, &.{ f.t.root, "bin/ls" });
+    try std.Io.Dir.cwd().setFilePermissions(std.testing.io, planted, .fromMode(0o755), .{});
+    for ([_][]const u8{ try std.fmt.allocPrint(a, "{s}/bin:/usr/bin:/bin", .{f.t.root}), "bin:/bin", ":/bin" }) |path| {
+        try f.t.env.put("PATH", path);
+        try std.testing.expect(!try ro(f, "ls"));
+    }
+    try f.t.env.put("PATH", "/usr/bin:/bin");
+    try f.t.env.put("SHELL", "/usr/local/bin/fish");
+    try std.testing.expect(!try ro(f, "ls"));
+    try std.testing.expect((try f.shell("ls")).subject.command.plain == null);
+}
+
+test "R12: what is plain but not parsed is not read-only" {
+    const f = try Fixture.init();
+    defer f.deinit();
+    for ([_][]const u8{ "eval \\\\", "echo a; eval \\\\" }) |t| {
+        const list = (try command.plain(f.t.ctx.arena, t, f.at.home)).?;
+        const x = (try f.shell(t)).subject.command;
+        try std.testing.expect(!x.parsed and !x.read_only);
+        try std.testing.expectEqual(list.len == 1, x.plain != null);
+        const allow: decide.Policy = .{ .mode = .auto, .user_rules = &.{.{ .tool = .shell, .action = .allow }}, .places = f.at };
+        try std.testing.expectEqual(.ask, decide.decide(allow, &.{try f.shell(t)}).decision);
+    }
+    // What is expanded can be nothing, also for a rule.
+    const deny: decide.Policy = .{ .mode = .full_access, .user_rules = &.{.{ .tool = .shell, .pattern = "rm -r *", .action = .deny }}, .places = f.at };
+    const v = decide.decide(deny, &.{try f.shell("rm $x -r y")});
+    try std.testing.expect(v.decision == .ask and v.why == .unverified);
+}
+
+test "R2, R21: both spellings of a path, for files that exist and new ones" {
+    const f = try Fixture.init();
+    defer f.deinit();
+    const a = f.t.ctx.arena;
+    for ([_][]const u8{ "src/a.zig", "conf/x", ".git/config" }) |p| try f.t.writeProjectFile(p, "");
+    try f.link("src", "repo/lnk");
+    try f.link("src/a.zig", "repo/notes");
+    try f.link("conf", "repo/.cx");
+    try f.link(".git", "repo/g");
+    const C = struct { given: []const u8, real: []const u8, removed: ?[]const u8 = null, guarded: bool = false };
+    const same = [_]C{
+        .{ .given = "src/a.zig", .real = "src/a.zig" },
+        .{ .given = "lnk/a.zig", .real = "src/a.zig" },
+        .{ .given = "notes", .real = "src/a.zig", .removed = "notes" },
+        .{ .given = "lnk/new", .real = "src/new" },
+        .{ .given = "lnk/new/b", .real = "src/new/b" },
+        .{ .given = "new/../lnk/./c", .real = "src/c" },
+        // By the one and by the other.
+        .{ .given = ".cx/new", .real = "conf/new", .guarded = true },
+        .{ .given = "g/hooks/new", .real = ".git/hooks/new", .guarded = true },
+    };
+    const folded = [_]C{
+        .{ .given = "SRC/A.zig", .real = "src/a.zig" },
+        .{ .given = "LNK/A.zig", .real = "src/a.zig" },
+        .{ .given = "LNK/New", .real = "src/New" },
+        .{ .given = "SRC/New/b", .real = "src/New/b" },
+        .{ .given = "NOTES", .real = "src/a.zig", .removed = "notes" },
+        .{ .given = "G/new", .real = ".git/new", .guarded = true },
+        .{ .given = ".GIT/new", .real = ".git/new", .guarded = true },
+    };
+    const ignores_case = if (f.t.tmp.dir.access(std.testing.io, "repo/SRC", .{})) |_| true else |_| false;
+    for ([_][]const C{ &same, if (ignores_case) &folded else &.{} }) |list| for (list) |c| {
+        errdefer std.debug.print("{s}\n", .{c.given});
+        const given = try std.fs.path.resolvePosix(a, &.{ f.t.root, c.given });
+        const written = (try f.one("write", "path", c.given)).subject.edit;
+        const patched = try f.facts("apply_patch", try std.fmt.allocPrint(a, "{{\"patch\":\"*** Begin Patch\\n*** Delete File: {s}\\n*** End Patch\"}}", .{c.given}));
+        for ([_]Target.Path{ written, patched.targets[0].subject.edit }, [_][]const u8{ c.real, c.removed orelse c.real }) |p, real| {
+            try std.testing.expectEqualStrings(given, p.given);
+            try std.testing.expectEqualStrings(try std.fs.path.join(a, &.{ f.t.root, real }), p.real);
+            try std.testing.expect(p.inside and p.guarded == c.guarded);
+            // A rule that names the file as the disk does.
+            const policy: decide.Policy = .{ .mode = .accept_edits, .user_rules = &.{.{ .tool = .edit, .pattern = real, .action = .deny }}, .places = f.at };
+            try std.testing.expectEqual(.deny, decide.decide(policy, &.{.{ .text = "", .subject = .{ .edit = p } }}).decision);
+        }
+    };
+}
+
+test "R17: an address without a site matches no pattern, and nothing is offered for it" {
+    const f = try Fixture.init();
+    defer f.deinit();
+    for ([_][]const u8{ "", "a.com", "ftp://a.com", "https://u:p@a.com/", "https://a.com:0/", "https://a.com/\x01", "https:// a.com", "https://a.com /" }) |url| {
+        errdefer std.debug.print("{s}\n", .{url});
+        const t = try f.one("web_fetch", "url", url);
+        try std.testing.expectEqualStrings("", t.subject.web);
+        for ([_]permissions.RuleTool{ .web, .any }) |of| for ([_][]const u8{ "a.com", "*.com", "*.a.com", "*" }) |pattern| {
+            const policy: decide.Policy = .{ .user_rules = &.{.{ .tool = of, .pattern = pattern, .action = .allow }}, .places = f.at };
+            const v = decide.decide(policy, &.{t});
+            try std.testing.expectEqual(.ask, v.decision);
+            try std.testing.expectEqual(permissions.suggest.Offers{}, try permissions.suggest.offers(f.t.ctx.arena, policy, &.{t}, v));
+        };
+    }
+    try std.testing.expectEqualStrings("a.com", (try f.one("web_fetch", "url", "https://A.com/x")).subject.web);
+}
+
+test "what cannot be checked asks, also when everything is allowed" {
+    const f = try Fixture.init();
+    defer f.deinit();
+    const io = std.testing.io;
+    const policy: decide.Policy = .{ .mode = .auto, .user_rules = &.{.{ .tool = .any, .action = .allow }}, .places = f.at };
+    const asks = struct {
+        fn check(p: decide.Policy, targets: []const Target, reason: []const u8) !void {
+            try std.testing.expectEqual(@as(usize, 1), targets.len);
+            const v = decide.decide(p, targets);
+            try std.testing.expect(v.decision == .ask and v.why == .danger);
+            try std.testing.expect(std.mem.indexOf(u8, v.why.danger, reason) != null);
+        }
+    }.check;
+    // CX_HOME is relative to a folder that is gone. Linux still has a name for that.
+    if (builtin.os.tag != .linux) {
+        var was = try std.Io.Dir.cwd().openDir(io, ".", .{});
+        defer was.close(io);
+        var gone = try f.t.tmp.dir.createDirPathOpen(io, "gone", .{});
+        defer gone.close(io);
+        const home = try f.t.ctx.arena.dupe(u8, f.t.env.get("CX_HOME").?);
+        try f.t.env.put("CX_HOME", "home");
+        defer f.t.env.put("CX_HOME", home) catch {};
+        try std.process.setCurrentDir(io, gone);
+        defer std.process.setCurrentDir(io, was) catch @panic("cannot go back");
+        try f.t.tmp.dir.deleteDir(io, "gone");
+        for ([_][2][]const u8{ .{ "shell", "{\"command\":\"ls\"}" }, .{ "read", "{\"path\":\"a\"}" } }) |c| try asks(policy, (try f.facts(c[0], c[1])).targets, "FileNotFound");
+    }
+    if (std.posix.system.geteuid() == 0) return; // root reads everything
+    try f.t.writeProjectFile("a.c", "");
+    try std.testing.expect((try f.shell("cat a.c")).subject.command.read_only);
+    var home = try f.t.tmp.dir.openDir(io, "home", .{ .iterate = true });
+    defer home.close(io);
+    try home.setPermissions(io, .fromMode(0o300));
+    defer home.setPermissions(io, .fromMode(0o700)) catch {};
+    const t = try f.shell("cat a.c");
+    try asks(policy, &.{t}, "AccessDenied");
+    // It is still the command that a "deny" rule can match.
+    try std.testing.expect(!t.subject.command.read_only and t.subject.command.plain != null);
+}
+
+test "R17: where a request goes" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    for ([_][2][]const u8{ .{ "https://A.com./x", "a.com" }, .{ "http://a.com:8080", "a.com:8080" }, .{ "http://a.com:80/", "a.com" }, .{ "https://a.com:80/", "a.com:80" }, .{ "http://[::1]:81/x", "[::1]:81" } }) |c|
+        try std.testing.expectEqualStrings(c[1], (try shared.net.siteOf(arena.allocator(), c[0])).?);
+    for ([_][]const u8{ "", "a.com", "file:///x", "http://" }) |u| try std.testing.expectEqual(null, try shared.net.siteOf(arena.allocator(), u));
+}
+
+test "a path that leads elsewhere after the decision is refused" {
+    const f = try Fixture.init();
+    defer f.deinit();
+    const io = std.testing.io;
+    const reg = registry.Registry.init(@import("tools.zig").builtin(&f.t.cfg));
+    try f.t.writeProjectFile("a/x", "inside\n");
+    try f.t.tmp.dir.writeFile(io, .{ .sub_path = "user/x", .data = "outside\n" });
+    const calls = [_]chat.ToolCall{
+        .{ .id = "1", .name = "read", .args_json = "{\"path\":\"a/x\"}" },
+        .{ .id = "2", .name = "write", .args_json = "{\"path\":\"a/new\",\"content\":\"x\"}" },
+        .{ .id = "3", .name = "grep", .args_json = "{\"path\":\"a\",\"pattern\":\"side\"}" },
+        .{ .id = "4", .name = "grep", .args_json = "{\"path\":\"a/x\",\"pattern\":\"side\"}" },
+        .{ .id = "5", .name = "apply_patch", .args_json = "{\"patch\":\"*** Begin Patch\\n*** Delete File: a/x\\n*** End Patch\"}" },
+    };
+    var decided: [calls.len][]const tool.Decided = undefined;
+    for (calls, &decided) |c, *d| d.* = (try f.facts(c.name, c.args_json)).paths;
+    for ([_]bool{ true, false }) |swapped| {
+        if (swapped) {
+            try f.t.tmp.dir.rename("repo/a", f.t.tmp.dir, "repo/b", io);
+            try f.link("../user", "repo/a");
+        } else {
+            try f.t.tmp.dir.deleteFile(io, "repo/a");
+            try f.t.tmp.dir.rename("repo/b", f.t.tmp.dir, "repo/a", io);
+        }
+        for (calls, decided) |c, d| {
+            f.t.ctx.decided = d;
+            const r = reg.execute(&f.t.ctx, c);
+            errdefer std.debug.print("{s}: {s}\n", .{ c.name, r.content });
+            try std.testing.expectEqual(if (swapped) chat.ToolStatus.denied else .ok, r.status);
+            try std.testing.expect(std.mem.indexOf(u8, r.content, "outside") == null);
+        }
+    }
+    try std.testing.expectError(error.FileNotFound, f.t.tmp.dir.access(io, "user/new", .{}));
+}
+
+test "a file keeps its name when it is written with other upper and lower case" {
+    const f = try Fixture.init();
+    defer f.deinit();
+    const io = std.testing.io;
+    try f.t.writeProjectFile("Read.me", "a\n");
+    f.t.tmp.dir.access(io, "repo/READ.ME", .{}) catch return error.SkipZigTest; // names differ here
+    const reg = registry.Registry.init(@import("tools.zig").builtin(&f.t.cfg));
+    for ([_]chat.ToolCall{
+        .{ .id = "1", .name = "read", .args_json = "{\"path\":\"READ.ME\"}" },
+        .{ .id = "2", .name = "write", .args_json = "{\"path\":\"READ.ME\",\"content\":\"b\\n\"}" },
+        .{ .id = "3", .name = "edit", .args_json = "{\"path\":\"READ.ME\",\"old_string\":\"b\",\"new_string\":\"c\"}" },
+    }) |c| {
+        f.t.ctx.decided = (try f.facts(c.name, c.args_json)).paths;
+        const r = reg.execute(&f.t.ctx, c);
+        errdefer std.debug.print("{s}: {s}\n", .{ c.name, r.content });
+        try std.testing.expectEqual(chat.ToolStatus.ok, r.status);
+    }
+    const real = (try state_guard.realPath(f.t.ctx.arena, io, try std.fs.path.join(f.t.ctx.arena, &.{ f.t.root, "READ.ME" }))).?;
+    try std.testing.expectEqualStrings("Read.me", std.fs.path.basenamePosix(real));
+    try std.testing.expectEqualStrings("c\n", try f.t.readProjectFile("Read.me"));
+}
+
+test "R10, R21: walks leave out secret files and what rules cover" {
+    const f = try Fixture.init();
+    defer f.deinit();
+    const reg = registry.Registry.init(@import("tools.zig").builtin(&f.t.cfg));
+    for ([_][]const u8{ "a.txt", ".env", "gen/b.txt", "ask/c.txt" }) |p| try f.t.writeProjectFile(p, "needle\n");
+    const policy: decide.Policy = .{
+        .places = f.at,
+        .user_rules = &.{ .{ .tool = .read, .pattern = "gen/", .action = .deny }, .{ .tool = .read, .pattern = "ask/", .action = .ask } },
+        .project_rules = &.{.{ .tool = .read, .action = .deny, .unclear = true }},
+    };
+    f.t.ctx.policy = &policy;
+    const g = reg.execute(&f.t.ctx, .{ .id = "1", .name = "grep", .args_json = "{\"pattern\":\"needle\"}" });
+    try std.testing.expect(std.mem.startsWith(u8, g.content, "a.txt:1:needle\n[left out: 3 "));
+    const l = reg.execute(&f.t.ctx, .{ .id = "2", .name = "glob", .args_json = "{\"pattern\":\"**\"}" });
+    for ([_][]const u8{ "a.txt", ".env", "ask/c.txt" }) |p| try std.testing.expect(std.mem.indexOf(u8, l.content, p) != null);
+    try std.testing.expect(std.mem.indexOf(u8, l.content, "gen") == null and std.mem.indexOf(u8, l.content, "[left out: 2 ") != null);
+}

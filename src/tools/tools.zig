@@ -17,6 +17,7 @@ pub const search_tools = @import("search_tools.zig");
 pub const shell_tool = @import("shell_tool.zig");
 pub const web_tools = @import("web_tools.zig");
 pub const html_md = @import("html_md.zig");
+pub const targets = @import("targets.zig");
 pub const Mounts = tool.Mounts;
 pub const projectFiles = @import("file_list.zig").projectFiles;
 
@@ -29,6 +30,8 @@ pub const ReadTracker = tool.ReadTracker;
 pub const ShellJobs = tool.ShellJobs;
 pub const FetchJobs = tool.FetchJobs;
 pub const decodeArgs = tool.decodeArgs;
+pub const sanitized = tool.sanitized;
+pub const private_state = @import("state_guard.zig").private_state;
 pub const Registry = registry.Registry;
 pub const outputHandle = registry.outputHandle;
 
@@ -172,6 +175,9 @@ test {
     _ = @import("edit_apply.zig");
     _ = @import("file_tools.zig");
     _ = @import("state_guard.zig");
+    _ = @import("targets.zig");
+    _ = @import("git_files.zig");
+    _ = @import("real_shell_test.zig");
     _ = @import("file_list.zig");
     _ = @import("patch.zig");
     _ = @import("preview.zig");

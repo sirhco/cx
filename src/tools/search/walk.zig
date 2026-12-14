@@ -270,6 +270,11 @@ pub const Walker = struct {
 pub fn readFileNoFollow(io: std.Io, abs: []const u8, gpa: std.mem.Allocator, max_bytes: usize, guard: ?*state_guard.Guard) !?[]u8 {
     var file = try regular_file.open(io, abs, .{ .follow_symlinks = false });
     defer file.close(io);
+    return readOpenFile(io, file, gpa, max_bytes, guard);
+}
+
+/// `readFileNoFollow` for a file that `regular_file.open` opened.
+pub fn readOpenFile(io: std.Io, file: std.Io.File, gpa: std.mem.Allocator, max_bytes: usize, guard: ?*state_guard.Guard) !?[]u8 {
     if (guard) |g| try g.checkOpened(file);
     const st = try file.stat(io);
     if (st.size > max_bytes) return null;

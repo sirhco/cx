@@ -32,7 +32,7 @@ pub const tool: Tool = .{
     .run = run,
 };
 
-const Args = struct {
+pub const Args = struct {
     command: ?[]const u8 = null,
     timeout_ms: ?i64 = null,
     background: bool = false,
@@ -83,11 +83,13 @@ fn run(ctx: *Context, args: std.json.Value) anyerror!Output {
         return .{ .text = try std.fmt.allocPrint(ctx.arena, "started job {d}; use shell action=status id={d} to see its output, action=stop id={d} to end it", .{ id, id, id }) };
     }
 
+    var git_env: ?std.process.Environ.Map = if (ctx.git_dir) |d| try gitEnv(ctx, d) else null;
+    defer if (git_env) |*m| m.deinit();
     const timeout: u64 = @intCast(std.math.clamp(a.timeout_ms orelse default_timeout_ms, 1, max_timeout_ms));
     const r = try shared.process.run(ctx.gpa, ctx.io, .{
         .argv = argv,
         .cwd = ctx.root,
-        .env = ctx.env,
+        .env = if (git_env) |*m| m else ctx.env,
         .timeout_ms = timeout,
         .cancel = ctx.cancel,
         .max_output_bytes = max_output_bytes,
@@ -107,8 +109,24 @@ fn run(ctx: *Context, args: std.json.Value) anyerror!Output {
     };
 }
 
+/// The environment in which git uses the repository that was checked, whatever it would find by
+/// itself, and writes nothing to it.
+fn gitEnv(ctx: *Context, git_dir: []const u8) !std.process.Environ.Map {
+    var m = try ctx.env.clone(ctx.gpa);
+    errdefer m.deinit();
+    try m.put("GIT_DIR", git_dir);
+    try m.put("GIT_WORK_TREE", ctx.root);
+    try m.put("GIT_OPTIONAL_LOCKS", "0");
+    // After the settings that the user's environment already has.
+    const n = std.fmt.parseInt(u16, ctx.env.get("GIT_CONFIG_COUNT") orelse "0", 10) catch 0;
+    try m.put(try std.fmt.allocPrint(ctx.arena, "GIT_CONFIG_KEY_{d}", .{n}), "diff.autoRefreshIndex");
+    try m.put(try std.fmt.allocPrint(ctx.arena, "GIT_CONFIG_VALUE_{d}", .{n}), "false");
+    try m.put("GIT_CONFIG_COUNT", try std.fmt.allocPrint(ctx.arena, "{d}", .{@as(u32, n) + 1}));
+    return m;
+}
+
 /// `$SHELL` when it is an absolute path, else `/bin/sh`.
-fn shellPath(env: *const std.process.Environ.Map) []const u8 {
+pub fn shellPath(env: *const std.process.Environ.Map) []const u8 {
     const s = env.get("SHELL") orelse return "/bin/sh";
     return if (s.len > 0 and s[0] == '/') s else "/bin/sh";
 }

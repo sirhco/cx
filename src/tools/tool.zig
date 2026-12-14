@@ -53,12 +53,28 @@ pub const Context = struct {
     fetches: *FetchJobs,
     mounts: *Mounts,
     asker: ?Asker,
+    /// The paths that a decision was made about, as they were then. A file tool fails when
+    /// it opens something else under one of them.
+    decided: []const Decided = &.{},
+    /// What a walk must respect; null outside of turns.
+    policy: ?*const permissions.decide.Policy = null,
+    /// The repository that was checked, for a git command that runs because it only reads.
+    git_dir: ?[]const u8 = null,
     /// Set by `Registry.execute` when the tool ended with `error.Canceled`, and by a tool that
     /// got it and returns a result all the same: the task that ran it was cancelled, and
     /// `std.Io` will not report that again.
     task_canceled: bool = false,
     /// Set by `decodeArgs` (or a tool) before returning `error.InvalidArguments`.
     arg_error: []const u8 = "",
+};
+
+pub const Decided = struct {
+    /// As `file_tools.resolve` gives it.
+    abs: []const u8,
+    /// With symlinks resolved. Null when that could not be done.
+    real: ?[]const u8,
+    /// The same, but for a symlink at the end: what a delete removes.
+    place: ?[]const u8,
 };
 
 pub const Output = struct {
