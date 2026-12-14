@@ -132,7 +132,8 @@ pub fn secretFile(path: []const u8, home: ?[]const u8) bool {
     const ends = std.ascii.endsWithIgnoreCase;
     for (secret.names) |n| if (is(name, n)) return true;
     for (secret.examples) |n| if (is(name, n)) return false;
-    if (starts(name, ".env.")) return true;
+    // With a glob character it can be `.env` or one of these: `.env*`, `.env?`, `.env[.]local`.
+    if (starts(name, ".env") and name.len > 4 and std.mem.indexOfScalar(u8, ".*?[", name[4]) != null) return true;
     for (secret.endings) |n| if (ends(name, n)) return true;
     for (secret.keys) |n| if (starts(name, n)) return !ends(name, ".pub");
     const h = std.mem.trimEnd(u8, home orelse return false, "/");
@@ -477,7 +478,7 @@ test "R11: a line that is too long to check asks" {
 }
 
 test "R10: names of secret files" {
-    for ([_][]const u8{ ".env", "/a/.env", ".ENV", "a/.env.local", "x.pem", "x.KEY", "id_rsa", "id_rsa_work", "id_ecdsa", "id_ed25519", ".netrc", ".git-credentials", ".pypirc", "/h/.npmrc", "/h/.ssh", "/h/.ssh/config", "/h/.SSH/x", "/h/.aws/credentials", "/h/.gnupg/x", "/h/.kube/config", "/h/.docker/config.json", "/h/.config/gcloud/x", "/h/.config/gh/hosts.yml" }) |p| try std.testing.expect(secretFile(p, "/h"));
-    for ([_][]const u8{ ".envrc", ".env.example", ".env.SAMPLE", ".env.template", "env", "id_rsa.pub", "id_ed25519_x.pub", "keys", "/a/.npmrc", "/h/.sshx", "/h/.config/x", "/hx/.ssh/y", "a.pem.txt", "/h", "" }) |p| try std.testing.expect(!secretFile(p, "/h"));
+    for ([_][]const u8{ ".env", "/a/.env", ".ENV", "a/.env.local", ".env*", "/a/.env?", ".ENV[a-z]*", "x.pem", "x.KEY", "id_rsa", "id_rsa_work", "id_ecdsa", "id_ed25519", ".netrc", ".git-credentials", ".pypirc", "/h/.npmrc", "/h/.ssh", "/h/.ssh/config", "/h/.SSH/x", "/h/.aws/credentials", "/h/.gnupg/x", "/h/.kube/config", "/h/.docker/config.json", "/h/.config/gcloud/x", "/h/.config/gh/hosts.yml" }) |p| try std.testing.expect(secretFile(p, "/h"));
+    for ([_][]const u8{ ".envrc", ".envrc*", ".env-x", ".e*", "a.env*", "*", ".env.example", ".env.SAMPLE", ".env.template", "env", "id_rsa.pub", "id_ed25519_x.pub", "keys", "/a/.npmrc", "/h/.sshx", "/h/.config/x", "/hx/.ssh/y", "a.pem.txt", "/h", "" }) |p| try std.testing.expect(!secretFile(p, "/h"));
     try std.testing.expect(!secretFile("/h/.ssh/config", null));
 }

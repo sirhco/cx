@@ -35,6 +35,7 @@ test "R1, R3, R23: what runs in cx ask" {
         .{ .script = hosts, .code = 2 },
         .{ .script = hosts, .args = &.{"--yes"}, .code = 0 },
         .{ .script = rm, .args = &.{"--yes"}, .code = 2 },
+        .{ .script = call("shell", "{\"command\":\"cat .env*\"}"), .args = &.{"--yes"}, .code = 2 },
         .{ .script = rm, .args = &.{ "--mode", "full-access" }, .code = 0 },
         .{ .script = push, .project = deny_push, .args = &.{"--yes"}, .code = 2 },
         .{ .script = push, .project = deny_push, .args = &.{ "--yes", "--mode", "full-access" }, .code = 2 },

@@ -676,6 +676,15 @@ test "R10: commands that name secret files or private state" {
         try std.testing.expect((try f.shell(t)).danger != null);
     }
     for ([_][]const u8{ "git commit -m " ++ &long, "cat .env.example", "ls" }) |t| try std.testing.expect((try f.shell(t)).danger == null);
+    // A glob that starts with `.env`. What others become is not looked at.
+    for ([_][]const u8{ "cat .env*", "cat .env?", "cat .env[.]local", "cat sub/.ENV*", "cat .env*.local", "cat .env{,.local}", "cat .env{*,x}", "cat .env.example*", "x < .env*", "x --file=.env*", "ls && cat .env?local" }) |t| {
+        errdefer std.debug.print("{s}\n", .{t});
+        try std.testing.expectEqualStrings("secret file", (try f.shell(t)).danger orelse "none");
+    }
+    for ([_][]const u8{ "cat .envrc", "cat .envrc*", "cat .env.sample", "cat .env.template", "ls *", "cat *.txt", "cat .e?v", "cat a.env*", "grep '.env*' k.js" }) |t| {
+        errdefer std.debug.print("{s}\n", .{t});
+        try std.testing.expectEqual(null, (try f.shell(t)).danger);
+    }
 }
 
 test "R10, R12: a .. after a symlink leaves the folder that it leads to" {
