@@ -13,6 +13,7 @@ const bridge = @import("bridge.zig");
 const keys = @import("keys.zig");
 const permission_commands = @import("permission_commands.zig");
 const picker = @import("picker.zig");
+const prompt_mod = @import("prompt.zig");
 const App = app_mod.App;
 const Bridge = bridge.Bridge;
 const Live = @import("live.zig").Live;
@@ -26,7 +27,9 @@ const frame_ms = 16;
 /// How long the exit waits for loading to end, and for the list of files.
 const grace_ms = 500;
 /// After a pause this long inside a paste, its end may never come.
-const paste_stall_ms = 1000;
+pub const paste_stall_ms = 1000;
+/// How long a `y` waits for the rest of a word: a paste without marks can come in pieces.
+pub const hold_ms = 50;
 
 pub const Options = struct {
     /// Must be thread-safe.
@@ -133,6 +136,11 @@ pub const Ui = struct {
     decoder: keys.Decoder = .{},
     /// When the last byte of input came.
     input_at: i64 = 0,
+    /// A `y` for a permission and the line breaks right behind it, read at `held_at`, see `hold_ms`.
+    held: [4]keys.Key = undefined,
+    held_len: usize = 0,
+    held_at: i64 = 0,
+    held_from: i64 = 0,
     /// When no input waited for the last time, and since when the input that `wait` reports may
     /// have been waiting.
     clear_at: i64 = std.math.minInt(i64) / 2,
@@ -221,6 +229,11 @@ pub const Ui = struct {
                 try ui.readInput(ui.now(), ui.typed_from);
                 typed = true;
             }
+            // More that came meanwhile is read first.
+            if (ui.held_len > 0 and !ui.tty.hasInput()) {
+                try ui.releaseAfter(ui.now());
+                typed = typed or ui.held_len == 0;
+            }
             if (ui.decoder.escPending() and ui.now() - ui.input_at >= keys.esc_wait_ms) {
                 try ui.flushKeys();
                 typed = true;
@@ -245,7 +258,7 @@ pub const Ui = struct {
         }
     }
 
-    fn notePaste(ui: *Ui, t: i64) void {
+    pub fn notePaste(ui: *Ui, t: i64) void {
         ui.app.paste_stalled = ui.decoder.pasting() and t - ui.input_at >= paste_stall_ms;
     }
 
@@ -254,6 +267,10 @@ pub const Ui = struct {
         const t = ui.now();
         var ms = ui.app.nextChange(t);
         if (ui.decoder.escPending()) ms = @min(ms orelse keys.esc_wait_ms, keys.esc_wait_ms);
+        if (ui.held_len > 0) {
+            const left: u32 = @intCast(std.math.clamp(ui.held_at + hold_ms - t, 0, hold_ms));
+            ms = @min(ms orelse left, left);
+        }
         // A paste that stalls is something to show.
         if (ui.decoder.pasting() and !ui.app.paste_stalled) {
             const left: u32 = @intCast(std.math.clamp(ui.input_at + paste_stall_ms - t, 0, paste_stall_ms));
@@ -265,7 +282,7 @@ pub const Ui = struct {
 
     /// `Tty.poll`, and finds out since when the input may have been waiting: the loop can have
     /// been busy, or the machine.
-    fn wait(ui: *Ui, timeout_ms: ?u32) !tty_mod.Ready {
+    pub fn wait(ui: *Ui, timeout_ms: ?u32) !tty_mod.Ready {
         const waits = ui.inputWaits();
         const ready = try ui.tty.poll(timeout_ms);
         ui.typed_from = if (waits) ui.clear_at else ui.now();
@@ -290,6 +307,8 @@ pub const Ui = struct {
         if (n == 0) return error.TerminalGone;
         const pause = t - ui.input_at;
         ui.input_at = t;
+        const first = ui.decoder.textFollows(buf[0..n]);
+        if (first != .nothing) try ui.release(first == .text);
         ui.app.typed_from = from;
         // Ctrl-C ends a paste whose end got lost. What came of it stays.
         if (ui.decoder.pasting() and pause >= paste_stall_ms and n == 1 and buf[0] == 0x03) {
@@ -298,15 +317,49 @@ pub const Ui = struct {
         }
         var left: []const u8 = buf[0..n];
         while (ui.decoder.next(&left)) |ev| {
-            ui.app.together = ui.decoder.textFollows(left);
-            try ui.app.input(ev, t);
+            try ui.give(ev, ui.decoder.textFollows(left), t);
             if (ui.app.changesSession()) try ui.act();
         }
     }
 
+    /// Passes on an event that came at `t`, or keeps it until it is known what follows.
+    fn give(ui: *Ui, ev: keys.Event, follows: keys.Follows, t: i64) !void {
+        const waits = follows == .nothing and ev == .key and ui.held_len < ui.held.len and
+            if (ui.held_len > 0) ev.key.breaksLine() else if (ui.app.prompt) |*p| p.ask == .permission and prompt_mod.isChar(ev.key, 'y') else false;
+        if (waits) {
+            if (ui.held_len == 0) {
+                ui.held_at = t;
+                ui.held_from = ui.app.typed_from;
+            }
+            ui.held[ui.held_len] = ev.key;
+            ui.held_len += 1;
+            return;
+        }
+        try ui.release(false);
+        ui.app.together = follows == .text;
+        try ui.app.input(ev, t);
+    }
+
+    /// Passes on what is held. `together`: text came right behind it.
+    pub fn release(ui: *Ui, together: bool) !void {
+        const list = ui.held[0..ui.held_len];
+        ui.held_len = 0;
+        const from = ui.app.typed_from;
+        defer ui.app.typed_from = from;
+        if (list.len > 0) ui.app.typed_from = ui.held_from;
+        for (list) |k| {
+            ui.app.together = together;
+            try ui.app.input(.{ .key = k }, ui.held_at);
+        }
+    }
+
+    pub fn releaseAfter(ui: *Ui, t: i64) !void {
+        if (t - ui.held_at >= hold_ms) try ui.release(false);
+    }
+
     /// Nothing came after an `ESC`: all that waits for more was typed, and not only now.
-    fn flushKeys(ui: *Ui) !void {
-        while (ui.decoder.escPending()) if (ui.decoder.flush()) |ev| try ui.app.input(ev, ui.now());
+    pub fn flushKeys(ui: *Ui) !void {
+        while (ui.decoder.escPending()) if (ui.decoder.flush()) |ev| try ui.give(ev, ui.decoder.textFollows(""), ui.now());
     }
 
     pub fn paint(ui: *Ui) !void {
@@ -784,9 +837,6 @@ fn message(gpa: std.mem.Allocator, err: *std.Io.Writer, text: []const u8) !void 
 const pty_mod = @import("pty");
 const Pty = pty_mod.Pty;
 const TestUi = @import("test_ui.zig").TestUi;
-const untilInput = @import("test_ui.zig").untilInput;
-const guard_ms = @import("prompt.zig").guard_ms;
-const quiet_ms = @import("prompt.zig").quiet_ms;
 
 test "R8: a message about the config has no control or direction characters" {
     var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
@@ -1312,115 +1362,6 @@ test "R11: Ctrl-C that was pressed before the notice was on screen does not leav
     try t.typed("\x03", ui.now());
     try ui.act();
     try std.testing.expect(ui.quitting and ui.abandoned);
-}
-
-/// What the bridge would bring.
-fn ask(ui: *Ui, what: bridge.What) !void {
-    var item: bridge.Item = .{ .arena = .init(std.testing.allocator), .what = what };
-    defer item.deinit();
-    ui.app.phase = .running;
-    try ui.app.report(&item, ui.now());
-}
-
-const may_run: bridge.What = .{ .permission = .{ .seq = 1, .call = .{ .id = "1", .name = "shell", .args_json = "{\"command\":\"ls\"}" }, .preview = null } };
-
-test "R15: what was typed by the time the prompt is on the terminal is read at once, for the draft" {
-    const t = try TestUi.init("");
-    defer t.deinit();
-    const ui = &t.ui;
-    try ask(ui, may_run);
-    try t.pty.write("y\x1b]y"); // the second one waits for more
-    try untilInput(ui);
-    try ui.paint();
-    try std.testing.expect(ui.recheck); // or an Esc in it would wait for the next input
-    try std.testing.expectEqualStrings("y", ui.app.editor.text.items);
-    // However long it takes until the loop goes on.
-    const back = guard_ms + 100;
-    ui.app.prompt.?.shown_at.? -= back;
-    ui.app.prompt.?.legible_at.? -= back;
-    ui.app.prompt.?.early_at -= back;
-    ui.app.typed_from -= back;
-    try ui.flushKeys();
-    try std.testing.expectEqualStrings("yy", ui.app.editor.text.items);
-    try std.testing.expectEqual(@as(usize, 0), ui.app.actions.items.len);
-    ui.app.phase = .idle;
-}
-
-test "R15: a key that waited while the loop was busy does not answer; one that came while it waited does" {
-    const t = try TestUi.init("");
-    defer t.deinit();
-    const ui = &t.ui;
-    try ask(ui, may_run);
-    try ui.paint();
-    try t.pty.write("y"); // 0 ms after the prompt, and read long after it
-    try untilInput(ui);
-    try std.testing.io.sleep(.fromMilliseconds(guard_ms + 50), .awake);
-    try std.testing.expect((try ui.wait(0)).input);
-    try ui.readInput(ui.now(), ui.typed_from);
-    try std.testing.expectEqual(@as(usize, 0), ui.app.actions.items.len);
-    try std.testing.expectEqualStrings("y", ui.app.editor.text.items);
-
-    try std.testing.expect(!(try ui.wait(quiet_ms + 50)).input);
-    try t.pty.write("y");
-    try untilInput(ui);
-    try std.testing.expect((try ui.wait(0)).input);
-    try ui.readInput(ui.now(), ui.typed_from);
-    try std.testing.expect(ui.app.actions.items[0].answer.answer == .allow);
-    ui.app.phase = .idle;
-}
-
-test "R11, R15: an Esc right behind the answer takes it back, any other sequence does not" {
-    const t = try TestUi.init("");
-    defer t.deinit();
-    const ui = &t.ui;
-    for ([_]bool{ true, false }) |esc| {
-        ui.app.stopping = null;
-        try ask(ui, may_run);
-        try ui.paint();
-        const at = ui.now() + @as(i64, if (esc) guard_ms else guard_ms + 2 * quiet_ms);
-        try t.typed("y\x1b", at);
-        try ui.act(); // the loop goes on before it is clear what the `ESC` is
-        try std.testing.expectEqual(@as(usize, 1), ui.app.actions.items.len);
-        if (esc) try ui.flushKeys() else try t.typed("[C", at);
-        try std.testing.expectEqual(@as(usize, 1), ui.app.actions.items.len);
-        try std.testing.expect(ui.app.actions.items[0] == @as(std.meta.Tag(app_mod.Action), if (esc) .cancel else .answer));
-        try ui.act();
-        try std.testing.expectEqual(@as(usize, 0), ui.app.actions.items.len);
-    }
-    ui.app.phase = .idle;
-}
-
-test "R16, R25: a paste that stalls at a question and is ended by Ctrl-C answers nothing and is not lost" {
-    const t = try TestUi.init("");
-    defer t.deinit();
-    const ui = &t.ui;
-    const which: bridge.What = .{ .question = .{ .seq = 1, .text = "Which?", .options = &.{ "red", "blue" } } };
-    for ([_]bool{ false, true }) |closes| {
-        try ask(ui, which);
-        try ui.paint();
-        const at = ui.now() + 1000;
-        try t.typed("\x1b[200~2", at);
-        ui.notePaste(at + paste_stall_ms);
-        _ = try t.written();
-        try ui.paint();
-        try std.testing.expect(std.mem.indexOf(u8, try t.written(), "press Ctrl-C to end it") != null);
-        if (closes) try ui.app.turnEnded(.{ .status = .failed }, at); // the question has gone
-        try t.typed("\x03", at + paste_stall_ms);
-        try std.testing.expect(!ui.decoder.pasting());
-        try std.testing.expectEqual(null, ui.app.stopping);
-        try std.testing.expectEqual(@as(usize, 0), ui.app.actions.items.len);
-        if (closes) {
-            try std.testing.expectEqualStrings("2", ui.app.editor.text.items);
-        } else {
-            ui.notePaste(at + paste_stall_ms);
-            try ui.paint();
-            try std.testing.expect(std.mem.indexOf(u8, try t.written(), "❯ 2. ") != null);
-            try t.typed("\r", at + paste_stall_ms + 1); // the user sends it
-            try std.testing.expectEqualStrings("blue", ui.app.actions.items[0].answer.answer.text);
-            try ui.act();
-        }
-    }
-    ui.app.phase = .idle;
 }
 
 test "R25: the loop says that Ctrl-C ends a paste that has stalled" {

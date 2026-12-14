@@ -305,11 +305,7 @@ pub const App = struct {
         }
         const answer: bridge.Answer = switch (try p.key(k)) {
             .nothing => return,
-            // What it asks now is read before it is answered, so this key was no typing.
-            .step => {
-                if (p.step != .ask) app.text_at = t - prompt_mod.quiet_ms;
-                return app.forgetEarly();
-            },
+            .step => return app.forgetEarly(),
             .too_long => return app.say(too_long_text, now),
             .show_all => {
                 if (app.printing) return;

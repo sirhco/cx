@@ -95,6 +95,18 @@ pub fn prefix(text: []const u8, max: usize) []const u8 {
     return text[0..i];
 }
 
+/// The longest end of `text` that fits `max` columns.
+pub fn suffix(text: []const u8, max: usize) []const u8 {
+    var left = columns(text);
+    var i: usize = 0;
+    while (left > max) {
+        const unit = unitAt(text, i);
+        left -= unit.cols;
+        i += unit.len;
+    }
+    return text[i..];
+}
+
 /// A character, or U+FFFD for a byte that does not start one.
 pub const Decoded = struct { cp: u21, len: usize };
 

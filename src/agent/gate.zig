@@ -60,9 +60,9 @@ pub const Answer = union(enum) {
     nobody: []const u8,
 };
 
-/// Asks the user where the verdict says so. `preview`: only for `ask`. After `error.Canceled`
-/// nothing was remembered.
-pub fn settle(arena: std.mem.Allocator, state: *permissions.State, s: surface.Surface, yes: bool, j: *const Judged, call: chat.ToolCall, preview: ?tools.Preview) error{ OutOfMemory, Canceled }!Answer {
+/// Asks the user where the verdict says so. `preview`: only for `ask`. Nothing is
+/// remembered once `cancel` is set, and after `error.Canceled` nothing was.
+pub fn settle(arena: std.mem.Allocator, state: *permissions.State, s: surface.Surface, yes: bool, j: *const Judged, call: chat.ToolCall, preview: ?tools.Preview, cancel: *const std.atomic.Value(bool)) error{ OutOfMemory, Canceled }!Answer {
     const v = j.verdict;
     switch (v.decision) {
         .allow => return .run,
@@ -98,7 +98,7 @@ pub fn settle(arena: std.mem.Allocator, state: *permissions.State, s: surface.Su
         .allow_project => .project,
     };
     const approval = (if (scope == .session) offers.session else offers.project) orelse return .{ .denied = denied_by_user_text };
-    state.remember(scope, approval) catch |e| {
+    state.rememberUnless(scope, approval, cancel) catch |e| {
         if (e == error.Canceled) return error.Canceled;
         // The user allowed the call, whatever became of the rest.
         const instead = if (e == error.UnusableRoot or e == error.UnusableApproval) "; allow it for the session instead" else "";

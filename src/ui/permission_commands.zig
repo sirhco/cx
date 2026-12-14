@@ -68,13 +68,14 @@ pub fn entryItems(arena: std.mem.Allocator, list: []const Entry) ![]const picker
     for (list, out[1..]) |e, *o| o.* = .{
         .lead = if (e.scope == .session) "this session · " else "this project · ",
         .label = try written.oneWay(arena, try permissions.suggest.text(arena, e.approval)),
+        .both_ends = true,
     };
     return out;
 }
 
 /// For a message, so a long one is cut.
 pub fn entryText(arena: std.mem.Allocator, e: Entry) ![]const u8 {
-    return std.fmt.allocPrint(arena, "{s} ({s})", .{ try shorten(arena, try written.oneWay(arena, try permissions.suggest.text(arena, e.approval)), 120), scopeText(e.scope) });
+    return std.fmt.allocPrint(arena, "{s} ({s})", .{ try picker.shorten(arena, try written.oneWay(arena, try permissions.suggest.text(arena, e.approval)), 120), scopeText(e.scope) });
 }
 
 fn scopeText(s: permissions.Scope) []const u8 {
@@ -114,7 +115,7 @@ fn text(arena: std.mem.Allocator, p: permissions.decide.Policy, width: usize) ![
     for ([_][]const Approval{ p.session_approvals, p.project_approvals }, [_][]const u8{ "allowed in this session", "allowed in this project" }) |list, title| {
         try out.print(arena, "\n{s}:{s}", .{ title, if (list.len == 0) " nothing" else "" });
         for (list[0..@min(list.len, max_listed)]) |a| {
-            try out.print(arena, "\n  {s}", .{try shorten(arena, try written.oneWay(arena, try permissions.suggest.text(arena, a)), room - 2)});
+            try out.print(arena, "\n  {s}", .{try picker.shorten(arena, try written.oneWay(arena, try permissions.suggest.text(arena, a)), room - 2)});
         }
         if (list.len > max_listed) try out.print(arena, "\n  and {d} more, in the list below", .{list.len - max_listed});
     }
@@ -122,14 +123,14 @@ fn text(arena: std.mem.Allocator, p: permissions.decide.Policy, width: usize) ![
         try out.print(arena, "\n{s}:{s}", .{ title, if (list.len == 0) " none" else "" });
         for (list[0..@min(list.len, max_listed)]) |r| {
             const tool = if (r.tool == .any) "*" else @tagName(r.tool);
-            const source = if (r.source.len == 0) "" else try std.fmt.allocPrint(arena, "  ({s})", .{try shorten(arena, try line(arena, r.source), row * 3 / 4)});
+            const source = if (r.source.len == 0) "" else try std.fmt.allocPrint(arena, "  ({s})", .{try picker.shorten(arena, try line(arena, r.source), row * 3 / 4)});
             if (r.unclear) {
                 try out.print(arena, "\n  {s}: not understood, so cx asks{s}", .{ tool, source });
                 continue;
             }
             const start = try std.fmt.allocPrint(arena, "  {t} {s}: ", .{ r.action, tool });
             const pattern = if (r.pattern) |x| try line(arena, x) else "everything";
-            try out.print(arena, "\n{s}{s}{s}", .{ start, try shorten(arena, pattern, room - start.len - width_mod.columns(source)), source });
+            try out.print(arena, "\n{s}{s}{s}", .{ start, try picker.shorten(arena, pattern, room - start.len - width_mod.columns(source)), source });
         }
         if (list.len > max_listed) try out.print(arena, "\n  and {d} more", .{list.len - max_listed});
     }
@@ -140,15 +141,6 @@ fn text(arena: std.mem.Allocator, p: permissions.decide.Policy, width: usize) ![
 /// line breaks or tabs in it, it is quoted.
 fn line(arena: std.mem.Allocator, bytes: []const u8) ![]const u8 {
     return if (std.mem.indexOfAny(u8, bytes, "\n\t") != null) written.name(arena, bytes) else written.text(arena, bytes);
-}
-
-/// At most `max` columns, and then says how much is left out. Not with `…`, which stands for
-/// more words in an approval.
-fn shorten(arena: std.mem.Allocator, shown: []const u8, max: usize) ![]const u8 {
-    if (width_mod.columns(shown) <= max) return shown;
-    const longest = std.fmt.count("[{d} more bytes]", .{shown.len});
-    const start = width_mod.prefix(shown, max -| longest);
-    return std.fmt.allocPrint(arena, "{s}[{d} more bytes]", .{ start, shown.len - start.len });
 }
 
 // ---------------------------------------------------------------- tests
@@ -662,7 +654,7 @@ test "R20: the text has two rows at most for an entry and says how many are left
     h.app.resized(.{ .cols = 20, .rows = 20 });
     try h.app.showPermissions(.{ .places = two_approvals.places, .project_rules = rules });
     _ = try h.screen();
-    try contains(h.transcript.items, "\n  allow shell: pppp\n    ppp");
+    try contains(h.transcript.items, "\n  allow shell: pppp\n    [1016 more byte\n    s]pppp");
     h.app.resized(.{ .cols = 200, .rows = 20 });
     try h.app.showPermissions(.{ .places = two_approvals.places, .session_approvals = approvals, .project_approvals = approvals });
     // A short one is whole, and what is cut does not look like an approval of more words.
@@ -674,6 +666,41 @@ test "R20: the text has two rows at most for an entry and says how many are left
     const f = h.action().?.forget;
     defer f.deinit();
     try expect(f.entry.scope == .project and f.entry.approval.eql(approvals[999]));
+}
+
+test "R20: two long commands that differ only at the end look different wherever one is shown" {
+    const repeat = @import("../shared/shared.zig").text.repeat;
+    var h = Harness.init();
+    defer h.deinit();
+    const a = h.arena.allocator();
+    try h.app.loaded("fake/m", h.now);
+    const long = "日本 " ++ repeat("word ", 100);
+    const two = [_]Approval{ .{ .command = .{ .words = &.{ "run", long ++ "the first" }, .start = true } }, .{ .command = .{ .words = &.{ "run", long ++ "the other" }, .start = true } } };
+    for ([_]u16{ 60, 61, 80, 120, 200 }) |cols| {
+        errdefer std.debug.print("{d} columns\n", .{cols});
+        h.app.resized(.{ .cols = cols, .rows = 20 });
+        h.transcript.clearRetainingCapacity();
+        try h.app.showPermissions(.{ .places = two_approvals.places, .project_approvals = &two });
+        const list = try h.screen();
+        const text_ = try std.mem.replaceOwned(u8, a, h.transcript.items, "\n    ", ""); // an entry can take two rows
+        for ([_][]const u8{ text_, list }) |s| for ([_][]const u8{ " more bytes]", "the first' …\n", "the other' …\n" }) |want| try contains(s, want);
+        try contains(list, "  this project · run '日本 ");
+    }
+    for (two, [_][]const u8{ "the first' … (this project)", "the other' … (this project)" }) |x, end| {
+        const s = try entryText(a, .{ .scope = .project, .approval = x });
+        try expect(std.mem.startsWith(u8, s, "run '日本 word ") and std.mem.endsWith(u8, s, end));
+        try expect(width_mod.columns(s) <= 120 + " (this project)".len);
+    }
+    // All that is left out is counted, and the rest is there.
+    for (0..40) |max| for ([_][]const u8{ "日本日本日本日本日本日本日本日本日本日本日本", "abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyz" }) |s| {
+        const cut = try picker.shorten(a, s, max);
+        const open = std.mem.indexOfScalar(u8, cut, '[') orelse return error.NotCut;
+        const close = std.mem.indexOfScalar(u8, cut, ']').?;
+        try expect(std.mem.startsWith(u8, s, cut[0..open]) and std.mem.endsWith(u8, s, cut[close + 1 ..]));
+        const n = try std.fmt.parseInt(usize, cut[open + 1 .. std.mem.indexOfScalar(u8, cut, ' ').?], 10);
+        try std.testing.expectEqual(s.len, open + n + cut.len - close - 1);
+        if (max >= "[00 more bytes]".len) try expect(width_mod.columns(cut) <= max);
+    };
 }
 
 test "out of memory at any point of the lists of modes and approvals frees everything once" {

@@ -352,7 +352,7 @@ pub fn isPrintable(k: keys.Key) bool {
     return k.code == .char and !k.ctrl and !k.alt;
 }
 
-fn isChar(k: keys.Key, c: u21) bool {
+pub fn isChar(k: keys.Key, c: u21) bool {
     return isPrintable(k) and k.code.char == c;
 }
 
@@ -367,7 +367,7 @@ fn madeCall(name: []const u8, args_json: []const u8) Prompt {
     return made(.{ .permission = .{ .seq = 3, .call = .{ .id = "1", .name = name, .args_json = args_json }, .preview = null } });
 }
 
-fn lines(arena: std.mem.Allocator, rows: []const Row) ![]const u8 {
+pub fn lines(arena: std.mem.Allocator, rows: []const Row) ![]const u8 {
     var out: std.ArrayList(u8) = .empty;
     for (rows) |r| {
         for (r.spans) |s| try out.appendSlice(arena, s.text);
@@ -851,12 +851,18 @@ test "R14: what will be remembered is shown before it is, and only its y allows 
     try h.typed("p");
     try std.testing.expectEqual(null, h.action());
     try h.has("Allow from now on in this project?\n  zig build test …\ny remember and run · n back\n");
-    // It is another question, so it waits as well; but `p` was no typing.
-    h.now += 299;
-    try h.typed("\r");
-    h.now += 299;
-    try h.typed("\r");
-    h.now += 300;
+    // It is another question, so it waits as well, like for any answer: whoever types "py"
+    // slowly remembers nothing.
+    for ([_]i64{ 300, 350, 999 }) |later| {
+        h.now += later;
+        try h.typed("y");
+        try std.testing.expectEqual(null, h.action());
+        try h.has("y remember and run · n back\ny went to the draft · wait a second, press it again");
+    }
+    h.now += 999;
+    try h.typed("n");
+    try std.testing.expect(h.app.prompt.?.step == .project);
+    h.now += 1000;
     try h.typed("n");
     try std.testing.expectEqual(null, h.action());
     try h.has("Allow shell?");
@@ -873,7 +879,7 @@ test "R14: what will be remembered is shown before it is, and only its y allows 
     h.now += 1000;
     try h.typed("p");
     _ = try h.screen();
-    h.now += 300;
+    h.now += 1000;
     try h.typed("y");
     try std.testing.expect(h.action().?.answer.answer == .allow_project);
     // Ctrl-C stops the turn in the second step too.
@@ -1079,7 +1085,7 @@ test "R14: a resize keeps the second step, and its y waits until all of it was i
 }
 
 /// `text` with one space between its words: rows of words are put together again.
-fn unwrapped(arena: std.mem.Allocator, text: []const u8) ![]const u8 {
+pub fn unwrapped(arena: std.mem.Allocator, text: []const u8) ![]const u8 {
     var out: std.ArrayList(u8) = .empty;
     var words = std.mem.tokenizeAny(u8, text, " \n");
     while (words.next()) |w| try out.print(arena, "{s} ", .{w});
@@ -1161,7 +1167,7 @@ const permission_commands = @import("permission_commands.zig");
 const Approval = permissions.Approval;
 
 /// What the second step says in front of its keys, put together again.
-fn said(arena: std.mem.Allocator, rows: []const Row) ![]const u8 {
+pub fn said(arena: std.mem.Allocator, rows: []const Row) ![]const u8 {
     var out: std.ArrayList(u8) = .empty;
     var all = std.mem.splitScalar(u8, try lines(arena, rows), '\n');
     while (all.next()) |l| if (std.mem.startsWith(u8, l, "Allow from now on")) break;
@@ -1211,191 +1217,4 @@ test "R14, R20: what is remembered can be read in one way only, and /permissions
         for ([_][]const u8{ "\u{202e}", "\u{200b}" }) |bad| try std.testing.expect(std.mem.indexOf(u8, item.label, bad) == null);
         try std.testing.expect(!(try seen_.getOrPut(a, item.label)).found_existing);
     }
-}
-
-// With a real turn.
-
-const TestUi = @import("test_ui.zig").TestUi;
-
-/// A turn whose first call has its prompt on the screen.
-const Turn = struct {
-    t: *TestUi,
-    /// When the next key is typed: each one long after the last.
-    at: i64,
-
-    fn start(script: []const u8) !Turn {
-        const t = try TestUi.init(script);
-        errdefer t.deinit();
-        return begin(t);
-    }
-    fn begin(t: *TestUi) !Turn {
-        var r: Turn = .{ .t = t, .at = t.ui.now() };
-        try r.press("go\r");
-        for (0..10_000) |_| {
-            try t.ui.drain();
-            if (t.ui.app.prompt != null) {
-                try r.paint();
-                return r;
-            }
-            try std.testing.io.sleep(.fromMilliseconds(1), .awake);
-        }
-        return error.NothingAsked;
-    }
-    fn press(r: *Turn, k: []const u8) !void {
-        r.at += 5000;
-        try r.t.typed(k, r.at);
-        try r.t.ui.act();
-        try r.paint();
-    }
-    fn paint(r: *Turn) !void {
-        try r.t.ui.paint();
-        _ = try r.t.written(); // a terminal that nobody reads takes no more
-    }
-    fn rows(r: *Turn) ![]const Row {
-        return (try r.t.ui.app.frame(r.t.arena.allocator(), r.t.ui.now())).rows;
-    }
-    /// Waits for the end. All that the transcript got since the last frame.
-    fn end(r: *Turn) ![]const u8 {
-        for (0..10_000) |_| {
-            try r.t.ui.drain();
-            if (r.t.ui.turn == null) return unwrapped(r.t.arena.allocator(), try lines(r.t.arena.allocator(), r.t.ui.app.finished.items));
-            try std.testing.expect(r.t.ui.app.prompt == null);
-            try std.testing.io.sleep(.fromMilliseconds(1), .awake);
-        }
-        return error.TurnNeverEnded;
-    }
-    fn has(r: *Turn, name: []const u8) bool {
-        r.t.tmp.dir.access(std.testing.io, name, .{}) catch return false;
-        return true;
-    }
-    fn policy(r: *Turn) !permissions.decide.Policy {
-        return r.t.ui.rt.?.permissions.policy(r.t.arena.allocator());
-    }
-};
-
-const touch_made = "{\"tool_calls\":[{\"name\":\"shell\",\"args\":{\"command\":\"touch made\"}}]}\n{\"text\":\"ok\"}\n";
-
-test "R14, R15, R16, R17: what the second step says is what is stored" {
-    const io = std.testing.io;
-    const Case = struct { tool: []const u8, args: []const u8, want: []const u8, project: bool = true };
-    for ([_]Case{
-        .{ .tool = "shell", .args = "{\"command\":\"touch made 'x y'\"}", .want = "touch …" },
-        .{ .tool = "shell", .args = "{\"command\":\"mkfifo 'a b' '…'\"}", .want = "mkfifo 'a b' '…'" },
-        .{ .tool = "read", .args = "{\"path\":\"../everything in/f\"}", .want = "read everything in '@/everything in'" },
-        .{ .tool = "write", .args = "{\"path\":\"../everything in/new\",\"content\":\"x\"}", .want = "edit everything in '@/everything in'" },
-        .{ .tool = "web_fetch", .args = "{\"url\":\"http://LOCALHOST.:1/x\"}", .want = "web pages of localhost:1" },
-        .{ .tool = "write", .args = "{\"path\":\"new\",\"content\":\"x\"}", .want = "all edits in this project", .project = false },
-    }) |c| for ([_][]const u8{ "a", "p" }) |k| {
-        errdefer std.debug.print("{s} {s}\n", .{ k, c.want });
-        const t = try TestUi.init("");
-        defer t.deinit();
-        const a = t.arena.allocator();
-        try t.tmp.dir.createDirPath(io, "everything in");
-        try t.tmp.dir.writeFile(io, .{ .sub_path = "everything in/f", .data = "x\n" });
-        try t.tmp.dir.writeFile(io, .{ .sub_path = "script.jsonl", .data = try std.fmt.allocPrint(a, "{{\"tool_calls\":[{{\"name\":\"{s}\",\"args\":{s}}}]}}\n{{\"text\":\"ok\"}}\n", .{ c.tool, c.args }) });
-        var r = try Turn.begin(t);
-        const base = try t.tmp.dir.realPathFileAlloc(io, ".", a);
-        const want = try std.mem.replaceOwned(u8, a, c.want, "@", base);
-        try r.press(k);
-        if (k[0] == 'p' and !c.project) {
-            try std.testing.expect(t.ui.app.prompt.?.step == .ask);
-            continue;
-        }
-        const shown = try said(a, try r.rows());
-        try std.testing.expectEqualStrings(want, shown);
-        const before = try r.policy();
-        try std.testing.expect(before.session_approvals.len == 0 and before.project_approvals.len == 0);
-        try r.press("y");
-        try std.testing.expect(std.mem.indexOf(u8, try r.end(), "not remembered") == null);
-        const after = try r.policy();
-        const lists = if (k[0] == 'a') .{ after.session_approvals, after.project_approvals } else .{ after.project_approvals, after.session_approvals };
-        try std.testing.expect(lists[0].len == 1 and lists[1].len == 0);
-        try std.testing.expectEqualStrings(shown, try written.oneWay(a, try permissions.suggest.text(a, lists[0][0])));
-        // For a project also in the file, word for word.
-        if (k[0] == 'a') try std.testing.expect(!r.has("home/permissions.json")) else {
-            const list = try t.ui.rt.?.permissions.store.load(a);
-            try std.testing.expect(list.len == 1 and list[0].eql(lists[0][0]));
-        }
-    };
-}
-
-test "R14: what changes while the prompt is open changes nothing about what it stores" {
-    var r = try Turn.start(touch_made);
-    defer r.t.deinit();
-    const state = &r.t.ui.rt.?.permissions;
-    const a = r.t.arena.allocator();
-    try r.press("\x1b[Z");
-    try std.testing.expect(state.getMode() == .ask);
-    try r.press("p");
-    try r.press("\x1b[Z");
-    try std.testing.expect(state.getMode() == .ask);
-    state.setMode(.auto);
-    // Another cx stores the same one, and one more.
-    _ = try state.store.change(a, .{ .add = .{ .command = .{ .words = &.{"touch"}, .start = true } } });
-    _ = try state.store.change(a, .{ .add = .{ .site = "b.com" } });
-    try state.remember(.session, .edits);
-    try std.testing.expectEqualStrings("touch …", try said(a, try r.rows()));
-    try std.testing.expect(!r.has("repo/made"));
-    try r.press("y");
-    _ = try r.end();
-    try std.testing.expect(r.has("repo/made"));
-    const after = try r.policy();
-    try std.testing.expect(after.session_approvals.len == 1 and after.session_approvals[0] == .edits);
-    try std.testing.expectEqual(@as(usize, 2), after.project_approvals.len);
-    var n: usize = 0;
-    for (after.project_approvals) |x| n += @intFromBool(x.eql(.{ .command = .{ .words = &.{"touch"}, .start = true } }));
-    try std.testing.expectEqual(@as(usize, 1), n);
-}
-
-test "R18: when an approval cannot be stored, the call runs and the UI says so" {
-    var r = try Turn.start(touch_made);
-    defer r.t.deinit();
-    const io = std.testing.io;
-    try r.t.tmp.dir.writeFile(io, .{ .sub_path = "home/permissions.json", .data = "{broken" });
-    try r.press("p");
-    try r.press("y");
-    const s = try r.end();
-    errdefer std.debug.print("{s}\n", .{s});
-    try std.testing.expect(std.mem.indexOf(u8, s, "not remembered: permissions.json cannot be read; correct or delete it") != null);
-    try std.testing.expect(r.has("repo/made"));
-    try std.testing.expectEqualStrings("{broken", try r.t.tmp.dir.readFileAlloc(io, "home/permissions.json", r.t.arena.allocator(), .limited(100)));
-}
-
-test "R18: while another cx holds the lock the UI takes keys, and then the call runs" {
-    var r = try Turn.start(touch_made);
-    defer r.t.deinit();
-    const io = std.testing.io;
-    const lock = try r.t.tmp.dir.createFile(io, "home/permissions.lock", .{ .truncate = false });
-    defer lock.close(io);
-    try std.testing.expect(try lock.tryLock(io, .exclusive));
-    try r.press("p");
-    try r.press("y");
-    try r.press("still here");
-    const s = try lines(r.t.arena.allocator(), try r.rows());
-    try std.testing.expect(std.mem.indexOf(u8, s, "> still here") != null);
-    // It was typed while the turn waited.
-    try r.t.ui.drain();
-    try std.testing.expect(r.t.ui.turn != null and !r.has("repo/made"));
-    const ended = try r.end();
-    errdefer std.debug.print("{s}\n", .{ended});
-    try std.testing.expect(std.mem.indexOf(u8, ended, "not remembered: another cx is using permissions.json ") != null);
-    try std.testing.expect(r.has("repo/made"));
-    try std.testing.expectEqual(@as(usize, 0), (try r.policy()).project_approvals.len);
-}
-
-test "R14: text that the terminal sends in one piece answers nothing in either step" {
-    var r = try Turn.start(touch_made);
-    defer r.t.deinit();
-    const app = &r.t.ui.app;
-    for ([_]@FieldType(Prompt, "step"){ .ask, .project }) |step| {
-        if (step == .project) try r.press("p");
-        for ([_][]const u8{ "yes", "pay", "any", "now", "\x1b[200~y\x1b[201~" }) |text| {
-            try r.press(text);
-            try std.testing.expectEqual(step, app.prompt.?.step);
-        }
-    }
-    try std.testing.expectEqualStrings(shared.text.repeat("yespayanynowy", 2), app.editor.text.items);
-    try r.press("y");
-    _ = try r.end();
-    try std.testing.expect(r.has("repo/made"));
 }

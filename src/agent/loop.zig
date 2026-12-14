@@ -384,7 +384,7 @@ fn ask(t: *Turn, call: chat.ToolCall, slot: *Slot, j: *const gate.Judged, result
     const answer = answer: {
         const was = t.io.swapCancelProtection(.unblocked);
         defer _ = t.io.swapCancelProtection(was);
-        break :answer gate.settle(arena.allocator(), t.permissions, t.surface, t.yes, j, call, preview) catch |e| {
+        break :answer gate.settle(arena.allocator(), t.permissions, t.surface, t.yes, j, call, preview, t.cancel) catch |e| {
             if (e == error.OutOfMemory) return gate.out_of_memory_text;
             t.cancel.store(true, .release);
             return null;

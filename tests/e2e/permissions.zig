@@ -216,6 +216,10 @@ test "R14: keys that are fast, held down or pasted remember nothing and run noth
         try ui.quiet();
         try t.send("\x1b[200~y\x1b[201~");
         try t.see("the paste went to your draft");
+        // A paste without marks that comes in pieces.
+        try ui.quiet();
+        try t.send("y");
+        try t.send("es");
         try t.see(question);
         // Held down: a pause, then 30 times a second. In the question it opens the second step.
         try ui.quiet();
@@ -238,7 +242,7 @@ test "R14: keys that are fast, held down or pasted remember nothing and run noth
     try expect(try p.fileExists("made"));
     try std.Io.Dir.cwd().access(p.io, store, .{});
     try ui.idle(t);
-    try t.see("> payy");
+    try t.see("> payyyes");
     try t.send("\x03");
     try t.gone("> payy");
     try ui.quit(t);

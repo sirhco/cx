@@ -123,7 +123,13 @@ pub const State = struct {
     }
 
     pub fn remember(s: *State, scope: Scope, a: Approval) !void {
-        if (scope == .project) return s.change(.{ .add = a });
+        return s.rememberUnless(scope, a, null);
+    }
+
+    /// Nothing is remembered once `cancel` is set: then it fails with `error.Canceled`.
+    pub fn rememberUnless(s: *State, scope: Scope, a: Approval, cancel: ?*const std.atomic.Value(bool)) !void {
+        if (scope == .project) return s.change(.{ .add = a }, cancel);
+        if (cancel) |c| if (c.load(.acquire)) return error.Canceled;
         s.mutex.lockUncancelable(s.io);
         defer s.mutex.unlock(s.io);
         for (s.session.items) |x| if (x.eql(a)) return;
@@ -133,7 +139,7 @@ pub const State = struct {
     }
 
     pub fn forget(s: *State, scope: Scope, a: Approval) !void {
-        if (scope == .project) return s.change(.{ .remove = a });
+        if (scope == .project) return s.change(.{ .remove = a }, null);
         s.mutex.lockUncancelable(s.io);
         defer s.mutex.unlock(s.io);
         for (s.session.items, 0..) |x, i| if (x.eql(a)) {
@@ -148,17 +154,29 @@ pub const State = struct {
     /// the next list from the file. Another cx, or the next one, still has it when the file could
     /// not be changed. Waits for the change of another task and then for another cx, a second at
     /// most for each.
-    fn change(s: *State, c: store_mod.Change) !void {
-        switch (c) {
+    fn change(s: *State, c: store_mod.Change, cancel: ?*const std.atomic.Value(bool)) !void {
+        const was_dropped = switch (c) {
             .add => |a| s.allowAgain(a),
-            .remove => |a| try s.drop(a),
-        }
+            .remove => |a| dropped: {
+                try s.drop(a);
+                break :dropped false;
+            },
+        };
+        return s.changeFile(c, cancel) catch |e| {
+            if (e == error.Canceled and was_dropped) s.drop(c.add) catch {}; // the user took it back
+            return e;
+        };
+    }
+
+    fn changeFile(s: *State, c: store_mod.Change, cancel: ?*const std.atomic.Value(bool)) !void {
         try s.changing.lock(s.io);
         defer s.changing.unlock(s.io);
         var arena = std.heap.ArenaAllocator.init(s.gpa);
         errdefer arena.deinit();
-        const list = try s.store.change(arena.allocator(), c);
-        if (c == .remove) s.allowAgain(c.remove); // the list does not have it
+        var store = s.store;
+        store.cancel = cancel;
+        const list = try store.change(arena.allocator(), c);
+        if (c == .remove) _ = s.allowAgain(c.remove); // the list does not have it
         s.setProject(arena, list);
     }
 
@@ -172,17 +190,19 @@ pub const State = struct {
         try s.dropped.append(own, try a.dupe(own));
     }
 
-    /// A list that has `a` may be used as it is.
-    fn allowAgain(s: *State, a: Approval) void {
+    /// A list that has `a` may be used as it is. Whether the user had removed `a`.
+    fn allowAgain(s: *State, a: Approval) bool {
         s.mutex.lockUncancelable(s.io);
         defer s.mutex.unlock(s.io);
-        for (s.dropped.items, 0..) |x, i| if (x.eql(a)) {
+        const was = for (s.dropped.items, 0..) |x, i| {
+            if (!x.eql(a)) continue;
             _ = s.dropped.orderedRemove(i);
-            break;
-        };
-        if (s.dropped.items.len > 0) return;
+            break true;
+        } else false;
+        if (s.dropped.items.len > 0) return was;
         s.dropped = .empty;
         _ = s.dropped_arena.reset(.free_all);
+        return was;
     }
 
     /// Under `mutex`.
@@ -452,6 +472,38 @@ test "R20: a removed approval stops counting even when its file cannot change" {
     try std.testing.expectEqualStrings("a", left[0].site);
     try std.testing.expectEqualStrings("c", left[1].site);
     try std.testing.expectEqualStrings("{broken", try tmp.dir.readFileAlloc(io, store_mod.file_name, a, .limited(1000)));
+}
+
+test "R18, R20: what is cancelled is not remembered, and does not bring back what the user removed" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(home);
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var s: State = .init(gpa, io, .{ .home = home, .places = .{ .root = "/p", .real_root = "/p", .home = null } });
+    defer s.deinit();
+    for ([_][]const u8{ "a", "b" }) |x| try s.remember(.project, .{ .site = x });
+    // The file keeps "b", which the user removed.
+    {
+        const lock = try tmp.dir.createFile(io, "permissions.lock", .{ .truncate = false, .lock = .exclusive });
+        defer lock.close(io);
+        try std.testing.expectError(error.StoreBusy, s.forget(.project, .{ .site = "b" }));
+    }
+    const cancel: std.atomic.Value(bool) = .init(true);
+    for ([_]Scope{ .session, .project }) |scope| for ([_][]const u8{ "b", "c" }) |x| {
+        try std.testing.expectError(error.Canceled, s.rememberUnless(scope, .{ .site = x }, &cancel));
+    };
+    try s.load();
+    const p = try s.policy(a);
+    try std.testing.expect(p.session_approvals.len == 0 and p.project_approvals.len == 1);
+    try std.testing.expectEqualStrings("a", p.project_approvals[0].site);
+    const go_on: std.atomic.Value(bool) = .init(false);
+    try s.rememberUnless(.project, .{ .site = "b" }, &go_on);
+    try std.testing.expectEqual(@as(usize, 2), (try s.policy(a)).project_approvals.len);
 }
 
 test "R18: after a load that fails there are no approvals of the project" {

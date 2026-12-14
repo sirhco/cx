@@ -86,6 +86,8 @@ pub const Store = struct {
     home: []const u8,
     /// The project's root with symlinks resolved.
     root: []const u8,
+    /// Once it is set, a change ends with `error.Canceled` and the file stays as it is.
+    cancel: ?*const std.atomic.Value(bool) = null,
 
     pub fn load(s: Store, arena: std.mem.Allocator) ![]Approval {
         return approvals(arena, (try s.read(arena)).projects.map.get(s.root) orelse return &.{});
@@ -111,6 +113,7 @@ pub const Store = struct {
         defer lock.close(s.io);
         const began = s.now();
         while (!try lock.tryLock(s.io, .exclusive)) {
+            try s.checkCancel();
             if (s.now() - began >= lock_wait_ms) return error.StoreBusy;
             try s.io.sleep(.fromMilliseconds(lock_pause_ms), .awake);
         }
@@ -142,6 +145,10 @@ pub const Store = struct {
         return std.Io.Timestamp.now(s.io, .awake).toMilliseconds();
     }
 
+    fn checkCancel(s: Store) error{Canceled}!void {
+        if (s.cancel) |c| if (c.load(.acquire)) return error.Canceled;
+    }
+
     fn write(s: Store, arena: std.mem.Allocator, f: File) !void {
         const data = try std.json.Stringify.valueAlloc(arena, f, .{ .emit_null_optional_fields = false, .whitespace = .indent_1 });
         // `readAlloc` refuses a file of just this size.
@@ -158,6 +165,7 @@ pub const Store = struct {
             try file.sync(s.io);
         }
         errdefer s.discard(tmp);
+        try s.checkCancel(); // last: writing can take a while
         try cwd.rename(tmp, cwd, try std.fs.path.join(arena, &.{ s.home, file_name }), s.io);
     }
 
@@ -458,6 +466,38 @@ test "R18: a lock that another cx holds is waited for, but not for long, and a c
     // And it holds the lock itself, until it is done.
     const free = try t.tmp.dir.createFile(io, lock_name, .{ .truncate = false, .lock = .exclusive, .lock_nonblocking = true });
     free.close(io);
+}
+
+test "R18: after a cancel the file stays as it is, and nobody waits for the lock" {
+    const io = std.testing.io;
+    var t = try TestHome.init();
+    defer t.deinit();
+    const a = t.arena.allocator();
+    var flag: std.atomic.Value(bool) = .init(true);
+    var one = t.store("/one");
+    one.cancel = &flag;
+    try std.testing.expectError(error.Canceled, one.change(a, .{ .add = .{ .site = "a" } }));
+    var dir = try std.Io.Dir.cwd().openDir(io, t.home, .{ .iterate = true });
+    defer dir.close(io);
+    var names = dir.iterate();
+    while (try names.next(io)) |e| try std.testing.expectEqualStrings(lock_name, e.name);
+    flag.store(false, .release);
+    _ = try one.change(a, .{ .add = .{ .site = "a" } });
+    const before = try t.tmp.dir.readFileAlloc(io, file_name, a, .limited(1000));
+    const held = try t.tmp.dir.createFile(io, lock_name, .{ .truncate = false, .lock = .exclusive });
+    defer held.close(io);
+    const S = struct {
+        fn set(f: *std.atomic.Value(bool)) void {
+            std.testing.io.sleep(.fromMilliseconds(100), .awake) catch {};
+            f.store(true, .release);
+        }
+    };
+    var setting = try io.concurrent(S.set, .{&flag});
+    defer setting.await(io);
+    const began = one.now();
+    try std.testing.expectError(error.Canceled, one.change(a, .{ .add = .{ .site = "b" } }));
+    try std.testing.expect(one.now() - began < 900);
+    try std.testing.expectEqualStrings(before, try t.tmp.dir.readFileAlloc(io, file_name, a, .limited(1000)));
 }
 
 test "fuzz: permission_store" {

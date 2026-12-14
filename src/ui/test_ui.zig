@@ -27,10 +27,13 @@ pub const Harness = struct {
         var d: keys.Decoder = .{};
         var left = input;
         while (d.next(&left)) |ev| {
-            h.app.together = d.textFollows(left);
+            h.app.together = d.textFollows(left) == .text;
             try h.app.input(ev, h.now);
         }
-        while (d.escPending()) if (d.flush()) |ev| try h.app.input(ev, h.now);
+        while (d.escPending()) if (d.flush()) |ev| {
+            h.app.together = d.textFollows("") == .text;
+            try h.app.input(ev, h.now);
+        };
     }
     pub fn event(h: *Harness, what: bridge.What) !void {
         var item: bridge.Item = .{ .arena = .init(std.testing.allocator), .what = what };
@@ -155,7 +158,14 @@ pub const TestUi = struct {
         return t.pty.output(t.arena.allocator());
     }
 
+    /// Typed, and then a pause.
     pub fn typed(t: *TestUi, bytes: []const u8, at: i64) !void {
+        try t.piece(bytes, at);
+        if (!t.ui.decoder.escPending()) try t.ui.release(false);
+    }
+
+    /// The same, but more may follow at once.
+    pub fn piece(t: *TestUi, bytes: []const u8, at: i64) !void {
         try t.pty.write(bytes);
         while ((try t.ui.tty.poll(0)).input) try t.ui.readInput(at, at);
     }

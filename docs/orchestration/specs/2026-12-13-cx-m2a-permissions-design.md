@@ -323,7 +323,7 @@ y remember and run · n back
 ```
 
 - The reason comes after the first line when it is not simply the mode: `outside the project`, `secret file`, `dangerous: rm -rf`, `this project's config asks`. With a dangerous call, `a` and `p` are missing.
-- `a` and `p` follow the rules for `y`: 300 ms, one second without other typing, enough of the call on the screen. The key that opened the second step does not count as typing, so its `y` needs only the 300 ms. What will be remembered is always shown in full; if the window is too small for that, `y` does not work and the prompt says so.
+- `a` and `p` follow the rules for `y`: 300 ms, one second without other typing, enough of the call on the screen. This holds for the `y` of the second step too: the key that opened it counts as typing. A `y` waits 50 ms before it acts: when a letter follows by then, also after line breaks, all of it is text, like letters that come together. After Esc or Ctrl-C nothing is stored any more. What will be remembered is always shown in full; if the window is too small for that, `y` does not work and the prompt says so.
 - The keys row wraps in narrow windows instead of losing `n`.
 
 ### Errors

@@ -26,6 +26,7 @@ test {
     _ = @import("footer.zig");
     _ = @import("view.zig");
     _ = @import("prompt.zig");
+    _ = @import("prompt_test.zig");
     _ = @import("commands.zig");
     _ = @import("permission_commands.zig");
     _ = @import("app.zig");
