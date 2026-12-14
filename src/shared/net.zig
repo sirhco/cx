@@ -153,7 +153,7 @@ pub const Fetched = struct { status: u16, body: []u8 };
 pub fn httpsProxyMessage(buf: []u8, url: []const u8) []const u8 {
     var host_buf: [std.Io.net.HostName.max_len]u8 = undefined;
     const host = if (std.Uri.parse(url)) |uri| WebTarget.hostOf(uri, &host_buf) catch "the host" else |_| "the host";
-    return std.fmt.bufPrint(buf, "https through a proxy is not supported yet; add {s} to NO_PROXY, or unset HTTPS_PROXY and ALL_PROXY", .{host}) catch "https through a proxy is not supported yet";
+    return std.fmt.bufPrint(buf, "https through a proxy is not supported yet; add {s} to NO_PROXY, or unset https_proxy, HTTPS_PROXY, all_proxy and ALL_PROXY", .{host}) catch "https through a proxy is not supported yet";
 }
 
 // ---------------------------------------------------------------- web_fetch
@@ -1000,6 +1000,8 @@ test "httpsProxyMessage names the host and nothing else of the address" {
         const m = httpsProxyMessage(&buf, c[0]);
         try std.testing.expect(std.mem.indexOf(u8, m, c[1]) != null);
         try std.testing.expect(std.mem.indexOf(u8, m, "pw") == null and std.mem.indexOf(u8, m, "secret") == null);
+        // Every variable that gives https a proxy.
+        for ([_][]const u8{ "https_proxy", "HTTPS_PROXY", "all_proxy", "ALL_PROXY" }) |name| try std.testing.expect(std.mem.indexOf(u8, m, name) != null);
     }
 }
 
