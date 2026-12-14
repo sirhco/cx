@@ -229,13 +229,7 @@ pub const Ui = struct {
                 try ui.readInput(ui.now(), ui.typed_from);
                 typed = true;
             }
-            // More that came meanwhile is read first. The time is from before the look, or what
-            // comes between the two would be too late.
-            const looked_at = ui.now();
-            if (ui.held_len > 0 and !ui.tty.hasInput()) {
-                try ui.releaseAfter(looked_at);
-                typed = typed or ui.held_len == 0;
-            }
+            if (try ui.releaseHeld()) typed = true;
             if (ui.decoder.escPending() and ui.now() - ui.input_at >= keys.esc_wait_ms) {
                 try ui.flushKeys();
                 typed = true;
@@ -353,6 +347,17 @@ pub const Ui = struct {
             ui.app.together = together;
             try ui.app.input(.{ .key = k }, ui.held_at);
         }
+    }
+
+    /// Passes on what was held long enough, unless more came meanwhile: that is read first.
+    /// Returns whether it did.
+    pub fn releaseHeld(ui: *Ui) !bool {
+        if (ui.held_len == 0) return false;
+        // Before the look, or what comes between the two would be too late.
+        const t = ui.now();
+        if (ui.tty.hasInput()) return false;
+        try ui.releaseAfter(t);
+        return ui.held_len == 0;
     }
 
     pub fn releaseAfter(ui: *Ui, t: i64) !void {

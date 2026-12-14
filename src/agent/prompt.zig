@@ -46,14 +46,14 @@ pub const LeftOut = struct {
 const max_shown_path = 200;
 
 /// Assembles the system prompt. Unreadable, missing, non-regular, or escaping instruction
-/// files are skipped; only allocation fails. Everything is allocated in `arena`.
-pub fn build(arena: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.Map, cfg: *const config.Config, policy: *const permissions.decide.Policy, root: []const u8, cwd: []const u8, now_ms: i64, left_out: *LeftOut) ![]const u8 {
+/// files are skipped; only allocation fails. `mounts`: of the session. Everything is allocated in `arena`.
+pub fn build(arena: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.Map, cfg: *const config.Config, policy: *const permissions.decide.Policy, mounts: *tools.Mounts, root: []const u8, cwd: []const u8, now_ms: i64, left_out: *LeftOut) ![]const u8 {
     var out: std.Io.Writer.Allocating = .init(arena);
     const w = &out.writer;
     try w.writeAll(std.mem.trimEnd(u8, base_prompt, "\n"));
     try writeEnv(w, root, cwd, now_ms);
 
-    var files: Files = .{ .arena = arena, .io = io, .policy = policy, .left_out = left_out };
+    var files: Files = .{ .arena = arena, .io = io, .policy = policy, .left_out = left_out, .guard = try tools.Guard.init(arena, io, env, mounts) };
     if (shared.paths.cxHome(arena, env)) |home| {
         try files.add(try std.fs.path.join(arena, &.{ home, "AGENTS.md" }), null);
     } else |_| {}
@@ -147,13 +147,15 @@ const Files = struct {
     io: std.Io,
     policy: *const permissions.decide.Policy,
     left_out: *LeftOut,
+    guard: tools.Guard,
     blocks: std.ArrayList(Block) = .empty,
     total: usize = 0,
 
     /// Reads `path` if it is a regular file that is not already included. `confine`, a real
     /// path, is set for a file that the project names: then it has to be in there, and neither
     /// be a secret file nor covered by a "deny" rule for reading, by `path` or by the path of
-    /// what was opened. Nor may a symlink on the way have the name of a secret file.
+    /// what was opened. Nor may a symlink on the way have the name of a secret file, or the
+    /// file be one of cx's own.
     fn add(self: *Files, path: []const u8, confine: ?[]const u8) !void {
         const budget = @min(max_file_bytes, max_total_bytes - self.total);
         if (budget == 0) return;
@@ -165,7 +167,7 @@ const Files = struct {
         };
         if (confine) |c| {
             if (!within(real, c)) return;
-            if (try self.whyNot(path, real)) |why| {
+            if (try self.whyNot(path, real) orelse try self.private(file)) |why| {
                 if (self.left_out.count == 0) self.left_out.* = .{ .path = path, .why = why };
                 self.left_out.count += 1;
                 return;
@@ -199,6 +201,17 @@ const Files = struct {
         }
         const covered = permissions.decide.leavesOut(self.policy.*, .{ .given = path, .real = real, .inside = true }, false);
         return if (covered) "a \"deny\" rule covers it" else null;
+    }
+
+    /// The same for cx's own files, judged as for the file tools.
+    fn private(self: *Files, file: std.Io.File) !?[]const u8 {
+        self.guard.checkOpened(file) catch |e| return switch (e) {
+            error.Canceled => error.Canceled,
+            error.PrivateState => "it is or leads to one of cx's own files",
+            // Also without file handles: the turn can go on without this file.
+            else => try std.fmt.allocPrint(self.arena, "cx cannot tell whether it is one of its own files ({t})", .{if (e == error.OwnFolder) self.guard.reason else e}),
+        };
+        return null;
     }
 
     fn secret(self: *const Files, path: []const u8) bool {
@@ -248,7 +261,8 @@ fn utf8Floor(s: []const u8) []const u8 {
 fn built(a: std.mem.Allocator, env: *const std.process.Environ.Map, cfg: *const config.Config, root: []const u8, cwd: []const u8, now_ms: i64) ![]const u8 {
     var left_out: LeftOut = .{};
     defer std.testing.expectEqual(@as(usize, 0), left_out.count) catch @panic("a file was left out");
-    return build(a, std.testing.io, env, cfg, &.{ .places = try tools.targets.places(a, std.testing.io, env, root) }, root, cwd, now_ms, &left_out);
+    var mounts: tools.Mounts = .{};
+    return build(a, std.testing.io, env, cfg, &.{ .places = try tools.targets.places(a, std.testing.io, env, root) }, &mounts, root, cwd, now_ms, &left_out);
 }
 
 test "prompt includes AGENTS.md chain as data, with caps" {
@@ -400,6 +414,7 @@ const SecretProject = struct {
     root: []const u8,
     /// Of the last `prompt`.
     left_out: LeftOut = .{},
+    mounts: tools.Mounts = .{},
 
     fn init(p: *SecretProject) !void {
         p.* = .{ .arena = .init(std.testing.allocator), .tmp = std.testing.tmpDir(.{}), .env = .init(std.testing.allocator), .base = "", .root = "" };
@@ -428,7 +443,7 @@ const SecretProject = struct {
         const a = p.arena.allocator();
         p.left_out = .{};
         const policy: permissions.decide.Policy = .{ .mode = .full_access, .user_rules = user, .project_rules = project, .places = try tools.targets.places(a, io, &p.env, p.root) };
-        return build(a, io, &p.env, &.{ .instructions = instructions }, &policy, p.root, p.root, 0, &p.left_out);
+        return build(a, io, &p.env, &.{ .instructions = instructions }, &policy, &p.mounts, p.root, p.root, 0, &p.left_out);
     }
     /// Nothing secret is in the prompt, and the user is told of `name`.
     fn leavesOut(p: *SecretProject, text: []const u8, name: []const u8) !void {
@@ -519,6 +534,107 @@ test "R10: instruction files that are not secret, and those of the user, are rea
     try p.has(try p.prompt(&.{own}, &.{deny}, &.{deny}), "repo/.env");
     try p.link("../repo/.env", "home/AGENTS.md");
     try p.has(try p.prompt(&.{}, &.{deny}, &.{deny}), "repo/.env");
+}
+
+/// CX_HOME, relative to the base of a `SecretProject`, with a secret in each private file.
+fn ownFiles(p: *SecretProject, home: []const u8) !void {
+    const a = p.arena.allocator();
+    try p.env.put("CX_HOME", try std.fs.path.join(a, &.{ p.base, home }));
+    try p.tmp.dir.createDirPath(SecretProject.io, try std.fs.path.join(a, &.{ home, "sessions/one" }));
+    for ([_][]const u8{ "auth.json", "permissions.json", "config.jsonc", "sessions/one/log.jsonl" }) |f| try p.file(try std.fs.path.join(a, &.{ home, f }), SecretProject.key);
+}
+
+test "R19: a project's instructions never name cx's own files" {
+    const io = SecretProject.io;
+    var p: SecretProject = undefined;
+    try p.init();
+    defer p.deinit();
+    try ownFiles(&p, "repo/.cx");
+    try p.link(".cx", "repo/state");
+    const own = "it is or leads to one of cx's own files";
+    for ([_][]const u8{ "auth.json", "permissions.json", "config.jsonc", "sessions/one/log.jsonl" }) |f| {
+        const name = try std.fs.path.join(p.arena.allocator(), &.{ ".cx", f });
+        try p.leavesOut(try p.prompt(&.{name}, &.{}, &.{}), name);
+        try std.testing.expectEqualStrings(own, p.left_out.why);
+        for ([_][]const u8{ ".cx", "state" }) |folder| {
+            try p.link(try std.fs.path.join(p.arena.allocator(), &.{ folder, f }), "repo/AGENTS.md");
+            try p.leavesOut(try p.prompt(&.{}, &.{}, &.{}), "AGENTS.md");
+            try std.testing.expectEqualStrings(own, p.left_out.why);
+        }
+        try p.tmp.dir.deleteFile(io, "repo/AGENTS.md");
+        // What the user's config names is read.
+        const abs = try std.fs.path.join(p.arena.allocator(), &.{ p.root, name });
+        try std.testing.expect(std.mem.indexOf(u8, try p.prompt(&.{abs}, &.{}, &.{}), SecretProject.key) != null);
+        // Hard links to files in `sessions` are not recognised.
+        if (std.mem.startsWith(u8, f, "sessions")) continue;
+        try p.tmp.dir.hardLink(try std.fs.path.join(p.arena.allocator(), &.{ "repo", name }), p.tmp.dir, "repo/AGENTS.md", io, .{});
+        try p.leavesOut(try p.prompt(&.{}, &.{}, &.{}), "AGENTS.md");
+        try std.testing.expectEqualStrings(own, p.left_out.why);
+        try p.tmp.dir.deleteFile(io, "repo/AGENTS.md");
+    }
+}
+
+test "R19: an instruction file is left out when cx cannot look at its own folder" {
+    if (std.posix.system.geteuid() == 0) return error.SkipZigTest; // root lists every folder
+    var p: SecretProject = undefined;
+    try p.init();
+    defer p.deinit();
+    try ownFiles(&p, "home");
+    try p.link("CLAUDE.md", "repo/AGENTS.md");
+    try p.tmp.dir.setFilePermissions(SecretProject.io, "home", .fromMode(0o300), .{});
+    defer p.tmp.dir.setFilePermissions(SecretProject.io, "home", .fromMode(0o700), .{}) catch {};
+    try p.leavesOut(try p.prompt(&.{}, &.{}, &.{}), "AGENTS.md");
+    try std.testing.expectEqualStrings("cx cannot tell whether it is one of its own files (AccessDenied)", p.left_out.why);
+}
+
+test "R19: ordinary projects keep their instruction files" {
+    const io = SecretProject.io;
+    const Home = enum { missing, none, outside, inside, above, linked_config };
+    for ([_]Home{ .missing, .none, .outside, .inside, .above, .linked_config }) |home| for ([_]enum { file, link, hard_link, read_only }{ .file, .link, .hard_link, .read_only }) |as| {
+        errdefer std.debug.print("{t}, {t}\n", .{ home, as });
+        var p: SecretProject = undefined;
+        try p.init();
+        defer p.deinit();
+        const a = p.arena.allocator();
+        switch (home) {
+            // Before the first start.
+            .missing => try p.env.put("CX_HOME", try std.fs.path.join(a, &.{ p.base, "user/.cx" })),
+            .none => for ([_][]const u8{ "CX_HOME", "HOME" }) |name| {
+                _ = p.env.swapRemove(name);
+            },
+            .outside => try ownFiles(&p, "home"),
+            // The home folder is the project: `.cx` is in it.
+            .inside => {
+                try ownFiles(&p, "repo/.cx");
+                _ = p.env.swapRemove("CX_HOME");
+                try p.env.put("HOME", p.root);
+            },
+            // The project is in the home folder.
+            .above => {
+                try ownFiles(&p, ".cx");
+                _ = p.env.swapRemove("CX_HOME");
+                try p.env.put("HOME", p.base);
+            },
+            // The project is where the user keeps settings.
+            .linked_config => {
+                try ownFiles(&p, "home");
+                try p.file("repo/settings.jsonc", "{}");
+                try p.link("../repo/settings.jsonc", "home/config.jsonc");
+            },
+        }
+        const text = SecretProject.key ++ " in repo/CLAUDE.md\n";
+        switch (as) {
+            .file, .read_only => try p.file("repo/AGENTS.md", text),
+            .link => try p.link("CLAUDE.md", "repo/AGENTS.md"),
+            .hard_link => try p.tmp.dir.hardLink("repo/CLAUDE.md", p.tmp.dir, "repo/AGENTS.md", io, .{}),
+        }
+        if (as == .read_only) {
+            try p.tmp.dir.setFilePermissions(io, "repo/AGENTS.md", .fromMode(0o444), .{});
+            try p.tmp.dir.setFilePermissions(io, "repo", .fromMode(0o555), .{});
+        }
+        defer p.tmp.dir.setFilePermissions(io, "repo", .fromMode(0o755), .{}) catch {};
+        try p.has(try p.prompt(&.{}, &.{}, &.{}), "repo/CLAUDE.md");
+    };
 }
 
 test "R10, R21: a project's instruction file that a deny rule for reading covers is left out" {

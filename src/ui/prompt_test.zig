@@ -370,6 +370,50 @@ test "R14, R15: a y and the rest of a word or line that comes right after it are
     }
 }
 
+test "R15: what comes while cx looks whether a y was held long enough belongs to the y" {
+    const t = try TestUi.init("");
+    defer t.deinit();
+    const ui = &t.ui;
+    // A clock on which the time is up, and the rest of the word comes right after every look at it.
+    const Clock = struct {
+        var of: *TestUi = undefined;
+        var real: std.Io = undefined;
+        var at: i64 = 0;
+        var rest: []const u8 = "";
+
+        fn now(_: ?*anyopaque, _: std.Io.Clock) std.Io.Timestamp {
+            of.pty.write(rest) catch @panic("the terminal takes nothing");
+            if (rest.len > 0) while (!of.ui.tty.hasInput()) real.sleep(.fromMilliseconds(1), .awake) catch {};
+            rest = "";
+            return .fromNanoseconds(@as(i96, at) * std.time.ns_per_ms);
+        }
+    };
+    try ask(ui, may_run);
+    try ui.paint();
+    const at = ui.now() + guard_ms + 2 * quiet_ms;
+    Clock.of = t;
+    Clock.real = ui.o.io;
+    var vtable = ui.o.io.vtable.*;
+    vtable.now = Clock.now;
+    for ([_]i64{ at, at + 5000 }, [_][]const u8{ "es", "" }) |typed_at, rest| {
+        try t.piece("y", typed_at);
+        Clock.at = typed_at + hold_ms;
+        Clock.rest = rest;
+        {
+            ui.o.io.vtable = &vtable;
+            defer ui.o.io = Clock.real;
+            try std.testing.expectEqual(rest.len == 0, try ui.releaseHeld());
+        }
+        if (rest.len == 0) break;
+        try ui.readInput(Clock.at, Clock.at);
+        try std.testing.expectEqualStrings("yes", ui.app.editor.text.items);
+        try std.testing.expectEqual(@as(usize, 0), ui.app.actions.items.len);
+    }
+    // Alone it is an answer.
+    try std.testing.expect(ui.app.actions.items[0].answer.answer == .allow);
+    ui.app.phase = .idle;
+}
+
 test "R11, R15: Esc and Ctrl-C count while a y waits for the rest of a word" {
     for ([_][]const u8{ "\x1b", "\x03" }) |stop| for ([_]bool{ false, true }) |late| {
         var r = try Turn.start(touch_made);

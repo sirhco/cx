@@ -32,6 +32,7 @@ pub const FetchJobs = tool.FetchJobs;
 pub const decodeArgs = tool.decodeArgs;
 pub const sanitized = tool.sanitized;
 pub const private_state = @import("state_guard.zig").private_state;
+pub const Guard = @import("state_guard.zig").Guard;
 pub const Registry = registry.Registry;
 pub const outputHandle = registry.outputHandle;
 
