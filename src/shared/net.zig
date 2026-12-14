@@ -236,21 +236,24 @@ pub fn siteOf(arena: std.mem.Allocator, url: []const u8) std.mem.Allocator.Error
 
 /// What an address says about where to send a request. The one check of the address itself, for
 /// `fetchWeb` and `siteOf`, so that a site has a name only when cx would ask it.
-const WebTarget = struct {
+pub const WebTarget = struct {
     uri: std.Uri,
     protocol: std.http.Client.Protocol,
     /// Without IPv6 brackets or a trailing dot.
     host: []const u8,
     port: u16,
 
+    pub const max_host = std.Io.net.HostName.max_len;
+
     /// The host may point into `buf`.
-    fn of(url: []const u8, buf: *[std.Io.net.HostName.max_len]u8) !WebTarget {
+    pub fn of(url: []const u8, buf: *[max_host]u8) !WebTarget {
         // The client writes path and query as they are: a line break in them would end the
         // request line, and a second request could follow, to another site.
         for (url) |c| if (c <= ' ' or c == 0x7f) return error.BlankInUrl;
-        const uri = try std.Uri.parse(url);
-        // As `std.http.Client` compares it, which does not know `HTTP`.
-        const protocol: std.http.Client.Protocol = if (std.mem.eql(u8, uri.scheme, "http")) .plain else if (std.mem.eql(u8, uri.scheme, "https")) .tls else return error.UnsupportedScheme;
+        var uri = try std.Uri.parse(url);
+        const protocol: std.http.Client.Protocol = if (std.ascii.eqlIgnoreCase(uri.scheme, "http")) .plain else if (std.ascii.eqlIgnoreCase(uri.scheme, "https")) .tls else return error.UnsupportedScheme;
+        // `std.http.Client` does not know `HTTP`.
+        uri.scheme = if (protocol == .tls) "https" else "http";
         if (uri.user != null or uri.password != null) return error.CredentialsInUrl;
         const host = try hostOf(uri, buf);
         const port = uri.port orelse ownPort(protocol);
@@ -970,7 +973,7 @@ test "https is refused where a proxy would get it, before anything is sent" {
         } else |e| try std.testing.expectEqual(error.HttpsProxyUnsupported, e);
         try std.testing.expectError(error.HttpsProxyUnsupported, c.postForm(gpa, "https://a.test/token", "code=dummy", 64));
         for ([_]bool{ false, true }) |private|
-            try std.testing.expectError(error.HttpsProxyUnsupported, c.fetchWeb(gpa, "https://a.test/", .{ .limit = 64, .allow_private = private }));
+            try std.testing.expectError(error.HttpsProxyUnsupported, c.fetchWeb(gpa, if (private) "https://a.test/" else "HTTPS://a.test/", .{ .limit = 64, .allow_private = private }));
         try std.testing.expectError(error.HttpsProxyUnsupported, c.check("https://a.test/"));
         // Hosts in NO_PROXY and loopback do not use it.
         for ([_][]const u8{ "https://direct.test/", "https://127.0.0.1/", "https://[::1]/", "https://LOCALHOST./" }) |u|
@@ -1175,7 +1178,7 @@ test "R17: siteOf names the host that is connected to, whatever the address make
     defer arena.deinit();
     for ([_][2][]const u8{
         .{ "http://b.com?@a.com/", "b.com" },                   .{ "http://b.com#@a.com/", "b.com" }, .{ "http://%41%2Ecom%2e/", "a.com" },
-        .{ "https://[2606:4700::ABCD]/", "[2606:4700::abcd]" },
+        .{ "https://[2606:4700::ABCD]/", "[2606:4700::abcd]" }, .{ "HTTPS://a.com:80/", "a.com:80" }, .{ "Http://a.com:80/", "a.com" },
     }) |c| try std.testing.expectEqualStrings(c[1], (try siteOf(arena.allocator(), c[0])).?);
 }
 
@@ -1229,7 +1232,7 @@ test "R17: an address that fetchWeb refuses for itself has no site" {
         .{ "http://[fe80::1%25e%0An]/", error.InvalidHostName },
         .{ "http://[fe80::1%25e%20n]/", error.InvalidHostName },
         .{ "http://[fe80::1%25\u{e9}]/", error.InvalidHostName },
-        .{ "HTTP://a.com/", error.UnsupportedScheme },
+        .{ "FTP://a.com/", error.UnsupportedScheme },
         .{ "ftp://a.com/", error.UnsupportedScheme },
     }) |t| {
         errdefer std.debug.print("{s}\n", .{t[0]});
@@ -1276,7 +1279,7 @@ test "R17: an address cannot hold a second request" {
     try std.testing.expectError(error.BlankInUrl, c.fetchWeb(gpa, two, opts));
     try std.testing.expectEqual(null, try siteOf(arena.allocator(), two));
     // The listener still waits for its first connection. Escapes reach it as they are written.
-    const escaped = try std.fmt.allocPrint(arena.allocator(), "http://127%2E0.0.1:{d}/a%0d%0aX:%20y?b%0D%0A\u{e9}", .{lb.port()});
+    const escaped = try std.fmt.allocPrint(arena.allocator(), "HTTP://127%2E0.0.1:{d}/a%0d%0aX:%20y?b%0D%0A\u{e9}", .{lb.port()});
     var res = try c.fetchWeb(gpa, escaped, opts);
     defer res.deinit(gpa);
     f.await(io);

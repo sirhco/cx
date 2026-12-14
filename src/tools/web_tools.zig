@@ -51,13 +51,20 @@ fn runFetch(ctx: *Context, args: std.json.Value) anyerror!Output {
             hops += 1;
             const to = resolveLocation(ctx.arena, url, res.location) catch
                 return failed(ctx, "{s} redirected to an invalid location", .{url});
-            if (!try sameSite(ctx.arena, url, to))
-                return failed(ctx, "{s} redirects to another site, which was not followed. To fetch it, call web_fetch with this url: {s}", .{ url, to });
+            if (try notFollowed(ctx.arena, url, to)) |what|
+                return failed(ctx, "{s} {s}, which was not followed. To fetch it, call web_fetch with this url: {s}", .{ url, what, to });
             url = to;
             continue;
         }
         return .{ .text = try render(ctx, url, &res, limit) };
     }
+}
+
+/// What a redirect from `a` to `b` does when it is not to be followed, else null.
+fn notFollowed(arena: std.mem.Allocator, a: []const u8, b: []const u8) !?[]const u8 {
+    if (try sameSite(arena, a, b)) return null;
+    // The other way round it would be followed.
+    return if (try sameSite(arena, b, a)) "redirects from https to http" else "redirects to another site";
 }
 
 /// Whether a redirect from `a` to `b` stays where the user allowed the call to go.
@@ -76,8 +83,10 @@ fn isRedirect(status: u16) bool {
     };
 }
 
-/// `location` (absolute or relative) resolved against `base`.
-fn resolveLocation(arena: std.mem.Allocator, base: []const u8, location: []const u8) ![]const u8 {
+/// `raw` (absolute or relative) resolved against `base`. Some servers write blanks as they
+/// are; they become `%20`.
+fn resolveLocation(arena: std.mem.Allocator, base: []const u8, raw: []const u8) ![]const u8 {
+    const location = try std.mem.replaceOwned(u8, arena, raw, " ", "%20");
     const base_uri = try std.Uri.parse(base);
     const buf = try arena.alloc(u8, 2 * (location.len + base.len) + 16);
     @memcpy(buf[0..location.len], location);
@@ -127,6 +136,7 @@ fn describe(ctx: *Context, url: []const u8, err: anyerror) !Output {
             var buf: [512]u8 = undefined;
             return failed(ctx, "{s} was not fetched: {s}", .{ url, net.httpsProxyMessage(&buf, url) });
         },
+        error.InvalidHostName => failed(ctx, "refused {s}: the host is not a valid name; one with other letters than a to z has to be written in its xn-- form", .{url}),
         error.CredentialsInUrl => failed(ctx, "refused {s}: URLs with a user name or password are not fetched", .{url}),
         // The registry turns both into a cancelled result.
         error.Canceled, error.Cancelled => err,
@@ -329,9 +339,9 @@ test "R24: a redirect to an address without a site is refused with the reason" {
     const blank = "the address has a blank or a control character in it";
     for ([_][2][]const u8{
         .{ "http://user@127.0.0.1:{port}/next", "URLs with a user name or password are not fetched" },
-        .{ "/a b", blank },
         .{ "/a\tb", blank },
-        .{ "http://b.com/a b", blank },
+        .{ "http://b.com/a\x0bb", blank },
+        .{ "http://b c.com/", "xn--" },
     }) |c| {
         errdefer std.debug.print("{s}\n", .{c[0]});
         var lb = try shared.net.Loopback.listen(io);
@@ -349,6 +359,99 @@ test "R24: a redirect to an address without a site is refused with the reason" {
     }
     // `sameSite` lets it go on to the hop that refuses it, also when the host is another one.
     try std.testing.expect(try sameSite(t.ctx.arena, "http://a.com/", "http://user@b.com/"));
+}
+
+test "R24: a redirect on the same site is followed with blanks in it and its scheme in capitals" {
+    const t = try TestEnv.init(32768);
+    defer t.deinit();
+    t.cfg.web_fetch.allow_private = true;
+    const io = t.ctx.io;
+    var dog = try io.concurrent(watchdog, .{io});
+    defer dog.cancel(io);
+    var lb = try shared.net.Loopback.listen(io);
+    defer lb.deinit(io);
+    var targets: [8]?[]u8 = @splat(null);
+    defer for (targets) |tg| if (tg) |x| std.testing.allocator.free(x);
+    var fut = try io.concurrent(Script.serve, .{ &lb, io, &[_][]const u8{
+        "HTTP/1.1 302 Found\r\nLocation: HTTP://127.0.0.1:{port}/a b?c  d%20\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 4\r\nConnection: close\r\n\r\ndone",
+    }, &targets });
+    defer fut.cancel(io);
+    const reg = Registry.init(&.{web_fetch});
+    const r = reg.execute(&t.ctx, .{ .id = "1", .name = "web_fetch", .args_json = try std.fmt.allocPrint(t.ctx.arena, "{{\"url\":\"HTTP://127.0.0.1:{d}/\"}}", .{lb.port()}) });
+    errdefer std.debug.print("{s}\n", .{r.content});
+    try std.testing.expectEqual(chat.ToolStatus.ok, r.status);
+    try std.testing.expectEqualStrings("/a%20b?c%20%20d%20", targets[1].?);
+    // A blank that the model writes is not corrected.
+    const own = reg.execute(&t.ctx, .{ .id = "2", .name = "web_fetch", .args_json = try std.fmt.allocPrint(t.ctx.arena, "{{\"url\":\"http://127.0.0.1:{d}/a b\"}}", .{lb.port()}) });
+    try std.testing.expect(std.mem.indexOf(u8, own.content, "the address has a blank") != null);
+}
+
+test "R24: the words for a redirect that is not followed" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    for ([_]struct { []const u8, []const u8, ?[]const u8 }{
+        .{ "https://a.com/x", "http://a.com/y", "redirects from https to http" },
+        .{ "https://a.com/x", "HTTP://A.com./y", "redirects from https to http" },
+        .{ "https://a.com/x", "http://b.com/y", "redirects to another site" },
+        .{ "http://a.com/x", "http://a.com:81/y", "redirects to another site" },
+        .{ "http://a.com/x", "https://a.com/y", null },
+        .{ "https://a.com/x", "http://u@a.com/", null },
+    }) |c| try std.testing.expectEqualDeep(c[2], try notFollowed(arena.allocator(), c[0], c[1]));
+}
+
+test "a host name that is not valid is refused with words" {
+    const t = try TestEnv.init(32768);
+    defer t.deinit();
+    const reg = Registry.init(&.{web_fetch});
+    const r = reg.execute(&t.ctx, .{ .id = "1", .name = "web_fetch", .args_json = "{\"url\":\"http://b\u{fc}cher.test/\"}" });
+    try std.testing.expectEqual(chat.ToolStatus.failed, r.status);
+    try std.testing.expect(std.mem.indexOf(u8, r.content, "xn--") != null and std.mem.indexOf(u8, r.content, "InvalidHostName") == null);
+}
+
+/// A site is where the client of the standard library would connect to, in printable ASCII, and
+/// there is none for an address that `WebTarget.of` refuses.
+fn checkSite(arena: std.mem.Allocator, url: []const u8) !void {
+    var buf: [net.WebTarget.max_host]u8 = undefined;
+    const site = try net.siteOf(arena, url) orelse
+        return if (net.WebTarget.of(url, &buf)) |_| error.SiteMissing else |_| {};
+    const to = try net.WebTarget.of(url, &buf);
+    for (site) |c| if (c <= ' ' or c >= 0x7f) return error.SiteNotPrintable;
+    for (url) |c| if (c <= ' ' or c == 0x7f) return error.BlankLetThrough;
+    const uri = try std.Uri.parse(url);
+    if (uri.user != null or uri.password != null) return error.UserLetThrough;
+    var raw_buf: [net.WebTarget.max_host]u8 = undefined;
+    const raw = try uri.host.?.toRaw(&raw_buf);
+    const host = try std.ascii.allocLowerString(arena, if (std.mem.endsWith(u8, raw, ".")) raw[0 .. raw.len - 1] else raw);
+    const own: u16 = if (std.ascii.eqlIgnoreCase(uri.scheme, "https")) 443 else 80;
+    const port = uri.port orelse own;
+    try std.testing.expectEqual(port, to.port);
+    try std.testing.expectEqualStrings(if (port == own) host else try std.fmt.allocPrint(arena, "{s}:{d}", .{ host, port }), site);
+}
+
+test "fuzz: web_address" {
+    const Probe = struct {
+        fn run(_: void, smith: *std.testing.Smith) !void {
+            var buf: [1024]u8 = undefined;
+            const in = buf[0..smith.slice(&buf)];
+            var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+            defer arena.deinit();
+            const a = arena.allocator();
+            try checkSite(a, in);
+            // An address, and on the next line a `Location` that was its answer.
+            const url, const location = std.mem.cutScalar(u8, in, '\n') orelse .{ "https://a.com/b/c?d", in };
+            try checkSite(a, url);
+            if (try net.siteOf(a, url) == null) return;
+            const to = resolveLocation(a, url, location) catch |e| return if (e == error.OutOfMemory) e;
+            if (std.mem.indexOfScalar(u8, to, ' ') != null) return error.BlankLeft;
+            try checkSite(a, to);
+        }
+    };
+    try std.testing.fuzz({}, Probe.run, .{ .corpus = &(@import("fuzz_seed").slices(.{
+        "HTTPS://A.com.:443/x?y#z",              "http://u:p@b.com:81/",         "http://[fe80::1%25en0]:81/",
+        "http://%41%2Ecom%3a/",                  "http://a.com/b/c\n../d e?f g", "https://a.com:8443/\n//b.com:0080/..",
+        "http://a.com/\nhttp:/.//b.com/%0d%0aX", "http://127.1/\n?\x00",
+    }) ++ @import("fuzz_corpus").web_address.*) });
 }
 
 test "web_fetch says what to do about https through a proxy" {
