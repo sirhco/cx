@@ -28,7 +28,7 @@ const schema =
 
 pub const web_fetch: Tool = .{
     .name = "web_fetch",
-    .description = "Fetch an http or https URL and return its content as text; HTML is converted to markdown. Follows up to 5 redirects. Private and local network addresses are refused.",
+    .description = "Fetch an http or https URL and return its content as text; HTML is converted to markdown. Follows up to 5 redirects on the same site; for another site it gives the new address. Private and local network addresses are refused.",
     .schema_json = schema,
     .effect = .net,
     .run = runFetch,
@@ -49,12 +49,24 @@ fn runFetch(ctx: *Context, args: std.json.Value) anyerror!Output {
         if (isRedirect(res.status) and res.location.len > 0) {
             if (hops == max_redirects) return failed(ctx, "stopped after {d} redirects at {s}", .{ max_redirects, url });
             hops += 1;
-            url = resolveLocation(ctx.arena, url, res.location) catch
+            const to = resolveLocation(ctx.arena, url, res.location) catch
                 return failed(ctx, "{s} redirected to an invalid location", .{url});
+            if (!try sameSite(ctx.arena, url, to))
+                return failed(ctx, "{s} redirects to another site, which was not followed. To fetch it, call web_fetch with this url: {s}", .{ url, to });
+            url = to;
             continue;
         }
         return .{ .text = try render(ctx, url, &res, limit) };
     }
+}
+
+/// Whether a redirect from `a` to `b` stays where the user allowed the call to go.
+fn sameSite(arena: std.mem.Allocator, a: []const u8, b: []const u8) !bool {
+    const x = try net.siteOf(arena, a) orelse return false;
+    // Nothing is sent to what is not a site: the next hop is refused with the reason.
+    const y = try net.siteOf(arena, b) orelse return true;
+    const unsafe = std.ascii.startsWithIgnoreCase(a, "https:") and std.ascii.startsWithIgnoreCase(b, "http:");
+    return !unsafe and std.mem.eql(u8, x, y);
 }
 
 fn isRedirect(status: u16) bool {
@@ -269,6 +281,36 @@ test "non-HTML bodies: text, binary, truncated" {
     const a2 = try std.fmt.allocPrint(t.ctx.arena, "{{\"url\":\"http://127.0.0.1:{d}/t\",\"max_bytes\":4}}", .{lb.port()});
     const r2 = reg.execute(&t.ctx, .{ .id = "2", .name = "web_fetch", .args_json = a2 });
     try std.testing.expect(std.mem.indexOf(u8, r2.content, "Status: 404\n\n\xc3\xa9t\n[response truncated at 4 bytes]") != null);
+}
+
+test "R24: a redirect to another site is not followed" {
+    const t = try TestEnv.init(32768);
+    defer t.deinit();
+    t.cfg.web_fetch.allow_private = true;
+    const io = t.ctx.io;
+    var dog = try io.concurrent(watchdog, .{io});
+    defer dog.cancel(io);
+    var first = try shared.net.Loopback.listen(io);
+    defer first.deinit(io);
+    var second = try shared.net.Loopback.listen(io);
+    defer second.deinit(io);
+    var targets: [2][8]?[]u8 = @splat(@splat(null));
+    defer for (targets) |list| for (list) |tg| if (tg) |x| std.testing.allocator.free(x);
+    const there = try std.fmt.allocPrint(t.ctx.arena, "http://127.0.0.1:{d}/secret", .{second.port()});
+    const hop = try std.fmt.allocPrint(t.ctx.arena, "HTTP/1.1 302 Found\r\nLocation: {s}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", .{there});
+    var a = try io.concurrent(Script.serve, .{ &first, io, &[_][]const u8{hop}, &targets[0] });
+    defer a.cancel(io);
+    var b = try io.concurrent(Script.serve, .{ &second, io, &[_][]const u8{hop}, &targets[1] });
+    defer b.cancel(io);
+    const reg = Registry.init(&.{web_fetch});
+    const r = reg.execute(&t.ctx, .{ .id = "1", .name = "web_fetch", .args_json = try std.fmt.allocPrint(t.ctx.arena, "{{\"url\":\"http://127.0.0.1:{d}/\"}}", .{first.port()}) });
+    try std.testing.expectEqual(chat.ToolStatus.failed, r.status);
+    try std.testing.expect(std.mem.endsWith(u8, r.content, there));
+    try std.testing.expect(targets[0][0] != null and targets[1][0] == null);
+    for ([_]struct { []const u8, []const u8, bool }{
+        .{ "http://a.com/x", "https://a.com/y", true },   .{ "https://a.com", "http://a.com", false },   .{ "https://a.com", "https://b.a.com", false },
+        .{ "https://a.com", "https://A.com.:443", true }, .{ "http://a.com", "http://a.com:81", false },
+    }) |c| try std.testing.expectEqual(c[2], try sameSite(t.ctx.arena, c[0], c[1]));
 }
 
 test "isHtml and resolveLocation" {

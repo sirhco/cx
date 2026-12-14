@@ -207,6 +207,19 @@ pub fn fetchWebFn(self: *Client, gpa: std.mem.Allocator, url: []const u8, opts: 
     return getWeb(client, gpa, uri, protocol, host, port, pin, opts.limit);
 }
 
+/// Where a request for `url` goes, as permissions name it: the host in lower case and the port,
+/// unless that is the scheme's own. Null when `fetchWeb` would not send one.
+pub fn siteOf(arena: std.mem.Allocator, url: []const u8) std.mem.Allocator.Error!?[]const u8 {
+    const uri = std.Uri.parse(url) catch return null;
+    const own: u16 = if (std.ascii.eqlIgnoreCase(uri.scheme, "http")) 80 else if (std.ascii.eqlIgnoreCase(uri.scheme, "https")) 443 else return null;
+    var buf: [std.Io.net.HostName.max_len]u8 = undefined;
+    const host = try std.ascii.allocLowerString(arena, hostOf(uri, &buf) catch return null);
+    const port = uri.port orelse own;
+    const v6 = std.mem.indexOfScalar(u8, host, ':') != null;
+    if (port == own) return if (v6) try std.fmt.allocPrint(arena, "[{s}]", .{host}) else host;
+    return try if (v6) std.fmt.allocPrint(arena, "[{s}]:{d}", .{ host, port }) else std.fmt.allocPrint(arena, "{s}:{d}", .{ host, port });
+}
+
 /// The URI's host without IPv6 brackets or a trailing dot.
 fn hostOf(uri: std.Uri, buf: *[std.Io.net.HostName.max_len]u8) ![]const u8 {
     const component = uri.host orelse return error.UriMissingHost;
@@ -1020,6 +1033,16 @@ test "fetchWeb refuses private hosts, other schemes and userinfo before connecti
     try std.testing.expectError(error.UnsupportedScheme, c.fetchWeb(gpa, "file:///etc/passwd", opts));
     try std.testing.expectError(error.UnsupportedScheme, c.fetchWeb(gpa, "ftp://example.com/", opts));
     try std.testing.expectError(error.CredentialsInUrl, c.fetchWeb(gpa, "http://user:pw@example.com/", opts));
+}
+
+test "R17: siteOf names the host that is connected to, whatever the address makes of it" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    for ([_][2][]const u8{
+        .{ "http://a.com@b.com/", "b.com" },                    .{ "http://a.com:80@b.com:81/", "b.com:81" }, .{ "http://b.com?@a.com/", "b.com" },
+        .{ "http://b.com#@a.com/", "b.com" },                   .{ "http://%41%2Ecom%2e/", "a.com" },         .{ "http://a.com%3A81/", "[a.com:81]" },
+        .{ "https://[2606:4700::ABCD]/", "[2606:4700::abcd]" },
+    }) |c| try std.testing.expectEqualStrings(c[1], (try siteOf(arena.allocator(), c[0])).?);
 }
 
 test "a pinned connection goes to the checked address and keeps the host name" {
