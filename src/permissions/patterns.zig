@@ -23,10 +23,18 @@ pub const Places = struct {
 const max_work = 19_000;
 
 pub fn rule(r_: types.Rule, t: Target, at: Places) Match {
+    if (t.subject == .other and t.danger != null) return ofUnknown(r_);
     const reads = if (t.subject == .command) ofReads(r_, t.subject.command, at) else .no;
     if (reads == .yes) return .yes;
     const m = ofSubject(r_, t, at);
     return if (m == .no) reads else m;
+}
+
+/// For a call of which cx cannot tell what it touches.
+fn ofUnknown(r: types.Rule) Match {
+    if (r.action == .allow) return .no;
+    const everything = r.tool == .any and !r.unclear and (r.pattern == null or onlyStar(r.pattern.?));
+    return if (everything) .yes else .maybe;
 }
 
 /// Whether a command that reads a file can match `r`, too.

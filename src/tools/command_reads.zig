@@ -20,6 +20,8 @@ pub const Reads = struct {
     list: std.ArrayList(Target.Read) = .empty,
     /// There is more than `list` has.
     cut: bool,
+    /// It is not known where one of `list` leads, so each rule may match.
+    unresolved: bool = false,
     seen: std.StringHashMapUnmanaged(void) = .empty,
     /// Where the command runs that is looked at, and where an earlier one did.
     folders: std.ArrayList([]const u8) = .empty,
@@ -97,7 +99,10 @@ fn enter(out: *Reads, words: []const []const u8, how: How, sure: bool) !void {
         // The shell takes a `..` out by its text.
         const folder = try std.fs.path.resolvePosix(a, &.{ f, t });
         if (folder.len > std.Io.Dir.max_path_bytes or std.mem.indexOfScalar(u8, folder, 0) != null) continue;
-        const st = std.Io.Dir.cwd().statFile(c.ctx.io, folder, .{}) catch |e| if (e == error.Canceled) return e else null;
+        const st = std.Io.Dir.cwd().statFile(c.ctx.io, folder, .{}) catch |e| failed: {
+            try state_guard.passOn(e);
+            break :failed null;
+        };
         if (st == null or st.?.kind != .directory) there = false;
         try add(out, &now, folder);
         try add(out, &out.past, folder);
@@ -213,6 +218,7 @@ fn file(out: *Reads, text: []const u8, how: How) !void {
         const abs = try c.absolute(full);
         const opened = try c.openedBy(if (full.len == 0) "." else full);
         const real = if (opened) |o| try state_guard.realPath(a, c.ctx.io, o) else null;
+        if (real == null) out.unresolved = true;
         var kind: ?std.Io.File.Kind = null;
         const in = try c.examine(if (full.len == 0) "." else full, &kind);
         try out.list.append(a, .{

@@ -130,3 +130,47 @@ fn byMode(mode: types.Mode, t: Target) Verdict {
         .web, .other => return ask,
     }
 }
+
+test "R6, R21: each rule may be about a call of which cx cannot tell what it touches" {
+    const at: patterns.Places = .{ .root = "/p", .real_root = "/p", .home = null };
+    const unknown: Target = .{ .subject = .other, .text = "shell", .danger = "cx cannot tell what it touches" };
+    const plain: Target = .{ .subject = .other, .text = "mcp" };
+    const C = struct { types.Rule, Verdict, Verdict };
+    const run: Verdict = .{ .decision = .allow, .why = .mode };
+    for ([_]types.Tool{ .read, .edit, .shell, .web, .any }) |tool| for ([_]types.Rule{
+        .{ .tool = tool, .pattern = "a", .action = .deny },
+        .{ .tool = tool, .pattern = "a", .action = .deny, .unclear = true },
+    }) |r| for ([_]bool{ false, true }) |project| {
+        errdefer std.debug.print("{t} {} {}\n", .{ tool, r.unclear, project });
+        const p: Policy = .{ .mode = .full_access, .user_rules = if (project) &.{} else &.{r}, .project_rules = if (project) &.{r} else &.{}, .places = at };
+        const v = decide(p, &.{unknown});
+        try std.testing.expect(v.decision == .ask and v.why == .unverified);
+        // The danger is told where it counts.
+        var q = p;
+        q.mode = .auto;
+        try std.testing.expect(decide(q, &.{unknown}).why == .danger);
+        if (!r.unclear) try std.testing.expectEqual(run, decide(p, &.{plain}));
+    };
+    const all: types.Rule = .{ .tool = .any, .action = .deny };
+    const star: types.Rule = .{ .tool = .any, .pattern = "*", .action = .deny };
+    const shell: types.Rule = .{ .tool = .shell, .action = .deny };
+    const unclear: types.Rule = .{ .tool = .any, .action = .deny, .unclear = true };
+    const ask: types.Rule = .{ .tool = .read, .pattern = "a", .action = .ask };
+    const allow: types.Rule = .{ .tool = .any, .action = .allow };
+    for ([_]C{
+        .{ all, .{ .decision = .deny, .why = .{ .user_rule = all } }, .{ .decision = .deny, .why = .{ .user_rule = all } } },
+        .{ star, .{ .decision = .deny, .why = .{ .user_rule = star } }, .{ .decision = .deny, .why = .{ .user_rule = star } } },
+        .{ shell, .{ .decision = .ask, .why = .{ .unverified = shell } }, run },
+        .{ unclear, .{ .decision = .ask, .why = .{ .unverified = unclear } }, .{ .decision = .ask, .why = .{ .unverified = unclear } } },
+        .{ ask, .{ .decision = .ask, .why = .{ .user_rule = ask } }, run },
+        .{ allow, run, .{ .decision = .allow, .why = .{ .user_rule = allow } } },
+    }) |c| {
+        errdefer std.debug.print("{t} {t} {?s}\n", .{ c[0].tool, c[0].action, c[0].pattern });
+        const p: Policy = .{ .mode = .full_access, .user_rules = &.{c[0]}, .session_approvals = &.{ .edits, .{ .site = "" }, .{ .command = .{ .words = &.{}, .start = true } }, .{ .folder = .{ .path = "/", .edit = false } } }, .places = at };
+        try std.testing.expectEqualDeep(c[1], decide(p, &.{unknown}));
+        try std.testing.expectEqualDeep(c[2], decide(p, &.{plain}));
+        const offers = try @import("suggest.zig").offers(std.testing.failing_allocator, p, &.{unknown}, c[1]);
+        try std.testing.expect(offers.session == null and offers.project == null);
+    }
+    try std.testing.expectEqual(run, decide(.{ .mode = .full_access, .places = at }, &.{unknown}));
+}

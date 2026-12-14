@@ -6,6 +6,18 @@ pub fn cxHome(gpa: std.mem.Allocator, env: *const std.process.Environ.Map) ![]u8
     return std.fs.path.join(gpa, &.{ home, ".cx" });
 }
 
+/// Makes a relative `CX_HOME` absolute, once when cx starts: the folder that it is relative to can
+/// disappear later, and commands run in another one.
+pub fn makeHomeAbsolute(gpa: std.mem.Allocator, io: std.Io, env: *std.process.Environ.Map) !void {
+    const home = env.get("CX_HOME") orelse return;
+    if (home.len == 0 or std.fs.path.isAbsolute(home)) return;
+    const cwd = try cwdAlloc(gpa, io);
+    defer gpa.free(cwd);
+    const abs = try std.fs.path.resolve(gpa, &.{ cwd, home });
+    defer gpa.free(abs);
+    try env.put("CX_HOME", abs);
+}
+
 pub fn cwdAlloc(gpa: std.mem.Allocator, io: std.Io) ![:0]u8 {
     return std.Io.Dir.cwd().realPathFileAlloc(io, ".", gpa);
 }
@@ -37,6 +49,22 @@ test "cxHome prefers CX_HOME then HOME/.cx" {
     const b = try cxHome(gpa, &env);
     defer gpa.free(b);
     try std.testing.expectEqualStrings("/tmp/cxh", b);
+}
+
+test "a relative CX_HOME stays the same folder when the current one is gone" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var env: std.process.Environ.Map = .init(gpa);
+    defer env.deinit();
+    const cwd = try cwdAlloc(gpa, io);
+    defer gpa.free(cwd);
+    const up = try std.fs.path.join(gpa, &.{ std.fs.path.dirname(cwd).?, "home" });
+    defer gpa.free(up);
+    for ([_]struct { ?[]const u8, ?[]const u8 }{ .{ null, null }, .{ "", "" }, .{ "/a/../b", "/a/../b" }, .{ "../home", up } }) |c| {
+        if (c[0]) |x| try env.put("CX_HOME", x);
+        try makeHomeAbsolute(gpa, io, &env);
+        if (c[1]) |want| try std.testing.expectEqualStrings(want, env.get("CX_HOME").?) else try std.testing.expectEqual(null, env.get("CX_HOME"));
+    }
 }
 
 test "projectRoot walks up to the directory holding .git" {

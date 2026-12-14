@@ -85,6 +85,16 @@ pub const Mounts = struct {
     }
 };
 
+/// Fails for an error that says nothing about what was looked at, only that cx was stopped or that
+/// the system has no memory or no file handles left: no check may take that for an answer.
+pub fn passOn(e: anyerror) error{ Canceled, OutOfMemory }!void {
+    return switch (e) {
+        error.Canceled => error.Canceled,
+        error.OutOfMemory, error.SystemResources, error.ProcessFdQuotaExceeded, error.SystemFdQuotaExceeded => error.OutOfMemory,
+        else => {},
+    };
+}
+
 const Id = struct {
     dev: u64,
     ino: u64,
@@ -106,7 +116,7 @@ const Info = struct {
 
 /// What `path`, relative to the folder `dir`, is; `dir` itself when `path` is empty. Null when
 /// it does not exist. Asks the system itself because `std.Io.File.Stat` has no device.
-fn info(dir: std.posix.fd_t, path: []const u8, through: bool) (SystemError || error{Undecided})!?Info {
+fn info(dir: std.posix.fd_t, path: []const u8, through: bool) (SystemError || error{ OutOfMemory, Undecided })!?Info {
     const name = std.posix.toPosixPath(path) catch return error.NameTooLong;
     while (true) {
         var st: if (is_linux) linux.Statx else std.c.Stat = undefined;
@@ -121,6 +131,7 @@ fn info(dir: std.posix.fd_t, path: []const u8, through: bool) (SystemError || er
             .ACCES, .PERM => return error.AccessDenied,
             .LOOP => return error.SymLinkLoop,
             .NAMETOOLONG => return error.NameTooLong,
+            .NOMEM, .NOBUFS, .MFILE, .NFILE => return error.OutOfMemory,
             else => return error.Undecided,
         }
         const mode: std.posix.mode_t = st.mode;
@@ -269,9 +280,8 @@ pub const Guard = struct {
 
     /// For an error met while looking at cx's own folder instead of at what was asked for.
     fn own(self: *Guard, e: anyerror) error{ Canceled, OutOfMemory, OwnFolder } {
+        try passOn(e);
         switch (e) {
-            error.Canceled => return error.Canceled,
-            error.OutOfMemory => return error.OutOfMemory,
             error.Undecided => self.reason = error.Unexpected, // `info` does not say more
             else => self.reason = e,
         }
@@ -365,7 +375,11 @@ pub const Guard = struct {
             if (!privateName(entry.name)) continue;
             // A link, and what it leads to.
             for ([_]bool{ false, true }) |through| {
-                const f = info(dir.handle, entry.name, through) catch |e| if (through) continue else return self.own(e);
+                const f = info(dir.handle, entry.name, through) catch |e| {
+                    if (!through) return self.own(e);
+                    try passOn(e);
+                    continue;
+                };
                 if (f == null or f.?.kind == .folder) continue;
                 if (id != null and f.?.id.is(id.?)) found = true;
                 if (self.known.items.len < max_known_files) {
@@ -481,9 +495,8 @@ pub const Guard = struct {
 
 /// What an error of `std.Io` means for a check of what was asked for.
 fn undecided(e: anyerror) (SystemError || error{ Canceled, OutOfMemory, Undecided }) {
+    try passOn(e);
     return switch (e) {
-        error.Canceled => error.Canceled,
-        error.OutOfMemory => error.OutOfMemory,
         error.AccessDenied, error.PermissionDenied => error.AccessDenied,
         error.SymLinkLoop => error.SymLinkLoop,
         error.NameTooLong => error.NameTooLong,
@@ -534,12 +547,19 @@ fn follow(arena: std.mem.Allocator, io: std.Io, abs: []const u8, sure: *bool) ![
     var hops: usize = 0;
     var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
     while (true) {
+        // realpath fails there in a way that ends a debug build.
+        if (builtin.os.tag == .macos and std.mem.startsWith(u8, path, "/.resolve/")) {
+            sure.* = false;
+            return abs;
+        }
         if (std.Io.Dir.realPathFileAbsoluteAlloc(io, path, arena)) |r| {
             return if (tail.len == 0) r else try std.fs.path.resolvePosix(arena, &.{ r, tail });
         } else |e| switch (e) {
-            error.OutOfMemory, error.Canceled => return e,
             error.FileNotFound, error.NotDir => {},
-            else => sure.* = false,
+            else => {
+                try passOn(e);
+                sure.* = false;
+            },
         }
         const dir = std.fs.path.dirnamePosix(path) orelse
             return if (tail.len == 0) path else try std.fs.path.join(arena, &.{ path, tail });
@@ -551,7 +571,7 @@ fn follow(arena: std.mem.Allocator, io: std.Io, abs: []const u8, sure: *bool) ![
             hops += 1;
             path = if (buf[0] == '/') try arena.dupe(u8, buf[0..n]) else try std.fs.path.join(arena, &.{ dir, buf[0..n] });
             continue;
-        } else |e| if (e == error.Canceled) return error.Canceled;
+        } else |e| try passOn(e);
         const base = std.fs.path.basenamePosix(path);
         tail = if (tail.len == 0) base else try std.fs.path.join(arena, &.{ base, tail });
         path = dir;

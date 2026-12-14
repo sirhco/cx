@@ -48,13 +48,14 @@ pub fn places(arena: std.mem.Allocator, io: std.Io, env: *const std.process.Envi
 /// refuse: `Facts.without` says which, and nothing else comes without one.
 /// Fails only with `error.OutOfMemory` and `error.Canceled`.
 pub fn collect(ctx: *Context, at: Places, t: tool.Tool, call: chat.ToolCall) error{ OutOfMemory, Canceled }!Facts {
-    const facts = collectAny(ctx, at, t, call) catch |e| return switch (e) {
-        error.OutOfMemory => error.OutOfMemory,
-        error.Canceled => error.Canceled,
-        // The arguments: the tool tells what is wrong with them.
-        error.InvalidArguments, error.InvalidPatch => refused,
-        // Not known what it touches: that is for the user to decide, whatever is allowed.
-        else => unknown(ctx, t, e),
+    const facts = collectAny(ctx, at, t, call) catch |e| {
+        try state_guard.passOn(e);
+        return switch (e) {
+            // The arguments: the tool tells what is wrong with them.
+            error.InvalidArguments, error.InvalidPatch => refused,
+            // Not known what it touches: that is for the user to decide, whatever is allowed.
+            else => unknown(ctx, t, e),
+        };
     };
     return withReason(ctx, t, facts);
 }
@@ -147,7 +148,7 @@ pub const Collector = struct {
         if (edit) p.guarded = permissions.patterns.guarded(abs) or permissions.patterns.guarded(p.real);
         if (std.Io.Dir.cwd().statFile(c.ctx.io, abs, .{})) |st| {
             p.folder = st.kind == .directory;
-        } else |e| if (e == error.Canceled) return e;
+        } else |e| try state_guard.passOn(e); // the tool cannot open it either
         // A link that is removed leaves the file that it leads to alone, but a move reads it.
         const is_secret = c.secret(abs) or c.secret(p.real) or (if (followed) |f| c.secret(f) else false);
         try c.targets.append(a, .{
@@ -162,10 +163,9 @@ pub const Collector = struct {
     /// rule may have that one. `place`: the name as given, for what does not exist.
     fn itself(c: *Collector, abs: []const u8, place: ?[]const u8, followed: ?[]const u8) !?[]const u8 {
         const io = c.ctx.io;
-        const st = std.Io.Dir.cwd().statFile(io, abs, .{ .follow_symlinks = false }) catch |e| return switch (e) {
-            error.Canceled => e,
-            error.FileNotFound, error.NotDir => place,
-            else => null,
+        const st = std.Io.Dir.cwd().statFile(io, abs, .{ .follow_symlinks = false }) catch |e| {
+            try state_guard.passOn(e);
+            return if (e == error.FileNotFound or e == error.NotDir) place else null;
         };
         if (st.kind != .sym_link) return followed;
         var flags: std.posix.O = .{ .CLOEXEC = true };
@@ -173,10 +173,17 @@ pub const Collector = struct {
             flags.PATH = true;
             flags.NOFOLLOW = true;
         } else flags.SYMLINK = true;
-        const link: std.Io.File = .{ .handle = std.posix.openat(std.posix.AT.FDCWD, abs, flags, 0) catch return null, .flags = .{ .nonblocking = false } };
+        const fd = std.posix.openat(std.posix.AT.FDCWD, abs, flags, 0) catch |e| {
+            try state_guard.passOn(e);
+            return null;
+        };
+        const link: std.Io.File = .{ .handle = fd, .flags = .{ .nonblocking = false } };
         defer link.close(io);
         var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
-        const n = link.realPath(io, &buf) catch |e| return if (e == error.Canceled) e else null;
+        const n = link.realPath(io, &buf) catch |e| {
+            try state_guard.passOn(e);
+            return null;
+        };
         return try c.ctx.arena.dupe(u8, buf[0..n]);
     }
 
@@ -228,7 +235,7 @@ pub const Collector = struct {
         if (if (c.ctx.policy) |p| p.asksAboutReading() else true) {
             const reads = try command_reads.collect(c, text, all, if (all.parsed) plain else null);
             out.reads = reads.list.items;
-            out.reads_cut = reads.cut;
+            out.reads_cut = reads.cut or reads.unresolved;
         }
         try c.targets.append(a, .{ .text = text, .danger = why, .subject = .{ .command = out } });
     }
@@ -301,7 +308,9 @@ pub const Collector = struct {
             error.OutOfMemory, error.Canceled => return e,
             // Any file may be one of its private ones.
             error.OwnFolder => return try std.fmt.allocPrint(a, "cx cannot check its own folder ({t})", .{c.guard.reason}),
-            else => false, // a commit message, for example
+            // The system lets nobody open it under that name: a commit message, for example.
+            error.AccessDenied, error.SymLinkLoop, error.NameTooLong => false,
+            else => return "cx cannot tell what a name in it is",
         };
         return if (private) state_guard.private_state else null;
     }
@@ -335,11 +344,10 @@ pub const Collector = struct {
         if (std.Io.Dir.cwd().statFile(c.ctx.io, abs, .{})) |st| {
             what.* = st.kind;
             return true;
-        } else |e| return switch (e) {
-            error.Canceled => e,
-            error.FileNotFound, error.NotDir => true,
-            else => false,
-        };
+        } else |e| {
+            try state_guard.passOn(e);
+            return e == error.FileNotFound or e == error.NotDir;
+        }
     }
 
     /// For the approval of a program with any files of the project.
@@ -424,9 +432,15 @@ pub const Collector = struct {
         while (dirs.next()) |dir| {
             if (dir.len == 0 or dir[0] != '/') return false; // depends on the folder it runs in
             const file = try std.fs.path.join(a, &.{ dir, name });
-            std.Io.Dir.cwd().access(c.ctx.io, file, .{ .execute = true }) catch |e| if (e == error.Canceled) return e else continue;
+            std.Io.Dir.cwd().access(c.ctx.io, file, .{ .execute = true }) catch |e| {
+                try state_guard.passOn(e);
+                continue;
+            };
             // A shell passes over a folder with that name.
-            const st = std.Io.Dir.cwd().statFile(c.ctx.io, file, .{}) catch |e| if (e == error.Canceled) return e else continue;
+            const st = std.Io.Dir.cwd().statFile(c.ctx.io, file, .{}) catch |e| {
+                try state_guard.passOn(e);
+                continue;
+            };
             if (st.kind != .file) continue;
             const real = try state_guard.realPath(a, c.ctx.io, file) orelse return false;
             const real_dir = try state_guard.realPath(a, c.ctx.io, dir) orelse return false;
@@ -1002,9 +1016,24 @@ test "what cannot be checked asks, also when everything is allowed" {
         try std.process.setCurrentDir(io, gone);
         defer std.process.setCurrentDir(io, was) catch @panic("cannot go back");
         try f.t.tmp.dir.deleteDir(io, "gone");
-        for ([_][2][]const u8{ .{ "shell", "{\"command\":\"ls\"}" }, .{ "read", "{\"path\":\"a\"}" } }) |c| try asks(policy, (try f.facts(c[0], c[1])).targets, "FileNotFound");
+        for ([_][2][]const u8{ .{ "shell", "{\"command\":\"ls\"}" }, .{ "read", "{\"path\":\"a\"}" } }) |c| {
+            const targets = (try f.facts(c[0], c[1])).targets;
+            try asks(policy, targets, "FileNotFound");
+            const v = decide.decide(.{ .mode = .full_access, .user_rules = &.{.{ .tool = .read, .pattern = "x", .action = .deny }}, .places = f.at }, targets);
+            try std.testing.expect(v.decision == .ask and v.why == .unverified);
+        }
     }
+    // A name that the guard does not decide about, though the system opens it.
+    if (builtin.os.tag == .macos) try asks(policy, &.{try f.shell(try std.mem.concat(f.t.ctx.arena, u8, &.{ "ls /.resolve/1", f.t.root }))}, "cannot tell what a name in it is");
     if (std.posix.system.geteuid() == 0) return; // root reads everything
+    // Where `shut/x` leads is not known, so it may be what a rule is about.
+    try f.t.writeProjectFile("shut/x", "");
+    var shut = try f.t.tmp.dir.openDir(io, "repo/shut", .{ .iterate = true });
+    defer shut.close(io);
+    try shut.setPermissions(io, .fromMode(0));
+    defer shut.setPermissions(io, .fromMode(0o700)) catch {};
+    for ([_]struct { permissions.RuleTool, permissions.Decision }{ .{ .read, .ask }, .{ .edit, .allow } }) |c|
+        try std.testing.expectEqual(c[1], decide.decide(.{ .mode = .full_access, .user_rules = &.{.{ .tool = c[0], .pattern = "gen/", .action = .deny }}, .places = f.at }, &.{try f.shell("cat shut/x")}).decision);
     try f.t.writeProjectFile("a.c", "");
     try std.testing.expect((try f.shell("cat a.c")).subject.command.read_only);
     var home = try f.t.tmp.dir.openDir(io, "home", .{ .iterate = true });

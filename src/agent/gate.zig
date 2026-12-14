@@ -18,7 +18,7 @@ pub const denied_rule_asks_text = "permission required: a rule in the config ask
 pub const denied_danger_text = "permission required: this call is dangerous or touches secret files, which --yes does not approve, and no one could be asked, so it did not run";
 pub const denied_unverified_text = "permission required: a \"deny\" rule may cover this call and cx cannot tell; only the user can allow it, so it did not run";
 pub const denied_by_user_rule_text = "permission denied by a rule in the user's config: this call did not run";
-pub const out_of_memory_text = "not run: out of memory while checking the permission";
+pub const out_of_memory_text = "not run: out of memory or file handles while checking the permission";
 /// Most bytes of a project's pattern shown to the model.
 const max_shown_pattern = 200;
 
@@ -625,4 +625,59 @@ test "a call that was let through for its refusal does nothing when its tool acc
     }
     try std.testing.expectError(error.FileNotFound, h.tmp.dir.access(h.io, "repo/ran", .{}));
     try h.tmp.dir.access(h.io, "repo/gone", .{});
+}
+
+test "R6, R10: without file handles a call that asks or is denied does not run" {
+    const h = try LoopHarness.init("", 10, &.{});
+    defer h.deinit();
+    const io = h.io;
+    for ([_][]const u8{ "repo/.cx/sessions", "repo/gen" }) |p| try h.tmp.dir.createDirPath(io, p);
+    for ([_][]const u8{ "repo/gen/b", "repo/gen/.env" }) |p| try h.tmp.dir.writeFile(io, .{ .sub_path = p, .data = "x" });
+    for ([_][2][]const u8{ .{ "gen/b", "repo/lnk" }, .{ "gen", "repo/dir" }, .{ "gen/.env", "repo/notes" }, .{ "../a", "repo/gen/to_a" } }) |l| try h.tmp.dir.symLink(io, l[0], l[1], .{});
+    try h.env.put("CX_HOME", try std.fs.path.join(h.history_arena.allocator(), &.{ h.root, ".cx" }));
+    try h.env.put("PATH", "/usr/bin:/bin"); // or no command is read-only
+    const deny = [_]permissions.Rule{ .{ .tool = .read, .pattern = "gen/", .action = .deny }, .{ .tool = .edit, .pattern = "gen/", .action = .deny } };
+    const t = h.turn();
+    var without: usize = 0;
+    for ([_]struct { []const u8, []const u8, permissions.Mode, permissions.Decision }{
+        .{ "shell", "{\"command\":\"ls .cx/sessions\"}", .auto, .ask },
+        .{ "shell", "{\"command\":\"cat notes\"}", .auto, .ask },
+        .{ "shell", "{\"command\":\"cat lnk\"}", .full_access, .deny },
+        .{ "shell", "{\"command\":\"cd dir && cat b\"}", .full_access, .deny },
+        .{ "shell", "{\"command\":\"cat dir/../lnk\"}", .full_access, .deny },
+        .{ "read", "{\"path\":\"lnk\"}", .full_access, .deny },
+        .{ "grep", "{\"path\":\"dir\",\"pattern\":\"x\"}", .full_access, .deny },
+        .{ "write", "{\"path\":\"dir/new\",\"content\":\"x\"}", .full_access, .deny },
+        .{ "apply_patch", "{\"patch\":\"*** Begin Patch\\n*** Delete File: dir/b\\n*** End Patch\"}", .full_access, .deny },
+        .{ "apply_patch", "{\"patch\":\"*** Begin Patch\\n*** Delete File: dir/to_a\\n*** End Patch\"}", .full_access, .deny },
+    }) |c| {
+        h.permissions.user_rules = if (c[3] == .deny) &deny else &.{};
+        h.permissions.setMode(c[2]);
+        const tool = for (tools.builtin(&h.cfg)) |x| {
+            if (std.mem.eql(u8, x.name, c[0])) break x;
+        } else unreachable;
+        // How many may be open at once; they are numbered from the lowest free one. Null: no limit.
+        for ([_]?u32{ null, 0, 1, 2, 3 }) |handles| {
+            errdefer std.debug.print("{s} {s}, {?d} handles\n", .{ c[0], c[1], handles });
+            var arena = std.heap.ArenaAllocator.init(h.gpa);
+            defer arena.deinit();
+            var ctx: tools.Context = .{ .gpa = h.gpa, .io = io, .arena = arena.allocator(), .env = t.env, .root = t.root, .cfg = t.cfg, .session = t.session, .reads = &t.tool_state.reads, .todos = &t.tool_state.todos, .cancel = t.cancel, .net = t.net, .shells = &t.tool_state.shells, .fetches = &t.tool_state.fetches, .mounts = &t.tool_state.mounts, .asker = null };
+            const was = try std.posix.getrlimit(.NOFILE);
+            if (handles) |n| {
+                const free = try std.posix.openat(std.posix.AT.FDCWD, "/", .{}, 0);
+                (std.Io.File{ .handle = free, .flags = .{ .nonblocking = false } }).close(io);
+                try std.posix.setrlimit(.NOFILE, .{ .cur = @intCast(@as(u32, @intCast(free)) + n), .max = was.max });
+            }
+            // Tests run one after the other, and nothing else is opened before the limit is back.
+            const judged = judge(&h.permissions, &ctx, tool, .{ .id = "1", .name = c[0], .args_json = c[1] });
+            std.posix.setrlimit(.NOFILE, was) catch @panic("the limit stays");
+            const j = judged catch |e| {
+                try std.testing.expect(e == error.OutOfMemory and handles != null);
+                without += 1;
+                continue;
+            };
+            try std.testing.expectEqual(c[3], j.verdict.decision);
+        }
+    }
+    try std.testing.expect(without > 0);
 }
