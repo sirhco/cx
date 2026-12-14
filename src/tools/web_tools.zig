@@ -39,6 +39,7 @@ const Args = struct { url: []const u8, max_bytes: ?i64 = null };
 fn runFetch(ctx: *Context, args: std.json.Value) anyerror!Output {
     const a = try tool_mod.decodeArgs(Args, ctx, args);
     if (a.url.len > max_url_bytes) return tool_mod.invalid(ctx, "invalid arguments: url is longer than {d} bytes", .{max_url_bytes});
+    try tool_mod.checkRefused(ctx);
     const limit: usize = @intCast(std.math.clamp(a.max_bytes orelse default_max_bytes, 1, max_max_bytes));
     const opts: net.WebOptions = .{ .limit = limit, .allow_private = ctx.cfg.web_fetch.allow_private };
     var url: []const u8 = a.url;

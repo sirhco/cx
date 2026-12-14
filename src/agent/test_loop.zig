@@ -185,3 +185,41 @@ pub const LoopHarness = struct {
         try std.testing.expectEqual(h.history.items.len, hist.messages.len);
     }
 };
+
+/// Fails one allocation, the one after `left` others, and no later one. Nothing grows in place, so
+/// that all that needs more memory allocates.
+pub const FailOnce = struct {
+    child: std.mem.Allocator,
+    left: usize,
+    failed: bool = false,
+    mutex: std.Io.Mutex = .init,
+
+    pub fn allocator(self: *FailOnce) std.mem.Allocator {
+        return .{ .ptr = self, .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = free } };
+    }
+    fn of(ctx: *anyopaque) *FailOnce {
+        return @ptrCast(@alignCast(ctx));
+    }
+    fn alloc(ctx: *anyopaque, len: usize, a: std.mem.Alignment, ra: usize) ?[*]u8 {
+        const self = of(ctx);
+        {
+            self.mutex.lockUncancelable(std.testing.io);
+            defer self.mutex.unlock(std.testing.io);
+            if (self.left == 0 and !self.failed) {
+                self.failed = true;
+                return null;
+            }
+            self.left -|= 1;
+        }
+        return self.child.rawAlloc(len, a, ra);
+    }
+    fn resize(ctx: *anyopaque, m: []u8, a: std.mem.Alignment, n: usize, ra: usize) bool {
+        return n <= m.len and of(ctx).child.rawResize(m, a, n, ra);
+    }
+    fn remap(ctx: *anyopaque, m: []u8, a: std.mem.Alignment, n: usize, ra: usize) ?[*]u8 {
+        return if (n <= m.len) of(ctx).child.rawRemap(m, a, n, ra) else null;
+    }
+    fn free(ctx: *anyopaque, m: []u8, a: std.mem.Alignment, ra: usize) void {
+        of(ctx).child.rawFree(m, a, ra);
+    }
+};

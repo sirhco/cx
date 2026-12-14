@@ -56,6 +56,8 @@ pub const Context = struct {
     /// The paths that a decision was made about, as they were then. A file tool fails when
     /// it opens something else under one of them.
     decided: []const Decided = &.{},
+    /// The call was let through without a decision, as the tool will not accept its arguments.
+    refused: bool = false,
     /// What a walk must respect; null outside of turns.
     policy: ?*const permissions.decide.Policy = null,
     /// The repository that was checked, for a git command that runs because it only reads.
@@ -101,16 +103,22 @@ pub fn outputCap(ctx: *const Context) usize {
 }
 
 /// Parses `args` into `T` (unknown fields ignored). Strings in the result may point into
-/// `args`. On failure sets `ctx.arg_error` and returns `error.InvalidArguments`.
+/// `args`. Sets `ctx.arg_error` and returns `error.InvalidArguments` when they do not fit, which
+/// is never said of a lack of memory: `targets.collect` lets such a call through to its refusal.
 pub fn decodeArgs(comptime T: type, ctx: *Context, args: std.json.Value) !T {
     return std.json.parseFromValueLeaky(T, ctx.arena, args, .{ .ignore_unknown_fields = true }) catch |e|
-        return invalid(ctx, "invalid arguments ({t}); call the tool again with arguments matching its schema", .{e});
+        return if (e == error.OutOfMemory) error.OutOfMemory else invalid(ctx, "invalid arguments ({t}); call the tool again with arguments matching its schema", .{e});
 }
 
 /// Sets `ctx.arg_error` to the formatted message and returns `error.InvalidArguments`.
 pub fn invalid(ctx: *Context, comptime fmt: []const u8, args: anytype) error{InvalidArguments} {
     ctx.arg_error = std.fmt.allocPrint(ctx.arena, fmt, args) catch "invalid arguments";
     return error.InvalidArguments;
+}
+
+/// For a tool without paths, before it does anything: the second guard of `Context.refused`.
+pub fn checkRefused(ctx: *Context) error{PathDenied}!void {
+    if (ctx.refused) return denied(ctx, "denied: cx did not understand the arguments when it decided about this call; try again", .{});
 }
 
 /// Sets `ctx.arg_error` to the formatted message and returns `error.PathDenied`; the

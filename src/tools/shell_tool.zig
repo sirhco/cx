@@ -74,6 +74,7 @@ fn run(ctx: *Context, args: std.json.Value) anyerror!Output {
     const command = a.command orelse return tool_mod.invalid(ctx, "invalid arguments: command is required", .{});
     if (command.len == 0) return tool_mod.invalid(ctx, "invalid arguments: command is empty", .{});
     if (command.len > max_command_bytes) return tool_mod.invalid(ctx, "invalid arguments: command is longer than {d} bytes", .{max_command_bytes});
+    try tool_mod.checkRefused(ctx);
     const shell = shellPath(ctx.env);
     const argv: []const []const u8 = &.{ shell, "-c", command };
 

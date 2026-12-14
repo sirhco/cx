@@ -25,6 +25,8 @@ pub const Facts = struct {
     paths: []const tool.Decided = &.{},
     /// For `Context.git_dir`, when the command runs because it is read-only.
     git_dir: ?[]const u8 = null,
+    /// Why there are no targets. With `.none` there is at least one.
+    without: enum { none, books, refused } = .none,
 };
 
 /// Most different names of a command whose files are looked at. With more of them, a line that could
@@ -43,27 +45,39 @@ pub fn places(arena: std.mem.Allocator, io: std.Io, env: *const std.process.Envi
 }
 
 /// No targets for a call that only keeps books, and for one whose arguments the tool will
-/// refuse. Fails only with `error.OutOfMemory` and `error.Canceled`.
+/// refuse: `Facts.without` says which, and nothing else comes without one. Fails only with `error.OutOfMemory` and `error.Canceled`.
 pub fn collect(ctx: *Context, at: Places, t: tool.Tool, call: chat.ToolCall) error{ OutOfMemory, Canceled }!Facts {
-    return collectAny(ctx, at, t, call) catch |e| switch (e) {
+    const facts = collectAny(ctx, at, t, call) catch |e| return switch (e) {
         error.OutOfMemory => error.OutOfMemory,
         error.Canceled => error.Canceled,
         // The arguments: the tool tells what is wrong with them.
-        error.InvalidArguments, error.InvalidPatch => .{},
+        error.InvalidArguments, error.InvalidPatch => refused,
         // Not known what it touches: that is for the user to decide, whatever is allowed.
-        else => .{ .targets = try ctx.arena.dupe(Target, &.{.{
-            .text = t.name,
-            .danger = try std.fmt.allocPrint(ctx.arena, "cx cannot tell what it touches ({t})", .{e}),
-            .subject = .other,
-        }}) },
+        else => unknown(ctx, t, e),
     };
+    return withReason(ctx, t, facts);
+}
+
+/// `decide` allows a call without targets, so that must have been meant.
+fn withReason(ctx: *Context, t: tool.Tool, facts: Facts) error{OutOfMemory}!Facts {
+    return if (facts.targets.len == 0 and facts.without == .none) unknown(ctx, t, error.NoTargets) else facts;
+}
+
+const refused: Facts = .{ .without = .refused };
+
+fn unknown(ctx: *Context, t: tool.Tool, e: anyerror) error{OutOfMemory}!Facts {
+    return .{ .targets = try ctx.arena.dupe(Target, &.{.{
+        .text = t.name,
+        .danger = try std.fmt.allocPrint(ctx.arena, "cx cannot tell what it touches ({t})", .{e}),
+        .subject = .other,
+    }}) };
 }
 
 fn collectAny(ctx: *Context, at: Places, t: tool.Tool, call: chat.ToolCall) !Facts {
     var c: Collector = .{ .ctx = ctx, .at = at, .guard = try state_guard.Guard.init(ctx.arena, ctx.io, ctx.env, ctx.mounts) };
-    if (call.args_json.len > registry.max_args_bytes) return .{};
-    const args = std.json.parseFromSliceLeaky(std.json.Value, ctx.arena, call.args_json, .{}) catch |e| return if (e == error.OutOfMemory) e else .{};
-    if (args != .object) return .{};
+    if (call.args_json.len > registry.max_args_bytes) return refused;
+    const args = std.json.parseFromSliceLeaky(std.json.Value, ctx.arena, call.args_json, .{}) catch |e| return if (e == error.OutOfMemory) e else refused;
+    if (args != .object) return refused;
     const is = struct {
         fn f(x: tool.Tool, names: []const []const u8) bool {
             return command.isOneOf(names, x.name);
@@ -77,7 +91,7 @@ fn collectAny(ctx: *Context, at: Places, t: tool.Tool, call: chat.ToolCall) !Fac
         try c.path(true, (try tool.decodeArgs(struct { path: []const u8 }, ctx, args)).path, true);
     } else if (is(t, &.{"apply_patch"})) {
         const text = (try tool.decodeArgs(struct { patch: []const u8 }, ctx, args)).patch;
-        if (text.len > patch.max_patch_bytes) return .{};
+        if (text.len > patch.max_patch_bytes) return refused;
         var diag: patch.Diag = .{};
         for (try patch.parseDiag(ctx.arena, text, &diag)) |op| switch (op) {
             .add => |x| try c.path(true, x.path, true),
@@ -89,15 +103,16 @@ fn collectAny(ctx: *Context, at: Places, t: tool.Tool, call: chat.ToolCall) !Fac
         };
     } else if (is(t, &.{"shell"})) {
         const a = try tool.decodeArgs(shell_tool.Args, ctx, args);
-        if (!std.mem.eql(u8, a.action, "run")) return .{};
-        const text = a.command orelse return .{};
-        if (text.len == 0 or text.len > shell_tool.max_command_bytes) return .{};
+        if (command.isOneOf(&.{ "status", "stop" }, a.action)) return .{ .without = .books };
+        if (!std.mem.eql(u8, a.action, "run")) return refused;
+        const text = a.command orelse return refused;
+        if (text.len == 0 or text.len > shell_tool.max_command_bytes) return refused;
         try c.line(text, a.background);
     } else if (is(t, &.{ "web_fetch", "web_search" })) {
         const url = (try tool.decodeArgs(struct { url: []const u8 = "" }, ctx, args)).url;
         try c.targets.append(ctx.arena, .{ .text = url, .subject = .{ .web = try shared.net.siteOf(ctx.arena, url) orelse "" } });
     } else switch (t.effect) {
-        .read, .meta => {},
+        .read, .meta => return .{ .without = .books },
         .write, .exec, .net => try c.targets.append(ctx.arena, .{ .text = t.name, .subject = .other }),
     }
     return .{ .targets = c.targets.items, .paths = c.paths.items, .git_dir = c.git_dir };
@@ -582,8 +597,30 @@ test "R2, R9, R10: what is known about a path" {
     try std.testing.expect(x.targets[1].danger != null and !x.targets[3].subject.edit.inside);
     // Only the link goes.
     try std.testing.expectEqualStrings(try std.fs.path.join(a, &.{ f.t.root, "notes" }), x.targets[1].subject.edit.real);
-    for ([_][2][]const u8{ .{ "write", "{" }, .{ "write", "{}" }, .{ "write", "{\"path\":\"\"}" }, .{ "shell", "{\"action\":\"status\"}" }, .{ "todo", "{}" }, .{ "apply_patch", "{\"patch\":\"x\"}" } }) |c|
-        try std.testing.expectEqual(@as(usize, 0), (try f.facts(c[0], c[1])).targets.len);
+    // Without a target only for a reason.
+    const W = @FieldType(Facts, "without");
+    for ([_]struct { []const u8, []const u8, W }{
+        .{ "write", "{", .refused },
+        .{ "write", "[]", .refused },
+        .{ "write", "{}", .refused },
+        .{ "write", "{\"path\":\"\"}", .refused },
+        .{ "shell", "{}", .refused },
+        .{ "shell", "{\"command\":\"\"}", .refused },
+        .{ "shell", "{\"command\":\"ls\",\"action\":\"Run\"}", .refused },
+        .{ "apply_patch", "{\"patch\":\"x\"}", .refused },
+        .{ "apply_patch", "{\"patch\":\"*** Begin Patch\\n*** End Patch\"}", .refused },
+        .{ "shell", "{\"action\":\"status\"}", .books },
+        .{ "shell", "{\"command\":\"ls\",\"action\":\"stop\"}", .books },
+        .{ "todo", "{}", .books },
+    }) |c| {
+        errdefer std.debug.print("{s} {s}\n", .{ c[0], c[1] });
+        const none = try f.facts(c[0], c[1]);
+        try std.testing.expectEqual(c[2], none.without);
+        try std.testing.expectEqual(@as(usize, 0), none.targets.len);
+    }
+    try std.testing.expect((try withReason(&f.t.ctx, shell_tool.tool, .{})).targets[0].danger != null);
+    for ([_][]const u8{ " ", "# x", "\\n", ";" }) |line|
+        try std.testing.expectEqual(@as(usize, 1), (try f.facts("shell", try std.fmt.allocPrint(a, "{{\"command\":\"{s}\"}}", .{line}))).targets.len);
 }
 
 test "R1: with the home folder or one above it as project, every edit is outside" {

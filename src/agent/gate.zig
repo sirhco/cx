@@ -30,7 +30,9 @@ pub const Judged = struct {
 
     /// What the tool has to keep to.
     pub fn apply(j: *const Judged, ctx: *tools.Context) void {
-        ctx.decided = j.facts.paths;
+        ctx.refused = j.facts.without == .refused;
+        // One that no path is: `decided` without any would let every one pass.
+        ctx.decided = if (ctx.refused) &.{.{ .abs = "", .real = null, .place = null }} else j.facts.paths;
         ctx.policy = j.policy;
         const unasked = j.verdict.decision == .allow and j.verdict.why == .mode and j.policy.mode == .auto;
         ctx.git_dir = if (unasked) j.facts.git_dir else null;
@@ -564,4 +566,39 @@ test "R10: nothing runs any more when a read is asked about" {
     t.surface.askPermissionFn = S.ask;
     _ = try loop.runTurn(t, "go");
     try std.testing.expect(S.before_question);
+}
+
+test "a call that was let through for its refusal does nothing when its tool accepts it" {
+    const h = try LoopHarness.init("", 10, &.{});
+    defer h.deinit();
+    for ([_][]const u8{ "repo/a", "repo/gone" }) |p| try h.tmp.dir.writeFile(h.io, .{ .sub_path = p, .data = "SECRET\n" });
+    var arena = std.heap.ArenaAllocator.init(h.gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var policy: permissions.decide.Policy = .{ .mode = .ask, .places = .{ .root = h.root, .real_root = h.root, .home = null } };
+    const j: Judged = .{ .policy = &policy, .verdict = .{ .decision = .allow, .why = .mode }, .facts = .{ .without = .refused } };
+    const t = h.turn();
+    const r = tools.Registry.init(tools.builtin(&h.cfg));
+    for ([_][2][]const u8{
+        .{ "read", "{\"path\":\"a\"}" },
+        .{ "glob", "{\"pattern\":\"*\"}" },
+        .{ "grep", "{\"pattern\":\"SECRET\"}" },
+        .{ "grep", "{\"pattern\":\"SECRET\",\"path\":\"a\"}" },
+        .{ "write", "{\"path\":\"ran\",\"content\":\"x\"}" },
+        .{ "apply_patch", "{\"patch\":\"*** Begin Patch\\n*** Add File: ran\\n+x\\n*** End Patch\"}" },
+        .{ "apply_patch", "{\"patch\":\"*** Begin Patch\\n*** Delete File: gone\\n*** End Patch\"}" },
+        .{ "shell", "{\"command\":\"touch ran\"}" },
+        .{ "shell", "{\"command\":\"touch ran\",\"background\":true}" },
+        .{ "web_fetch", "{\"url\":\"http://127.0.0.1:1/\"}" },
+    }) |c| {
+        errdefer std.debug.print("{s} {s}\n", .{ c[0], c[1] });
+        var ctx: tools.Context = .{ .gpa = h.gpa, .io = h.io, .arena = a, .env = t.env, .root = t.root, .cfg = t.cfg, .session = t.session, .reads = &t.tool_state.reads, .todos = &t.tool_state.todos, .cancel = t.cancel, .net = t.net, .shells = &t.tool_state.shells, .fetches = &t.tool_state.fetches, .mounts = &t.tool_state.mounts, .asker = null };
+        j.apply(&ctx);
+        const out = r.execute(&ctx, .{ .id = "1", .name = c[0], .args_json = c[1] });
+        errdefer std.debug.print("{t} {s}\n", .{ out.status, out.content });
+        try std.testing.expectEqual(.denied, out.status);
+        try std.testing.expect(!has(out, "SECRET"));
+    }
+    try std.testing.expectError(error.FileNotFound, h.tmp.dir.access(h.io, "repo/ran", .{}));
+    try h.tmp.dir.access(h.io, "repo/gone", .{});
 }

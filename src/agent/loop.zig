@@ -559,6 +559,7 @@ const test_tools = [_]tools.Tool{
 
 const RecordingSurface = @import("test_loop.zig").RecordingSurface;
 const LoopHarness = @import("test_loop.zig").LoopHarness;
+const FailOnce = @import("test_loop.zig").FailOnce;
 
 test "R12: stops at the step cap and the final request has no tools" {
     const h = try LoopHarness.init(
@@ -1351,4 +1352,80 @@ test "R5: a mode that changes while the facts are collected counts" {
     const j = try gate.judge(&h.permissions, &ctx, tools.file_tools.write, .{ .id = "1", .name = "write", .args_json = "{\"path\":\"a\",\"content\":\"\"}" });
     try std.testing.expectEqual(permissions.Decision.allow, j.verdict.decision);
     try std.testing.expectEqual(permissions.Mode.accept_edits, j.policy.mode);
+}
+
+test "an allocation that fails once never makes a call run that asks or is denied" {
+    const h = try LoopHarness.init("", 10, &test_tools);
+    defer h.deinit();
+    for ([_][]const u8{ "repo/.env", "repo/a" }) |p| try h.tmp.dir.writeFile(h.io, .{ .sub_path = p, .data = "x" });
+    const deny = [_]permissions.Rule{ .{ .tool = .shell, .pattern = "touch *", .action = .deny }, .{ .tool = .read, .pattern = "a", .action = .deny }, .{ .tool = .web, .pattern = "a.com", .action = .deny } };
+    const C = struct { []const u8, []const u8, permissions.Decision };
+    for ([_]C{
+        .{ "shell", "{\"command\":\"rm -rf x\"}", .ask },
+        .{ "shell", "{\"command\":\"echo \\\"$(git status)\\\" && make -C d\"}", .ask },
+        .{ "shell", "{\"command\":\"git status\"}", .ask },
+        .{ "shell", "{\"command\":\"make\",\"background\":true}", .ask },
+        .{ "read", "{\"path\":\".env\"}", .ask },
+        .{ "read", "{\"path\":\"../home/../b\"}", .ask },
+        .{ "grep", "{\"path\":\"/etc\",\"pattern\":\"x\"}", .ask },
+        .{ "glob", "{\"path\":\"/etc\",\"pattern\":\"x\"}", .ask },
+        .{ "write", "{\"path\":\"../out\",\"content\":\"x\"}", .ask },
+        .{ "edit", "{\"path\":\"a\",\"old_string\":\"x\",\"new_string\":\"y\"}", .ask },
+        .{ "web_fetch", "{\"url\":\"https://a.com/x\"}", .ask },
+        .{ "apply_patch", "{\"patch\":\"*** Begin Patch\\n*** Update File: a\\n*** Move to: ../b\\n@@\\n-x\\n+y\\n*** End Patch\"}", .ask },
+        .{ "shell", "{\"command\":\"A=1 touch x; ls\"}", .deny },
+        .{ "shell", "{\"command\":\"cat a\"}", .deny },
+        .{ "read", "{\"path\":\"a\"}", .deny },
+        .{ "grep", "{\"path\":\"a\",\"pattern\":\"x\"}", .deny },
+        .{ "web_fetch", "{\"url\":\"https://a.com/x\"}", .deny },
+    }) |c| {
+        h.permissions.user_rules = if (c[2] == .deny) &deny else &.{};
+        h.permissions.setMode(if (c[2] == .deny) .full_access else .ask);
+        const tool = for (tools.builtin(&h.cfg)) |x| {
+            if (std.mem.eql(u8, x.name, c[0])) break x;
+        } else unreachable;
+        var n: usize = 0;
+        while (true) : (n += 1) {
+            errdefer std.debug.print("{s} {s}: allocation {d}\n", .{ c[0], c[1], n });
+            var arena = std.heap.ArenaAllocator.init(h.gpa);
+            defer arena.deinit();
+            var mem: FailOnce = .{ .child = arena.allocator(), .left = n };
+            var ctx = context(h.turn(), mem.allocator());
+            const j = gate.judge(&h.permissions, &ctx, tool, .{ .id = "1", .name = c[0], .args_json = c[1] }) catch |e| {
+                try std.testing.expectEqual(error.OutOfMemory, e);
+                continue;
+            };
+            try std.testing.expectEqual(c[2], j.verdict.decision);
+            if (!mem.failed) break;
+        }
+        // All the mode "ask" looks at is at least read from the arguments.
+        try std.testing.expect(n > 5);
+    }
+}
+
+test "an allocation that fails once during a turn makes no command run that the user denies" {
+    // An arena asks for more memory only when it is full. What another argument takes decides how
+    // much room is left for the second copy of the command, which is what `decodeArgs` makes.
+    for ([_]usize{ 0, 1000, 2000, 3000, 3500, 4000, 4500, 5000, 8000 }) |pad| {
+        const xs: [8000]u8 = @splat('x');
+        const script = try std.fmt.allocPrint(std.testing.allocator, "{{\"tool_calls\":[{{\"name\":\"shell\",\"args\":{{\"command\":\"touch ran #{s}\",\"unused\":\"{s}\"}}}}]}}\n{{\"text\":\"ok\"}}\n", .{ xs[0..4000], xs[0..pad] });
+        defer std.testing.allocator.free(script);
+        var n: usize = 0;
+        while (true) : (n += 1) {
+            errdefer std.debug.print("{d} bytes unused, allocation {d}\n", .{ pad, n });
+            const h = try LoopHarness.init(script, 10, tools.builtin(&.{}));
+            defer h.deinit();
+            h.surface_state.decision = .deny;
+            var mem: FailOnce = .{ .child = h.gpa, .left = n };
+            const t = h.turn();
+            t.gpa = mem.allocator();
+            const ended = runTurn(t, "go");
+            try std.testing.expectError(error.FileNotFound, h.tmp.dir.access(h.io, "repo/ran", .{}));
+            if (!mem.failed) {
+                try std.testing.expectEqual(TurnResult.Status.done, (try ended).status);
+                try std.testing.expectEqual(@as(u32, 1), h.surface_state.asks);
+                break;
+            }
+        }
+    }
 }
