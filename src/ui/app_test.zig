@@ -442,3 +442,80 @@ test "out of memory at any point of input and turns frees everything once" {
     }.run;
     try std.testing.checkAllAllocationFailures(std.testing.allocator, run, .{});
 }
+
+test "R2, R21: /compact runs like a turn, with its spinner, then one dim line" {
+    var h = Harness.init();
+    defer h.deinit();
+    try h.app.loaded("fake/m", h.now);
+    try h.typed("/compact the parser\r");
+    const a = h.action().?;
+    try std.testing.expectEqualStrings("the parser", a.compact);
+    std.testing.allocator.free(a.compact);
+    try std.testing.expectEqualStrings("", h.app.editor.text.items);
+    try h.has("compacting…");
+    // Refused while it runs, like /model.
+    try h.typed("/compact\r");
+    try h.has("not while a turn runs; Esc stops it");
+    try std.testing.expectEqual(null, h.action());
+    h.app.editor.clear();
+    try h.event(.compacting);
+    try h.event(.{ .compacted = .{ .before = 25_010, .after = 1_200, .model = "anthropic/claude-haiku-5-5", .fallback = null } });
+    try h.app.turnEnded(.{ .status = .done }, h.now);
+    _ = try h.screen();
+    try std.testing.expect(std.mem.indexOf(u8, h.transcript.items, "compacted: 25k → 1k tokens (summary by claude-haiku-5-5)\n") != null);
+
+    try h.typed("/compact\r");
+    std.testing.allocator.free(h.action().?.compact);
+    // A short reason: the screen is 60 columns wide, and a longer line would wrap.
+    try h.event(.{ .compacted = .{ .before = 30_000, .after = 29_000, .model = "", .fallback = "x" } });
+    try h.app.turnEnded(.{ .status = .done }, h.now);
+    _ = try h.screen();
+    try std.testing.expect(std.mem.indexOf(u8, h.transcript.items, "couldn't summarise: x; dropped old tool output instead\n") != null);
+}
+
+test "R18: after a compaction the footer shows the new estimate; its usage goes to its model" {
+    var h = Harness.init();
+    defer h.deinit();
+    var ledger = runtime.Ledger.init(std.testing.allocator);
+    defer ledger.deinit();
+    h.app.ledger = &ledger;
+    try h.app.loaded("fake/m", h.now);
+    try h.event(.{ .usage = .{ .record = .{ .input_tokens = 50_000 }, .context_tokens = 50_000 } });
+    try h.event(.{ .usage = .{ .record = .{ .input_tokens = 900, .output_tokens = 100 }, .context_tokens = 0, .model = "fake/small" } });
+    try std.testing.expectEqual(@as(?u64, 50_000), ledger.context_tokens);
+    try std.testing.expectEqual(@as(usize, 2), ledger.rows.items.len);
+    try std.testing.expectEqualStrings("fake/small", ledger.rows.items[1].model);
+    try h.event(.{ .compacted = .{ .before = 50_000, .after = 3_000, .model = "fake/small", .fallback = null } });
+    try std.testing.expectEqual(@as(?u64, 3_000), ledger.context_tokens);
+}
+
+test "R5: a resumed compacted session shows and recalls the quoted messages, not the summary" {
+    const gpa = std.testing.allocator;
+    var h = Harness.init();
+    defer h.deinit();
+    // `resumed` uses only these two.
+    var conv: runtime.Conversation = undefined;
+    conv.ledger = .init(gpa);
+    defer conv.ledger.deinit();
+    conv.history = .empty;
+    defer conv.history.deinit(gpa);
+    try conv.history.append(gpa, .{ .role = .user, .text = "THE RENDERED SUMMARY", .compacted = .{ .quoted = &.{ "first ask", "second ask" }, .summary = "S" } });
+    try conv.history.append(gpa, .{ .role = .assistant, .text = "Understood." });
+    try h.app.resumed(&conv);
+    try h.app.loaded("fake/m", h.now);
+    _ = try h.screen();
+    try std.testing.expect(std.mem.indexOf(u8, h.transcript.items, "RENDERED") == null);
+    try std.testing.expect(std.mem.indexOf(u8, h.transcript.items, "> second ask\n") != null);
+    try h.typed("\x1b[A");
+    try std.testing.expectEqualStrings("second ask", h.app.editor.text.items);
+    try h.typed("\x1b[A");
+    try std.testing.expectEqualStrings("first ask", h.app.editor.text.items);
+
+    // A message after the summary is the prompt shown; the quoted ones come back before it.
+    h.app.editor.clear();
+    try conv.history.append(gpa, .{ .role = .user, .text = "third ask" });
+    try h.app.resumed(&conv);
+    _ = try h.screen();
+    try std.testing.expect(std.mem.indexOf(u8, h.transcript.items, "> third ask\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, h.transcript.items, "RENDERED") == null);
+}

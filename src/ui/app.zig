@@ -66,10 +66,12 @@ pub const Action = union(enum) {
     list_permissions,
     /// Remove this approval. Owned.
     forget: permission_commands.Forget,
+    /// Compact the conversation with this focus (`/compact`). Owned.
+    compact: []u8,
 
     fn deinit(a: Action, gpa: std.mem.Allocator) void {
         switch (a) {
-            .send, .read_output, .open_session => |t| gpa.free(t),
+            .send, .read_output, .open_session, .compact => |t| gpa.free(t),
             .answer => |x| if (x.answer == .text) gpa.free(x.answer.text),
             .forget => |f| f.deinit(),
             .cancel, .quit, .abandon, .clear, .list_sessions, .set_mode, .list_permissions => {},
@@ -106,7 +108,7 @@ pub const App = struct {
 
     // What runs.
     tools: std.ArrayList(Running) = .empty,
-    doing: enum { waiting, thinking, writing } = .waiting,
+    doing: enum { waiting, thinking, writing, compacting } = .waiting,
     since: i64 = 0,
     /// Why and how the model request is tried again; owned.
     retry: ?[]u8 = null,
@@ -442,7 +444,7 @@ pub const App = struct {
     fn command(app: *App, c: commands.Command, now: i64) !void {
         switch (c) {
             .unknown => return app.say(commands.unknown_text, now),
-            .model, .clear, .@"resume" => {
+            .model, .clear, .@"resume", .compact => {
                 if (app.phase == .loading) return app.say("cx is still loading", now);
                 if (app.phase == .running) return app.say(turn_runs_text, now);
             },
@@ -474,6 +476,17 @@ pub const App = struct {
             .permissions => try app.actions.append(app.gpa, .list_permissions),
             .clear => try app.actions.append(app.gpa, .clear),
             .@"resume" => try app.actions.append(app.gpa, .list_sessions),
+            .compact => |focus| {
+                if (app.model.?.len == 0) return app.say(no_model_text, now);
+                const own = try app.gpa.dupe(u8, focus);
+                errdefer app.gpa.free(own);
+                try app.actions.append(app.gpa, .{ .compact = own });
+                app.phase = .running;
+                app.stopping = null;
+                app.saw_leave = false;
+                app.step_written = false;
+                app.working(.compacting, now);
+            },
             .cost => try app.note(try commands.costText(a, app.ledger), .{}),
             .help => try app.note(commands.help_text, .{}),
             .quit => try app.actions.append(app.gpa, .quit),
@@ -698,15 +711,26 @@ pub const App = struct {
         app.ledger = &conv.ledger;
         const all = conv.history.items;
         var last_user: ?usize = null;
+        // The prompt shown: the last user message, or the last one a summary quotes.
+        var shown: ?[]const u8 = null;
         for (all, 0..) |m, i| if (m.role == .user) {
             last_user = i;
-            try app.recall(m.text);
+            if (m.compacted) |c| {
+                // A summary is no prompt of the user's; the messages it quotes are (R5).
+                for (c.quoted) |q| try app.recall(q);
+                shown = if (c.quoted.len > 0) c.quoted[c.quoted.len - 1] else null;
+            } else {
+                try app.recall(m.text);
+                shown = m.text;
+            }
         };
         const at = last_user orelse return app.note("the session is empty", faint);
         if (at > 0) try app.noteFmt("{d} earlier messages", .{at}, faint);
-        const prompt = try shared.sanitize.strip(app.gpa, all[at].text);
-        defer app.gpa.free(prompt);
-        try app.user(prompt);
+        if (shown) |text| {
+            const prompt = try shared.sanitize.strip(app.gpa, text);
+            defer app.gpa.free(prompt);
+            try app.user(prompt);
+        }
         var i = all.len;
         while (i > at) : (i -= 1) if (all[i - 1].role == .assistant and !shared.chat.isBlank(all[i - 1].text)) {
             var rows: std.ArrayList(Row) = .empty;
@@ -780,7 +804,17 @@ pub const App = struct {
                 try app.add(.card, try cards.card(app.out.allocator(), t.card, app.width()));
                 try app.rememberCall(t);
             },
-            .usage => |u| if (app.ledger) |l| try l.add(app.model.?, u.record, u.context_tokens),
+            .usage => |u| if (app.ledger) |l| try l.add(u.model orelse app.model.?, u.record, u.context_tokens),
+            .compacting => app.working(.compacting, now),
+            .compacted => |c| {
+                // R18: until the next response says otherwise.
+                if (app.ledger) |l| l.context_tokens = c.after;
+                app.working(.waiting, now);
+                if (c.fallback) |why|
+                    try app.noteFmt("couldn't summarise: {s}; dropped old tool output instead", .{why}, .{ .fg = .yellow })
+                else
+                    try app.noteFmt("compacted: {d}k → {d}k tokens (summary by {s})", .{ kilo(c.before), kilo(c.after), modelId(c.model) }, faint);
+            },
             .permission, .question => {
                 app.closePrompt();
                 // A turn that was stopped does not wait for an answer.
@@ -824,6 +858,16 @@ pub const App = struct {
             app.gpa.free(t.label);
         }
         app.tools.clearRetainingCapacity();
+    }
+
+    /// Tokens in thousands, rounded.
+    fn kilo(tokens: u64) u64 {
+        return (tokens +| 500) / 1000;
+    }
+
+    /// "provider/model" without the provider.
+    fn modelId(ref: []const u8) []const u8 {
+        return if (std.mem.indexOfScalar(u8, ref, '/')) |i| ref[i + 1 ..] else ref;
     }
 
     // ------------------------------------------------------------ transcript
@@ -935,6 +979,7 @@ pub const App = struct {
             .waiting => "waiting for the model",
             .thinking => "thinking",
             .writing => "writing",
+            .compacting => "compacting…",
         }, app.since, now, w));
         if (h.queued > 0) try rows.append(arena, try picker.cut(arena, &.{ .{ .text = "queued: ", .style = .{ .fg = .yellow } }, .{ .text = try picker.oneLine(arena, app.queued.?), .style = faint } }, w));
         if (h.notice > 0) try rows.append(arena, try picker.cut(arena, &.{.{ .text = notice.?, .style = .{ .fg = .yellow } }}, w));

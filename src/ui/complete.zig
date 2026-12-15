@@ -1,4 +1,5 @@
-//! `@` completion: finds the word at the cursor and lists the files that fit it.
+//! `@` completion: finds the word at the cursor and lists the files that fit it. And `/`
+//! completion of the first word: lists the commands that start with it.
 const std = @import("std");
 const keys = @import("keys.zig");
 const picker = @import("picker.zig");
@@ -9,6 +10,17 @@ pub const max_rows = 8;
 
 /// The `@word` that ends at the cursor: the index of its `@`, and what follows it.
 pub const Mention = struct { at: usize, query: []const u8 };
+
+/// What `/` completes, in the order of `/help`.
+pub const commands = [_][]const u8{ "/model", "/mode", "/permissions", "/compact", "/clear", "/resume", "/cost", "/help", "/quit" };
+
+/// The command word that the cursor is in: the first word, when it starts with `/` (not `//`)
+/// and has a letter after it.
+pub fn slash(text: []const u8, cursor: usize) ?[]const u8 {
+    if (cursor < 2 or text[0] != '/' or text[1] == '/') return null;
+    for (text[0..cursor]) |b| if (std.ascii.isWhitespace(b)) return null;
+    return text[0..cursor];
+}
 
 pub fn mention(text: []const u8, cursor: usize) ?Mention {
     var i = cursor;
@@ -29,6 +41,12 @@ pub const Complete = struct {
     path: u64 = 0,
     /// The `@` whose list the user closed.
     closed: ?usize = null,
+    /// What `matches` index: `files`, or `commands`.
+    source: enum { files, commands } = .files,
+    /// The command word whose list the user closed (its first bytes). The list stays closed
+    /// while the word still starts with it, and opens again for any other word.
+    slash_closed_buf: [16]u8 = undefined,
+    slash_closed: ?usize = null,
 
     /// Call after every change of the text or the files. With the same word the selected path
     /// stays selected, if it is still listed.
@@ -36,6 +54,27 @@ pub const Complete = struct {
         const was_open = c.isOpen();
         c.len = 0;
         c.selected = 0;
+        if (slash(e.text.items, e.cursor)) |word| {
+            c.source = .commands;
+            if (c.slash_closed) |n| {
+                if (std.mem.startsWith(u8, word, c.slash_closed_buf[0..n])) return;
+                c.slash_closed = null;
+            }
+            for (commands, 0..) |name, i| {
+                if (c.len == max_rows) break;
+                if (std.mem.eql(u8, name, word)) {
+                    c.len = 0; // a whole command: nothing to complete
+                    break;
+                }
+                if (std.mem.startsWith(u8, name, word)) {
+                    c.matches[c.len] = @intCast(i);
+                    c.len += 1;
+                }
+            }
+            return;
+        }
+        c.source = .files;
+        c.slash_closed = null;
         const m = mention(e.text.items, e.cursor) orelse {
             c.closed = null;
             return;
@@ -57,7 +96,7 @@ pub const Complete = struct {
 
     fn select(c: *Complete, i: usize) void {
         c.selected = i;
-        if (i < c.len) c.path = hash(c.files.?[c.matches[i]]);
+        if (c.source == .files and i < c.len) c.path = hash(c.files.?[c.matches[i]]);
     }
 
     pub fn isOpen(c: *const Complete) bool {
@@ -71,12 +110,21 @@ pub const Complete = struct {
             .up => c.select(c.selected -| 1),
             .down => c.select(@min(c.selected + 1, c.len - 1)),
             .esc => {
-                c.closed = mention(e.text.items, e.cursor).?.at;
+                if (c.source == .commands) {
+                    const word = slash(e.text.items, e.cursor).?;
+                    const n = @min(word.len, c.slash_closed_buf.len);
+                    @memcpy(c.slash_closed_buf[0..n], word[0..n]);
+                    c.slash_closed = n;
+                } else c.closed = mention(e.text.items, e.cursor).?.at;
                 c.update(e);
             },
             .enter, .tab => {
-                // A path that itself starts with `@` is no word to complete.
-                if (try put(e, c.files.?[c.matches[c.selected]])) c.closed = if (mention(e.text.items, e.cursor)) |m| m.at else null;
+                if (c.source == .commands) {
+                    try putCommand(e, commands[c.matches[c.selected]]);
+                } else {
+                    // A path that itself starts with `@` is no word to complete.
+                    if (try put(e, c.files.?[c.matches[c.selected]])) c.closed = if (mention(e.text.items, e.cursor)) |m| m.at else null;
+                }
                 c.update(e);
             },
             else => return false,
@@ -106,6 +154,19 @@ pub const Complete = struct {
         return false;
     }
 
+    /// Puts `name` and a space in place of the first word.
+    fn putCommand(e: *Editor, name: []const u8) !void {
+        const t = e.text.items;
+        var end: usize = 0;
+        while (end < t.len and !std.ascii.isWhitespace(t[end])) end += 1;
+        const apart = end < t.len;
+        const text = try std.mem.concat(e.gpa, u8, &.{ name, if (apart) "" else " " });
+        defer e.gpa.free(text);
+        const cursor = e.cursor;
+        e.cursor = end;
+        if (try e.replace(0, text) == .too_long) e.cursor = cursor;
+    }
+
     /// Punctuation that can end a word without being part of it.
     fn isClosing(b: u8) bool {
         return std.mem.indexOfScalar(u8, ")]}>,.;:!?'\"`", b) != null;
@@ -113,7 +174,7 @@ pub const Complete = struct {
 
     pub fn rows(c: *const Complete, arena: std.mem.Allocator, width: usize, limit: usize) ![]const Row {
         var items: [max_rows]picker.Item = undefined;
-        for (c.matches[0..c.len], items[0..c.len]) |m, *i| i.* = .{ .label = c.files.?[m] };
+        for (c.matches[0..c.len], items[0..c.len]) |m, *i| i.* = .{ .label = if (c.source == .commands) commands[m] else c.files.?[m] };
         return picker.listRows(arena, items[0..c.len], c.selected, width, limit);
     }
 };
@@ -285,4 +346,49 @@ test "R26: without memory nothing changes, and the list still takes keys" {
         try std.testing.expect(try c.key(&e, .{ .code = next }));
     };
     try std.testing.expect(failed > 0);
+}
+
+test "R22: slash commands complete, /compact among them" {
+    var e = Editor.init(std.testing.allocator);
+    defer e.deinit();
+    var c: Complete = .{};
+    _ = try e.insert("/co");
+    c.update(&e);
+    try std.testing.expectEqual(@as(usize, 2), c.len);
+    try std.testing.expectEqualStrings("/compact", commands[c.matches[0]]);
+    try std.testing.expectEqualStrings("/cost", commands[c.matches[1]]);
+    try std.testing.expect(try c.key(&e, .{ .code = .tab }));
+    try std.testing.expectEqualStrings("/compact ", e.text.items);
+    try std.testing.expect(!c.isOpen());
+
+    for ([_][]const u8{ "/compact", "/", "//co", "x /co", "/co x" }) |t| {
+        e.clear();
+        _ = try e.insert(t);
+        c.update(&e);
+        errdefer std.debug.print("{s}\n", .{t});
+        try std.testing.expect(!c.isOpen());
+    }
+    e.clear();
+    _ = try e.insert("/m");
+    c.update(&e);
+    try std.testing.expectEqual(@as(usize, 2), c.len); // /model, /mode
+    try std.testing.expect(try c.key(&e, .{ .code = .down }));
+    try std.testing.expect(try c.key(&e, .{ .code = .enter }));
+    try std.testing.expectEqualStrings("/mode ", e.text.items);
+    // Esc closes it for the word.
+    e.clear();
+    _ = try e.insert("/c");
+    c.update(&e);
+    try std.testing.expect(c.isOpen());
+    try std.testing.expect(try c.key(&e, .{ .code = .esc }));
+    _ = try e.insert("o");
+    c.update(&e);
+    try std.testing.expect(!c.isOpen());
+    // Another word, typed without an update in between (as after a sent prompt), opens it again.
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    e.clear();
+    _ = try e.insert("/he");
+    c.update(&e);
+    try std.testing.expectEqual(@as(usize, 1), (try c.rows(arena.allocator(), 40, 8)).len);
 }

@@ -20,6 +20,8 @@ pub const Command = union(enum) {
     /// The mode named after it; null opens the list.
     mode: ?[]const u8,
     permissions,
+    /// The rest of the line: what the summary should keep in view. May be empty.
+    compact: []const u8,
     /// Looks like a command and is none.
     unknown,
 };
@@ -31,6 +33,7 @@ pub fn parse(text: []const u8) ?Command {
     if (text.len == 0 or text[0] != '/' or std.mem.startsWith(u8, text, "//")) return null;
     var words = std.mem.tokenizeAny(u8, text[1..], &std.ascii.whitespace);
     const name = words.next() orelse return .unknown;
+    if (std.mem.eql(u8, name, "compact")) return .{ .compact = std.mem.trim(u8, words.rest(), &std.ascii.whitespace) };
     const arg = words.next();
     if (words.next() != null) return .unknown;
     if (std.mem.eql(u8, name, "model")) return .{ .model = arg };
@@ -49,6 +52,7 @@ pub const help_text =
     \\/model [provider/model]  choose the model for the next turns
     \\/mode [mode]             choose what runs without asking: ask, accept-edits, auto, full-access
     \\/permissions             show rules and remembered approvals, and remove an approval
+    \\/compact [focus]         summarise older messages to free context; focus says what to keep
     \\/clear                   start a new session
     \\/resume                  go on with another session of this project
     \\/cost                    tokens and estimated cost of this session
@@ -736,4 +740,10 @@ test "R10, R24: a queued message that did not fit into the composer again surviv
     try std.testing.expectEqualStrings(queued, draft(&h));
     try h.typed("\x1b[A");
     try std.testing.expectEqualStrings("again", draft(&h));
+}
+
+test "R2, R22: /compact takes the rest of the line as its focus, and /help lists it" {
+    try std.testing.expectEqualStrings("", parse("/compact").?.compact);
+    try std.testing.expectEqualStrings("the parser and its tests", parse("/compact   the parser and its tests \n").?.compact);
+    try std.testing.expect(std.mem.indexOf(u8, help_text, "/compact [focus]") != null);
 }

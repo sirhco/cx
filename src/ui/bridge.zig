@@ -47,7 +47,12 @@ pub const What = union(enum) {
     notice: []const u8,
     tool_start: struct { id: []const u8, name: []const u8, arg: []const u8 },
     tool_end: ToolEnd,
-    usage: struct { record: chat.Usage, context_tokens: u64 },
+    /// `model`: the summary model's, for a compaction's usage (context_tokens 0); null: the turn's.
+    usage: struct { record: chat.Usage, context_tokens: u64, model: ?[]const u8 = null },
+    /// A compaction started.
+    compacting,
+    /// A compaction ended. `fallback`: why there is no summary (R13).
+    compacted: struct { before: u64, after: u64, model: []const u8, fallback: ?[]const u8 },
     /// Waits for `answer` with this `seq`.
     /// `reason`, `session` and `project` as in `agent.Ask`.
     permission: struct { seq: u64, call: chat.ToolCall, preview: ?tools.Preview, reason: []const u8 = "", session: ?[]const u8 = null, project: ?[]const u8 = null },
@@ -140,6 +145,9 @@ pub const Bridge = struct {
             .onUsageFn = onUsage,
             .askPermissionFn = askPermission,
             .onNoticeFn = onNotice,
+            .onCompactingFn = onCompacting,
+            .onCompactedFn = onCompacted,
+            .onCompactionUsageFn = onCompactionUsage,
             .asker = .{ .ctx = b, .askFn = askQuestion },
         };
     }
@@ -262,6 +270,31 @@ pub const Bridge = struct {
         const b = of(ctx);
         var item = b.new();
         item.what = .{ .notice = dupeCut(item.arena.allocator(), text) catch return item.deinit() };
+        b.push(&item) catch item.deinit();
+    }
+
+    fn onCompacting(ctx: *anyopaque) void {
+        const b = of(ctx);
+        var item = b.new();
+        item.what = .compacting;
+        b.push(&item) catch item.deinit();
+    }
+
+    fn onCompacted(ctx: *anyopaque, c: agent.surface.Compacted) void {
+        const b = of(ctx);
+        var item = b.new();
+        const a = item.arena.allocator();
+        const model = dupeCut(a, c.model) catch return item.deinit();
+        const fallback = if (c.fallback) |f| dupeCut(a, f) catch return item.deinit() else null;
+        item.what = .{ .compacted = .{ .before = c.before, .after = c.after, .model = model, .fallback = fallback } };
+        b.push(&item) catch item.deinit();
+    }
+
+    fn onCompactionUsage(ctx: *anyopaque, model: []const u8, record: chat.Usage) void {
+        const b = of(ctx);
+        var item = b.new();
+        const own = dupeCut(item.arena.allocator(), model) catch return item.deinit();
+        item.what = .{ .usage = .{ .record = record, .context_tokens = 0, .model = own } };
         b.push(&item) catch item.deinit();
     }
 

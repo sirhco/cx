@@ -489,6 +489,7 @@ pub const Ui = struct {
     fn perform(ui: *Ui, action: app_mod.Action) !void {
         switch (action) {
             .send => |prompt| try ui.startTurn(prompt),
+            .compact => |focus| try ui.startCompact(focus),
             .cancel => ui.cancelTurn(),
             .quit => ui.quitting = true,
             .abandon => {
@@ -641,7 +642,16 @@ pub const Ui = struct {
             @atomicStore(?*runtime.Conversation, &ui.conv, conv, .release);
         }
         const conv = ui.conv.?;
-        var turn: agent.Turn = .{
+        var turn = ui.turnFor(conv, surface, model);
+        const r = agent.runTurn(&turn, prompt);
+        if (r) |_| {} else |_| ui.turn_broke = true;
+        try updateMeta(conv, surface, model, prompt);
+        return .{ .status = (try r).status };
+    }
+
+    fn turnFor(ui: *Ui, conv: *runtime.Conversation, surface: agent.Surface, model: []const u8) agent.Turn {
+        const rt = ui.rt.?;
+        return .{
             .gpa = ui.o.gpa,
             .io = ui.o.io,
             .env = ui.o.env,
@@ -662,9 +672,43 @@ pub const Ui = struct {
             .net = &rt.net,
             .gauge = &conv.gauge,
         };
-        const r = agent.runTurn(&turn, prompt);
+    }
+
+    /// Takes over `focus`. `/compact` runs as its own task, as a turn does (R2).
+    fn startCompact(ui: *Ui, focus: []u8) !void {
+        if (ui.conv == null) {
+            ui.o.gpa.free(focus);
+            try ui.app.note(agent.compact.nothing_text, .{ .fg = .yellow });
+            return ui.app.turnEnded(.{ .status = .done }, ui.now());
+        }
+        errdefer ui.o.gpa.free(focus);
+        const model = try ui.o.gpa.dupe(u8, ui.app.model.?);
+        errdefer ui.o.gpa.free(model);
+        ui.rt.?.cancel.store(false, .release);
+        ui.cancelled_at = null;
+        ui.turn_broke = false;
+        ui.turn = ui.o.io.concurrent(compactTask, .{ ui, focus, model }) catch |e| {
+            try ui.app.turnEnded(.{ .err = e }, ui.now());
+            ui.o.gpa.free(focus);
+            ui.o.gpa.free(model);
+            return;
+        };
+    }
+
+    fn compactTask(ui: *Ui, focus: []u8, model: []u8) void {
+        defer ui.o.gpa.free(focus);
+        defer ui.o.gpa.free(model);
+        const b = &ui.bridge.?;
+        b.turnEnded(ui.runCompact(b, focus, model) catch |e| switch (e) {
+            error.Canceled => .{ .status = .cancelled },
+            else => .{ .err = e },
+        });
+    }
+
+    fn runCompact(ui: *Ui, b: *Bridge, focus: []const u8, model: []const u8) !bridge.Outcome {
+        var turn = ui.turnFor(ui.conv.?, b.surface(), model);
+        const r = agent.compactNow(&turn, focus);
         if (r) |_| {} else |_| ui.turn_broke = true;
-        try updateMeta(conv, surface, model, prompt);
         return .{ .status = (try r).status };
     }
 
