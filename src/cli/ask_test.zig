@@ -5,6 +5,7 @@ const ask = @import("ask_cmd.zig");
 const session = @import("../session/session.zig");
 const runtime = @import("../runtime/runtime.zig");
 const shared = @import("../shared/shared.zig");
+const hooks = @import("../hooks/hooks.zig");
 
 const Harness = struct {
     gpa: std.mem.Allocator,
@@ -374,4 +375,99 @@ test "R10: a secret file that the project names as instructions is left out, and
         const line = try std.json.parseFromSliceLeaky(Line, a, log[0..std.mem.indexOfScalar(u8, log, '\n').?], .{ .ignore_unknown_fields = true });
         try std.testing.expect(line.system_len < 10_000);
     }
+}
+
+fn contains(hay: []const u8, needle: []const u8) bool {
+    return std.mem.indexOf(u8, hay, needle) != null;
+}
+
+/// A project hook that blocks every message (R17).
+const blocking_project =
+    \\{"hooks":{"UserPromptSubmit":[{"hooks":[{"type":"command","command":"echo 'not on fridays' >&2; exit 2"}]}]}}
+;
+const skipped_line = "cx: warning: 1 project hook skipped: this project's hooks are not trusted; answer the question in cx, or pass --trust-project\n";
+
+/// Stores an answer for the project's hooks as they are now, as the UI would.
+fn storeAnswer(h: *Harness, yes: bool) !void {
+    var none: std.Io.Writer.Discarding = .init(&.{});
+    const rt = try runtime.Runtime.initWith(h.gpa, h.io, &h.env, h.repo, &none.writer);
+    defer rt.deinit();
+    try hooks.trust.store(h.arena.allocator(), h.io, h.home, rt.permissions.places.real_root, &rt.hooks.print, yes, 1);
+}
+
+test "R10, R17: untrusted project hooks are skipped with one line; --trust-project runs them and stores nothing" {
+    const h = try Harness.init(text_script);
+    defer h.deinit();
+    try h.tmp.dir.writeFile(h.io, .{ .sub_path = "repo/cx.jsonc", .data = blocking_project });
+    const o = try h.ask_(&.{ "--model", "fake/m", "hi" }, null);
+    try std.testing.expectEqual(@as(u8, 0), o.code);
+    try std.testing.expectEqualStrings("hello from fake\n", o.out);
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, o.err, skipped_line));
+
+    try h.setScript(text_script);
+    const b = try h.ask_(&.{ "--trust-project", "--model", "fake/m", "hi" }, null);
+    try std.testing.expectEqual(@as(u8, 2), b.code);
+    try std.testing.expect(contains(b.err, "cx: warning: blocked by hook: not on fridays"));
+    try std.testing.expect(!contains(b.err, "skipped"));
+    try std.testing.expect(!contains(b.out, "hello from fake")); // nothing was sent
+    try std.testing.expect(!h.exists("home/trusted.json"));
+}
+
+test "R10: a stored yes runs the project's hooks, a stored no skips them" {
+    const h = try Harness.init(text_script);
+    defer h.deinit();
+    try h.tmp.dir.writeFile(h.io, .{ .sub_path = "repo/cx.jsonc", .data = blocking_project });
+    try storeAnswer(h, true);
+    const yes = try h.ask_(&.{ "--model", "fake/m", "hi" }, null);
+    try std.testing.expectEqual(@as(u8, 2), yes.code);
+    try std.testing.expect(contains(yes.err, "blocked by hook: not on fridays"));
+    try storeAnswer(h, false);
+    try h.setScript(text_script);
+    const no = try h.ask_(&.{ "--model", "fake/m", "hi" }, null);
+    try std.testing.expectEqual(@as(u8, 0), no.code);
+    try std.testing.expect(contains(no.err, skipped_line));
+}
+
+test "R17: a blocked message is not logged and the session keeps no title" {
+    const h = try Harness.init(text_script);
+    defer h.deinit();
+    try h.env.put("CX_CONFIG_CONTENT",
+        \\{"hooks":{"UserPromptSubmit":[{"hooks":[{"type":"command","command":"exit 2"}]}]}}
+    );
+    const o = try h.ask_(&.{ "--json", "--model", "fake/m", "secret plan" }, null);
+    try std.testing.expectEqual(@as(u8, 2), o.code);
+    // No reason: Task 9's notice is the bare "blocked by hook".
+    try std.testing.expect(contains(o.err, "cx: warning: blocked by hook\n"));
+    try std.testing.expect(!contains(o.err, "blocked by hook: "));
+    try std.testing.expect(contains(o.out, "\"status\":\"blocked\""));
+    try std.testing.expect(!contains(o.out, "hello from fake"));
+}
+
+test "R16, R28: every run fires SessionStart with its source, attaches the context, and finds the skills" {
+    const h = try Harness.init(
+        \\{"tool_calls":[{"name":"skill","args":{"name":"deploy"}}]}
+        \\{"text":"done"}
+        \\
+    );
+    defer h.deinit();
+    try h.env.put("CX_CONFIG_CONTENT",
+        \\{"hooks":{"SessionStart":[{"hooks":[{"type":"command","command":"echo session-context"},{"type":"command","command":"cat >> \"$CX_PROJECT_DIR/start.log\"; echo >> \"$CX_PROJECT_DIR/start.log\""}]}]}}
+    );
+    try h.tmp.dir.createDirPath(h.io, "home/skills/deploy");
+    try h.tmp.dir.writeFile(h.io, .{ .sub_path = "home/skills/deploy/SKILL.md", .data = "---\nname: deploy\ndescription: Deploys the app\n---\nRun the deploy script.\n" });
+    const o = try h.ask_(&.{ "--model", "fake/m", "go" }, null);
+    try std.testing.expectEqual(@as(u8, 0), o.code);
+    try std.testing.expect(contains(o.err, "cx: hook added context ("));
+    const id = Harness.sessionId(o);
+    const log1 = try h.sessionLog(id);
+    try std.testing.expect(contains(log1, "session-context"));
+    try std.testing.expect(contains(log1, "Run the deploy script.")); // the skill tool found it
+    try h.setScript("{\"text\":\"again\"}\n");
+    const c = try h.ask_(&.{ "-c", "--model", "fake/m", "more" }, null);
+    try std.testing.expectEqual(@as(u8, 0), c.code);
+    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, try h.sessionLog(id), "session-context"));
+    const starts = try h.tmp.dir.readFileAlloc(h.io, "repo/start.log", h.arena.allocator(), .limited(1 << 20));
+    const first = std.mem.indexOf(u8, starts, "\"source\":\"startup\"").?;
+    const second = std.mem.indexOf(u8, starts, "\"source\":\"resume\"").?;
+    try std.testing.expect(first < second);
 }

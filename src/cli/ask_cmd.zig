@@ -3,8 +3,8 @@
 //! and the exit code says so. `--yes` approves such calls, except those that are dangerous or
 //! that a "deny" rule may cover.
 //!
-//! Exit codes: 0 done, 2 a call was denied as nobody could be asked, 1 anything else
-//! (failed, cancelled, usage or setup error).
+//! Exit codes: 0 done, 2 a call was denied as nobody could be asked or a hook blocked the
+//! message, 1 anything else (failed, cancelled, usage or setup error).
 const std = @import("std");
 const shared = @import("../shared/shared.zig");
 const agent = @import("../agent/agent.zig");
@@ -12,10 +12,13 @@ const runtime = @import("../runtime/runtime.zig");
 const config = @import("../config/config.zig");
 const gateway = @import("../gateway/gateway.zig");
 const permissions = @import("../permissions/permissions.zig");
+const skills = @import("../skills/skills.zig");
 const sinks = @import("sinks.zig");
 const chat = shared.chat;
 
-pub const usage_text = "usage: cx ask [--json] [--model <p/m>] [--mode <mode>] [--yes] [-c | -r <id>] <prompt>";
+pub const usage_text = "usage: cx ask [--json] [--model <p/m>] [--mode <mode>] [--yes] [--trust-project] [-c | -r <id>] <prompt>";
+/// R10: on stderr, once, when the project's hooks do not run. Arguments: the number, and "" or "s".
+pub const skipped_fmt = "{d} project hook{s} skipped: this project's hooks are not trusted; answer the question in cx, or pass --trust-project";
 pub const no_model_text = "no model configured: pass --model provider/model or set \"model\" in ~/.cx/config.jsonc";
 /// Most bytes of the prompt words joined with spaces.
 pub const max_prompt_words_bytes = 64 * 1024;
@@ -30,6 +33,8 @@ pub const AskArgs = struct {
     resume_id: ?[]const u8 = null,
     model: ?[]const u8 = null,
     mode: ?permissions.Mode = null,
+    /// R10: the project's hooks run this time, whatever is stored; nothing is stored.
+    trust_project: bool = false,
     /// Positional words joined with single spaces. Points into a static buffer that
     /// the next `parseAskArgs` call overwrites.
     prompt_words_joined: []const u8 = "",
@@ -54,6 +59,8 @@ pub fn parseAskArgs(args: []const []const u8) ParseError!AskArgs {
                 a.json = true;
             } else if (eql(arg, "--yes")) {
                 a.yes = true;
+            } else if (eql(arg, "--trust-project")) {
+                a.trust_project = true;
             } else if (eql(arg, "-c") or eql(arg, "--continue")) {
                 a.cont = true;
             } else if (eql(arg, "-h") or eql(arg, "--help")) {
@@ -179,6 +186,16 @@ pub fn execute(ctx: Ctx, a: AskArgs, out: *std.Io.Writer, err: *std.Io.Writer) !
     };
     defer rt.deinit();
     if (a.mode) |m| rt.permissions.setMode(m);
+    // R10: nobody can be asked, so only a stored "yes" or the flag lets the project's hooks run.
+    rt.hooks.setProjectRuns(ctx.io, a.trust_project or rt.trust_answer == true);
+    const project_hooks = rt.hooks.project.len;
+    if (project_hooks > 0 and !rt.hooks.projectRuns(ctx.io)) {
+        var buf: [200]u8 = undefined;
+        sinks.warning(err, std.fmt.bufPrint(&buf, skipped_fmt, .{ project_hooks, if (project_hooks == 1) "" else "s" }) catch unreachable) catch {};
+    }
+    // R28: once per run; the conversation borrows the set.
+    var skill_set = try skills.find(gpa, ctx.io, rt.home, rt.root);
+    defer skill_set.deinit();
 
     const resumed = a.cont or a.resume_id != null;
     // Model precedence: --model, then (when resuming) the session's recorded model,
@@ -195,6 +212,7 @@ pub fn execute(ctx: Ctx, a: AskArgs, out: *std.Io.Writer, err: *std.Io.Writer) !
     };
     var conv_open = true;
     defer if (conv_open) conv.close();
+    conv.skills = &skill_set;
 
     const model = a.model orelse (if (resumed) nonEmpty(conv.recorded_model) else null) orelse fallback_model orelse {
         try fail(gpa, err, no_model_text);
@@ -232,6 +250,7 @@ pub fn execute(ctx: Ctx, a: AskArgs, out: *std.Io.Writer, err: *std.Io.Writer) !
         .gauge = &conv.gauge,
         .hooks = &rt.hooks,
         .hook_session = &conv.hook_session,
+        .skills = &skill_set,
     };
 
     if (ctx.handle_sigint) installCancelSignals(&rt.cancel);
@@ -243,10 +262,13 @@ pub fn execute(ctx: Ctx, a: AskArgs, out: *std.Io.Writer, err: *std.Io.Writer) !
     var status: []const u8 = "failed";
     var steps: u32 = 0;
     var code: u8 = 1;
+    // R17: a blocked message is not logged, so the session's meta stays as it was.
+    var blocked = false;
     if (outcome) |r| {
         status = @tagName(r.status);
         steps = r.steps;
         code = exitCode(r.status);
+        blocked = r.status == .blocked;
     } else |e| {
         if (e == error.OutOfMemory) return e;
         // Most likely the output went away (a closed pipe) or the session disk failed.
@@ -254,7 +276,7 @@ pub fn execute(ctx: Ctx, a: AskArgs, out: *std.Io.Writer, err: *std.Io.Writer) !
         err.flush() catch {};
     }
 
-    conv.updateMeta(model, prompt) catch |e| {
+    if (!blocked) conv.updateMeta(model, prompt) catch |e| {
         err.print("cx: warning: could not update the session meta: {t}\n", .{e}) catch {};
     };
     var id_buf: [20]u8 = undefined;
@@ -327,6 +349,7 @@ pub const Ui = union(enum) {
             // Nobody waits for a question: no Notification hook fires (M2c R23).
             .interactive = false,
             .onNoticeFn = onNotice,
+            .onHookNoticeFn = onHookNotice,
             .wants_previews = false,
             .asker = null,
         };
@@ -355,6 +378,12 @@ pub const Ui = union(enum) {
     fn onNotice(ctx: *anyopaque, text: []const u8) void {
         switch (of(ctx).*) {
             inline else => |s| sinks.warning(s.err, text) catch {},
+        }
+    }
+    /// Hook lines (R14, R15, R22) go to stderr, so stdout keeps the reply or the events.
+    fn onHookNotice(ctx: *anyopaque, text: []const u8) void {
+        switch (of(ctx).*) {
+            inline else => |s| sinks.note(s.err, text) catch {},
         }
     }
     /// Headless: nobody can answer. (`--yes` approves before this is asked.)
@@ -430,9 +459,10 @@ test "parseAskArgs: --continue, --, unknown flags, conflicts, and the 64 KiB cap
     try std.testing.expectError(error.PromptTooLong, parseAskArgs(&.{ big, big }));
 }
 
-test "exit codes: done 0, denied_noninteractive 2, failed and cancelled 1" {
+test "exit codes: done 0, denied_noninteractive and blocked 2, failed and cancelled 1" {
     try std.testing.expectEqual(@as(u8, 0), exitCode(.done));
     try std.testing.expectEqual(@as(u8, 2), exitCode(.denied_noninteractive));
+    try std.testing.expectEqual(@as(u8, 2), exitCode(.blocked));
     try std.testing.expectEqual(@as(u8, 1), exitCode(.failed));
     try std.testing.expectEqual(@as(u8, 1), exitCode(.cancelled));
 }
@@ -484,8 +514,24 @@ test "an error is one line without controls of the terminal" {
 }
 
 test "R3, R29: the usage line names every option that the help names" {
-    for ([_][]const u8{ "--json", "--model <p/m>", "--mode <mode>", "--yes", "-c", "-r <id>", "<prompt>" }) |o| {
+    for ([_][]const u8{ "--json", "--model <p/m>", "--mode <mode>", "--yes", "--trust-project", "-c", "-r <id>", "<prompt>" }) |o| {
         try std.testing.expect(std.mem.indexOf(u8, usage_text, o) != null);
         if (o[0] == '-') try std.testing.expect(std.mem.indexOf(u8, @import("help.zig").text, o) != null);
     }
+}
+
+test "R10: --trust-project is a flag anywhere in the line" {
+    try std.testing.expect(!(try parseAskArgs(&.{"x"})).trust_project);
+    const a = try parseAskArgs(&.{ "fix", "--trust-project", "it" });
+    try std.testing.expect(a.trust_project);
+    try std.testing.expectEqualStrings("fix it", a.prompt_words_joined);
+}
+
+test "R10: the skipped-hooks line counts the hooks" {
+    var buf: [200]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        "1 project hook skipped: this project's hooks are not trusted; answer the question in cx, or pass --trust-project",
+        try std.fmt.bufPrint(&buf, skipped_fmt, .{ 1, "" }),
+    );
+    try std.testing.expect(std.mem.startsWith(u8, try std.fmt.bufPrint(&buf, skipped_fmt, .{ 3, "s" }), "3 project hooks skipped: "));
 }

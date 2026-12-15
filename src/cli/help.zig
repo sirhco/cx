@@ -26,6 +26,7 @@ pub const text =
     \\                    secret file, and nothing a deny rule may cover
     \\  -c, --continue    Continue the newest session in this project
     \\  -r, --resume <id> Continue the given session
+    \\  --trust-project   Run this project's hooks this time; stores no answer
     \\
     \\In the UI, /mode changes the mode and /permissions lists what is allowed.
     \\
@@ -106,4 +107,8 @@ test "R25: the documentation names /compact and every compaction setting" {
         errdefer std.debug.print("README.md does not name compaction.{s}\n", .{name});
         try std.testing.expect(std.mem.indexOf(u8, readme, "`" ++ name ++ "`") != null);
     }
+}
+
+test "R10: the help names --trust-project" {
+    try std.testing.expect(std.mem.indexOf(u8, text, "--trust-project") != null);
 }

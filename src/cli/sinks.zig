@@ -91,6 +91,14 @@ pub fn warning(err: *std.Io.Writer, text: []const u8) !void {
     try err.flush();
 }
 
+/// A line for the user that is no warning (hook notes in `cx ask`), on stderr.
+pub fn note(err: *std.Io.Writer, text: []const u8) !void {
+    try err.writeAll("cx: ");
+    try lineSafe(err, text);
+    try err.writeByte('\n');
+    try err.flush();
+}
+
 fn field(w: *std.Io.Writer, name: []const u8, value: []const u8) !void {
     try w.print(",\"{s}\":", .{name});
     try jsonString(w, value);
@@ -540,4 +548,19 @@ test "plain sink, terminal: text streams, and a retry after text says so and sta
     try s.turnEnd("done", "0000000003e8ffffffff");
     try std.testing.expectEqualStrings("The ans\nThe answer!\n", out.buffered());
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, err.buffered(), "starts over"));
+}
+
+test "M2c: a note is one safe line, like a warning without its word" {
+    const text = "hook: a\x1b[2Jb\nc\u{9b}d";
+    var buf: [100]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    try note(&w, text);
+    var wbuf: [100]u8 = undefined;
+    var ww: std.Io.Writer = .fixed(&wbuf);
+    try warning(&ww, text);
+    const want = try std.mem.concat(std.testing.allocator, u8, &.{ "cx: ", ww.buffered()["cx: warning: ".len..] });
+    defer std.testing.allocator.free(want);
+    try std.testing.expectEqualStrings(want, w.buffered());
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, w.buffered(), "\n"));
+    try std.testing.expect(std.mem.indexOfScalar(u8, w.buffered(), 0x1b) == null);
 }
