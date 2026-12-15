@@ -809,7 +809,7 @@ test "runSplit cuts each stream at its cap and lets the child end by itself" {
     // 1 MiB on stdout, then 100 KiB on stderr, then a line on stdout: the child must get to
     // its end, so nothing may wait on a full pipe and nothing may be killed.
     const r = try runSplit(gpa, io, .{
-        .argv = &.{ "/bin/sh", "-c", "head -c 1048576 /dev/zero | tr '\\0' a; head -c 102400 /dev/zero | tr '\\0' b >&2; echo; echo end > done; exit 0" },
+        .argv = &.{ "/bin/sh", "-c", "head -c 1048576 /dev/zero | tr '\\0' a; head -c 102400 /dev/zero | tr '\\0' b >&2; echo; echo end >/dev/null; exit 0" },
         .cwd = null,
         .env = &env,
         .timeout_ms = 10_000,
