@@ -1,8 +1,9 @@
 //! Keeps tools out of cx's own private state under CX_HOME: the credential store
 //! (`auth.json`, its temp siblings, and `auth.lock`), the approvals of projects
-//! (`permissions.json` with the same siblings), the user's config, which can hold API
-//! keys (`config.jsonc`, every other name that starts with `config.json`, and the file that
-//! `config.jsonc` links to), and every session's logs and blobs (`sessions/`). Also out of
+//! (`permissions.json` with the same siblings), the answers about projects' hooks
+//! (`trusted.json`, the same), the user's config, which can hold API keys (`config.jsonc`,
+//! every other name that starts with `config.json`, and the file that `config.jsonc` links
+//! to), and every session's logs and blobs (`sessions/`). Also out of
 //! the environment of processes (`/proc/<pid>/environ` on Linux), which holds API keys too.
 //! A project's own config (`cx.jsonc`, `.cx/config.jsonc`) is open.
 //!
@@ -525,7 +526,7 @@ fn isEnviron(path: []const u8) bool {
 fn privateName(rest: []const u8) bool {
     if (afterFold(rest, "sessions")) |after| if (after.len == 0 or after[0] == '/') return true;
     if (std.mem.indexOfScalar(u8, rest, '/') != null) return false;
-    for ([_][]const u8{ "auth.json", "auth.lock", "config.json", "permissions.json", "permissions.lock" }) |name| if (afterFold(rest, name) != null) return true;
+    for ([_][]const u8{ "auth.json", "auth.lock", "config.json", "permissions.json", "permissions.lock", "trusted.json", "trusted.lock" }) |name| if (afterFold(rest, name) != null) return true;
     return false;
 }
 
@@ -583,13 +584,13 @@ fn follow(arena: std.mem.Allocator, io: std.Io, abs: []const u8, sure: *bool) ![
 
 test "private names are sessions, the sign-ins and the approvals with their siblings and locks, and the config only" {
     for ([_][]const u8{
-        "auth.json",        "auth.json.12ab.tmp",        "auth.lock",            "Auth.Lock",            "sessions",         "Sessions/x/log.jsonl",
-        "config.json",      "Config.JSONC",              "config.jsonc",         "config.jsonc~",        "config.jsonc.bak", "auth.j\u{17f}on",
-        "permissions.json", "permissions.json.12ab.tmp", "permissions.lock",     "Permi\u{df}ions.json", "auth.loc\u{212a}", "con\u{fb01}g.json",
-        "se\u{df}ions/x",   "se\u{1e9e}ions",            "\u{17f}es\u{17f}ions",
+        "auth.json",        "auth.json.12ab.tmp",        "auth.lock",            "Auth.Lock",            "sessions",              "Sessions/x/log.jsonl",
+        "config.json",      "Config.JSONC",              "config.jsonc",         "config.jsonc~",        "config.jsonc.bak",      "auth.j\u{17f}on",
+        "permissions.json", "permissions.json.12ab.tmp", "permissions.lock",     "Permi\u{df}ions.json", "auth.loc\u{212a}",      "con\u{fb01}g.json",
+        "se\u{df}ions/x",   "se\u{1e9e}ions",            "\u{17f}es\u{17f}ions", "trusted.json",         "trusted.json.12ab.tmp", "Trusted.Lock",
     }) |name| try std.testing.expect(privateName(name));
     for ([_][]const u8{
-        "", "AGENTS.md", "cx.jsonc", "sub/auth.lock", "sub/auth.json", "sub/config.jsonc", "sessionsx", "session", "auth.js", "se\u{df}", "se\u{e9}ions",
+        "", "AGENTS.md", "cx.jsonc", "sub/auth.lock", "sub/auth.json", "sub/config.jsonc", "sessionsx", "session", "auth.js", "se\u{df}", "se\u{e9}ions", "sub/trusted.json", "trusted.js",
     }) |name| try std.testing.expect(!privateName(name));
 }
 
@@ -619,6 +620,8 @@ fn plantState(t: *TestEnv) !void {
     try t.tmp.dir.writeFile(io, .{ .sub_path = "home/permissions.json", .data = "SECRET-APPROVAL" });
     try t.tmp.dir.writeFile(io, .{ .sub_path = "home/permissions.json.0123abcd.tmp", .data = "SECRET-APPROVAL" });
     try t.tmp.dir.writeFile(io, .{ .sub_path = "home/permissions.lock", .data = "" });
+    try t.tmp.dir.writeFile(io, .{ .sub_path = "home/trusted.json", .data = "SECRET-TRUST" });
+    try t.tmp.dir.writeFile(io, .{ .sub_path = "home/trusted.lock", .data = "" });
     try t.tmp.dir.createDirPath(io, "home/sessions/abcd/other");
     try t.tmp.dir.writeFile(io, .{ .sub_path = "home/sessions/abcd/other/log.jsonl", .data = "SECRET-PROMPT\n" });
     try t.tmp.dir.writeFile(io, .{ .sub_path = "home/config.jsonc", .data = "{\"provider\":{\"x\":{\"apiKey\":\"SECRET-KEY\"}}}" });
@@ -650,6 +653,8 @@ test "read, write, edit and grep on a path into CX_HOME's credentials or session
     try expectDenied(call(t, "glob", "{\"pattern\":\"**\",\"path\":\"../home/sessions/abcd\"}"));
     try expectDenied(call(t, "write", "{\"path\":\"../home/sessions/abcd/other/new.txt\",\"content\":\"x\"}"));
     try expectDenied(call(t, "write", "{\"path\":\"../home/auth.json\",\"content\":\"{}\"}"));
+    try expectDenied(call(t, "write", "{\"path\":\"../home/trusted.json\",\"content\":\"{}\"}"));
+    try expectDenied(call(t, "edit", "{\"path\":\"../home/trusted.lock\",\"old_string\":\"a\",\"new_string\":\"x\"}"));
     // CX_HOME itself stays open.
     try t.tmp.dir.writeFile(std.testing.io, .{ .sub_path = "home/AGENTS.md", .data = "be kind" });
     try std.testing.expectEqual(chat.ToolStatus.ok, call(t, "read", "{\"path\":\"../home/AGENTS.md\"}").status);
@@ -703,6 +708,7 @@ test "a search from above CX_HOME skips its credentials and sessions" {
     const gl = call(t, "glob", "{\"pattern\":\"**\",\"path\":\"..\"}");
     try std.testing.expect(std.mem.indexOf(u8, gl.content, "auth.") == null);
     try std.testing.expect(std.mem.indexOf(u8, gl.content, "permissions.") == null);
+    try std.testing.expect(std.mem.indexOf(u8, gl.content, "trusted.") == null);
     try std.testing.expect(std.mem.indexOf(u8, gl.content, "sessions") == null);
     try std.testing.expect(std.mem.indexOf(u8, gl.content, "config.jsonc") == null);
 }

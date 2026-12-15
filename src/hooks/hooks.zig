@@ -16,6 +16,7 @@ pub const Ctx = run.Ctx;
 pub const Selected = run.Selected;
 pub const fire = run.fire;
 pub const max_parallel = run.max_parallel;
+pub const trust = @import("trust.zig");
 
 /// The loaded lists and whether the project's run (R8). One per process (`runtime.Runtime`);
 /// the UI changes `runs_project` while a turn may read it, so that goes through `mutex`.
@@ -79,6 +80,7 @@ test {
     _ = @import("verdict.zig");
     _ = @import("fingerprint.zig");
     _ = @import("run.zig");
+    _ = @import("trust.zig");
 }
 
 test "R8: the user's hooks always run, the project's only when they are trusted, and SubagentStop never" {

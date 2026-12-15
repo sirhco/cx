@@ -12,6 +12,7 @@ test {
     _ = @import("config/hook_rules.zig");
     _ = @import("permissions/permissions_fuzz.zig");
     _ = @import("permissions/store.zig");
+    _ = @import("hooks/trust.zig");
     _ = @import("gateway/sse.zig");
     _ = @import("hooks/verdict.zig");
     _ = @import("gateway/recovery.zig");

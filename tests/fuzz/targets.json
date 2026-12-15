@@ -29,6 +29,7 @@
   {"name": "git_index", "module": "cx", "test": "fuzz: git_index", "iterations": 200000},
   {"name": "permission_store", "module": "cx", "test": "fuzz: permission_store", "iterations": 100000},
   {"name": "permission_rules", "module": "cx", "test": "fuzz: permission_rules", "iterations": 100000},
+  {"name": "trust_store", "module": "cx", "test": "fuzz: trust_store", "iterations": 100000},
   {"name": "web_address", "module": "cx", "test": "fuzz: web_address", "iterations": 200000},
   {"name": "hook_config", "module": "cx", "test": "fuzz: hook_config", "iterations": 100000},
   {"name": "hook_output", "module": "cx", "test": "fuzz: hook_output", "iterations": 200000}
