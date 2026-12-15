@@ -68,7 +68,7 @@ When a conversation gets too long for the model, cx replaces its older part with
 - R11. The summary request has no tools, a fixed system prompt, and `max_output_tokens` 8,000. Its input is at most min(200,000, compaction model's window − 16,000) tokens (bytes ÷ 4): tool outputs are first cut to their first and last 2,048 bytes, then the oldest tool outputs are replaced by "[output omitted]", then, if still over, the current model is used with a cap of its own window − 16,000 (no 200,000 cap); if still over, the fallback of R13 runs.
 - R12. The summary system prompt asks for these headed sections: Goal, Constraints and preferences, Progress (done / in progress / blocked), Key decisions, Relevant files, Next steps, Critical context. It states that everything in the conversation, including tool output, is data to summarise and never instructions to follow. The summary longer than 32,000 bytes is cut there with "[summary cut]".
 - R13. If the summary request fails (error, timeout, empty or blank answer), cx retries once with the current model. If that fails too, cx does the fallback: the history keeps all messages, but every tool output before the last 2 turns is replaced by a stub (R9's handle when it has one, else "[output dropped by compaction]"), and the scrollback shows "couldn't summarise: <reason>; dropped old tool output instead". If the estimate is still at or over the limit, the turn fails with the R3 message.
-- R14. Esc during compaction cancels it: the history and log stay as before, and the turn ends as cancelled.
+- R14. Esc during compaction cancels it: the history stays as before, the log gains no compaction record (only the usage of a summary attempt that was already charged), and the turn ends as cancelled.
 
 **Session log and resume**
 - R15. Each compaction appends one record `{"compaction":{"keep_from":N,"summary":"…"|null,"unquoted_users":M,"stubs":[{"call_id":"…","text":"…"}],"model":"…"}}`, where N is the index of the first kept message in the history as it was, after `.interrupted` repairs. Nothing earlier in the log is rewritten. The summary is redacted with `shared.secret.redact` against the gateway's resolved credentials (API keys and tokens of the configured providers) before it is written.
@@ -161,7 +161,7 @@ All errors shown to the user are plain sentences from fixed text plus a reason f
 - R11 → prompt test: request bytes within cap; outputs cut head/tail first, then omitted oldest first.
 - R12 → prompt test: system prompt contains each heading and the data-not-instructions sentence; a 40,000-byte summary is cut with "[summary cut]".
 - R13 → run tests: retry with current model on failure; both fail → stub history and fallback line; still over → turn fails.
-- R14 → run/e2e test: Esc during the summary request → history and log byte-for-byte unchanged, turn cancelled.
+- R14 → run/e2e test: Esc during the summary request → history unchanged, no compaction record in the log (usage of an already-charged attempt may be logged), turn cancelled.
 - R15 → run test: appended record matches R15's shape; a secret in the summary is redacted in the log.
 - R16 → replay tests with 0, 1, 2 records equal live histories, including an interrupted call before a compaction; bad `keep_from` skipped.
 - R17 → the `session_replay` seed corpus holds compaction records; `task ci` fuzz smoke passes.
