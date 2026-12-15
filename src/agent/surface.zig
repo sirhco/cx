@@ -26,6 +26,17 @@ pub const Ask = struct {
     project: ?[]const u8 = null,
 };
 
+/// What a compaction did (M2b R21). Valid during the call.
+pub const Compacted = struct {
+    /// Estimates of context use, in tokens.
+    before: u64,
+    after: u64,
+    /// The model that wrote the summary; empty for the fallback.
+    model: []const u8 = "",
+    /// Why there is no summary (R13); null when there is one.
+    fallback: ?[]const u8 = null,
+};
+
 pub const Surface = struct {
     ctx: *anyopaque,
     onEventFn: *const fn (*anyopaque, gateway.Event) anyerror!void,
@@ -43,6 +54,13 @@ pub const Surface = struct {
     askPermissionFn: *const fn (*anyopaque, Ask) Decision,
     /// Optional. Something to tell the user that is not for the model. Valid during the call.
     onNoticeFn: ?*const fn (*anyopaque, text: []const u8) void = null,
+    /// Optional. A compaction starts (R21's spinner). Runs on the turn's task, as do the next two.
+    onCompactingFn: ?*const fn (*anyopaque) void = null,
+    /// Optional. A compaction ended with a new history.
+    onCompactedFn: ?*const fn (*anyopaque, Compacted) void = null,
+    /// Optional. A summary request's usage, logged with its model. It says nothing about how full
+    /// the context is (R18).
+    onCompactionUsageFn: ?*const fn (*anyopaque, model: []const u8, record: chat.Usage) void = null,
     /// False when `askPermission` does not show the preview: then none is worked out, and it
     /// gets null.
     wants_previews: bool = true,
@@ -70,6 +88,15 @@ pub const Surface = struct {
     }
     pub fn onNotice(self: Surface, text: []const u8) void {
         if (self.onNoticeFn) |f| f(self.ctx, text);
+    }
+    pub fn onCompacting(self: Surface) void {
+        if (self.onCompactingFn) |f| f(self.ctx);
+    }
+    pub fn onCompacted(self: Surface, c: Compacted) void {
+        if (self.onCompactedFn) |f| f(self.ctx, c);
+    }
+    pub fn onCompactionUsage(self: Surface, model: []const u8, record: chat.Usage) void {
+        if (self.onCompactionUsageFn) |f| f(self.ctx, model, record);
     }
 };
 

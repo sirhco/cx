@@ -902,6 +902,7 @@ test "R16: each of two questions in one reply keeps its own answer" {
     var perms: permissions.State = .init(gpa, io, .{ .home = base, .places = try tools.targets.places(a, io, &env, base) });
     defer perms.deinit();
     var history: std.ArrayList(chat.Message) = .empty;
+    var gauge: chat.Gauge = .{};
 
     const h = try Harness.init();
     defer h.deinit();
@@ -924,6 +925,7 @@ test "R16: each of two questions in one reply keeps its own answer" {
         .tool_state = &state,
         .permissions = &perms,
         .net = &net,
+        .gauge = &gauge,
     };
     const answers = [_][]const u8{ "the-first-answer-is-blue", "the-second-answer-is-red" };
     var fut = try io.concurrent(agent.runTurn, .{ &t, "go" });

@@ -14,9 +14,10 @@
 //!
 //! Bounds: each step handles at most `max_calls_per_step` calls (the rest get a failed
 //! result without running), and every tool result is capped by the registry. The
-//! history grows by one turn's messages per turn and is only bounded by the session
-//! log cap (`session.max_log_bytes`) and the provider's context window, which fails the
-//! step with `context_overflow`; compaction arrives in M2.
+//! history grows by one turn's messages per turn and is bounded by the session log cap
+//! (`session.max_log_bytes`) and by compaction (`compact.zig`): before a step whose estimate
+//! reaches the limit, and once when the provider answers `context_overflow`; at most
+//! `compact.max_per_turn` times per turn.
 const std = @import("std");
 const shared = @import("../shared/shared.zig");
 const config = @import("../config/config.zig");
@@ -27,6 +28,7 @@ const permissions = @import("../permissions/permissions.zig");
 const prompt = @import("prompt.zig");
 const gate = @import("gate.zig");
 const surface = @import("surface.zig");
+const compact = @import("compact.zig");
 const chat = shared.chat;
 
 pub const final_step_note = "This is the final step: tools are disabled. Summarize what you did and what remains.";
@@ -62,6 +64,8 @@ pub const Turn = struct {
     tool_state: *tools.State,
     /// `tools.Context.net`, for `web_fetch`.
     net: *shared.net.Client,
+    /// What the estimate of context use starts from (compaction R1); the conversation's.
+    gauge: *chat.Gauge,
 };
 
 pub const TurnResult = struct {
@@ -69,6 +73,8 @@ pub const TurnResult = struct {
     status: Status,
     steps: u32,
     usage: chat.Usage,
+    /// Compactions in this turn (R4).
+    compactions: u32 = 0,
 };
 
 /// Runs one user turn. Writes `turn_start`, the messages, and `turn_end` to the session.
@@ -85,6 +91,7 @@ pub fn runTurn(t: *Turn, user_text: []const u8) !TurnResult {
     const ha = t.history_arena;
     const user: chat.Message = .{ .role = .user, .text = try ha.dupe(u8, user_text) };
     try t.history.append(ha, user);
+    t.gauge.added(user);
     try t.session.append(.{ .turn_start = .{ .model = t.model_ref } });
     try t.session.append(.{ .message = user });
 
@@ -126,29 +133,61 @@ fn runStep(t: *Turn, result: *TurnResult, base_prompt: []const u8, final: bool, 
     const specs: []const chat.ToolSpec = if (final) &.{} else try t.registry.specs(a);
     const system = if (final) try std.mem.concat(a, u8, &.{ base_prompt, "\n\n", final_step_note }) else base_prompt;
 
+    t.gauge.system_bytes = system.len;
+    // R1: before the request, when the estimate reaches the limit.
+    if (compact.due(t) and try compact.run(t, result, .auto, "") == .stop) return .stop;
+
     var acc = gateway.Accumulator.init(t.gpa);
     defer acc.deinit();
     var tee: Tee = .{ .acc = &acc, .surface = t.surface };
-    const req: gateway.Request = .{ .model = t.model_ref, .system = system, .messages = t.history.items, .tools = specs };
-    const ran = ran: {
-        const was = t.io.swapCancelProtection(.unblocked);
-        defer _ = t.io.swapCancelProtection(was);
-        break :ran t.gw.run(req, t.model_ref, tee.sink(), t.cancel);
-    };
-    const out = ran catch |err| out: {
-        if (tee.surface_err) |e| if (e != error.Canceled) return e;
-        const kind = runErrorKind(err, t.model_ref) orelse switch (err) {
-            // The task itself was cancelled: end the turn like a user's cancel.
-            error.Canceled => {
-                t.cancel.store(true, .release);
-                break :out .cancelled;
-            },
-            else => return err,
+    var overflowed = false;
+    const out = while (true) {
+        const req: gateway.Request = .{ .model = t.model_ref, .system = system, .messages = t.history.items, .tools = specs };
+        const ran = ran: {
+            const was = t.io.swapCancelProtection(.unblocked);
+            defer _ = t.io.swapCancelProtection(was);
+            break :ran t.gw.run(req, t.model_ref, tee.sink(), t.cancel);
         };
-        var buf: [512]u8 = undefined;
-        try t.surface.onEvent(.{ .failure = .{ .kind = kind, .message = runErrorMessage(&buf, err, t.model_ref) } });
-        result.status = .failed;
-        return .stop;
+        const got = ran catch |err| got: {
+            if (tee.surface_err) |e| if (e != error.Canceled) return e;
+            const kind = runErrorKind(err, t.model_ref) orelse switch (err) {
+                // The task itself was cancelled: end the turn like a user's cancel.
+                error.Canceled => {
+                    t.cancel.store(true, .release);
+                    break :got .cancelled;
+                },
+                else => return err,
+            };
+            var buf: [512]u8 = undefined;
+            try t.surface.onEvent(.{ .failure = .{ .kind = kind, .message = runErrorMessage(&buf, err, t.model_ref) } });
+            result.status = .failed;
+            return .stop;
+        };
+        if (got != .failed or !tee.held) break got;
+        // R3: the overflow was held back. Compact once and send the step again.
+        if (overflowed) {
+            try compact.fail(t, result, try a.print(compact.too_long_fmt, .{t.model_ref}));
+            break got; // the attempt's usage is logged below
+        }
+        switch (try compact.run(t, result, .overflow, "")) {
+            .stop => {
+                if (!std.meta.eql(acc.usage, chat.Usage{})) try logUsage(t, result, &tee, false);
+                return .stop;
+            },
+            .nothing => {
+                try t.surface.onEvent(.{ .failure = acc.failure.? });
+                break got;
+            },
+            .go => {},
+        }
+        overflowed = true;
+        if (!std.meta.eql(acc.usage, chat.Usage{})) try logUsage(t, result, &tee, false);
+        acc.deinit();
+        acc = gateway.Accumulator.init(t.gpa);
+        tee = .{ .acc = &acc, .surface = t.surface };
+        // What streamed before the overflow goes, as before a gateway retry: the surface
+        // clears the partial reply on `retry`.
+        try t.surface.onEvent(.{ .retry = .{ .attempt = 1, .delay_ms = 0, .reason = "compacted; sending again" } });
     };
     if (out != .completed and !std.meta.eql(acc.usage, chat.Usage{})) try logUsage(t, result, &tee, false);
     switch (out) {
@@ -211,7 +250,9 @@ pub fn logUsage(t: *Turn, result: *TurnResult, tee: *const Tee, completed: bool)
     try t.session.append(.{ .usage = .of(u, null) });
     addUsage(&result.usage, u);
     // A step that was cut off does not say how full the context is.
-    t.surface.onUsage(u, if (completed) (u.input_tokens +| u.output_tokens) -| tee.retried_tokens else 0);
+    const context_tokens = if (completed) (u.input_tokens +| u.output_tokens) -| tee.retried_tokens else 0;
+    if (context_tokens > 0) t.gauge.report(context_tokens);
+    t.surface.onUsage(u, context_tokens);
 }
 
 /// Ends the turn as failed over a reply that completed but is of no use.
@@ -505,6 +546,7 @@ fn printable(buf: []u8, s: []const u8) []const u8 {
 
 fn persist(t: *Turn, msg: chat.Message) !void {
     try t.history.append(t.history_arena, msg);
+    t.gauge.added(msg);
     try t.session.append(.{ .message = msg });
 }
 
@@ -529,7 +571,7 @@ fn dupeResult(a: std.mem.Allocator, r: chat.ToolResult) !chat.ToolResult {
     return .{ .call_id = try a.dupe(u8, r.call_id), .name = try a.dupe(u8, r.name), .content = try a.dupe(u8, r.content), .status = r.status };
 }
 
-fn addUsage(sum: *chat.Usage, u: chat.Usage) void {
+pub fn addUsage(sum: *chat.Usage, u: chat.Usage) void {
     sum.input_tokens +|= u.input_tokens;
     sum.output_tokens +|= u.output_tokens;
     sum.cache_read_tokens +|= u.cache_read_tokens;
@@ -544,6 +586,9 @@ pub const Tee = struct {
     surface_err: ?anyerror = null,
     /// Input plus output tokens of the attempts before the last retry.
     retried_tokens: u64 = 0,
+    /// Set when a `context_overflow` failure was kept from the surface (R3): the step may be
+    /// compacted and sent again.
+    held: bool = false,
 
     pub fn sink(self: *Tee) gateway.Sink {
         return .{ .ctx = self, .emitFn = emit };
@@ -553,6 +598,10 @@ pub const Tee = struct {
         const self: *Tee = @ptrCast(@alignCast(ctx));
         try self.acc.add(ev);
         if (ev == .retry) self.retried_tokens = self.acc.usage.input_tokens +| self.acc.usage.output_tokens;
+        if (ev == .failure and ev.failure.kind == .context_overflow) {
+            self.held = true;
+            return;
+        }
         self.surface.onEvent(ev) catch |e| {
             self.surface_err = e;
             return e;

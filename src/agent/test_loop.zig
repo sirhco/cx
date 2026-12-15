@@ -19,12 +19,46 @@ pub const RecordingSurface = struct {
     previews: u32 = 0,
     last_failure: [256]u8 = undefined,
     last_failure_len: usize = 0,
+    compactings: u32 = 0,
+    compacted: u32 = 0,
+    /// `retry` events, and whether text streamed before the first one.
+    retries: u32 = 0,
+    texts: u32 = 0,
+    text_before_retry: bool = false,
+    /// Of the last `onCompacted`.
+    fallback: bool = false,
+    compaction_charges: u32 = 0,
+    last_notice: [256]u8 = undefined,
+    last_notice_len: usize = 0,
+    pub fn onCompacting(ctx: *anyopaque) void {
+        of(ctx).compactings += 1;
+    }
+    pub fn onCompacted(ctx: *anyopaque, c: surface.Compacted) void {
+        of(ctx).compacted += 1;
+        of(ctx).fallback = c.fallback != null;
+    }
+    pub fn onCompactionUsage(ctx: *anyopaque, _: []const u8, _: chat.Usage) void {
+        of(ctx).compaction_charges += 1;
+    }
+    pub fn onNotice(ctx: *anyopaque, text: []const u8) void {
+        const self = of(ctx);
+        self.last_notice_len = @min(text.len, self.last_notice.len);
+        @memcpy(self.last_notice[0..self.last_notice_len], text[0..self.last_notice_len]);
+    }
+    pub fn notice(self: *const RecordingSurface) []const u8 {
+        return self.last_notice[0..self.last_notice_len];
+    }
     pub fn of(ctx: *anyopaque) *RecordingSurface {
         return @ptrCast(@alignCast(ctx));
     }
     pub fn onEvent(ctx: *anyopaque, ev: gateway.Event) anyerror!void {
         const self = of(ctx);
         self.events += 1;
+        if (ev == .text_delta) self.texts += 1;
+        if (ev == .retry) {
+            if (self.retries == 0) self.text_before_retry = self.texts > 0;
+            self.retries += 1;
+        }
         if (ev == .failure) {
             const n = @min(ev.failure.message.len, self.last_failure.len);
             @memcpy(self.last_failure[0..n], ev.failure.message[0..n]);
@@ -41,7 +75,7 @@ pub const RecordingSurface = struct {
         return of(ctx).decision;
     }
     pub fn get(self: *RecordingSurface) surface.Surface {
-        return .{ .ctx = self, .onEventFn = onEvent, .onToolStartFn = onToolStart, .onToolResultFn = onToolResult, .askPermissionFn = ask, .asker = null };
+        return .{ .ctx = self, .onEventFn = onEvent, .onToolStartFn = onToolStart, .onToolResultFn = onToolResult, .askPermissionFn = ask, .asker = null, .onCompactingFn = onCompacting, .onCompactedFn = onCompacted, .onCompactionUsageFn = onCompactionUsage, .onNoticeFn = onNotice };
     }
     pub fn failure(self: *const RecordingSurface) []const u8 {
         return self.last_failure[0..self.last_failure_len];
@@ -153,6 +187,7 @@ pub const LoopHarness = struct {
             .tool_state = &h.tool_state,
             .permissions = &h.permissions,
             .net = &h.net,
+            .gauge = &h.gauge,
         };
         return &h.t;
     }

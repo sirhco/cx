@@ -229,6 +229,7 @@ pub fn execute(ctx: Ctx, a: AskArgs, out: *std.Io.Writer, err: *std.Io.Writer) !
         .tool_state = &rt.tool_state,
         .permissions = &rt.permissions,
         .net = &rt.net,
+        .gauge = &conv.gauge,
     };
 
     if (ctx.handle_sigint) installCancelSignals(&rt.cancel);

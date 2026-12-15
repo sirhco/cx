@@ -660,6 +660,7 @@ pub const Ui = struct {
             .tool_state = &rt.tool_state,
             .permissions = &rt.permissions,
             .net = &rt.net,
+            .gauge = &conv.gauge,
         };
         const r = agent.runTurn(&turn, prompt);
         if (r) |_| {} else |_| ui.turn_broke = true;

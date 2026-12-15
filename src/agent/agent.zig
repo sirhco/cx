@@ -5,6 +5,8 @@ pub const loop = @import("loop.zig");
 pub const gate = @import("gate.zig");
 pub const prompt = @import("prompt.zig");
 pub const surface = @import("surface.zig");
+pub const compact = @import("compact.zig");
+pub const compactNow = compact.compactNow;
 
 pub const Turn = loop.Turn;
 pub const TurnResult = loop.TurnResult;
@@ -20,6 +22,8 @@ test {
     _ = @import("loop.zig");
     _ = @import("loop_test.zig");
     _ = @import("compactor_run_test.zig");
+    _ = @import("compact.zig");
+    _ = @import("loop_compact_test.zig");
     _ = @import("prompt.zig");
     _ = @import("surface.zig");
 }
