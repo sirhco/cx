@@ -15,6 +15,7 @@ pub fn generate(gpa: std.mem.Allocator) ![]u8 {
 fn writeTypeBody(w: *std.Io.Writer, comptime T: type) !void {
     switch (@typeInfo(T)) {
         .bool => try w.writeAll("\"type\":\"boolean\""),
+        .float => try w.writeAll("\"type\":\"number\""),
         .@"enum" => |e| {
             try w.writeAll("\"enum\":[");
             inline for (e.field_names, 0..) |name, i| try w.print("{s}\"{s}\"", .{ if (i > 0) "," else "", name });
@@ -38,8 +39,13 @@ fn writeTypeBody(w: *std.Io.Writer, comptime T: type) !void {
             inline for (s.field_names, s.field_types, 0..) |name, FT, i| {
                 if (i > 0) try w.writeByte(',');
                 try w.print("\"{s}\":{{", .{name});
-                try writeTypeBody(w, FT);
-                if (@hasDecl(T, "schema_more") and @hasDecl(T.schema_more, name)) try w.writeAll("," ++ @field(T.schema_more, name));
+                const more = comptime if (@hasDecl(T, "schema_more") and @hasDecl(T.schema_more, name)) @field(T.schema_more, name) else "";
+                // An integer with its own minimum does not also get the default one.
+                if (@typeInfo(FT) == .int and comptime std.mem.indexOf(u8, more, "\"minimum\"") != null)
+                    try w.writeAll("\"type\":\"integer\"")
+                else
+                    try writeTypeBody(w, FT);
+                if (more.len > 0) try w.writeAll("," ++ more);
                 try w.writeByte('}');
             }
             try w.writeByte('}');
@@ -84,4 +90,15 @@ test "R29: the schema has the modes, what a rule needs, and its limits" {
         try std.testing.expect(std.mem.indexOf(u8, s, part) != null);
     }
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, s, "\"required\""));
+}
+
+test "R19: the schema has the compaction keys with their ranges" {
+    var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer out.deinit();
+    try writeTypeBody(&out.writer, @import("types.zig").Compaction);
+    const s = out.written();
+    try std.testing.expect(std.mem.indexOf(u8, s, "\"threshold\":{\"type\":\"number\",\"minimum\":0.3,\"maximum\":0.95}") != null);
+    try std.testing.expect(std.mem.indexOf(u8, s, "\"max_tokens\":{\"type\":\"integer\",\"minimum\":20000}") != null);
+    try std.testing.expect(std.mem.indexOf(u8, s, "\"auto\":{\"type\":\"boolean\"}") != null);
+    try std.testing.expect(std.mem.indexOf(u8, s, "\"model\":{\"type\":\"string\"}") != null);
 }

@@ -6,6 +6,7 @@ const load_mod = @import("load.zig");
 
 pub const Config = types.Config;
 pub const ProviderConfig = types.ProviderConfig;
+pub const Compaction = types.Compaction;
 pub const ConfigError = load_mod.ConfigError;
 pub const Loaded = load_mod.Loaded;
 pub const load = load_mod.load;

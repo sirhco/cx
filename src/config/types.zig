@@ -26,6 +26,27 @@ pub const WebFetch = struct {
     allow_private: bool = false,
 };
 
+/// Compaction of long conversations (M2b R19). A project may set every key (R20).
+pub const Compaction = struct {
+    /// Compact before a request when the estimate reaches the limit.
+    auto: bool = true,
+    /// The share of the window, after the output reserve, that the limit is.
+    threshold: f64 = 0.80,
+    /// The limit's ceiling in tokens, whatever the window.
+    max_tokens: u64 = 400_000,
+    /// "provider/model" that writes summaries; empty: the provider's small model.
+    model: []const u8 = "",
+
+    pub const min_threshold = 0.30;
+    pub const max_threshold = 0.95;
+    pub const min_max_tokens = 20_000;
+
+    pub const schema_more = struct {
+        pub const threshold = "\"minimum\":0.3,\"maximum\":0.95";
+        pub const max_tokens = "\"minimum\":20000";
+    };
+};
+
 pub const Config = struct {
     /// "provider/model"
     model: ?[]const u8 = null,
@@ -39,6 +60,7 @@ pub const Config = struct {
     retry: Retry = .{},
     timeouts: Timeouts = .{},
     web_fetch: WebFetch = .{},
+    compaction: Compaction = .{},
     /// One of `permissions.Mode.names`. Only from the user's layers.
     permission_mode: ?[]const u8 = null,
     /// For the schema only. Always empty after loading: the rules are in `Loaded`, where the

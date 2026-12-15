@@ -631,7 +631,7 @@ fn credStyle(h: providers.HeaderStyle) auth.credentials.HeaderStyle {
     };
 }
 
-fn credAuth(k: providers.AuthKind) auth.credentials.AuthKind {
+pub fn credAuth(k: providers.AuthKind) auth.credentials.AuthKind {
     return switch (k) {
         .none => .none,
         .api_key => .api_key,

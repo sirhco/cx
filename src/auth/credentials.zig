@@ -187,6 +187,78 @@ pub const Credentials = struct {
         return arena.dupe(net.Header, &.{h});
     }
 
+    /// Whether `provider_id` has a credential of kind `auth`, without fetching or refreshing a
+    /// token: an API key in the environment, the store or the user's config; an OAuth entry in
+    /// the store; for Google Cloud also the application default credentials file.
+    pub fn available(self: *Credentials, provider_id: []const u8, auth: AuthKind) !bool {
+        if (auth == .none) return true;
+        if (!validProviderId(provider_id)) return false;
+        var wiping: secret.Wiping = .init(self.gpa);
+        var scratch = std.heap.ArenaAllocator.init(wiping.allocator());
+        defer scratch.deinit();
+        const s = scratch.allocator();
+        switch (auth) {
+            .none => unreachable,
+            .api_key => {
+                _ = self.apiKey(s, provider_id) catch |e| switch (e) {
+                    error.MissingApiKey, error.InvalidApiKey => return false,
+                    else => return e,
+                };
+                return true;
+            },
+            .oauth_token, .chatgpt, .google_cloud => {
+                var st = store.Store.init(self.gpa, self.io, self.env, self.home);
+                const key = switch (auth) {
+                    .chatgpt => chatgpt.store_key,
+                    .google_cloud => google_cloud.store_key,
+                    else => provider_id,
+                };
+                if (try st.get(s, key)) |c| if (c == .oauth) return true;
+                if (auth != .google_cloud) return false;
+                const path = (try google_cloud.adcPath(s, self.env)) orelse return false;
+                std.Io.Dir.cwd().access(self.io, path, .{}) catch return false;
+                return true;
+            },
+        }
+    }
+
+    /// Appends to `out` (in `arena`, which should wipe) every credential value cx holds for
+    /// `provider_id` without asking anyone: `<ID>_API_KEY`, the config's `apiKey` and extra
+    /// header values, the auth store's entry (a key, or an access and a refresh token), and a
+    /// Google or ChatGPT token cached in memory. No network. Store errors leave that part out.
+    pub fn knownSecrets(self: *Credentials, arena: std.mem.Allocator, provider_id: []const u8, out: *std.ArrayList([]const u8)) error{ Canceled, OutOfMemory }!void {
+        if (!validProviderId(provider_id)) return;
+        var name_buf: [max_env_name_len]u8 = undefined;
+        if (apiKeyEnvName(&name_buf, provider_id)) |name| {
+            if (nonEmpty(self.env.get(name))) |k| try out.append(arena, try arena.dupe(u8, std.mem.trim(u8, k, " \t\r\n")));
+        } else |_| {}
+        if (self.cfg.provider.map.get(provider_id)) |p| {
+            if (nonEmpty(p.apiKey)) |k| try out.append(arena, try arena.dupe(u8, std.mem.trim(u8, k, " \t\r\n")));
+            if (p.headers) |extra| {
+                var it = extra.map.iterator();
+                while (it.next()) |e| try out.append(arena, try arena.dupe(u8, e.value_ptr.*));
+            }
+        }
+        var st = store.Store.init(self.gpa, self.io, self.env, self.home);
+        const entry = st.get(arena, provider_id) catch |e| {
+            const any: anyerror = e;
+            if (any == error.Canceled) return error.Canceled;
+            if (any == error.OutOfMemory) return error.OutOfMemory;
+            return;
+        };
+        if (entry) |c| switch (c) {
+            .api_key => |k| try out.append(arena, std.mem.trim(u8, k, " \t\r\n")),
+            .oauth => |o| {
+                try out.append(arena, o.access_token);
+                try out.append(arena, o.refresh_token);
+            },
+        };
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        if (self.chatgpt) |c| if (std.mem.eql(u8, provider_id, chatgpt.store_key)) try out.append(arena, try c.tokens.cached(self.io, arena));
+        if (self.google) |g| if (self.isGoogleId(provider_id)) try out.append(arena, try g.tokens.cached(self.io, arena));
+    }
+
     /// The auth header for `provider_id`, allocated in `arena`, or null when
     /// the provider takes none. Errors: `InvalidProviderId`, `MissingApiKey`,
     /// `InvalidApiKey`, `NoGoogleCredentials`, `NotSignedIn`, and store errors
@@ -486,4 +558,56 @@ test "apiKeyEnvName and googleOAuthClient" {
     const c = googleOAuthClient(&env);
     try std.testing.expectEqualStrings("id-from-env", c.id.?);
     try std.testing.expectEqual(nonEmpty(build_options.google_cloud_client_secret), c.secret);
+}
+
+test "available and knownSecrets: what is held, from the environment, the store and the config, offline" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(home);
+    var env: std.process.Environ.Map = .init(gpa);
+    defer env.deinit();
+    try env.put("CX_NO_KEYCHAIN", "1");
+    try env.put("HOME", home);
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    var cfg: config.Config = .{};
+    try cfg.provider.map.put(arena.allocator(), "google", .{ .apiKey = "cfg-key-12345" });
+    var client = try net.Client.init(gpa, io, &env);
+    defer client.deinit();
+    var creds = Credentials.init(gpa, io, &env, home, &cfg, &client);
+    defer creds.deinit();
+
+    try std.testing.expect(try creds.available("local", .none));
+    try std.testing.expect(!try creds.available("anthropic", .api_key));
+    try env.put("ANTHROPIC_API_KEY", "env-key-12345");
+    try std.testing.expect(try creds.available("anthropic", .api_key));
+    try std.testing.expect(try creds.available("google", .api_key));
+    try std.testing.expect(!try creds.available("openai", .api_key));
+    var st = store.Store.init(gpa, io, &env, home);
+    try st.put("openai", .{ .api_key = "store-key-12345" });
+    try std.testing.expect(try creds.available("openai", .api_key));
+    try std.testing.expect(!try creds.available("chatgpt", .chatgpt));
+    try std.testing.expect(!try creds.available("copilot", .oauth_token));
+    try st.put("copilot", .{ .oauth = .{ .refresh_token = "r", .access_token = "tok-12345678" } });
+    try std.testing.expect(try creds.available("copilot", .oauth_token));
+    try std.testing.expect(!try creds.available("google-cloud", .google_cloud));
+    try tmp.dir.createDirPath(io, ".config/gcloud");
+    try tmp.dir.writeFile(io, .{ .sub_path = ".config/gcloud/application_default_credentials.json", .data = "{}" });
+    try std.testing.expect(try creds.available("google-cloud", .google_cloud));
+
+    // What redaction gets, without a request: the environment, the store, the config.
+    var out: std.ArrayList([]const u8) = .empty;
+    const a = arena.allocator();
+    try creds.knownSecrets(a, "anthropic", &out);
+    try creds.knownSecrets(a, "openai", &out);
+    try creds.knownSecrets(a, "google", &out);
+    try creds.knownSecrets(a, "copilot", &out);
+    for ([_][]const u8{ "env-key-12345", "store-key-12345", "cfg-key-12345", "tok-12345678" }) |want| {
+        for (out.items) |v| {
+            if (std.mem.eql(u8, v, want)) break;
+        } else return error.NotCollected;
+    }
 }

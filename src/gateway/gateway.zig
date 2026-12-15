@@ -7,6 +7,7 @@ pub const prices = @import("prices.zig");
 pub const providers = @import("providers.zig");
 pub const stream = @import("stream.zig");
 pub const fake = @import("fake.zig");
+pub const secrets = @import("secrets.zig");
 pub const protocols = struct {
     pub const anthropic = @import("protocols/anthropic.zig");
     pub const openai_chat = @import("protocols/openai_chat.zig");
@@ -31,6 +32,7 @@ test {
     _ = @import("stream.zig");
     _ = @import("stream_providers_test.zig");
     _ = @import("fake.zig");
+    _ = @import("secrets.zig");
     _ = @import("protocols/anthropic.zig");
     _ = @import("protocols/openai_chat.zig");
     _ = @import("protocols/openai_responses.zig");

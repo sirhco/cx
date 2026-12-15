@@ -2,6 +2,7 @@ test {
     _ = @import("agent/agent.zig");
     _ = @import("auth/auth.zig");
     _ = @import("cli/cli.zig");
+    _ = @import("compactor/compactor.zig");
     _ = @import("config/config.zig");
     _ = @import("gateway/gateway.zig");
     _ = @import("permissions/permissions.zig");

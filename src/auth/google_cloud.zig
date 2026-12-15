@@ -101,6 +101,14 @@ pub const Tokens = struct {
         self.expires_ms = 0;
     }
 
+    /// The cached access token, copied into `arena`; empty when there is none, or while a
+    /// refresh holds the lock (the token is being replaced; this never waits on the network).
+    pub fn cached(self: *Tokens, io: std.Io, arena: std.mem.Allocator) error{OutOfMemory}![]const u8 {
+        if (!self.mutex.tryLock()) return "";
+        defer self.mutex.unlock(io);
+        return arena.dupe(u8, self.token_buf[0..self.token_len]);
+    }
+
     /// The current access token, refreshed when there is none or it expires
     /// within 300 s. Copied into `arena`, since the cache may change once the
     /// lock is released.

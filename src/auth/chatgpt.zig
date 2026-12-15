@@ -119,6 +119,13 @@ pub const Tokens = struct {
         self.dropUnsaved();
     }
 
+    /// The cached access token, copied into `arena`; empty when there is none. Never refreshes.
+    pub fn cached(self: *Tokens, io: std.Io, arena: std.mem.Allocator) error{OutOfMemory}![]const u8 {
+        self.cache.lockUncancelable(io);
+        defer self.cache.unlock(io);
+        return arena.dupe(u8, self.token_buf[0..self.token_len]);
+    }
+
     fn wipeAccess(self: *Tokens) void {
         std.crypto.secureZero(u8, &self.token_buf);
         self.token_len = 0;

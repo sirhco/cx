@@ -157,6 +157,7 @@ fn mergeText(a: std.mem.Allocator, merged: *std.json.Value, path: []const u8, te
     }
     try validateTypes(a, path, json, v);
     try validateLocations(a, path, json, v);
+    try validateCompaction(path, json, v);
     try keys.collect(a, v, path, if (layer == .project) &rules.project_unknown else &rules.user_unknown);
     switch (layer) {
         .project => try sanitizeProject(a, &v, path, warnings),
@@ -225,6 +226,7 @@ fn typeName(comptime T: type) []const u8 {
         .optional => |o| typeName(o.child),
         .bool => "boolean",
         .int => "non-negative integer",
+        .float => "number",
         .pointer => |p| if (p.child == u8) "string" else "array",
         .@"struct" => "object",
         else => @typeName(T),
@@ -357,6 +359,38 @@ fn validLocation(s: []const u8) bool {
         else => return false,
     };
     return true;
+}
+
+/// R19: the ranges of `compaction`, whose types `validateTypes` has checked.
+fn validateCompaction(path: []const u8, json: []const u8, v: std.json.Value) !void {
+    const c = v.object.get("compaction") orelse return;
+    if (c != .object) return;
+    const C = types.Compaction;
+    if (c.object.get("threshold")) |t| {
+        const x: f64 = switch (t) {
+            .float => |f| f,
+            .integer => |i| @floatFromInt(i),
+            else => return,
+        };
+        if (!(x >= C.min_threshold and x <= C.max_threshold)) {
+            const pos = keyPosition(json, "threshold");
+            setError("{s}:{d}:{d} compaction.threshold: must be from 0.30 to 0.95", .{ path, pos.line, pos.col });
+            return error.ConfigInvalid;
+        }
+    }
+    if (c.object.get("max_tokens")) |m| if (m == .integer and m.integer < C.min_max_tokens) {
+        const pos = keyPosition(json, "max_tokens");
+        setError("{s}:{d}:{d} compaction.max_tokens: must be at least 20000", .{ path, pos.line, pos.col });
+        return error.ConfigInvalid;
+    };
+    if (c.object.get("model")) |m| if (m == .string and m.string.len > 0) {
+        const slash = std.mem.indexOfScalar(u8, m.string, '/');
+        if (slash == null or slash.? == 0 or slash.? + 1 == m.string.len) {
+            const pos = keyPosition(json, "model");
+            setError("{s}:{d}:{d} compaction.model: expected provider/model, such as anthropic/claude-haiku-5-5", .{ path, pos.line, pos.col });
+            return error.ConfigInvalid;
+        }
+    };
 }
 
 fn setError(comptime fmt: []const u8, args: anytype) void {
@@ -1001,4 +1035,50 @@ test "R22: one rule that is not understood is one rule, and the reason is there"
         errdefer for (l.warnings) |w| std.debug.print("{s}\n", .{w});
         try std.testing.expect(l.warnings.len == 1 and hasWarning(l, c[1]));
     }
+}
+
+test "R19: compaction settings have defaults, and wrong values are errors naming the key" {
+    {
+        var t = try TestLayers.init("", "");
+        defer t.deinit();
+        var l = try t.load();
+        defer l.deinit();
+        const c = l.value.compaction;
+        try std.testing.expect(c.auto);
+        try std.testing.expectEqual(@as(f64, 0.80), c.threshold);
+        try std.testing.expectEqual(@as(u64, 400_000), c.max_tokens);
+        try std.testing.expectEqualStrings("", c.model);
+    }
+    for ([_][2][]const u8{
+        .{ "{\"compaction\":{\"threshold\":0.2}}", "config.jsonc:1:16 compaction.threshold: must be from 0.30 to 0.95" },
+        .{ "{\"compaction\":{\"threshold\":1}}", "compaction.threshold: must be from 0.30 to 0.95" },
+        .{ "{\n\"compaction\":{\"max_tokens\":19999}}", "config.jsonc:2:15 compaction.max_tokens: must be at least 20000" },
+        .{ "{\"compaction\":{\"model\":\"haiku\"}}", "compaction.model: expected provider/model, such as anthropic/claude-haiku-5-5" },
+        .{ "{\"compaction\":{\"auto\":\"yes\"}}", "compaction: expected object" },
+        .{ "{\"compaction\":{\"threshold\":\"high\"}}", "compaction: expected object" },
+    }) |c| {
+        var t = try TestLayers.init(c[0], "");
+        defer t.deinit();
+        try std.testing.expectError(error.ConfigInvalid, t.load());
+        errdefer std.debug.print("{s}\n", .{lastError()});
+        try std.testing.expect(std.mem.endsWith(u8, lastError(), c[1]));
+    }
+}
+
+test "R20: a project may set every compaction key" {
+    var t = try TestLayers.init("{\"compaction\":{\"threshold\":0.5}}", "{\"compaction\":{\"auto\":false,\"max_tokens\":30000,\"model\":\"openai/gpt-5.4-mini\"}}");
+    defer t.deinit();
+    var l = try t.load();
+    defer l.deinit();
+    const c = l.value.compaction;
+    try std.testing.expect(!c.auto);
+    try std.testing.expectEqual(@as(f64, 0.5), c.threshold);
+    try std.testing.expectEqual(@as(u64, 30000), c.max_tokens);
+    try std.testing.expectEqualStrings("openai/gpt-5.4-mini", c.model);
+    try std.testing.expectEqual(@as(usize, 0), l.warnings.len);
+    // The project's errors are errors too.
+    var bad = try TestLayers.init("", "{\"compaction\":{\"threshold\":0.99}}");
+    defer bad.deinit();
+    try std.testing.expectError(error.ConfigInvalid, bad.load());
+    try std.testing.expect(std.mem.indexOf(u8, lastError(), "compaction.threshold") != null);
 }
