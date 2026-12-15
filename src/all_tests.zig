@@ -10,6 +10,7 @@ test {
     _ = @import("runtime/runtime.zig");
     _ = @import("session/session.zig");
     _ = @import("shared/shared.zig");
+    _ = @import("skills/skills.zig");
     _ = @import("tools/tools.zig");
     _ = @import("ui/ui.zig");
 }
