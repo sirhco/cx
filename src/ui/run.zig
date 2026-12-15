@@ -645,7 +645,9 @@ pub const Ui = struct {
         var turn = ui.turnFor(conv, surface, model);
         const r = agent.runTurn(&turn, prompt);
         if (r) |_| {} else |_| ui.turn_broke = true;
-        try updateMeta(conv, surface, model, prompt);
+        // A blocked message was not logged (M2c R17): it is no title either.
+        const blocked = if (r) |x| x.status == .blocked else |_| false;
+        if (!blocked) try updateMeta(conv, surface, model, prompt);
         return .{ .status = (try r).status };
     }
 
@@ -671,6 +673,8 @@ pub const Ui = struct {
             .permissions = &rt.permissions,
             .net = &rt.net,
             .gauge = &conv.gauge,
+            .hooks = &rt.hooks,
+            .hook_session = &conv.hook_session,
         };
     }
 

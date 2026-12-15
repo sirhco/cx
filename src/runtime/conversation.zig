@@ -4,6 +4,8 @@ const std = @import("std");
 const shared = @import("../shared/shared.zig");
 const session = @import("../session/session.zig");
 const Ledger = @import("ledger.zig").Ledger;
+const hooks = @import("../hooks/hooks.zig");
+const skills = @import("../skills/skills.zig");
 const chat = shared.chat;
 
 pub const no_session_text = "no session to continue in this project";
@@ -25,6 +27,13 @@ pub const Conversation = struct {
     recorded_model: []const u8 = "",
     /// What the estimate of context use starts from (compaction R1); empty after a load.
     gauge: chat.Gauge = .{},
+    /// Whether SessionStart fired for this session, with which source, and its context that
+    /// waits for a message (M2c R16). A new conversation, also after `/clear` or `/resume`,
+    /// starts again.
+    hook_session: hooks.Session = .{},
+    /// The skills found when it was opened (M2c R28); borrowed from the UI or `cx ask`, which
+    /// outlive it. Null: none.
+    skills: ?*const skills.Set = null,
 
     /// Which session to open. `new` takes the model to record.
     pub const Choice = union(enum) { new: []const u8, newest, id: []const u8 };
@@ -71,7 +80,7 @@ pub const Conversation = struct {
         errdefer sess.close();
         const self = try store.gpa.create(Conversation);
         errdefer store.gpa.destroy(self);
-        self.* = .{ .gpa = store.gpa, .io = store.io, .root = root, .sess = sess, .arena = .init(store.gpa), .ledger = .init(store.gpa) };
+        self.* = .{ .gpa = store.gpa, .io = store.io, .root = root, .sess = sess, .arena = .init(store.gpa), .ledger = .init(store.gpa), .hook_session = .{ .source = if (resumed) .@"resume" else .startup } };
         errdefer self.arena.deinit();
         errdefer self.ledger.deinit();
         if (resumed) try self.readModel();
@@ -118,11 +127,14 @@ pub const Conversation = struct {
         var history: std.ArrayList(chat.Message) = .empty;
         try history.appendSlice(a, h.messages);
         const model = try a.dupe(u8, self.recorded_model);
+        // It lives in the arena that is replaced.
+        const pending = try a.dupe(u8, self.hook_session.pending_context);
         const complete = prompts(history.items) == prompts(self.history.items);
         self.arena.deinit();
         self.arena = arena;
         self.history = history;
         self.recorded_model = model;
+        self.hook_session.pending_context = pending;
         self.gauge.reset();
         // The log may still take nothing. Every later load makes the same repairs then.
         self.logRepairs(h) catch |e| if (e == error.Canceled) self.io.recancel();
@@ -448,4 +460,28 @@ test "R18: after a compaction that follows the last step, a resumed session esti
     const third = try Conversation.start(&store, "/p", .{ .id = id }, &d);
     defer third.close();
     try std.testing.expectEqual(@as(?u64, 909), third.ledger.context_tokens);
+}
+
+test "M2c R16: a conversation knows how its session was opened, and a reload keeps the context that waits" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(home);
+    var store = session.Store.init(gpa, io, home);
+    var d: Diag = .{};
+    const c = try Conversation.start(&store, "/p", .{ .new = "fake/m" }, &d);
+    try std.testing.expectEqual(hooks.Source.startup, c.hook_session.source);
+    try std.testing.expect(!c.hook_session.started);
+    try std.testing.expectEqual(null, c.skills);
+    try c.sess.append(.{ .message = .{ .role = .user, .text = "hi" } });
+    try c.sess.sync();
+    c.close();
+    const again = try Conversation.start(&store, "/p", .newest, &d);
+    defer again.close();
+    try std.testing.expectEqual(hooks.Source.@"resume", again.hook_session.source);
+    again.hook_session.pending_context = try again.arena.allocator().dupe(u8, "<hook_output event=\"SessionStart\">x</hook_output>");
+    try std.testing.expect(try again.reload());
+    try std.testing.expectEqualStrings("<hook_output event=\"SessionStart\">x</hook_output>", again.hook_session.pending_context);
 }

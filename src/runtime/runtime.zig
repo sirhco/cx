@@ -13,6 +13,7 @@ const gateway = @import("../gateway/gateway.zig");
 const session = @import("../session/session.zig");
 const permissions = @import("../permissions/permissions.zig");
 const tools = @import("../tools/tools.zig");
+const hooks = @import("../hooks/hooks.zig");
 pub const conversation = @import("conversation.zig");
 pub const Conversation = conversation.Conversation;
 pub const Ledger = @import("ledger.zig").Ledger;
@@ -39,6 +40,11 @@ pub const Runtime = struct {
     permissions: permissions.State,
     permissions_arena: std.heap.ArenaAllocator,
     registry: tools.Registry,
+    /// The user's and the project's hooks, and whether the project's run (M2c R8). The UI
+    /// changes that with the trust question and `/hooks`.
+    hooks: hooks.Hooks,
+    /// The stored answer for the project's hooks as they are now; null: none (M2c R7).
+    trust_answer: ?bool,
     /// Set to stop the running turn (SIGINT).
     cancel: std.atomic.Value(bool),
 
@@ -89,6 +95,18 @@ pub const Runtime = struct {
                 warn.flush() catch {};
             },
         };
+        // M2c R6, R8: read only when the project has hooks. In the UI this runs after the first paint.
+        var hook_lists = hooks.Hooks.init(loaded.user_hooks, loaded.project_hooks, false);
+        var trust_answer: ?bool = null;
+        if (hook_lists.project.len > 0) {
+            const looked = try hooks.trust.lookup(parena.allocator(), io, home, state.places.real_root, &hook_lists.print);
+            if (looked.warning) |text| {
+                writeWarning(gpa, warn, text) catch {};
+                warn.flush() catch {};
+            }
+            trust_answer = looked.answer;
+            hook_lists.runs_project = looked.answer orelse false;
+        }
         rt.* = .{
             .gpa = gpa,
             .io = io,
@@ -106,6 +124,8 @@ pub const Runtime = struct {
             .permissions = state,
             .permissions_arena = parena,
             .registry = undefined,
+            .hooks = hook_lists,
+            .trust_answer = trust_answer,
             .cancel = .init(false),
         };
         rt.creds = auth.Credentials.init(gpa, io, env, home, &rt.cfg, &rt.net);
@@ -248,6 +268,64 @@ test "initWith reports a broken config as ConfigInvalid" {
     var warn: std.Io.Writer = .fixed(&warn_buf);
     try std.testing.expectError(error.ConfigInvalid, Runtime.initWith(gpa, io, &env, base, &warn));
     try std.testing.expect(std.mem.indexOf(u8, config.lastError(), "max_steps") != null);
+}
+
+test "M2c R6, R8: the project's hooks run only with a stored yes for their fingerprint" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    for ([_][]const u8{ "repo/.git", "home" }) |d| try tmp.dir.createDirPath(io, d);
+    const base = try tmp.dir.realPathFileAlloc(io, ".", a);
+    const root = try std.fs.path.join(a, &.{ base, "repo" });
+    const home = try std.fs.path.join(a, &.{ base, "home" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "home/config.jsonc", .data = "{\"hooks\":{\"Stop\":[{\"hooks\":[{\"type\":\"command\",\"command\":\"echo user\"}]}]}}" });
+    const project = "{\"hooks\":{\"PreToolUse\":[{\"matcher\":\"Bash\",\"hooks\":[{\"type\":\"command\",\"command\":\"echo project\"}]}]}}";
+    try tmp.dir.writeFile(io, .{ .sub_path = "repo/cx.jsonc", .data = project });
+    var env: std.process.Environ.Map = .init(gpa);
+    defer env.deinit();
+    try env.put("CX_HOME", home);
+    try env.put("CX_NO_KEYCHAIN", "1");
+    {
+        var warn: std.Io.Writer.Allocating = .init(a);
+        const rt = try Runtime.initWith(gpa, io, &env, root, &warn.writer);
+        defer rt.deinit();
+        try std.testing.expectEqual(@as(usize, 1), rt.hooks.user.len);
+        try std.testing.expectEqual(@as(usize, 1), rt.hooks.project.len);
+        try std.testing.expectEqual(null, rt.trust_answer);
+        try std.testing.expect(!rt.hooks.projectRuns(io));
+        try hooks.trust.store(a, io, home, rt.permissions.places.real_root, &rt.hooks.print, true, 1);
+    }
+    {
+        var warn: std.Io.Writer.Allocating = .init(a);
+        const rt = try Runtime.initWith(gpa, io, &env, root, &warn.writer);
+        defer rt.deinit();
+        try std.testing.expectEqual(@as(?bool, true), rt.trust_answer);
+        try std.testing.expect(rt.hooks.projectRuns(io));
+    }
+    // Another command is another fingerprint: no answer for it.
+    try tmp.dir.writeFile(io, .{ .sub_path = "repo/cx.jsonc", .data = "{\"hooks\":{\"PreToolUse\":[{\"matcher\":\"Bash\",\"hooks\":[{\"type\":\"command\",\"command\":\"echo changed\"}]}]}}" });
+    {
+        var warn: std.Io.Writer.Allocating = .init(a);
+        const rt = try Runtime.initWith(gpa, io, &env, root, &warn.writer);
+        defer rt.deinit();
+        try std.testing.expectEqual(null, rt.trust_answer);
+        try std.testing.expect(!rt.hooks.projectRuns(io));
+        try std.testing.expectEqualStrings("", warn.written());
+    }
+    // A broken file holds no answers, and says so once.
+    try tmp.dir.writeFile(io, .{ .sub_path = "home/trusted.json", .data = "{broken" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "repo/cx.jsonc", .data = project });
+    {
+        var warn: std.Io.Writer.Allocating = .init(a);
+        const rt = try Runtime.initWith(gpa, io, &env, root, &warn.writer);
+        defer rt.deinit();
+        try std.testing.expectEqual(null, rt.trust_answer);
+        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, warn.written(), "trusted.json cannot be read"));
+    }
 }
 
 test {

@@ -13,6 +13,7 @@ const config = @import("../config/config.zig");
 const permissions = @import("../permissions/permissions.zig");
 const shared = @import("../shared/shared.zig");
 const tools = @import("../tools/tools.zig");
+const skills = @import("../skills/skills.zig");
 
 /// Most bytes read from one instruction file.
 pub const max_file_bytes = 64 * 1024;
@@ -97,6 +98,14 @@ pub fn build(arena: std.mem.Allocator, io: std.Io, env: *const std.process.Envir
         }
     }
     return out.written();
+}
+
+/// `base` with the conversation's skills index (M2c R28): names and descriptions, as data. No
+/// body: the `skill` tool loads one.
+pub fn withSkills(arena: std.mem.Allocator, base: []const u8, set: ?*const skills.Set) ![]const u8 {
+    const s = set orelse return base;
+    const section = try skills.index.section(arena, s);
+    return if (section.len == 0) base else std.mem.concat(arena, u8, &.{ base, section });
 }
 
 fn writeEnv(w: *std.Io.Writer, root: []const u8, cwd: []const u8, now_ms: i64) !void {
@@ -726,4 +735,28 @@ test "within" {
     try std.testing.expect(within("/r/a", "/r"));
     try std.testing.expect(!within("/rx/a", "/r"));
     try std.testing.expect(within("/a", "/"));
+}
+
+test "M2c R28: the prompt gets the skills' index as data, and no body" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "home/skills/deploy");
+    try tmp.dir.createDirPath(io, "repo/.git");
+    try tmp.dir.writeFile(io, .{ .sub_path = "home/skills/deploy/SKILL.md", .data = "---\nname: deploy\ndescription: Ship the app\n---\nBODY-TEXT\n" });
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const base = try tmp.dir.realPathFileAlloc(io, ".", a);
+    var set = try skills.find(gpa, io, try std.fs.path.join(a, &.{ base, "home" }), try std.fs.path.join(a, &.{ base, "repo" }));
+    defer set.deinit();
+    const p = try withSkills(a, "BASE", &set);
+    try std.testing.expect(std.mem.startsWith(u8, p, "BASE\n\n<skills>\n"));
+    try std.testing.expect(std.mem.indexOf(u8, p, "- deploy: Ship the app\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, p, "BODY-TEXT") == null);
+    try std.testing.expectEqualStrings("BASE", try withSkills(a, "BASE", null));
+    var none = skills.Set.empty(gpa);
+    defer none.deinit();
+    try std.testing.expectEqualStrings("BASE", try withSkills(a, "BASE", &none));
 }

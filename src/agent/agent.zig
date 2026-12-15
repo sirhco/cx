@@ -6,11 +6,13 @@ pub const gate = @import("gate.zig");
 pub const prompt = @import("prompt.zig");
 pub const surface = @import("surface.zig");
 pub const compact = @import("compact.zig");
+pub const hooks_glue = @import("hooks_glue.zig");
 pub const compactNow = compact.compactNow;
 
 pub const Turn = loop.Turn;
 pub const TurnResult = loop.TurnResult;
 pub const runTurn = loop.runTurn;
+pub const runTurnShown = loop.runTurnShown;
 pub const Surface = surface.Surface;
 pub const Decision = surface.Decision;
 pub const Ask = surface.Ask;
@@ -24,6 +26,8 @@ test {
     _ = @import("compactor_run_test.zig");
     _ = @import("compact.zig");
     _ = @import("loop_compact_test.zig");
+    _ = @import("hooks_glue.zig");
+    _ = @import("loop_hooks_test.zig");
     _ = @import("prompt.zig");
     _ = @import("surface.zig");
 }

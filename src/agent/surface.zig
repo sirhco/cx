@@ -54,6 +54,10 @@ pub const Surface = struct {
     askPermissionFn: *const fn (*anyopaque, Ask) Decision,
     /// Optional. Something to tell the user that is not for the model. Valid during the call.
     onNoticeFn: ?*const fn (*anyopaque, text: []const u8) void = null,
+    /// Optional. A line about hooks, shown dimmed (M2c R14, R15, R22): a warning, a
+    /// `systemMessage`, "hook added context (N bytes)". Redacted, valid during the call. Runs on
+    /// the turn's task.
+    onHookNoticeFn: ?*const fn (*anyopaque, text: []const u8) void = null,
     /// Optional. A compaction starts (R21's spinner). Runs on the turn's task, as do the next two.
     onCompactingFn: ?*const fn (*anyopaque) void = null,
     /// Optional. A compaction ended with a new history.
@@ -64,6 +68,9 @@ pub const Surface = struct {
     /// False when `askPermission` does not show the preview: then none is worked out, and it
     /// gets null.
     wants_previews: bool = true,
+    /// False when `askPermission` never waits for anyone (`cx ask`, which answers
+    /// `deny_noninteractive` at once): then no Notification hook fires for it (M2c R23).
+    interactive: bool = true,
     /// Passed to tools as `Context.asker` (the `question` tool); null when headless,
     /// where nobody answers `askPermission` either.
     asker: ?tools.Asker,
@@ -88,6 +95,9 @@ pub const Surface = struct {
     }
     pub fn onNotice(self: Surface, text: []const u8) void {
         if (self.onNoticeFn) |f| f(self.ctx, text);
+    }
+    pub fn onHookNotice(self: Surface, text: []const u8) void {
+        if (self.onHookNoticeFn) |f| f(self.ctx, text);
     }
     pub fn onCompacting(self: Surface) void {
         if (self.onCompactingFn) |f| f(self.ctx);

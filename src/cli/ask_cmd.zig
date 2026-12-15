@@ -91,7 +91,7 @@ fn eql(a: []const u8, b: []const u8) bool {
 pub fn exitCode(status: agent.TurnResult.Status) u8 {
     return switch (status) {
         .done => 0,
-        .denied_noninteractive => 2,
+        .denied_noninteractive, .blocked => 2,
         .failed, .cancelled => 1,
     };
 }
@@ -230,6 +230,8 @@ pub fn execute(ctx: Ctx, a: AskArgs, out: *std.Io.Writer, err: *std.Io.Writer) !
         .permissions = &rt.permissions,
         .net = &rt.net,
         .gauge = &conv.gauge,
+        .hooks = &rt.hooks,
+        .hook_session = &conv.hook_session,
     };
 
     if (ctx.handle_sigint) installCancelSignals(&rt.cancel);
@@ -322,6 +324,8 @@ pub const Ui = union(enum) {
             .onToolStartFn = onToolStart,
             .onToolResultFn = onToolResult,
             .askPermissionFn = askPermission,
+            // Nobody waits for a question: no Notification hook fires (M2c R23).
+            .interactive = false,
             .onNoticeFn = onNotice,
             .wants_previews = false,
             .asker = null,

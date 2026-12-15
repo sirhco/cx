@@ -30,6 +30,8 @@ const prompt = @import("prompt.zig");
 const gate = @import("gate.zig");
 const surface = @import("surface.zig");
 const compact = @import("compact.zig");
+const hooks = @import("../hooks/hooks.zig");
+const hooks_glue = @import("hooks_glue.zig");
 const chat = shared.chat;
 
 pub const final_step_note = "This is the final step: tools are disabled. Summarize what you did and what remains.";
@@ -69,10 +71,17 @@ pub const Turn = struct {
     gauge: *chat.Gauge,
     /// The conversation's skills (M2c R28); null: none.
     skills: ?*const skills.Set = null,
+    /// The process's hooks; null: none run.
+    hooks: ?*hooks.Hooks = null,
+    /// The conversation's: whether SessionStart fired, and its context that waits for a message.
+    hook_session: ?*hooks.Session = null,
+    /// What hooks did in this turn.
+    hook_turn: hooks_glue.TurnState = .{},
 };
 
 pub const TurnResult = struct {
-    pub const Status = enum { done, cancelled, failed, denied_noninteractive };
+    /// `blocked`: a UserPromptSubmit hook blocked the message; nothing was logged (M2c R17).
+    pub const Status = enum { done, cancelled, failed, denied_noninteractive, blocked };
     status: Status,
     steps: u32,
     usage: chat.Usage,
@@ -88,22 +97,36 @@ pub const TurnResult = struct {
 /// it is blocked here except at the places that turn it into `Turn.cancel`: `unblocked`
 /// calls, `drain`, `pollCancel`, `Registry.execute` around a tool, and `tools.preview`.
 /// Session writes are never interrupted.
+/// Hooks: see `runTurnShown`.
 pub fn runTurn(t: *Turn, user_text: []const u8) !TurnResult {
+    return runTurnShown(t, user_text, null);
+}
+
+/// `runTurn` for a message whose `text` is not what the user typed (`/<skill> text`, M2c R30):
+/// `shown` is. Hooks fire first (R16, R17): SessionStart at a session's first turn, then
+/// UserPromptSubmit, whose block ends the turn as `.blocked` with nothing logged.
+pub fn runTurnShown(t: *Turn, user_text: []const u8, shown: ?[]const u8) !TurnResult {
     const was = t.io.swapCancelProtection(.blocked);
     defer _ = t.io.swapCancelProtection(was);
     const ha = t.history_arena;
-    const user: chat.Message = .{ .role = .user, .text = try ha.dupe(u8, user_text) };
+    t.hook_turn = .{};
+    var result: TurnResult = .{ .status = .done, .steps = 0, .usage = .{} };
+    var turn_arena = std.heap.ArenaAllocator.init(t.gpa);
+    defer turn_arena.deinit();
+    const ta = turn_arena.allocator();
+    const user = try hooks_glue.userMessage(t, ta, user_text, shown) orelse {
+        result.status = .blocked;
+        return result;
+    };
     try t.history.append(ha, user);
     t.gauge.added(user);
     try t.session.append(.{ .turn_start = .{ .model = t.model_ref } });
     try t.session.append(.{ .message = user });
 
-    var result: TurnResult = .{ .status = .done, .steps = 0, .usage = .{} };
-    var turn_arena = std.heap.ArenaAllocator.init(t.gpa);
-    defer turn_arena.deinit();
-    const ta = turn_arena.allocator();
     var left_out: prompt.LeftOut = .{};
-    const base_prompt = try prompt.build(ta, t.io, t.env, t.cfg, &.{ .user_rules = t.permissions.user_rules, .project_rules = t.permissions.project_rules, .places = t.permissions.places }, &t.tool_state.mounts, t.root, t.cwd, std.Io.Timestamp.now(t.io, .real).toMilliseconds(), &left_out);
+    const built = try prompt.build(ta, t.io, t.env, t.cfg, &.{ .user_rules = t.permissions.user_rules, .project_rules = t.permissions.project_rules, .places = t.permissions.places }, &t.tool_state.mounts, t.root, t.cwd, std.Io.Timestamp.now(t.io, .real).toMilliseconds(), &left_out);
+    // R28: the conversation's skills, every turn.
+    const base_prompt = try prompt.withSkills(ta, built, t.skills);
     if (try left_out.text(ta, t.root)) |text| if (t.tool_state.isNew(text)) t.surface.onNotice(text);
     var cut_off_replies: u32 = 0;
     var step: u32 = 1;
@@ -133,7 +156,7 @@ fn runStep(t: *Turn, result: *TurnResult, base_prompt: []const u8, final: bool, 
     var arena = std.heap.ArenaAllocator.init(t.gpa);
     defer arena.deinit();
     const a = arena.allocator();
-    const specs: []const chat.ToolSpec = if (final) &.{} else try t.registry.specs(a);
+    const specs: []const chat.ToolSpec = if (final) &.{} else try toolSpecs(t, a);
     const system = if (final) try std.mem.concat(a, u8, &.{ base_prompt, "\n\n", final_step_note }) else base_prompt;
 
     t.gauge.system_bytes = system.len;
@@ -224,6 +247,8 @@ fn runStep(t: *Turn, result: *TurnResult, base_prompt: []const u8, final: bool, 
         // Incomplete text is kept; the surface knows from the finish event.
         if (chat.isBlank(msg.text) and (cut_off != null or finish == .other))
             try failTurn(t, result, try a.print("the model sent no answer: {s}", .{cut_off orelse "it stopped for a reason cx does not know"}));
+        // R21: a Stop hook may keep the turn going with its feedback.
+        if (result.status == .done and try hooks_glue.stopContinues(t, a, final)) return .next;
         return .stop;
     }
 
@@ -245,6 +270,15 @@ fn runStep(t: *Turn, result: *TurnResult, base_prompt: []const u8, final: bool, 
         return .stop;
     };
     return if (final) .stop else .next;
+}
+
+/// The tools offered: `skill` only when the conversation has a skill (M2c R29).
+fn toolSpecs(t: *const Turn, a: std.mem.Allocator) ![]const chat.ToolSpec {
+    const all = try t.registry.specs(a);
+    if (if (t.skills) |s| s.skills.len > 0 else false) return all;
+    var out: std.ArrayList(chat.ToolSpec) = try .initCapacity(a, all.len);
+    for (all) |s| if (!std.mem.eql(u8, s.name, "skill")) out.appendAssumeCapacity(s);
+    return out.items;
 }
 
 /// Records what a step used, its retried attempts included.
@@ -428,6 +462,13 @@ fn ask(t: *Turn, call: chat.ToolCall, slot: *Slot, j: *const gate.Judged, result
         t.cancel.store(true, .release);
         return null; // the caller looks at the flag first
     }
+    // R23: Notification hooks start before the question is shown, and end with its answer.
+    // Permission questions go through `askPermission`; `asker` is the `question` tool's. A
+    // surface that is not interactive (`cx ask`) answers at once, and nobody waits.
+    const asks = j.verdict.decision == .ask and !t.yes and t.surface.interactive and !(j.facts.without == .refused and t.surface.asker != null);
+    var notice: hooks_glue.Notice = undefined;
+    if (asks) hooks_glue.notify(t, &notice, std.fmt.allocPrint(arena.allocator(), "cx needs your permission to use {s}", .{call.name}) catch call.name);
+    defer if (asks) notice.end(t.io);
     const answer = answer: {
         const was = t.io.swapCancelProtection(.unblocked);
         defer _ = t.io.swapCancelProtection(was);
@@ -475,7 +516,7 @@ pub fn context(t: *Turn, arena: std.mem.Allocator) tools.Context {
         .shells = &t.tool_state.shells,
         .fetches = &t.tool_state.fetches,
         .mounts = &t.tool_state.mounts,
-        .asker = t.surface.asker,
+        .asker = hooks_glue.asker(t),
         .skills = t.skills,
     };
 }
@@ -548,7 +589,7 @@ fn printable(buf: []u8, s: []const u8) []const u8 {
     return buf[0..n];
 }
 
-fn persist(t: *Turn, msg: chat.Message) !void {
+pub fn persist(t: *Turn, msg: chat.Message) !void {
     try t.history.append(t.history_arena, msg);
     t.gauge.added(msg);
     try t.session.append(.{ .message = msg });

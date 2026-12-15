@@ -838,7 +838,7 @@ pub const App = struct {
             .status => |s| switch (s) {
                 .done => if (app.stopping == null) return app.sendQueued(now),
                 .cancelled => try app.note("cancelled", .{ .fg = .yellow }),
-                .failed, .denied_noninteractive => {},
+                .failed, .denied_noninteractive, .blocked => {},
             },
             .err => |e| try app.noteFmt("error: the turn stopped: {t}", .{e}, .{ .fg = .red }),
         }

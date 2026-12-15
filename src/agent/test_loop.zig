@@ -8,6 +8,8 @@ const tools = @import("../tools/tools.zig");
 const session = @import("../session/session.zig");
 const permissions = @import("../permissions/permissions.zig");
 const surface = @import("surface.zig");
+const hooks = @import("../hooks/hooks.zig");
+const skills = @import("../skills/skills.zig");
 const Turn = @import("loop.zig").Turn;
 const chat = shared.chat;
 
@@ -30,6 +32,15 @@ pub const RecordingSurface = struct {
     compaction_charges: u32 = 0,
     last_notice: [256]u8 = undefined,
     last_notice_len: usize = 0,
+    /// Every hook line (`onHookNotice`), each followed by "\n", as far as they fit.
+    hook_lines: [8192]u8 = undefined,
+    hook_lines_len: usize = 0,
+    /// `ask` waits this long before it answers, as a person does.
+    ask_delay_ms: u64 = 0,
+    /// The `question` tool's asker; null: nobody answers.
+    asker: ?tools.Asker = null,
+    /// `Surface.interactive`: false as in `cx ask`.
+    interactive: bool = true,
     pub fn onCompacting(ctx: *anyopaque) void {
         of(ctx).compactings += 1;
     }
@@ -47,6 +58,19 @@ pub const RecordingSurface = struct {
     }
     pub fn notice(self: *const RecordingSurface) []const u8 {
         return self.last_notice[0..self.last_notice_len];
+    }
+    pub fn onHookNotice(ctx: *anyopaque, text: []const u8) void {
+        const self = of(ctx);
+        const n = @min(text.len, self.hook_lines.len -| self.hook_lines_len -| 1);
+        @memcpy(self.hook_lines[self.hook_lines_len..][0..n], text[0..n]);
+        self.hook_lines_len += n;
+        if (self.hook_lines_len < self.hook_lines.len) {
+            self.hook_lines[self.hook_lines_len] = '\n';
+            self.hook_lines_len += 1;
+        }
+    }
+    pub fn hookLines(self: *const RecordingSurface) []const u8 {
+        return self.hook_lines[0..self.hook_lines_len];
     }
     pub fn of(ctx: *anyopaque) *RecordingSurface {
         return @ptrCast(@alignCast(ctx));
@@ -72,10 +96,11 @@ pub const RecordingSurface = struct {
     pub fn ask(ctx: *anyopaque, q: surface.Ask) surface.Decision {
         of(ctx).asks += 1;
         of(ctx).previews += @intFromBool(q.preview != null);
+        if (of(ctx).ask_delay_ms > 0) std.testing.io.sleep(.fromMilliseconds(@intCast(of(ctx).ask_delay_ms)), .awake) catch {};
         return of(ctx).decision;
     }
     pub fn get(self: *RecordingSurface) surface.Surface {
-        return .{ .ctx = self, .onEventFn = onEvent, .onToolStartFn = onToolStart, .onToolResultFn = onToolResult, .askPermissionFn = ask, .asker = null, .onCompactingFn = onCompacting, .onCompactedFn = onCompacted, .onCompactionUsageFn = onCompactionUsage, .onNoticeFn = onNotice };
+        return .{ .ctx = self, .onEventFn = onEvent, .onToolStartFn = onToolStart, .onToolResultFn = onToolResult, .askPermissionFn = ask, .asker = self.asker, .onCompactingFn = onCompacting, .onCompactedFn = onCompacted, .onCompactionUsageFn = onCompactionUsage, .onNoticeFn = onNotice, .onHookNoticeFn = onHookNotice, .interactive = self.interactive };
     }
     pub fn failure(self: *const RecordingSurface) []const u8 {
         return self.last_failure[0..self.last_failure_len];
@@ -108,6 +133,13 @@ pub const LoopHarness = struct {
     canceller: ?std.Io.Future(void),
     model_ref: []const u8,
     gauge: chat.Gauge,
+    /// Null: no hooks run. `addHook` sets it.
+    hooks_state: ?hooks.Hooks,
+    hook_session: hooks.Session,
+    user_hooks: std.ArrayList(hooks.Hook),
+    project_hooks: std.ArrayList(hooks.Hook),
+    hook_files: u32,
+    skills: ?*const skills.Set,
 
     pub fn init(script: []const u8, max_steps: u32, list: []const tools.Tool) !*LoopHarness {
         const gpa = std.testing.allocator;
@@ -147,6 +179,12 @@ pub const LoopHarness = struct {
         h.canceller = null;
         h.model_ref = "fake/m";
         h.gauge = .{};
+        h.hooks_state = null;
+        h.hook_session = .{};
+        h.user_hooks = .empty;
+        h.project_hooks = .empty;
+        h.hook_files = 0;
+        h.skills = null;
         return h;
     }
 
@@ -188,12 +226,40 @@ pub const LoopHarness = struct {
             .permissions = &h.permissions,
             .net = &h.net,
             .gauge = &h.gauge,
+            .hooks = if (h.hooks_state) |*x| x else null,
+            .hook_session = &h.hook_session,
+            .skills = h.skills,
         };
         return &h.t;
     }
 
     pub fn readFakeLog(h: *LoopHarness) ![]u8 {
         return h.tmp.dir.readFileAlloc(h.io, "fake.log", h.history_arena.allocator(), .limited(1 << 20));
+    }
+
+    /// Adds a hook that runs `script` with /bin/sh, to the project's list when `project` (which
+    /// then runs, as if trusted). Hooks run in `repo`, so scripts write their marker files there.
+    pub fn addHook(h: *LoopHarness, event: hooks.Event, matcher: []const u8, script: []const u8, project: bool) !void {
+        const a = h.history_arena.allocator();
+        h.hook_files += 1;
+        const name = try std.fmt.allocPrint(a, "hook-{d}.sh", .{h.hook_files});
+        try h.tmp.dir.writeFile(h.io, .{ .sub_path = name, .data = script });
+        try h.env.put("PATH", "/usr/bin:/bin");
+        const hook: hooks.Hook = .{
+            .event = event,
+            .matcher = matcher,
+            .command = try std.fmt.allocPrint(a, "/bin/sh {s}/{s}", .{ h.base, name }),
+            .timeout_s = 10,
+            .source = if (project) "test-project" else "test-user",
+        };
+        try (if (project) &h.project_hooks else &h.user_hooks).append(a, hook);
+        h.hooks_state = hooks.Hooks.init(h.user_hooks.items, h.project_hooks.items, true);
+    }
+
+    /// A file in the project, as a hook left it; `error.FileNotFound` when there is none.
+    pub fn repoFile(h: *LoopHarness, rel: []const u8) ![]u8 {
+        const path = try std.fs.path.join(h.history_arena.allocator(), &.{ "repo", rel });
+        return h.tmp.dir.readFileAlloc(h.io, path, h.history_arena.allocator(), .limited(1 << 20));
     }
 
     pub fn sessionLog(h: *LoopHarness) ![]u8 {
