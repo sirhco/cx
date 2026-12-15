@@ -73,6 +73,12 @@ Without `--yes`, `cx ask` denies a tool call that needs permission, because nobo
 
 Set a default model in `~/.cx/config.jsonc` (`{"model": "anthropic/claude-sonnet-5-5"}`) to drop `--model`. Project config goes in `cx.jsonc` or `.cx/config.jsonc`. It cannot set credentials, provider endpoints, Google Cloud projects or the permission mode, and its permission rules can only ask or deny.
 
+Long conversations are compacted: before a request that would fill the model's context, cx replaces the older part with a summary that keeps your messages word for word (see [docs/ui.md](docs/ui.md#compaction)). The `compaction` settings: `auto` (default `true`) turns the automatic compaction on or off; `threshold` (0.30 to 0.95, default 0.80) is the share of the context window, after room for the answer, at which it starts; `max_tokens` (at least 20000, default 400000) is the most tokens a conversation may have before it is compacted, whatever the window; `model` (`provider/model`, default empty) names the model that writes summaries, instead of the provider's small one. A project may set them too; a `model` whose provider has no credential is not used, and cx says so.
+
+```json
+{"compaction": {"threshold": 0.7, "model": "anthropic/claude-haiku-5-5"}}
+```
+
 ## Privacy
 
 cx has no telemetry, analytics, crash reporting, or update checks. It connects only to the model providers you configure (and their sign-in endpoints) and to URLs a `web_fetch` tool call asks for.

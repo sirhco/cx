@@ -299,4 +299,5 @@ test {
     _ = @import("permissions.zig");
     _ = @import("ui.zig");
     _ = @import("leaving.zig");
+    _ = @import("compaction.zig");
 }

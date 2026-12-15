@@ -93,3 +93,17 @@ test "R29: the documentation names the modes, programs, secret files and command
         try std.testing.expect(std.mem.indexOf(u8, text_, "permissions.md)") != null);
     }
 }
+
+test "R25: the documentation names /compact and every compaction setting" {
+    const config = @import("../config/config.zig");
+    const gpa = std.testing.allocator;
+    const ui_doc = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, "docs/ui.md", gpa, .limited(1 << 20));
+    defer gpa.free(ui_doc);
+    try std.testing.expect(std.mem.indexOf(u8, ui_doc, "`/compact`") != null);
+    const readme = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, "README.md", gpa, .limited(1 << 20));
+    defer gpa.free(readme);
+    inline for (comptime std.meta.fieldNames(config.Compaction)) |name| {
+        errdefer std.debug.print("README.md does not name compaction.{s}\n", .{name});
+        try std.testing.expect(std.mem.indexOf(u8, readme, "`" ++ name ++ "`") != null);
+    }
+}

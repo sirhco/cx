@@ -20,7 +20,7 @@ This is the umbrella architecture spec. Each milestone (M1–M4, see Design §11
   - `src/core/shell_command/command_effect.zig`: classifies shell commands as read-only/routine.
   - `src/core/permissions/permissions.zig`: permission modes.
   - `src/core/indexer/`, `src/core/regex/`: in-process gitignore-aware file index and linear-time regex.
-  - `src/core/compactor/`: compaction that keeps the full text on disk.
+  - `src/core/compactor/`: compaction that keeps the full text on disk. (cx's compactor is its own design: `2026-12-14-cx-m2b-compaction-design.md`.)
   - `src/core/agent/presentation/`: markdown block parsing and code highlighting. (`src/ui/render_engine/` is not ported: it depends on most of fx's 208,000-line UI. cx has its own renderer; see `2026-12-12-cx-m1b2-inline-ui-design.md`.)
   - `src/core/shared/net_proxy.zig`, `process_group.zig`: network and process helpers.
   - Fuzz pattern: `src/fuzz_targets.zig` (registry root), `tests/fuzz/targets.json` (entries `{name, module, test, iterations}`), `tests/fuzz/corpus/` (embedded through a generated `fuzz_corpus` build module), and a nightly per-target CI job. `zig build fuzz` replays saved inputs; `zig build fuzz --fuzz=N` searches for new ones.
@@ -140,10 +140,10 @@ This is the umbrella architecture spec. Each milestone (M1–M4, see Design §11
 
   A PreToolUse `deny` blocks the tool, and `ask` routes to the permission gate. SubagentStop fires from M3, once subagents exist.
 - R26. Skills (`SKILL.md` with `name` and `description` frontmatter) are discovered in `.cx/skills`, `~/.cx/skills`, `.claude/skills`, and `.agents/skills`. Only the name/description index is in the system prompt. The `skill` tool loads the body.
-- R27. Compaction triggers when estimated context use reaches `compaction.threshold` (default 0.80) of the model's context window.
-  - Estimated context use = input + output tokens the provider reported for the last step, plus bytes appended since then ÷ 4.
-  - It also triggers on `/compact` and on a provider context-overflow error (`compact_then_retry`).
-  - It keeps all user messages and the latest final assistant reply word for word and summarizes older tool exchanges. After each turn, tool outputs older than the most recent `compaction.keep_recent_turns` turns (default 3) are replaced by their handles, except the newest `read` result for each file path.
+- R27. Compaction (designed in `2026-12-14-cx-m2b-compaction-design.md`) runs before a model step when estimated context use reaches the limit: min(`compaction.threshold` (default 0.80) × (context window − min(max output, 32,000)), `compaction.max_tokens` (default 400,000)).
+  - Estimated context use = input + output tokens the provider reported for the last completed step, plus bytes appended since then ÷ 4; without a report since the session was opened or compacted, all history and system prompt bytes ÷ 4.
+  - It also runs on `/compact [focus]` and once on a provider context-overflow error (`compact_then_retry`), at most 3 times per turn.
+  - The older part of the history becomes one summary message, written by the provider's small model (`compaction.model` overrides): the user's messages word for word, then the summary. The last 2 turns are kept as they are. Summarised tool outputs are stored as blobs with handles. There is no per-turn pruning pass. The session log gets a `compaction` record, and replay rebuilds the same history from it.
 
 **Surfaces**
 - R28. `cx` (no subcommand) starts the inline UI. Finished transcript blocks are written to normal terminal scrollback; only the live region is redrawn.
@@ -206,7 +206,7 @@ tests/
 | `permissions/` | Pure decision of rules, approvals and mode; danger rules; read-only commands | `decide(policy, targets) Verdict` (pure) | shared |
 | `hooks/` | Spawn hook commands, JSON I/O, timeouts | `Hooks.fire(event, payload) Verdict` | shared, config |
 | `skills/` | Discover and index SKILL.md | `Skills.index()`, `Skills.load(name)` | shared |
-| `compactor/` | Pure selection of what to summarize or prune; summary call through gateway | `plan(history, budget) CompactionPlan` (pure) | gateway, session |
+| `compactor/` | Estimate and limit; pure plan of what to summarize and keep; the summary request through gateway; the record and the new history | `plan(arena, history, limit) Plan` (pure), `run.compact(ctx, arena, focus) Outcome` | shared, config, gateway, session |
 | `agent/` | Turn/step loop, prompt assembly (system prompt, AGENTS.md chain, skill index, MCP instructions), batch execution | `runTurn(rt, session, msg, sink) !TurnResult` | gateway, tools, permissions, hooks, session, compactor |
 | `subagent/` | Agent definitions, `task` tool, permission intersection, child sessions | `Subagents.spawn(parent, spec)` | agent, vcs |
 | `mcp/` | MCP client (stdio, streamable HTTP, SSE), tool adaptation, toolbox | `McpHub.tools()`, `McpHub.call()` | shared, config |
@@ -240,7 +240,7 @@ surface → agent.runTurn
     each result: cap → blob → session.append → hooks.PostToolUse → sink.onToolResult
     if finish != tool_calls: hooks.Stop (deny ⇒ synthesize follow-up) → break
   on error: recovery.step(state, event, now_ms) → retry_after(ms) | compact_then_retry | fail
-  after turn: compactor prune pass
+  before each step: compact when the estimate reaches the limit (at most 3 per turn)
 ```
 
 Cancellation cancels the `std.Io` group. The process groups of running shell commands receive SIGTERM, then SIGKILL after 300 ms.
@@ -407,7 +407,7 @@ M1a and M1b are separate milestone specs and plans. M1a is fully usable headless
 - R24 → Reading `/etc/hosts` asks. An "allow" rule for it suppresses the question.
 - R25 → A Claude Code-format PreToolUse hook script that returns deny blocks a `shell` call. A hook exiting 2 blocks and its stderr reaches the model. A hook exiting 1, or sleeping past its timeout, lets the call proceed with a logged warning.
 - R26 → The system prompt contains the skill name/description but not the body. The `skill` tool returns the body.
-- R27 → A unit test of the estimator (reported usage + bytes÷4) passes. A fake-provider session pushed past 80% triggers compaction. User messages are unchanged and pruned outputs are retrievable via handle.
+- R27 → A unit test of the estimator (reported usage + bytes÷4) and the limit passes. A fake-provider session pushed past the limit compacts before its next step; user messages are quoted unchanged; summarised outputs are retrievable via handle; a resumed session has the same history.
 - R28 → A pty e2e test shows finished blocks in the scrollback buffer after the live region redraws.
 - R29 → A pty e2e test exercises each slash command and shift-tab. The footer shows model/mode/context%/cost.
 - R30 → Fuzz target `sanitize_terminal` passes. An e2e test with tool output containing `\x1b]52;` shows it stripped.

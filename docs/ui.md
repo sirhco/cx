@@ -33,6 +33,7 @@ A paste never sends a message. If the end of a paste gets lost, cx says so, and 
 | `/model` | a list of models; `/model provider/model` takes any model, also one that is not in the list |
 | `/mode` | a list of permission modes; `/mode auto` sets one, see [Permissions](permissions.md) |
 | `/permissions` | shows the mode, rules and approvals, and removes an approval |
+| `/compact` | replaces the older part of the conversation with a summary now; `/compact text` tells the summary what to keep in view |
 | `/clear` | starts a new session |
 | `/resume` | a list of the project's other sessions, at most the 50 used last |
 | `/cost` | tokens and estimated cost per model |
@@ -43,9 +44,15 @@ To send a message that starts with `/`, type `//`.
 
 In the lists, type to filter, and choose with the arrow keys and Enter or Tab. Enter and Tab choose only a row that you have seen: when you press them before the list is on the screen, nothing is chosen. Esc closes the list. A paste goes into your draft, not into the list.
 
-`/model`, `/clear` and `/resume` do not work while a turn runs. `/clear`, and choosing a session with `/resume`, stop background jobs and end the approvals of the session. The mode stays. Files that the model has read count as not read, so it must read them again before it can change them. Text that you typed and did not send is kept: in the composer, or with the Up key.
+`/model`, `/compact`, `/clear` and `/resume` do not work while a turn runs. `/clear`, and choosing a session with `/resume`, stop background jobs and end the approvals of the session. The mode stays. Files that the model has read count as not read, so it must read them again before it can change them. Text that you typed and did not send is kept: in the composer, or with the Up key.
 
 Costs are estimates from list prices that are part of cx. Models without a price, and subscriptions, show tokens only.
+
+## Compaction
+
+When a conversation gets too long for the model, cx compacts it before the next request: the older part is replaced by a summary that a small model of the same provider writes (Claude Haiku, GPT mini, Gemini Flash), and the last two turns stay as they are. Everything you wrote is kept word for word at the top of the summary; when that alone is too long, the oldest of your messages are left to the summary, and it says how many. Long tool outputs of the summarised part are kept on disk, and the model can read them again. While cx compacts, the status line says "compacting…", and afterwards one grey line says how many tokens the conversation had before and has now, and which model wrote the summary. The footer's context figure then shows the new size. If no summary can be written, cx drops the old tool outputs instead and says why. Esc stops a compaction and leaves the conversation as it was.
+
+cx also compacts once when the provider says the conversation is too long, and sends the request again; at most three times in one turn. `/compact` compacts between turns, also when automatic compaction is off. The session log keeps everything: a resumed session goes on from the same summary. The summary's tokens count in `/cost` under the model that wrote it.
 
 ## Permission prompts
 
