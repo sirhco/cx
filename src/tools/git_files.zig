@@ -435,9 +435,10 @@ test "R13: the user's settings start nothing that the project has" {
         try std.testing.expect(!r.ran());
         // Nor does `git status` show the history of `sub`.
         try std.testing.expect(std.mem.indexOf(u8, out, "< three") == null);
-        // git itself starts it.
-        _ = try runs(r, null, line);
-        try std.testing.expect(r.ran());
+        // git itself starts it, unless it is older than the setting: git before 2.42 (such as
+        // the Apple git of Xcode 16) has no `signature` field to sort branches by.
+        const plain = try runs(r, null, line);
+        if (!r.ran()) try std.testing.expect(std.mem.indexOf(u8, plain, "unknown field name: signature") != null);
     };
     const r = try Repo.init();
     defer r.deinit();
