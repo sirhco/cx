@@ -1,10 +1,10 @@
 // Ported from vercel-labs/fx src/core/regex/regex_fuzz.zig (Apache-2.0).
 //! Fuzz targets `regex_compile_match` and `gitignore_parse` (tests/fuzz/targets.json). They
-//! live beside the parsers so `regex.zig`, `wildmatch.zig` and `ignore.zig` import only
-//! `std` (and each other). The grep pattern comes from the model and `.gitignore` text from
-//! the repo, so both parsers take outside bytes.
+//! live beside the parsers so `wildmatch.zig` and `ignore.zig` import only `std` (and each
+//! other); `regex.zig` lives in `shared`. The grep pattern comes from the model and
+//! `.gitignore` text from the repo, so both parsers take outside bytes.
 const std = @import("std");
-const regex = @import("regex.zig");
+const regex = @import("../../shared/shared.zig").regex;
 const ignore = @import("ignore.zig");
 const testing = std.testing;
 const fuzz_seed = @import("fuzz_seed");

@@ -11,6 +11,7 @@ pub const sanitize = @import("sanitize.zig");
 pub const regular_file = @import("regular_file.zig");
 pub const wildmatch = @import("wildmatch.zig");
 pub const fold = @import("fold.zig");
+pub const regex = @import("regex.zig");
 
 test {
     std.testing.refAllDecls(@This());
@@ -26,4 +27,5 @@ test {
     _ = @import("regular_file.zig");
     _ = @import("wildmatch.zig");
     _ = @import("fold.zig");
+    _ = @import("regex.zig");
 }

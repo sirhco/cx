@@ -1,6 +1,7 @@
 //! Runs a child process in its own process group with a copy of the caller's
 //! environment plus `AI_AGENT=cx`. Output is stdout followed by stderr, capped
-//! at `max_output_bytes`. On timeout, cancel, or an over-cap stream the whole
+//! at `max_output_bytes` (`runSplit`: each stream apart, cut at its own cap, which ends
+//! nothing). On timeout, cancel, or an over-cap stream the whole
 //! group gets SIGTERM, then SIGKILL after `kill_grace_ms`, so no grandchild
 //! outlives the run. When the direct child exits but a background member of its
 //! group still holds the output open (`sleep 100 & echo hi`), the run waits
@@ -45,6 +46,29 @@ pub const RunResult = struct {
 };
 
 pub const max_stdin_bytes = 64 * 1024;
+/// Most bytes of `stdin_bytes` for `runSplit`.
+pub const max_split_stdin_bytes = 1 << 20;
+
+/// The caps of `runSplit`, one per stream.
+pub const SplitCaps = struct { stdout_bytes: usize = 64 * 1024, stderr_bytes: usize = 64 * 1024 };
+
+pub const SplitResult = struct {
+    exit_code: ?u8,
+    signaled: bool,
+    timed_out: bool,
+    cancelled: bool,
+    /// Owned by the caller (gpa). At most the cap each.
+    stdout: []u8,
+    stderr: []u8,
+    /// More came than the cap; the rest was read and dropped, the group was not killed for it.
+    stdout_cut: bool,
+    stderr_cut: bool,
+
+    pub fn deinit(r: SplitResult, gpa: std.mem.Allocator) void {
+        gpa.free(r.stdout);
+        gpa.free(r.stderr);
+    }
+};
 const poll_ms = 50;
 
 /// Starts `argv` with `AI_AGENT=cx`, stdin/stdout/stderr on /dev/null, outside cx's
@@ -265,19 +289,53 @@ fn feedStdin(io: Io, file: File, bytes: []const u8) void {
     file.writeStreamingAll(io, bytes) catch {};
 }
 
+/// What `run` and `runSplit` limit the output by.
+const Limits = union(enum) {
+    /// stdout and stderr together; past it the group is ended.
+    combined: usize,
+    /// Each stream on its own; past it the stream is cut and the rest read and dropped.
+    split: SplitCaps,
+
+    fn of(l: Limits, stream: usize) usize {
+        return switch (l) {
+            .combined => |n| n,
+            .split => |c| if (stream == 0) c.stdout_bytes else c.stderr_bytes,
+        };
+    }
+};
+
 const Pump = struct {
+    gpa: std.mem.Allocator,
     mr: *File.MultiReader,
     waiter: *Waiter,
-    max_output_bytes: usize,
+    limits: Limits,
     eof: bool = false,
+    /// `split`: the first bytes of a stream that passed its cap, owned. What comes after is dropped.
+    kept: [2]?[]u8 = .{ null, null },
 
     fn finished(p: *const Pump) bool {
         return p.eof and p.waiter.done.load(.acquire);
     }
 
     fn overCap(p: *Pump) bool {
+        if (p.limits != .combined) return false;
         const total = p.mr.reader(0).bufferedLen() + p.mr.reader(1).bufferedLen();
-        return total > p.max_output_bytes;
+        return total > p.limits.combined;
+    }
+
+    /// `split`: keeps the first bytes of a stream that passed its cap and drops what it holds
+    /// beyond, so that its buffer stays small and the child never waits for a full pipe.
+    fn cut(p: *Pump) error{OutOfMemory}!void {
+        if (p.limits != .split) return;
+        for (0..2) |i| {
+            const r = p.mr.reader(i);
+            if (p.kept[i] == null) {
+                const cap = p.limits.of(i);
+                if (r.bufferedLen() <= cap) continue;
+                p.kept[i] = try p.gpa.dupe(u8, r.buffered()[0..cap]);
+            }
+            r.tossBuffered();
+        }
     }
 
     /// Waits at most `poll_ms` for output (or, once both streams ended, for
@@ -294,13 +352,68 @@ const Pump = struct {
         // growth on one stream stops that stream silently, and the run would
         // otherwise end looking like a clean EOF with output missing.
         try p.mr.checkAnyError();
+        try p.cut();
     }
 };
 
 const Stop = enum { none, timed_out, cancelled, truncated, leftovers };
 
+/// What `runLimited` gives `run` and `runSplit`.
+const Raw = struct {
+    term: Child.Term,
+    stop: Stop,
+    /// stdout and stderr, owned; under `split` at most the cap each.
+    streams: [2][]u8,
+    cut: [2]bool,
+};
+
 pub fn run(gpa: std.mem.Allocator, io: Io, opts: RunOptions) !RunResult {
     if (opts.stdin_bytes) |b| std.debug.assert(b.len <= max_stdin_bytes);
+    const raw = try runLimited(gpa, io, opts, .{ .combined = opts.max_output_bytes });
+    defer gpa.free(raw.streams[0]);
+    defer gpa.free(raw.streams[1]);
+    var all = try std.mem.concat(gpa, u8, &raw.streams);
+    var truncated = raw.stop == .truncated;
+    if (all.len > opts.max_output_bytes) {
+        truncated = true;
+        all = try gpa.realloc(all, opts.max_output_bytes);
+    }
+    return .{
+        .exit_code = exitCode(raw.term),
+        .signaled = raw.term != .exited,
+        .timed_out = raw.stop == .timed_out,
+        .cancelled = raw.stop == .cancelled,
+        .output = all,
+        .truncated = truncated,
+    };
+}
+
+/// `run` with stdout and stderr apart, each cut at its cap without ending the group (what comes
+/// past the cap is read and dropped, so the child never waits on a full pipe), and a stdin of
+/// at most `max_split_stdin_bytes`. `opts.max_output_bytes` is not used.
+pub fn runSplit(gpa: std.mem.Allocator, io: Io, opts: RunOptions, caps: SplitCaps) !SplitResult {
+    if (opts.stdin_bytes) |b| std.debug.assert(b.len <= max_split_stdin_bytes);
+    const raw = try runLimited(gpa, io, opts, .{ .split = caps });
+    return .{
+        .exit_code = exitCode(raw.term),
+        .signaled = raw.term != .exited,
+        .timed_out = raw.stop == .timed_out,
+        .cancelled = raw.stop == .cancelled,
+        .stdout = raw.streams[0],
+        .stderr = raw.streams[1],
+        .stdout_cut = raw.cut[0],
+        .stderr_cut = raw.cut[1],
+    };
+}
+
+fn exitCode(term: Child.Term) ?u8 {
+    return switch (term) {
+        .exited => |c| c,
+        else => null,
+    };
+}
+
+fn runLimited(gpa: std.mem.Allocator, io: Io, opts: RunOptions, limits: Limits) !Raw {
     var env = try childEnv(gpa, opts.env);
     defer env.deinit();
 
@@ -359,7 +472,8 @@ pub fn run(gpa: std.mem.Allocator, io: Io, opts: RunOptions) !RunResult {
     mr.init(gpa, io, mr_buf.toStreams(), &.{ stdout_file, stderr_file });
     defer mr.deinit();
 
-    var pump: Pump = .{ .mr = &mr, .waiter = &waiter, .max_output_bytes = opts.max_output_bytes };
+    var pump: Pump = .{ .gpa = gpa, .mr = &mr, .waiter = &waiter, .limits = limits };
+    defer for (pump.kept) |k| if (k) |b| gpa.free(b);
     const start = nowMs(io);
     var stop: Stop = .none;
     var canceled = false;
@@ -409,27 +523,18 @@ pub fn run(gpa: std.mem.Allocator, io: Io, opts: RunOptions) !RunResult {
     try mr.checkAnyError();
     // Interrupt reads still pending after a kill before taking the buffers.
     mr.batch.cancel(io);
-    const out_bytes = try mr.toOwnedSlice(0);
-    defer gpa.free(out_bytes);
-    const err_bytes = try mr.toOwnedSlice(1);
-    defer gpa.free(err_bytes);
-    var all = try std.mem.concat(gpa, u8, &.{ out_bytes, err_bytes });
-    var truncated = stop == .truncated;
-    if (all.len > opts.max_output_bytes) {
-        truncated = true;
-        all = try gpa.realloc(all, opts.max_output_bytes);
+    try pump.cut();
+    var raw: Raw = .{ .term = term, .stop = stop, .streams = undefined, .cut = .{ pump.kept[0] != null, pump.kept[1] != null } };
+    for (0..2) |i| {
+        if (pump.kept[i]) |k| {
+            raw.streams[i] = k;
+            pump.kept[i] = null;
+        } else raw.streams[i] = mr.toOwnedSlice(i) catch |e| {
+            if (i == 1) gpa.free(raw.streams[0]);
+            return e;
+        };
     }
-    return .{
-        .exit_code = switch (term) {
-            .exited => |c| c,
-            else => null,
-        },
-        .signaled = term != .exited,
-        .timed_out = stop == .timed_out,
-        .cancelled = stop == .cancelled,
-        .output = all,
-        .truncated = truncated,
-    };
+    return raw;
 }
 
 fn nowMs(io: Io) u64 {
@@ -680,6 +785,105 @@ test "a read error on one stream fails the run instead of losing output" {
         return error.TestExpectedError;
     } else |err| try std.testing.expectEqual(error.OutOfMemory, err);
     try std.testing.expect(std.Io.Timestamp.now(io, .awake).toMilliseconds() - start < 1500);
+}
+
+test "runSplit keeps stdout and stderr apart, with cwd, AI_AGENT and the exit code" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var env = try testEnv(gpa);
+    defer env.deinit();
+    try env.put("X_HOOK", "v");
+    const r = try runSplit(gpa, io, .{ .argv = &.{ "/bin/sh", "-c", "echo err >&2; pwd; echo $AI_AGENT $X_HOOK; exit 2" }, .cwd = "/", .env = &env }, .{});
+    defer r.deinit(gpa);
+    try std.testing.expectEqual(@as(?u8, 2), r.exit_code);
+    try std.testing.expect(!r.signaled and !r.timed_out and !r.cancelled and !r.stdout_cut and !r.stderr_cut);
+    try std.testing.expectEqualStrings("/\ncx v\n", r.stdout);
+    try std.testing.expectEqualStrings("err\n", r.stderr);
+}
+
+test "runSplit cuts each stream at its cap and lets the child end by itself" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var env = try testEnv(gpa);
+    defer env.deinit();
+    // 1 MiB on stdout, then 100 KiB on stderr, then a line on stdout: the child must get to
+    // its end, so nothing may wait on a full pipe and nothing may be killed.
+    const r = try runSplit(gpa, io, .{
+        .argv = &.{ "/bin/sh", "-c", "head -c 1048576 /dev/zero | tr '\\0' a; head -c 102400 /dev/zero | tr '\\0' b >&2; echo; echo end > done; exit 0" },
+        .cwd = null,
+        .env = &env,
+        .timeout_ms = 10_000,
+    }, .{});
+    defer r.deinit(gpa);
+    try std.testing.expectEqual(@as(?u8, 0), r.exit_code);
+    try std.testing.expect(!r.signaled and !r.timed_out);
+    try std.testing.expect(r.stdout_cut and r.stderr_cut);
+    try std.testing.expectEqual(@as(usize, 64 * 1024), r.stdout.len);
+    try std.testing.expectEqual(@as(usize, 64 * 1024), r.stderr.len);
+    for (r.stdout) |c| try std.testing.expectEqual(@as(u8, 'a'), c);
+    for (r.stderr) |c| try std.testing.expectEqual(@as(u8, 'b'), c);
+    // Under the cap nothing is cut, also with another cap.
+    const small = try runSplit(gpa, io, .{ .argv = &.{ "/bin/sh", "-c", "printf 12345; printf 678 >&2" }, .env = &env }, .{ .stdout_bytes = 5, .stderr_bytes = 2 });
+    defer small.deinit(gpa);
+    try std.testing.expect(!small.stdout_cut and small.stderr_cut);
+    try std.testing.expectEqualStrings("12345", small.stdout);
+    try std.testing.expectEqualStrings("67", small.stderr);
+}
+
+test "runSplit writes 1 MiB of stdin while the child writes first" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var env = try testEnv(gpa);
+    defer env.deinit();
+    const big = try gpa.alloc(u8, max_split_stdin_bytes);
+    defer gpa.free(big);
+    @memset(big, 'x');
+    const r = try runSplit(gpa, io, .{ .argv = &.{ "/bin/sh", "-c", "echo start; wc -c | tr -d ' '; echo done" }, .env = &env, .stdin_bytes = big, .timeout_ms = 10_000 }, .{});
+    defer r.deinit(gpa);
+    try std.testing.expectEqual(@as(?u8, 0), r.exit_code);
+    try std.testing.expectEqualStrings("start\n1048576\ndone\n", r.stdout);
+}
+
+test "runSplit: a timeout and a cancel end the whole group" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var env = try testEnv(gpa);
+    defer env.deinit();
+    const timed = try runSplit(gpa, io, .{ .argv = &.{ "/bin/sh", "-c", "sleep 30 & echo $!; wait" }, .env = &env, .timeout_ms = 300 }, .{});
+    defer timed.deinit(gpa);
+    try std.testing.expect(timed.timed_out and timed.signaled);
+    try std.testing.expectEqual(@as(?u8, null), timed.exit_code);
+    try expectGone(io, try firstLinePid(timed.stdout));
+
+    var cancel = std.atomic.Value(bool).init(false);
+    const Flip = struct {
+        fn go(c: *std.atomic.Value(bool), i: std.Io) void {
+            i.sleep(.fromMilliseconds(300), .awake) catch {};
+            c.store(true, .release);
+        }
+    };
+    var fut = try io.concurrent(Flip.go, .{ &cancel, io });
+    defer fut.cancel(io);
+    const start = std.Io.Timestamp.now(io, .awake).toMilliseconds();
+    const stopped = try runSplit(gpa, io, .{ .argv = &.{ "/bin/sh", "-c", "trap '' TERM; sleep 30 & echo $!; wait" }, .env = &env, .cancel = &cancel, .kill_grace_ms = 100 }, .{});
+    defer stopped.deinit(gpa);
+    try std.testing.expect(stopped.cancelled and !stopped.timed_out);
+    try std.testing.expect(std.Io.Timestamp.now(io, .awake).toMilliseconds() - start < 1500);
+    try expectGone(io, try firstLinePid(stopped.stdout));
+}
+
+test "runSplit: a member left running after the child exits is killed after linger_ms" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var env = try testEnv(gpa);
+    defer env.deinit();
+    const start = std.Io.Timestamp.now(io, .awake).toMilliseconds();
+    const r = try runSplit(gpa, io, .{ .argv = &.{ "/bin/sh", "-c", "sleep 30 & echo $!" }, .env = &env, .timeout_ms = 10_000 }, .{});
+    defer r.deinit(gpa);
+    try std.testing.expectEqual(@as(?u8, 0), r.exit_code);
+    try std.testing.expect(!r.timed_out);
+    try std.testing.expect(std.Io.Timestamp.now(io, .awake).toMilliseconds() - start < 1500);
+    try expectGone(io, try firstLinePid(r.stdout));
 }
 
 /// Waits up to 2 s for `dir/name` to hold "<pid>\n<AI_AGENT>\n", written by a
