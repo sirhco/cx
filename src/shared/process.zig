@@ -219,10 +219,7 @@ fn end(last: *const fn () void) noreturn {
 pub fn killAll() void {
     closing.store(true, .seq_cst);
     const until = monotonicMs() + end_wait_ms;
-    while (starting.load(.seq_cst) > 0 and monotonicMs() < until) {
-        var none: [0]posix.pollfd = .{};
-        _ = posix.system.poll(&none, 0, 1);
-    }
+    while (starting.load(.seq_cst) > 0 and monotonicMs() < until) nap();
     killGroups();
 }
 
@@ -447,9 +444,25 @@ fn awaitExit(fut: *Io.Future(Child.Term), io: Io) Child.Term {
 }
 
 /// Signals every process in the group led by `pid`. A group that is already
-/// gone is not an error.
+/// gone is not an error. For signal handlers too.
+///
+/// On macOS a member that is in `fork` when SIGKILL goes out can still bring forth a child
+/// that the signal missed and that outlives the group's end (Linux restarts such a fork), as
+/// `sh -c 'echo; sleep 60'` does when it is killed early. So SIGKILL goes out again until
+/// only zombies (EPERM) or nothing (ESRCH) are left, for at most `kill_repeat_ms`.
 fn killGroup(pid: Child.Id, sig: std.posix.SIG) void {
-    std.posix.kill(-pid, sig) catch {};
+    const repeat = builtin.os.tag.isDarwin() and sig == .KILL;
+    if (!repeat) return std.posix.kill(-pid, sig) catch {};
+    const until = monotonicMs() + kill_repeat_ms;
+    while (posix.errno(posix.system.kill(-pid, .KILL)) == .SUCCESS and monotonicMs() < until) nap();
+}
+
+const kill_repeat_ms = 100;
+
+/// About a millisecond. For signal handlers too.
+fn nap() void {
+    var none: [0]posix.pollfd = .{};
+    _ = posix.system.poll(&none, 0, 1);
 }
 
 fn testEnv(gpa: std.mem.Allocator) !std.process.Environ.Map {
@@ -927,6 +940,19 @@ test "R4: no command outlives endNow or killAll, whatever moment of its start th
         try std.testing.expectEqual(pty.End{ .exit = 1 }, try pty.wait(pid));
         // The command that began last is the only one that can have been missed.
         try std.testing.expect(try groupGone(@intCast(EndTest.group.load())));
+    }
+}
+
+test "SIGKILL to a group that forks all the time leaves none of its processes behind" {
+    const io = std.testing.io;
+    // On macOS one SIGKILL missed a child now and then that was being forked at that moment.
+    for (0..60) |_| {
+        var c = try Command.spawn(io, .{ .argv = &.{ "/bin/sh", "-c", "while :; do sleep 60 & done" }, .pgid = 0 });
+        try io.sleep(.fromMilliseconds(5), .awake);
+        c.signal(.KILL);
+        try std.testing.expectEqual(Child.Term{ .signal = .KILL }, c.waitExit());
+        c.reap(io);
+        try std.testing.expect(try groupGone(c.pid));
     }
 }
 
