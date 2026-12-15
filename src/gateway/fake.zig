@@ -14,14 +14,19 @@ pub const Step = struct {
     reasoning: []const u8 = "",
     tool_calls: []const struct { name: []const u8, args: ?std.json.Value = null } = &.{},
     finish: []const u8 = "",
-    fail: ?struct { status: u16, retry_after_ms: ?u64 = null } = null,
+    /// `body` is classified as a provider's error body is (`recovery.classifyStatus`).
+    fail: ?struct { status: u16, retry_after_ms: ?u64 = null, body: []const u8 = "" } = null,
     sleep_ms: u64 = 0,
     /// The step starts once this file is there; relative to cx's working directory.
     wait_for: []const u8 = "",
     usage: ?shared.chat.Usage = null,
 };
 
-pub const Result = union(enum) { ok, cancelled, http: struct { status: u16, retry_after_ms: ?u64 } };
+/// `http.body` lives in the `Script` until its next `play`.
+pub const Result = union(enum) { ok, cancelled, http: struct { status: u16, retry_after_ms: ?u64, body: []const u8 = "" } };
+
+/// The most bytes of a failing step's body that `play` keeps.
+const max_body_bytes = 256;
 
 /// Parses one script line. `a` should be an arena: the result borrows from it.
 pub fn parseStep(a: std.mem.Allocator, line: []const u8) !Step {
@@ -30,6 +35,7 @@ pub fn parseStep(a: std.mem.Allocator, line: []const u8) !Step {
 
 pub const Script = struct {
     next_in_memory: usize = 0,
+    body_buf: [max_body_bytes]u8 = undefined,
 
     /// Plays the next step of the script named by env `CX_FAKE_SCRIPT` into `sink`.
     /// The step index lives in the file named by `CX_FAKE_STATE` when set, so it
@@ -63,7 +69,11 @@ pub const Script = struct {
         if (step.reasoning.len > 0) try sink.emit(.{ .reasoning_delta = step.reasoning });
         if (step.text.len > 0) try sink.emit(.{ .text_delta = step.text });
         // A failing step streams its text first: a stream that breaks partway.
-        if (step.fail) |f| return .{ .http = .{ .status = f.status, .retry_after_ms = f.retry_after_ms } };
+        if (step.fail) |f| {
+            const n = @min(f.body.len, self.body_buf.len);
+            @memcpy(self.body_buf[0..n], f.body[0..n]);
+            return .{ .http = .{ .status = f.status, .retry_after_ms = f.retry_after_ms, .body = self.body_buf[0..n] } };
+        }
         for (step.tool_calls, 0..) |c, ci| {
             const id = try std.fmt.allocPrint(a, "fake_{d}_{d}", .{ idx, ci });
             try sink.emit(.{ .tool_call_start = .{ .index = @intCast(ci), .id = id, .name = c.name } });

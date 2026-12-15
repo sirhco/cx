@@ -183,13 +183,17 @@ pub const Gateway = struct {
                 .ok => .ok,
                 .cancelled => .cancelled,
                 .http => |h| blk: {
-                    const kind = recovery.classifyStatus(h.status, "");
+                    const kind = recovery.classifyStatus(h.status, h.body);
                     if (kind == .auth_expired) self.creds.invalidate(prov.id, "");
+                    const message = if (h.body.len > 0)
+                        std.fmt.bufPrint(msg_buf, "HTTP {d}: {s}", .{ h.status, h.body })
+                    else
+                        std.fmt.bufPrint(msg_buf, "HTTP {d}", .{h.status});
                     break :blk .{ .failure = .{
                         .kind = kind,
                         .retry_after_ms = h.retry_after_ms,
                         .status = h.status,
-                        .message = std.fmt.bufPrint(msg_buf, "HTTP {d}", .{h.status}) catch "HTTP error",
+                        .message = message catch "HTTP error",
                     } };
                 },
             };
@@ -1257,4 +1261,13 @@ test "mid-stream decoder statuses classify sensibly" {
     try std.testing.expectError(error.AttemptFailed, att.decoderFailure(.{ .kind = .stream_malformed, .message = "bad" }));
     try std.testing.expectEqual(recovery.Kind.client_error, att.result.failure.kind);
     try std.testing.expectEqual(event.ErrorKind.stream_malformed, att.result.failure.report.?);
+}
+
+test "a failing fake step's body is classified like a provider's" {
+    const h = try Harness.init("{\"fail\":{\"status\":400,\"body\":\"prompt is too long: 300000 tokens\"}}\n");
+    defer h.deinit();
+    var cancel = std.atomic.Value(bool).init(false);
+    try std.testing.expectEqual(Outcome.failed, try h.gw.run(.{ .model = "m", .system = "", .messages = &.{}, .tools = &.{} }, "fake/m", h.acc.sink(), &cancel));
+    try std.testing.expectEqual(event.ErrorKind.context_overflow, h.acc.failure.?.kind);
+    try std.testing.expectEqualStrings("HTTP 400: prompt is too long: 300000 tokens", h.acc.failure.?.message);
 }

@@ -73,6 +73,7 @@ pub const LoopHarness = struct {
     t: Turn,
     canceller: ?std.Io.Future(void),
     model_ref: []const u8,
+    gauge: chat.Gauge,
 
     pub fn init(script: []const u8, max_steps: u32, list: []const tools.Tool) !*LoopHarness {
         const gpa = std.testing.allocator;
@@ -111,6 +112,7 @@ pub const LoopHarness = struct {
         h.yes = false;
         h.canceller = null;
         h.model_ref = "fake/m";
+        h.gauge = .{};
         return h;
     }
 

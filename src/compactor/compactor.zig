@@ -4,8 +4,12 @@
 pub const model = @import("model.zig");
 pub const budget = @import("budget.zig");
 pub const plan = @import("plan.zig");
+pub const prompt = @import("prompt.zig");
+pub const run = @import("run.zig");
 
 test {
+    _ = @import("prompt.zig");
+    _ = @import("run.zig");
     _ = @import("model.zig");
     _ = @import("budget.zig");
     _ = @import("plan.zig");
