@@ -30,6 +30,8 @@ test {
     _ = @import("commands.zig");
     _ = @import("permission_commands.zig");
     _ = @import("app.zig");
+    _ = @import("app_test.zig");
     _ = @import("walk.zig");
     _ = @import("run.zig");
+    _ = @import("run_test.zig");
 }

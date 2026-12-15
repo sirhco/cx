@@ -18,6 +18,7 @@ test {
     std.testing.refAllDecls(@This());
     _ = @import("gate.zig");
     _ = @import("loop.zig");
+    _ = @import("loop_test.zig");
     _ = @import("prompt.zig");
     _ = @import("surface.zig");
 }
