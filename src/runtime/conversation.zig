@@ -23,6 +23,8 @@ pub const Conversation = struct {
     ledger: Ledger,
     /// The model in the session's meta data; empty when unknown.
     recorded_model: []const u8 = "",
+    /// What the estimate of context use starts from (compaction R1); empty after a load.
+    gauge: chat.Gauge = .{},
 
     /// Which session to open. `new` takes the model to record.
     pub const Choice = union(enum) { new: []const u8, newest, id: []const u8 };
@@ -97,7 +99,8 @@ pub const Conversation = struct {
         const a = self.arena.allocator();
         const h = try self.readLog(a);
         try self.history.appendSlice(a, h.messages);
-        for (h.records) |r| try self.ledger.add(r.model, r.usage, r.usage.input_tokens +| r.usage.output_tokens);
+        // A compaction's usage says nothing about how full the context is (R18).
+        for (h.records) |r| try self.ledger.add(r.model, r.usage, if (r.step) r.usage.input_tokens +| r.usage.output_tokens else 0);
         try self.logRepairs(h);
     }
 
@@ -118,6 +121,7 @@ pub const Conversation = struct {
         self.arena = arena;
         self.history = history;
         self.recorded_model = model;
+        self.gauge.reset();
         // The log may still take nothing. Every later load makes the same repairs then.
         self.logRepairs(h) catch |e| if (e == error.Canceled) self.io.recancel();
         return complete;
@@ -382,4 +386,30 @@ test "makeTitle keeps 60 characters on one line as valid UTF-8" {
     try std.testing.expectEqual(@as(usize, 120), t.len);
     try std.testing.expect(std.unicode.utf8ValidateSlice(t));
     try std.testing.expectEqualStrings("a?b c ", makeTitle(&buf, "a\xffb\xc2\x9bc\x1b"));
+}
+
+test "R18: a compaction's usage is charged to its model and says nothing about the context" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(home);
+    var store = session.Store.init(gpa, io, home);
+    var d: Diag = .{};
+    const c = try Conversation.start(&store, "/p", .{ .new = "fake/m" }, &d);
+    const id = try gpa.dupe(u8, c.sess.id);
+    defer gpa.free(id);
+    for ([_]session.Record{
+        .{ .turn_start = .{ .model = "fake/m" } },
+        .{ .usage = .{ .input_tokens = 10, .output_tokens = 5 } },
+        .{ .usage = .{ .input_tokens = 100, .output_tokens = 7, .model = "anthropic/claude-haiku-5-5" } },
+    }) |r| try c.sess.append(r);
+    c.close();
+    const again = try Conversation.start(&store, "/p", .{ .id = id }, &d);
+    defer again.close();
+    try std.testing.expectEqual(@as(usize, 2), again.ledger.rows.items.len);
+    try std.testing.expectEqualStrings("anthropic/claude-haiku-5-5", again.ledger.rows.items[1].model);
+    try std.testing.expectEqual(@as(?u64, 15), again.ledger.context_tokens);
+    try std.testing.expectEqual(null, again.gauge.reported);
 }

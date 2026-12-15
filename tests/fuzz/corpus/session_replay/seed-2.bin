@@ -1,0 +1,8 @@
+{"turn_start":{"model":"fake/m"}}
+{"message":{"role":"user","text":"one"}}
+{"message":{"role":"assistant","tool_calls":[{"id":"c1","name":"read","args_json":"{}"}]}}
+{"message":{"role":"user","text":"two"}}
+{"message":{"role":"assistant","text":"B"}}
+{"message":{"role":"user","text":"three"}}
+{"compaction":{"keep_from":3,"summary":"S","unquoted_users":0,"stubs":[],"model":"fake/m"}}
+{"usage":{"input_tokens":7,"output_tokens":2,"model":"fake/m"}}

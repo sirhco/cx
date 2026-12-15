@@ -21,12 +21,68 @@ pub const ToolResult = struct {
     status: ToolStatus = .ok,
 };
 
+/// What the summary message of a compaction holds (`compactor`, R5). Its `Message.text` is
+/// rendered from it (`session.compact_apply.render`), and that text is what providers get.
+pub const Compacted = struct {
+    /// The user's earlier messages, word for word, oldest first.
+    quoted: []const []const u8 = &.{},
+    /// Written by the summary model.
+    summary: []const u8 = "",
+    /// How many earlier user messages only the summary covers (R8), counting earlier compactions.
+    unquoted_users: u32 = 0,
+};
+
 pub const Message = struct {
     role: Role,
     text: []const u8 = "",
     reasoning: []const u8 = "",
     tool_calls: []const ToolCall = &.{},
     tool_result: ?ToolResult = null,
+    /// Set on the summary message of a compaction only.
+    compacted: ?Compacted = null,
+};
+
+/// The bytes of `m` that a request carries: text, reasoning, calls and result. Estimates divide
+/// them by 4.
+pub fn messageBytes(m: Message) u64 {
+    var n: u64 = @as(u64, m.text.len) +| m.reasoning.len;
+    for (m.tool_calls) |c| n +|= @as(u64, c.id.len) +| c.name.len +| c.args_json.len;
+    if (m.tool_result) |r| n +|= @as(u64, r.call_id.len) +| r.name.len +| r.content.len;
+    return n;
+}
+
+pub fn historyBytes(messages: []const Message) u64 {
+    var n: u64 = 0;
+    for (messages) |m| n +|= messageBytes(m);
+    return n;
+}
+
+/// What the estimate of context use starts from (compaction R1). One per conversation: the loop
+/// updates it, a compaction resets it.
+pub const Gauge = struct {
+    /// Input plus output tokens of the last completed response; null when none was reported since
+    /// the session was opened or last compacted.
+    reported: ?u64 = null,
+    /// Bytes of the messages added to the history since that response.
+    bytes_since: u64 = 0,
+    /// Of the system prompt of the last step, for an estimate without a reported response.
+    system_bytes: u64 = 0,
+
+    pub fn added(g: *Gauge, m: Message) void {
+        g.bytes_since +|= messageBytes(m);
+    }
+
+    /// A completed response said how full the context is.
+    pub fn report(g: *Gauge, context_tokens: u64) void {
+        g.reported = context_tokens;
+        g.bytes_since = 0;
+    }
+
+    /// After a compaction: only the history counts until the next response.
+    pub fn reset(g: *Gauge) void {
+        g.reported = null;
+        g.bytes_since = 0;
+    }
 };
 
 /// True when `text` is empty or only ASCII whitespace. Providers reject such message
@@ -107,4 +163,34 @@ test "sendable: blank user and empty assistant messages are not sent" {
     try std.testing.expect(!sendable(.{ .role = .assistant, .text = "\n" }));
     try std.testing.expect(sendable(.{ .role = .assistant, .tool_calls = &.{.{ .id = "a", .name = "read", .args_json = "{}" }} }));
     try std.testing.expect(!sendable(.{ .role = .tool }));
+}
+
+test "compaction: bytes of a message, the gauge, and a summary message through std.json" {
+    const m: Message = .{ .role = .assistant, .text = "abcd", .reasoning = "ef", .tool_calls = &.{.{ .id = "c1", .name = "read", .args_json = "{}" }} };
+    try std.testing.expectEqual(@as(u64, 4 + 2 + 2 + 4 + 2), messageBytes(m));
+    const r: Message = .{ .role = .tool, .tool_result = .{ .call_id = "c1", .name = "read", .content = "12345" } };
+    try std.testing.expectEqual(@as(u64, 2 + 4 + 5), messageBytes(r));
+    try std.testing.expectEqual(messageBytes(m) + messageBytes(r), historyBytes(&.{ m, r }));
+
+    var g: Gauge = .{ .system_bytes = 40 };
+    g.added(m);
+    try std.testing.expectEqual(null, g.reported);
+    g.report(900);
+    try std.testing.expectEqual(@as(?u64, 900), g.reported);
+    try std.testing.expectEqual(@as(u64, 0), g.bytes_since);
+    g.added(r);
+    try std.testing.expectEqual(@as(u64, 11), g.bytes_since);
+    g.reset();
+    try std.testing.expectEqual(null, g.reported);
+    try std.testing.expectEqual(@as(u64, 0), g.bytes_since);
+    try std.testing.expectEqual(@as(u64, 40), g.system_bytes);
+
+    const gpa = std.testing.allocator;
+    const s: Message = .{ .role = .user, .text = "x", .compacted = .{ .quoted = &.{"one"}, .summary = "S", .unquoted_users = 2 } };
+    const json = try std.json.Stringify.valueAlloc(gpa, s, .{});
+    defer gpa.free(json);
+    const p = try std.json.parseFromSlice(Message, gpa, json, .{});
+    defer p.deinit();
+    try std.testing.expectEqualStrings("one", p.value.compacted.?.quoted[0]);
+    try std.testing.expectEqual(@as(u32, 2), p.value.compacted.?.unquoted_users);
 }

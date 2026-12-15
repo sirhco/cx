@@ -208,7 +208,7 @@ fn runStep(t: *Turn, result: *TurnResult, base_prompt: []const u8, final: bool, 
 /// Records what a step used, its retried attempts included.
 pub fn logUsage(t: *Turn, result: *TurnResult, tee: *const Tee, completed: bool) !void {
     const u = tee.acc.usage;
-    try t.session.append(.{ .usage = u });
+    try t.session.append(.{ .usage = .of(u, null) });
     addUsage(&result.usage, u);
     // A step that was cut off does not say how full the context is.
     t.surface.onUsage(u, if (completed) (u.input_tokens +| u.output_tokens) -| tee.retried_tokens else 0);

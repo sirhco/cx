@@ -75,6 +75,18 @@ pub fn validBlobHandle(handle: []const u8) bool {
     return true;
 }
 
+/// The blob handle in the truncation notice that ends a tool result, or null.
+pub fn outputHandle(content: []const u8) ?[]const u8 {
+    if (!std.mem.endsWith(u8, content, ")]")) return null;
+    const line = if (std.mem.lastIndexOfScalar(u8, content, '\n')) |i| content[i + 1 ..] else content;
+    if (!std.mem.startsWith(u8, line, "[output truncated: ")) return null;
+    const key = "read_tool_result(handle=\"";
+    const at = (std.mem.indexOf(u8, line, key) orelse return null) + key.len;
+    const len = std.mem.indexOfScalar(u8, line[at..], '"') orelse return null;
+    const handle = line[at..][0..len];
+    return if (validBlobHandle(handle)) handle else null;
+}
+
 pub const Store = struct {
     gpa: std.mem.Allocator,
     io: std.Io,
