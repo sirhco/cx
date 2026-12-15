@@ -214,6 +214,55 @@ test "R16: a log with compaction records gives the history the live session had"
     try std.testing.expectEqualStrings("three", h.messages[2].text);
 }
 
+test "M2c R22: replay keeps what the user typed, so a resumed session shows and quotes it" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const log =
+        \\{"turn_start":{"model":"fake/m"}}
+        \\{"message":{"role":"user","text":"<skill name=\"r\">\nB\n</skill>\n\nfix","shown":"/r fix"}}
+        \\{"message":{"role":"assistant","text":"A"}}
+        \\{"message":{"role":"user","text":"<hook_output event=\"Stop\">more</hook_output>","shown":""}}
+        \\{"message":{"role":"assistant","text":"B"}}
+        \\{"message":{"role":"user","text":"plain"}}
+        \\{"compaction":{"keep_from":4,"summary":"S","unquoted_users":0,"stubs":[],"model":"fake/m","quotes_typed":true}}
+        \\
+    ;
+    const h = try load(a, log);
+    // The summary quotes the typed text only, and leaves the Stop feedback out.
+    try std.testing.expect(h.messages[0].compacted.?.quotes_typed);
+    try std.testing.expectEqual(@as(usize, 1), h.messages[0].compacted.?.quoted.len);
+    try std.testing.expectEqualStrings("/r fix", h.messages[0].compacted.?.quoted[0]);
+    try std.testing.expect(std.mem.indexOf(u8, h.messages[0].text, "<skill") == null);
+    try std.testing.expect(std.mem.indexOf(u8, h.messages[0].text, "more") == null);
+    try std.testing.expectEqualStrings("plain", h.messages[2].text);
+    try std.testing.expectEqual(null, h.messages[2].shown);
+    // Without a compaction the field comes back as it was written.
+    const plain = try load(a, "{\"message\":{\"role\":\"user\",\"text\":\"x\",\"shown\":\"/r\"}}\n");
+    try std.testing.expectEqualStrings("/r", plain.messages[0].shown.?);
+}
+
+test "M2c R22: a compaction from before M2c replays to the same summary text, and a new one sends a typed // as it was sent" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const body =
+        \\{"message":{"role":"user","text":"/x"}}
+        \\{"message":{"role":"assistant","text":"A"}}
+        \\{"message":{"role":"user","text":"last"}}
+        \\
+    ;
+    const old = try load(a, body ++ "{\"compaction\":{\"keep_from\":2,\"summary\":\"S\",\"unquoted_users\":0,\"stubs\":[],\"model\":\"fake/m\"}}\n");
+    const new = try load(a, body ++ "{\"compaction\":{\"keep_from\":2,\"summary\":\"S\",\"unquoted_users\":0,\"stubs\":[],\"model\":\"fake/m\",\"quotes_typed\":true}}\n");
+    // Old records keep the sent text; new ones the typed one (`//x` was typed, `/x` sent).
+    try std.testing.expect(!old.messages[0].compacted.?.quotes_typed);
+    try std.testing.expectEqualStrings("/x", old.messages[0].compacted.?.quoted[0]);
+    try std.testing.expectEqualStrings("//x", new.messages[0].compacted.?.quoted[0]);
+    // Either way the provider gets the same summary text, with the text as it was sent.
+    try std.testing.expectEqualStrings(old.messages[0].text, new.messages[0].text);
+    try std.testing.expect(std.mem.indexOf(u8, new.messages[0].text, "\n\n[user]\n/x\n\n[summary]\nS") != null);
+}
+
 test "R16: an interrupted call before a compaction is repaired before the record is applied" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();

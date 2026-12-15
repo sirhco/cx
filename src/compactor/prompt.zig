@@ -87,7 +87,7 @@ fn piece(arena: std.mem.Allocator, m: chat.Message) error{OutOfMemory}![]const u
     var out: std.ArrayList(u8) = .empty;
     if (m.compacted) |c| {
         // Its summary is `Input.previous`; its quotes are the user's words.
-        for (c.quoted) |q| try out.print(arena, "[user]\n{s}\n\n", .{q});
+        for (c.quoted) |q| try out.print(arena, "[user]\n{s}\n\n", .{session.compact_apply.asSent(q, c.quotes_typed)});
         return out.items;
     }
     switch (m.role) {

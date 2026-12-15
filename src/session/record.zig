@@ -66,7 +66,7 @@ test "R15, R18: the compaction record and usage with a model, as one line each" 
     const gpa = std.testing.allocator;
     const c = try encodeLine(gpa, .{ .compaction = .{ .keep_from = 2, .summary = "S", .unquoted_users = 1, .stubs = &.{.{ .call_id = "c1", .text = "x" }}, .model = "anthropic/claude-haiku-5-5" } });
     defer gpa.free(c);
-    try std.testing.expectEqualStrings("{\"compaction\":{\"keep_from\":2,\"summary\":\"S\",\"unquoted_users\":1,\"stubs\":[{\"call_id\":\"c1\",\"text\":\"x\"}],\"model\":\"anthropic/claude-haiku-5-5\"}}\n", c);
+    try std.testing.expectEqualStrings("{\"compaction\":{\"keep_from\":2,\"summary\":\"S\",\"unquoted_users\":1,\"stubs\":[{\"call_id\":\"c1\",\"text\":\"x\"}],\"model\":\"anthropic/claude-haiku-5-5\",\"quotes_typed\":false}}\n", c);
     const none = try encodeLine(gpa, .{ .compaction = .{ .keep_from = 4 } });
     defer gpa.free(none);
     try std.testing.expect(std.mem.indexOf(u8, none, "\"summary\":null") != null);
@@ -82,4 +82,27 @@ test "R15, R18: the compaction record and usage with a model, as one line each" 
     defer old.deinit();
     try std.testing.expectEqual(null, old.value.usage.model);
     try std.testing.expectEqual(@as(u64, 5), old.value.usage.counts().input_tokens);
+}
+
+test "M2c R22: what the user typed is stored with the message, and old lines have none" {
+    const gpa = std.testing.allocator;
+    const line = try encodeLine(gpa, .{ .message = .{ .role = .user, .text = "<skill name=\"review\">\nbody\n</skill>\n\nfix it", .shown = "/review fix it" } });
+    defer gpa.free(line);
+    try std.testing.expect(std.mem.indexOf(u8, line, "\"shown\":\"/review fix it\"") != null);
+    const p = try std.json.parseFromSlice(Record, gpa, line[0 .. line.len - 1], .{});
+    defer p.deinit();
+    try std.testing.expectEqualStrings("/review fix it", p.value.message.shown.?);
+    const feedback = try encodeLine(gpa, .{ .message = .{ .role = .user, .text = "<hook_output event=\"Stop\">go on</hook_output>", .shown = "" } });
+    defer gpa.free(feedback);
+    try std.testing.expect(std.mem.indexOf(u8, feedback, "\"shown\":\"\"") != null);
+    const old = try std.json.parseFromSlice(Record, gpa, "{\"message\":{\"role\":\"user\",\"text\":\"hi\"}}", .{});
+    defer old.deinit();
+    try std.testing.expectEqual(null, old.value.message.shown);
+    // A compaction says whether its quotes are what the user typed; one from before M2c does not.
+    const c = try encodeLine(gpa, .{ .compaction = .{ .keep_from = 2, .summary = "S", .model = "fake/m", .quotes_typed = true } });
+    defer gpa.free(c);
+    try std.testing.expect(std.mem.endsWith(u8, c, "\"model\":\"fake/m\",\"quotes_typed\":true}}\n"));
+    const old_c = try std.json.parseFromSlice(Record, gpa, "{\"compaction\":{\"keep_from\":2,\"summary\":\"S\",\"unquoted_users\":0,\"stubs\":[],\"model\":\"fake/m\"}}", .{});
+    defer old_c.deinit();
+    try std.testing.expect(!old_c.value.compaction.quotes_typed);
 }

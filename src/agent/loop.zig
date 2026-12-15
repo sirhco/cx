@@ -564,6 +564,7 @@ fn dupeMessage(a: std.mem.Allocator, m: chat.Message) !chat.Message {
         .reasoning = try a.dupe(u8, m.reasoning),
         .tool_calls = calls,
         .tool_result = if (m.tool_result) |r| try dupeResult(a, r) else null,
+        .shown = if (m.shown) |s| try a.dupe(u8, s) else null,
     };
 }
 

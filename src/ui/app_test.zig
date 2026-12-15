@@ -2,6 +2,7 @@
 const std = @import("std");
 const shared = @import("../shared/shared.zig");
 const runtime = @import("../runtime/runtime.zig");
+const session = @import("../session/session.zig");
 const bridge = @import("bridge.zig");
 const editor_mod = @import("editor.zig");
 const keys = @import("keys.zig");
@@ -518,4 +519,77 @@ test "R5: a resumed compacted session shows and recalls the quoted messages, not
     _ = try h.screen();
     try std.testing.expect(std.mem.indexOf(u8, h.transcript.items, "> third ask\n") != null);
     try std.testing.expect(std.mem.indexOf(u8, h.transcript.items, "RENDERED") == null);
+}
+
+test "M2c R22: a resumed session shows and recalls what the user typed, and leaves out a Stop hook's feedback" {
+    const gpa = std.testing.allocator;
+    var h = Harness.init();
+    defer h.deinit();
+    // `resumed` uses only these two.
+    var conv: runtime.Conversation = undefined;
+    conv.ledger = .init(gpa);
+    defer conv.ledger.deinit();
+    conv.history = .empty;
+    defer conv.history.deinit(gpa);
+    try conv.history.appendSlice(gpa, &.{
+        .{ .role = .user, .text = "/plain" },
+        .{ .role = .assistant, .text = "one" },
+        .{ .role = .user, .text = "<skill name=\"review\">\nSKILL BODY\n</skill>\n\nfix it", .shown = "/review fix it" },
+        .{ .role = .assistant, .text = "two" },
+        .{ .role = .user, .text = "<hook_output event=\"Stop\">FEEDBACK</hook_output>", .shown = "" },
+        .{ .role = .assistant, .text = "three" },
+    });
+    try h.app.resumed(&conv);
+    try h.app.loaded("fake/m", h.now);
+    _ = try h.screen();
+    try std.testing.expectEqualStrings("2 earlier messages\n\n> /review fix it\n\nthree\n", h.transcript.items);
+    // Up gives the typed text as it was typed, skips the feedback, and doubles the `/` of a
+    // message that was sent as text.
+    try h.typed("\x1b[A");
+    try std.testing.expectEqualStrings("/review fix it", h.app.editor.text.items);
+    try h.typed("\x1b[A");
+    try std.testing.expectEqualStrings("//plain", h.app.editor.text.items);
+}
+
+test "M2c R22: after a compaction, Up gives a skill message back as it was typed, and an old summary as before" {
+    const gpa = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const before = [_]shared.chat.Message{
+        .{ .role = .user, .text = "/plain" },
+        .{ .role = .assistant, .text = "one" },
+        .{ .role = .user, .text = "<skill name=\"review\">\nSKILL BODY\n</skill>\n\nfix it", .shown = "/review fix it" },
+        .{ .role = .assistant, .text = "two" },
+        .{ .role = .user, .text = "<hook_output event=\"Stop\">FEEDBACK</hook_output>", .shown = "" },
+        .{ .role = .assistant, .text = "three" },
+        .{ .role = .user, .text = "last" },
+    };
+    // An old log never had skill text or `shown`.
+    const old_hist = [_]shared.chat.Message{ before[0], before[1], before[6] };
+    for ([_]bool{ true, false }) |typed| {
+        var h = Harness.init();
+        defer h.deinit();
+        var conv: runtime.Conversation = undefined;
+        conv.ledger = .init(gpa);
+        defer conv.ledger.deinit();
+        conv.history = .empty;
+        defer conv.history.deinit(gpa);
+        // What the live compactor (`quotes_typed` true) and an old record (false) build.
+        const hist: []const shared.chat.Message = if (typed) &before else &old_hist;
+        const k: u64 = if (typed) 6 else 2;
+        try conv.history.appendSlice(gpa, try session.compact_apply.apply(arena.allocator(), hist, .{ .keep_from = k, .summary = "S", .quotes_typed = typed }));
+        try h.app.resumed(&conv);
+        try h.app.loaded("fake/m", h.now);
+        _ = try h.screen();
+        try std.testing.expect(std.mem.indexOf(u8, h.transcript.items, "SKILL BODY") == null);
+        try std.testing.expect(std.mem.indexOf(u8, h.transcript.items, "> last\n") != null);
+        try h.typed("\x1b[A");
+        try std.testing.expectEqualStrings("last", h.app.editor.text.items);
+        if (typed) {
+            try h.typed("\x1b[A");
+            try std.testing.expectEqualStrings("/review fix it", h.app.editor.text.items);
+        }
+        try h.typed("\x1b[A");
+        try std.testing.expectEqualStrings("//plain", h.app.editor.text.items);
+    }
 }

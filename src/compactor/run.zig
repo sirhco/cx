@@ -115,7 +115,7 @@ pub fn compact(ctx: Ctx, arena: std.mem.Allocator, focus: []const u8) !Outcome {
             .failed => |why| reason = why,
             .summary => |s| {
                 const clean = try gateway.secrets.redact(ctx.gw, arena, &.{ m, ctx.model_ref }, try prompt.cutSummary(arena, s));
-                try commit(ctx, .{ .keep_from = p.keep_from, .summary = clean, .unquoted_users = p.unquoted_users, .model = m }, charges.items);
+                try commit(ctx, .{ .keep_from = p.keep_from, .summary = clean, .unquoted_users = p.unquoted_users, .model = m, .quotes_typed = true }, charges.items);
                 return .{ .summarised = .{ .before = before, .after = budget.estimate(ctx.gauge.*, ctx.history.items), .model = m, .charges = charges.items } };
             },
         }

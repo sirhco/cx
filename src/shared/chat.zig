@@ -30,6 +30,9 @@ pub const Compacted = struct {
     summary: []const u8 = "",
     /// How many earlier user messages only the summary covers (R8), counting earlier compactions.
     unquoted_users: u32 = 0,
+    /// `quoted` is what the user typed (`Message.shown`, or a sent text with its `/` doubled
+    /// back) (M2c R22); false: the sent texts, as compactions from before M2c have them.
+    quotes_typed: bool = false,
 };
 
 pub const Message = struct {
@@ -40,6 +43,10 @@ pub const Message = struct {
     tool_result: ?ToolResult = null,
     /// Set on the summary message of a compaction only.
     compacted: ?Compacted = null,
+    /// What the user typed, where `text` carries skill or hook text (M2c R22); `""` for a Stop
+    /// hook's feedback. The UI and the compactor's quotes use it instead of `text`; `""` leaves
+    /// the message out of both. Never sent to a provider.
+    shown: ?[]const u8 = null,
 };
 
 /// The bytes of `m` that a request carries: text, reasoning, calls and result. Estimates divide

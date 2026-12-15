@@ -696,11 +696,12 @@ pub const App = struct {
         app.editor.draftsFirst();
     }
 
-    /// For the Up key: a message of an earlier run, as it would be typed.
-    fn recall(app: *App, text: []const u8) !void {
+    /// For the Up key: a message of an earlier run, as it would be typed. `as_typed`: it is what
+    /// the user typed (`Message.shown`, or a quote in typed form), so a `/` at its start stays one.
+    fn recall(app: *App, text: []const u8, as_typed: bool) !void {
         const t = try shared.sanitize.strip(app.gpa, text);
         defer app.gpa.free(t);
-        if (!std.mem.startsWith(u8, t, "/")) return app.editor.remember(t);
+        if (as_typed or !std.mem.startsWith(u8, t, "/")) return app.editor.remember(t);
         const typed = try std.mem.concat(app.gpa, u8, &.{ "/", t });
         defer app.gpa.free(typed);
         try app.editor.remember(typed);
@@ -714,14 +715,18 @@ pub const App = struct {
         // The prompt shown: the last user message, or the last one a summary quotes.
         var shown: ?[]const u8 = null;
         for (all, 0..) |m, i| if (m.role == .user) {
+            // A Stop hook's feedback is no prompt of the user's (M2c R22).
+            if (m.shown) |typed| if (typed.len == 0) continue;
             last_user = i;
             if (m.compacted) |c| {
-                // A summary is no prompt of the user's; the messages it quotes are (R5).
-                for (c.quoted) |q| try app.recall(q);
+                // A summary is no prompt of the user's; the messages it quotes are (R5). Quotes of
+                // M2c's compactor are in typed form; older ones are sent texts (M2c R22).
+                for (c.quoted) |q| try app.recall(q, c.quotes_typed);
                 shown = if (c.quoted.len > 0) c.quoted[c.quoted.len - 1] else null;
             } else {
-                try app.recall(m.text);
-                shown = m.text;
+                // Of a message with skill or hook text, what the user typed (M2c R22).
+                try app.recall(m.shown orelse m.text, m.shown != null);
+                shown = m.shown orelse m.text;
             }
         };
         const at = last_user orelse return app.note("the session is empty", faint);

@@ -27,6 +27,9 @@ pub const Compaction = struct {
     stubs: []const Stub = &.{},
     /// The model that wrote the summary; empty for the fallback.
     model: []const u8 = "",
+    /// The quotes are derived in typed form (M2c R22). Written true by `compactor.run`; records
+    /// from before M2c have no such key, and theirs are the sent texts.
+    quotes_typed: bool = false,
 };
 
 pub const Error = error{ OutOfMemory, BadRecord };
@@ -42,7 +45,7 @@ pub fn apply(arena: std.mem.Allocator, history: []const chat.Message, rec: Compa
     const summarised = history[0..k];
     const prior = priorUnquoted(summarised);
     if (rec.unquoted_users < prior) return error.BadRecord;
-    const all = try quotable(arena, summarised);
+    const all = try quotable(arena, summarised, rec.quotes_typed);
     const drop: usize = @min(all.len, @as(usize, rec.unquoted_users - prior));
     const quoted = all[drop..];
     const own = try arena.dupe(u8, summary);
@@ -51,36 +54,55 @@ pub fn apply(arena: std.mem.Allocator, history: []const chat.Message, rec: Compa
     const out = try arena.alloc(chat.Message, 1 + @as(usize, @intFromBool(with_reply)) + tail.len);
     out[0] = .{
         .role = .user,
-        .text = try render(arena, quoted, own, rec.unquoted_users),
-        .compacted = .{ .quoted = quoted, .summary = own, .unquoted_users = rec.unquoted_users },
+        .text = try render(arena, quoted, own, rec.unquoted_users, rec.quotes_typed),
+        .compacted = .{ .quoted = quoted, .summary = own, .unquoted_users = rec.unquoted_users, .quotes_typed = rec.quotes_typed },
     };
     if (with_reply) out[1] = .{ .role = .assistant, .text = understood };
     @memcpy(out[1 + @as(usize, @intFromBool(with_reply)) ..], tail);
     return out;
 }
 
-/// The text of a summary message: the header, the quotes, then the summary.
-pub fn render(arena: std.mem.Allocator, quoted: []const []const u8, summary: []const u8, unquoted_users: u32) error{OutOfMemory}![]const u8 {
+/// The text of a summary message: the header, the quotes as the provider got them (`typed`: they
+/// are in typed form, see `asSent`), then the summary.
+pub fn render(arena: std.mem.Allocator, quoted: []const []const u8, summary: []const u8, unquoted_users: u32, typed: bool) error{OutOfMemory}![]const u8 {
     var out: std.ArrayList(u8) = .empty;
     try out.appendSlice(arena, header);
     if (unquoted_users > 0) try out.print(arena, "\n{d} earlier messages from the user are covered by the summary only.", .{unquoted_users});
-    for (quoted) |q| try out.print(arena, "\n\n[user]\n{s}", .{q});
+    for (quoted) |q| try out.print(arena, "\n\n[user]\n{s}", .{asSent(q, typed)});
     try out.print(arena, "\n\n[summary]\n{s}", .{summary});
     return out.items;
 }
 
 /// The user's texts that a summary of `summarised` quotes before any is left out (R5, R5a): those
 /// that an earlier summary quoted, then every user message that is no summary, oldest first.
-pub fn quotable(arena: std.mem.Allocator, summarised: []const chat.Message) error{OutOfMemory}![]const []const u8 {
+/// `typed` (M2c R22): as the user typed them, so that Up gives them back as they are: `shown`, else
+/// the text with a `/` at its start doubled back; a message whose `shown` is `""` is none of the
+/// user's. Else the sent texts, as compactions from before M2c quote them. An earlier summary's
+/// quotes are turned to the form asked for.
+pub fn quotable(arena: std.mem.Allocator, summarised: []const chat.Message, typed: bool) error{OutOfMemory}![]const []const u8 {
     var out: std.ArrayList([]const u8) = .empty;
     for (summarised) |m| {
         if (m.compacted) |c| {
-            try out.appendSlice(arena, c.quoted);
+            for (c.quoted) |q| try out.append(arena, if (c.quotes_typed == typed) q else if (typed) try asTyped(arena, q) else asSent(q, true));
             continue;
         }
-        if (m.role == .user and !chat.isBlank(m.text)) try out.append(arena, m.text);
+        if (m.role != .user) continue;
+        const t = if (!typed) m.text else m.shown orelse try asTyped(arena, m.text);
+        if (!chat.isBlank(t)) try out.append(arena, t);
     }
     return out.items;
+}
+
+/// A quote as the provider got it. A typed one (`typed`) loses the `/` that the UI's `//` escape
+/// adds (`//x` was sent as `/x`); a skill's `/name …` is as it was typed, a single `/`.
+pub fn asSent(q: []const u8, typed: bool) []const u8 {
+    return if (typed and std.mem.startsWith(u8, q, "//")) q[1..] else q;
+}
+
+/// A sent text as the user typed it: a `/` at its start doubled back. Borrows `text` otherwise.
+fn asTyped(arena: std.mem.Allocator, text: []const u8) error{OutOfMemory}![]const u8 {
+    if (!std.mem.startsWith(u8, text, "/")) return text;
+    return std.mem.concat(arena, u8, &.{ "/", text });
 }
 
 /// How many users the summaries in `summarised` already left out.
@@ -231,4 +253,55 @@ test "apply frees everything when memory runs out" {
         }
     };
     try std.testing.checkAllAllocationFailures(std.testing.allocator, F.run, .{&history});
+}
+
+test "M2c R22: a summary quotes what the user typed, not skill or hook text, and no Stop feedback" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const history = [_]chat.Message{
+        .{ .role = .user, .text = "<skill name=\"r\">\nBODY\n</skill>\n\nfix", .shown = "/r fix" },
+        reply("A"),
+        .{ .role = .user, .text = "<hook_output event=\"Stop\">FEEDBACK</hook_output>", .shown = "" },
+        reply("B"),
+        .{ .role = .user, .text = "go on\n\n<hook_output event=\"UserPromptSubmit\">CONTEXT</hook_output>", .shown = "go on" },
+        reply("C"),
+        user("/x"),
+        reply("D"),
+        user("last"),
+    };
+    const q = try quotable(a, history[0..8], true);
+    try std.testing.expectEqual(@as(usize, 3), q.len);
+    try std.testing.expectEqualStrings("/r fix", q[0]);
+    try std.testing.expectEqualStrings("go on", q[1]);
+    // A text sent without `shown` is quoted as it was typed: its `/` doubled back.
+    try std.testing.expectEqualStrings("//x", q[2]);
+    const out = try apply(a, &history, .{ .keep_from = 8, .summary = "S", .quotes_typed = true });
+    try std.testing.expect(out[0].compacted.?.quotes_typed);
+    try std.testing.expectEqualStrings("//x", out[0].compacted.?.quoted[2]);
+    for ([_][]const u8{ "BODY", "FEEDBACK", "CONTEXT", "//x" }) |hidden| try std.testing.expect(std.mem.indexOf(u8, out[0].text, hidden) == null);
+    try std.testing.expect(std.mem.indexOf(u8, out[0].text, "[user]\n/r fix") != null);
+    // The provider gets the text as it was sent.
+    try std.testing.expect(std.mem.indexOf(u8, out[0].text, "[user]\n/x\n") != null);
+    // A kept message keeps what was typed.
+    try std.testing.expectEqualStrings("last", out[2].text);
+    // A record from before M2c quotes the sent texts, as before.
+    const old = try quotable(a, history[6..8], false);
+    try std.testing.expectEqualStrings("/x", old[0]);
+}
+
+test "M2c R22: an earlier summary's quotes are carried forward in the form of the new one" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const sent: chat.Message = .{ .role = .user, .text = "s", .compacted = .{ .quoted = &.{ "/q", "r" }, .summary = "old" } };
+    const typed_q = try quotable(a, &.{ sent, reply("A") }, true);
+    try std.testing.expectEqualStrings("//q", typed_q[0]);
+    try std.testing.expectEqualStrings("r", typed_q[1]);
+    const typed: chat.Message = .{ .role = .user, .text = "s", .compacted = .{ .quoted = &.{ "//q", "/skill a" }, .summary = "old", .quotes_typed = true } };
+    const sent_q = try quotable(a, &.{ typed, reply("A") }, false);
+    try std.testing.expectEqualStrings("/q", sent_q[0]);
+    try std.testing.expectEqualStrings("/skill a", sent_q[1]);
+    try std.testing.expectEqualStrings("/q", asSent("//q", true));
+    try std.testing.expectEqualStrings("//q", asSent("//q", false));
 }

@@ -73,7 +73,7 @@ test "R5, R15, R18: a summary replaces the old part; one record, then the usage 
     const log = try h.sessionLog();
     // The summary message is built from the record on replay; it is never a message record.
     try std.testing.expect(std.mem.indexOf(u8, log, session.compact_apply.header) == null);
-    try std.testing.expect(std.mem.indexOf(u8, log, "{\"compaction\":{\"keep_from\":2,\"summary\":\"S1\",\"unquoted_users\":0,\"stubs\":[],\"model\":\"fake/m\"}}\n{\"usage\":{\"input_tokens\":7,\"output_tokens\":3,\"cache_read_tokens\":0,\"cache_write_tokens\":0,\"model\":\"fake/m\"}}\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, log, "{\"compaction\":{\"keep_from\":2,\"summary\":\"S1\",\"unquoted_users\":0,\"stubs\":[],\"model\":\"fake/m\",\"quotes_typed\":true}}\n{\"usage\":{\"input_tokens\":7,\"output_tokens\":3,\"cache_read_tokens\":0,\"cache_write_tokens\":0,\"model\":\"fake/m\"}}\n") != null);
     try h.expectReplayable();
 
     const lines = try fakeLines(h);
@@ -160,7 +160,7 @@ test "R13: a failed summary is asked once more of the current model" {
     try std.testing.expectEqual(@as(usize, 2), lines.len);
     try std.testing.expectEqualStrings("small", lines[0].model);
     try std.testing.expectEqualStrings("m", lines[1].model);
-    try std.testing.expect(std.mem.indexOf(u8, try h.sessionLog(), "\"model\":\"fake/m\"}}") != null);
+    try std.testing.expect(std.mem.indexOf(u8, try h.sessionLog(), "\"model\":\"fake/m\",\"quotes_typed\":true}}") != null);
 }
 
 test "R13: when both fail, old outputs are dropped and every message stays" {

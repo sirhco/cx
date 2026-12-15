@@ -8,7 +8,7 @@ const compact_apply = session.compact_apply;
 pub const Some = struct {
     /// The first kept message; history[0..keep_from] is summarised.
     keep_from: usize,
-    /// What the summary message quotes, oldest first, after R8.
+    /// What the summary message quotes, oldest first, after R8, as the user typed it (M2c R22).
     quoted: []const []const u8,
     /// Users only the summary covers, with those of earlier summaries.
     unquoted_users: u32,
@@ -36,7 +36,8 @@ pub fn plan(arena: std.mem.Allocator, history: []const chat.Message, lim: u64) e
     const summarised = history[0..k];
     if (!hasWork(summarised)) return .nothing;
 
-    const all = try compact_apply.quotable(arena, summarised);
+    // In the form the record says (`quotes_typed`, written by `run`), so `apply` drops the same.
+    const all = try compact_apply.quotable(arena, summarised, true);
     var quoted_bytes: u64 = 0;
     for (all) |q| quoted_bytes +|= q.len;
     var drop: usize = 0;
@@ -182,6 +183,18 @@ test "R5a: an earlier summary's quotes come first, its summary is the previous o
     try std.testing.expectEqualStrings("two", s.quoted[1]);
     try std.testing.expectEqual(@as(u32, 2), s.unquoted_users);
     try std.testing.expectEqualStrings("old", s.previous);
+}
+
+test "M2c R22: the quotes a plan counts are what the user typed" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const skill: chat.Message = .{ .role = .user, .text = "<skill name=\"review\">\nBODY\n</skill>\n\nfix it", .shown = "/review fix it" };
+    const s = try some(try plan(arena.allocator(), &.{ skill, reply("A"), user("/x"), reply("B"), user("three"), reply("C"), user("four"), reply("D") }, tlim));
+    // The last two turns are kept; the first two are summarised.
+    try std.testing.expectEqual(@as(usize, 4), s.keep_from);
+    try std.testing.expectEqual(@as(usize, 2), s.quoted.len);
+    try std.testing.expectEqualStrings("/review fix it", s.quoted[0]);
+    try std.testing.expectEqualStrings("//x", s.quoted[1]);
 }
 
 test "plan frees everything when memory runs out" {
