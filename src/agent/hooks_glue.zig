@@ -14,6 +14,7 @@ const chat = shared.chat;
 const Turn = loop.Turn;
 const Event = hooks.Event;
 const Outcome = hooks.verdict.Outcome;
+const gate = @import("gate.zig");
 
 /// R21: Stop blocks that continue one turn.
 pub const max_stop_continues = 3;
@@ -248,4 +249,79 @@ fn askNotified(ctx_: *anyopaque, question: []const u8, options: []const []const 
     notify(t, &n, firstLine(question));
     defer n.end(t.io);
     return t.surface.asker.?.ask(question, options);
+}
+
+/// What PreToolUse said about a call (R18). Strings in the allocator given to `preToolUse`.
+pub const Pre = struct {
+    /// The text of its denied result.
+    deny: ?[]const u8 = null,
+    /// A hook asks; the source of the first one, for `Why.hook`.
+    ask_source: ?[]const u8 = null,
+    /// A user hook allows it, and nothing stronger came: a one-time approval. A project
+    /// hook's allow is no opinion (`verdict.combine`), so it never sets this.
+    user_allows: bool = false,
+};
+
+/// R18: before the call is judged. Never fails: out of memory denies the call with the gate's
+/// text; a cancel sets `Turn.cancel`, which the loop looks at next. `a` must outlive the call's
+/// result (the slot's arena).
+pub fn preToolUse(t: *Turn, a: std.mem.Allocator, call: chat.ToolCall) Pre {
+    if (!active(t)) return .{};
+    return pre(t, a, call) catch |e| switch (e) {
+        error.OutOfMemory => .{ .deny = gate.out_of_memory_text },
+        error.Canceled => {
+            t.cancel.store(true, .release);
+            return .{};
+        },
+    };
+}
+
+fn pre(t: *Turn, a: std.mem.Allocator, call: chat.ToolCall) error{ Canceled, OutOfMemory }!Pre {
+    const out = try fire(t, a, .{ .pre_tool_use = .{ .cx_name = call.name, .args_json = call.args_json, .id = call.id } }, call.name);
+    if (out.stop) |r| try stopTurn(t, a, r);
+    if (out.updated_input) saidUpdatedInput(t);
+    switch (out.decision) {
+        .deny, .block => {
+            const why = try redacted(t, a, if (out.reason.len > 0) out.reason else "blocked by hook");
+            return .{ .deny = try std.fmt.allocPrint(a, "denied by hook: {s}", .{why}) };
+        },
+        .ask => return .{ .ask_source = try a.dupe(u8, out.ask_source) },
+        .allow => return .{ .user_allows = out.user_allows },
+        .none => return .{},
+    }
+}
+
+/// Once a session (once a turn without a conversation).
+fn saidUpdatedInput(t: *Turn) void {
+    if (t.hook_session) |s| {
+        if (s.said_updated_input) return;
+        s.said_updated_input = true;
+    }
+    noteEvent(t, .PreToolUse, "updatedInput is ignored");
+}
+
+/// R19: after a call ran, before its result is stored: what PostToolUse hooks say is
+/// appended to the result the model gets. The tool's effect stays. `a` must live until the
+/// result is copied into the history. Out of memory is a failed hook: a dim line, and the
+/// result as the tool gave it.
+pub fn postToolUse(t: *Turn, a: std.mem.Allocator, call: chat.ToolCall, result: *chat.ToolResult) error{Canceled}!void {
+    if (!active(t)) return;
+    post(t, a, call, result) catch |e| switch (e) {
+        error.Canceled => return error.Canceled,
+        error.OutOfMemory => noteEvent(t, .PostToolUse, "out of memory"),
+    };
+}
+
+fn post(t: *Turn, a: std.mem.Allocator, call: chat.ToolCall, result: *chat.ToolResult) error{ Canceled, OutOfMemory }!void {
+    const out = try fireOrNote(t, a, .{ .post_tool_use = .{
+        .tool = .{ .cx_name = call.name, .args_json = call.args_json, .id = call.id },
+        .content = result.content,
+        .ok = result.status == .ok,
+    } }, call.name);
+    if (out.stop) |r| try stopTurn(t, a, r);
+    // `verdict` already puts a block's reason into `context`, before any `additionalContext` (Task 4).
+    if (out.context.len == 0) return;
+    const wrapped = try added(t, a, .PostToolUse, out.context);
+    // Set last: out of memory before it leaves the result whole.
+    result.content = try std.mem.concat(a, u8, &.{ result.content, "\n\n", wrapped });
 }

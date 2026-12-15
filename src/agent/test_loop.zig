@@ -39,6 +39,10 @@ pub const RecordingSurface = struct {
     ask_delay_ms: u64 = 0,
     /// The `question` tool's asker; null: nobody answers.
     asker: ?tools.Asker = null,
+    /// The reason of the last permission question, and whether it offered more than once.
+    last_reason: [256]u8 = undefined,
+    last_reason_len: usize = 0,
+    offered: bool = false,
     /// `Surface.interactive`: false as in `cx ask`.
     interactive: bool = true,
     pub fn onCompacting(ctx: *anyopaque) void {
@@ -72,6 +76,9 @@ pub const RecordingSurface = struct {
     pub fn hookLines(self: *const RecordingSurface) []const u8 {
         return self.hook_lines[0..self.hook_lines_len];
     }
+    pub fn reason(self: *const RecordingSurface) []const u8 {
+        return self.last_reason[0..self.last_reason_len];
+    }
     pub fn of(ctx: *anyopaque) *RecordingSurface {
         return @ptrCast(@alignCast(ctx));
     }
@@ -96,6 +103,9 @@ pub const RecordingSurface = struct {
     pub fn ask(ctx: *anyopaque, q: surface.Ask) surface.Decision {
         of(ctx).asks += 1;
         of(ctx).previews += @intFromBool(q.preview != null);
+        of(ctx).last_reason_len = @min(q.reason.len, of(ctx).last_reason.len);
+        @memcpy(of(ctx).last_reason[0..of(ctx).last_reason_len], q.reason[0..of(ctx).last_reason_len]);
+        of(ctx).offered = q.session != null or q.project != null;
         if (of(ctx).ask_delay_ms > 0) std.testing.io.sleep(.fromMilliseconds(@intCast(of(ctx).ask_delay_ms)), .awake) catch {};
         return of(ctx).decision;
     }

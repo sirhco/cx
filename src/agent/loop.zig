@@ -264,6 +264,8 @@ fn runStep(t: *Turn, result: *TurnResult, base_prompt: []const u8, final: bool, 
         result.status = .cancelled;
         return .stop;
     }
+    // M2c R15: a hook said `continue: false`; the step's results are stored.
+    if (t.hook_turn.end) return .stop;
     cut_off_replies.* = if (cut_off == null) 0 else cut_off_replies.* + 1;
     if (cut_off) |why| if (cut_off_replies.* >= max_cut_off_replies) {
         try failTurn(t, result, try a.print("{d} replies in a row were cut off while calling tools; the last one: {s}", .{ cut_off_replies.*, why }));
@@ -317,6 +319,8 @@ const Slot = struct {
     /// Set when a call that runs in the group has ended.
     ended: std.Io.Event = .unset,
     in_group: bool = false,
+    /// The tool ran (M2c R19: PostToolUse fires for it).
+    ran: bool = false,
     /// In `facts`. Null for a tool that cx does not know, and when `facts` is freed.
     judged: ?gate.Judged = null,
 
@@ -361,7 +365,17 @@ pub fn runBatch(t: *Turn, calls: []const chat.ToolCall, result: *TurnResult) ![]
         const alone = !concurrentSafe(tool);
         // Also before the question: what it shows may depend on those reads.
         if (alone) drain(t, &group, slots[0..i]);
-        const judged = if (t.cancel.load(.acquire)) null else judge(t, tool, call, slot);
+        // M2c R18: before the decision, which takes what the hooks say.
+        const pre = if (t.cancel.load(.acquire)) hooks_glue.Pre{} else hooks_glue.preToolUse(t, slot.arena.allocator(), call);
+        if (t.cancel.load(.acquire)) {
+            settle(t, call, slot, .cancelled, cancelled_text);
+            continue;
+        }
+        if (pre.deny) |text| {
+            settle(t, call, slot, .denied, text);
+            continue;
+        }
+        const judged = if (t.cancel.load(.acquire)) null else judge(t, tool, call, slot, pre);
         if (judged != null and judged.?.verdict.decision == .ask and !t.yes) drain(t, &group, slots[0..i]);
         const denied = if (t.cancel.load(.acquire)) null else if (judged) |*j| ask(t, call, slot, j, result) else gate.out_of_memory_text;
         // First, because a cancelled permission prompt answers `deny`.
@@ -375,6 +389,7 @@ pub fn runBatch(t: *Turn, calls: []const chat.ToolCall, result: *TurnResult) ![]
         }
         try t.surface.onToolStart(call);
         slot.judged = judged;
+        slot.ran = true;
         if (alone) {
             runOne(t, call, slot);
             continue;
@@ -383,6 +398,10 @@ pub fn runBatch(t: *Turn, calls: []const chat.ToolCall, result: *TurnResult) ![]
         group.concurrent(t.io, runInGroup, .{ t, call, slot }) catch runInGroup(t, call, slot);
     }
     drain(t, &group, slots);
+    // M2c R19: one after the other on this task, before the results are stored. A cancel
+    // stays pending and sets `Turn.cancel`: every call still gets its result stored.
+    for (calls, slots) |call, *s| if (s.ran and s.result.status != .cancelled and !t.cancel.load(.acquire))
+        hooks_glue.postToolUse(t, batch_arena.allocator(), call, &s.result) catch keepCanceled(t);
 
     const out = try t.history_arena.alloc(chat.ToolResult, calls.len);
     for (slots, out) |s, *r| r.* = try dupeResult(t.history_arena, s.result);
@@ -430,12 +449,17 @@ fn concurrentSafe(tool: tools.Tool) bool {
 }
 
 /// Null when memory ran out. A cancel of the task meanwhile sets `Turn.cancel`, which the caller
-/// looks at first, and stays pending, so that `drain` cancels the calls that still run.
-fn judge(t: *Turn, tool: tools.Tool, call: chat.ToolCall, slot: *Slot) ?gate.Judged {
+/// looks at first, and stays pending, so that `drain` cancels the calls that still run. `pre`:
+/// what PreToolUse hooks said (M2c R18); its strings live in the slot's arena.
+fn judge(t: *Turn, tool: tools.Tool, call: chat.ToolCall, slot: *Slot, pre: hooks_glue.Pre) ?gate.Judged {
     const was = t.io.swapCancelProtection(.unblocked);
     defer _ = t.io.swapCancelProtection(was);
     var ctx = context(t, slot.facts.allocator());
-    const j = gate.judge(t.permissions, &ctx, tool, call, .{ .skill_roots = if (t.skills) |s| s.dirs else &.{} }) catch |e| {
+    const j = gate.judge(t.permissions, &ctx, tool, call, .{
+        .skill_roots = if (t.skills) |s| s.dirs else &.{},
+        .hook_allows = pre.user_allows,
+        .hook_asks = pre.ask_source,
+    }) catch |e| {
         if (e == error.Canceled) keepCanceled(t);
         return null;
     };

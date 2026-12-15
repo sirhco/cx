@@ -7,6 +7,7 @@ const skills = @import("../skills/skills.zig");
 const loop = @import("loop.zig");
 const compact = @import("compact.zig");
 const test_loop = @import("test_loop.zig");
+const hooks_glue = @import("hooks_glue.zig");
 const chat = shared.chat;
 const LoopHarness = test_loop.LoopHarness;
 const runTurn = loop.runTurn;
@@ -369,4 +370,172 @@ test "M2c R28, R29: the skill tool is offered only with a skill, and a new skill
     h.skills = &second;
     _ = try runTurn(h.turn(), "four");
     try std.testing.expect(try number(try requestLine(h, 3), "system_len") > try number(two, "system_len"));
+}
+
+const touch = "{\"tool_calls\":[{\"name\":\"shell\",\"args\":{\"command\":\"touch a\"}}]}\n{\"text\":\"ok\"}\n";
+const hook_asks = "cat > /dev/null; printf '{\"hookSpecificOutput\":{\"hookEventName\":\"PreToolUse\",\"permissionDecision\":\"ask\",\"permissionDecisionReason\":\"check first\"}}'\n";
+const hook_allows = "cat > /dev/null; printf '{\"hookSpecificOutput\":{\"hookEventName\":\"PreToolUse\",\"permissionDecision\":\"allow\"}}'\n";
+
+fn lastResult(h: *LoopHarness) chat.ToolResult {
+    var i = h.history.items.len;
+    while (i > 0) : (i -= 1) if (h.history.items[i - 1].tool_result) |r| return r;
+    unreachable;
+}
+
+test "M2c R18: a Claude Code-style PreToolUse deny keeps Bash from running, and its reason reaches the model" {
+    const h = try LoopHarness.init(touch, 10, &.{tools.shell_tool.tool});
+    defer h.deinit();
+    h.permissions.setMode(.full_access);
+    try h.addHook(.PreToolUse, "Bash", "cat > pre.json; printf '{\"hookSpecificOutput\":{\"hookEventName\":\"PreToolUse\",\"permissionDecision\":\"deny\",\"permissionDecisionReason\":\"no shell here\"}}'\n", false);
+    try h.addHook(.PreToolUse, "Edit|Write", "touch wrong-matcher\n", false);
+    const r = try runTurn(h.turn(), "go");
+    try std.testing.expectEqual(loop.TurnResult.Status.done, r.status);
+    try std.testing.expectError(error.FileNotFound, h.repoFile("a"));
+    try std.testing.expectError(error.FileNotFound, h.repoFile("wrong-matcher"));
+    const res = lastResult(h);
+    try std.testing.expectEqual(chat.ToolStatus.denied, res.status);
+    try std.testing.expectEqualStrings("denied by hook: no shell here", res.content);
+    try expectHas(try h.readFakeLog(), "denied by hook: no shell here");
+    const pre = try h.repoFile("pre.json");
+    try expectHas(pre, "\"tool_name\":\"Bash\"");
+    try expectHas(pre, "\"cx_tool_name\":\"shell\"");
+    try expectHas(pre, "\"tool_input\":{\"command\":\"touch a\"}");
+    try expectHas(pre, "\"tool_use_id\":");
+}
+
+test "M2c R14, R18: exit 2 denies with stderr as the reason" {
+    const h = try LoopHarness.init(touch, 10, &.{tools.shell_tool.tool});
+    defer h.deinit();
+    h.permissions.setMode(.full_access);
+    try h.addHook(.PreToolUse, "", "echo 'blocked by policy' >&2; exit 2\n", false);
+    _ = try runTurn(h.turn(), "go");
+    try std.testing.expectError(error.FileNotFound, h.repoFile("a"));
+    try std.testing.expect(std.mem.startsWith(u8, lastResult(h).content, "denied by hook: blocked by policy"));
+}
+
+test "M2c R18: a hook's ask asks in auto, also over a session approval, and offers nothing to remember" {
+    const h = try LoopHarness.init(touch, 10, &.{tools.shell_tool.tool});
+    defer h.deinit();
+    h.permissions.setMode(.auto);
+    try h.permissions.rememberUnless(.session, .{ .command = .{ .words = &.{ "touch", "a" }, .start = false } }, null);
+    try h.addHook(.PreToolUse, "Bash", hook_asks, false);
+    h.surface_state.decision = .allow;
+    _ = try runTurn(h.turn(), "go");
+    try std.testing.expectEqual(@as(u32, 1), h.surface_state.asks);
+    try std.testing.expectEqualStrings("a hook asks (test-user)", h.surface_state.reason());
+    try std.testing.expect(!h.surface_state.offered);
+    _ = try h.repoFile("a");
+}
+
+test "M2c R18: a user hook's allow lets a call run that would ask; a project hook's does not" {
+    {
+        const h = try LoopHarness.init(touch, 10, &.{tools.shell_tool.tool});
+        defer h.deinit();
+        try h.addHook(.PreToolUse, "", hook_allows, false);
+        h.surface_state.decision = .deny;
+        _ = try runTurn(h.turn(), "go");
+        try std.testing.expectEqual(@as(u32, 0), h.surface_state.asks);
+        _ = try h.repoFile("a");
+    }
+    {
+        const h = try LoopHarness.init(touch, 10, &.{tools.shell_tool.tool});
+        defer h.deinit();
+        try h.addHook(.PreToolUse, "", hook_allows, true);
+        h.surface_state.decision = .deny;
+        _ = try runTurn(h.turn(), "go");
+        try std.testing.expectEqual(@as(u32, 1), h.surface_state.asks);
+        try std.testing.expectError(error.FileNotFound, h.repoFile("a"));
+    }
+}
+
+test "M2c R18: headless, a hook's ask runs with --yes and is denied without it" {
+    {
+        const h = try LoopHarness.init(touch, 10, &.{tools.shell_tool.tool});
+        defer h.deinit();
+        h.permissions.setMode(.full_access);
+        h.yes = true;
+        try h.addHook(.PreToolUse, "", hook_asks, false);
+        const r = try runTurn(h.turn(), "go");
+        try std.testing.expectEqual(loop.TurnResult.Status.done, r.status);
+        _ = try h.repoFile("a");
+    }
+    {
+        const h = try LoopHarness.init(touch, 10, &.{tools.shell_tool.tool});
+        defer h.deinit();
+        h.permissions.setMode(.full_access);
+        h.surface_state.decision = .deny_noninteractive;
+        try h.addHook(.PreToolUse, "", hook_asks, false);
+        const r = try runTurn(h.turn(), "go");
+        try std.testing.expectEqual(loop.TurnResult.Status.denied_noninteractive, r.status);
+        try std.testing.expectError(error.FileNotFound, h.repoFile("a"));
+    }
+}
+
+const read_f = "{\"tool_calls\":[{\"name\":\"read\",\"args\":{\"path\":\"f.txt\"}}]}\n{\"text\":\"never\"}\n";
+
+test "M2c R19: PostToolUse text is appended to the result the model sees, marked as hook text" {
+    const h = try LoopHarness.init(read_f, 10, &tools.file_tools.list);
+    defer h.deinit();
+    try h.tmp.dir.writeFile(h.io, .{ .sub_path = "repo/f.txt", .data = "x\n" });
+    try h.addHook(.PostToolUse, "Read", "cat > post.json; printf '{\"hookSpecificOutput\":{\"hookEventName\":\"PostToolUse\",\"additionalContext\":\"checked\"}}'\n", false);
+    try h.addHook(.PostToolUse, "read", "echo 'lint failed' >&2; exit 2\n", false);
+    _ = try runTurn(h.turn(), "go");
+    const res = lastResult(h);
+    try std.testing.expectEqual(chat.ToolStatus.ok, res.status);
+    try expectHas(res.content, "\n\n<hook_output event=\"PostToolUse\">");
+    try expectHas(res.content, "lint failed");
+    try expectHas(res.content, "checked");
+    try expectHas(try h.readFakeLog(), "<hook_output event=\\\"PostToolUse\\\">");
+    const post = try h.repoFile("post.json");
+    try expectHas(post, "\"tool_name\":\"Read\"");
+    try expectHas(post, "\"tool_input\":{\"file_path\":\"f.txt\"}");
+    try expectHas(post, "\"tool_response\":{");
+    try expectHas(post, "\"status\":\"ok\"");
+    try h.expectReplayable();
+}
+
+test "M2c R15: continue:false from PostToolUse ends the turn once the results are stored" {
+    const h = try LoopHarness.init(read_f, 10, &tools.file_tools.list);
+    defer h.deinit();
+    try h.tmp.dir.writeFile(h.io, .{ .sub_path = "repo/f.txt", .data = "x\n" });
+    try h.addHook(.PostToolUse, "", "printf '{\"continue\":false,\"stopReason\":\"enough\"}'\n", false);
+    const r = try runTurn(h.turn(), "go");
+    try std.testing.expectEqual(loop.TurnResult.Status.done, r.status);
+    try std.testing.expectEqual(@as(u32, 1), r.steps);
+    try std.testing.expect(h.history.items[h.history.items.len - 1].tool_result != null);
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, try h.readFakeLog(), "\n"));
+    try expectHas(h.surface_state.hookLines(), "stopped by hook: enough");
+    try h.expectReplayable();
+}
+
+test "M2c R18: updatedInput is ignored, and said once a session" {
+    const h = try LoopHarness.init(
+        "{\"tool_calls\":[{\"name\":\"read\",\"args\":{\"path\":\"f.txt\"}},{\"name\":\"read\",\"args\":{\"path\":\"f.txt\"}}]}\n{\"text\":\"ok\"}\n",
+        10,
+        &tools.file_tools.list,
+    );
+    defer h.deinit();
+    try h.tmp.dir.writeFile(h.io, .{ .sub_path = "repo/f.txt", .data = "x\n" });
+    try h.addHook(.PreToolUse, "", "printf '{\"hookSpecificOutput\":{\"hookEventName\":\"PreToolUse\",\"updatedInput\":{\"file_path\":\"other\"}}}'\n", false);
+    _ = try runTurn(h.turn(), "go");
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, h.surface_state.hookLines(), "hook PreToolUse: updatedInput is ignored"));
+    try std.testing.expectEqual(chat.ToolStatus.ok, lastResult(h).status);
+}
+
+test "M2c: without memory for PreToolUse the call is denied with the gate's text" {
+    const h = try LoopHarness.init("", 10, &.{tools.shell_tool.tool});
+    defer h.deinit();
+    try h.addHook(.PreToolUse, "", "exit 0\n", false);
+    const pre = hooks_glue.preToolUse(h.turn(), std.testing.failing_allocator, .{ .id = "c1", .name = "shell", .args_json = "{\"command\":\"ls\"}" });
+    try std.testing.expectEqualStrings(@import("gate.zig").out_of_memory_text, pre.deny.?);
+}
+
+test "M2c R14: without memory for PostToolUse the hook counts as failed and the result stays" {
+    const h = try LoopHarness.init("", 10, &.{tools.shell_tool.tool});
+    defer h.deinit();
+    try h.addHook(.PostToolUse, "", "echo 'more'\n", false);
+    var result: chat.ToolResult = .{ .call_id = "c1", .name = "shell", .content = "done" };
+    try hooks_glue.postToolUse(h.turn(), std.testing.failing_allocator, .{ .id = "c1", .name = "shell", .args_json = "{\"command\":\"ls\"}" }, &result);
+    try std.testing.expectEqualStrings("done", result.content);
+    try expectHas(h.surface_state.hookLines(), "hook PostToolUse: out of memory");
 }
