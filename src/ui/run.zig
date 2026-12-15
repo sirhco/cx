@@ -142,8 +142,9 @@ pub const Ui = struct {
     held_at: i64 = 0,
     held_from: i64 = 0,
     /// When no input waited for the last time, and since when the input that `wait` reports may
-    /// have been waiting.
-    clear_at: i64 = std.math.minInt(i64) / 2,
+    /// have been waiting. Set by `init`: input that waits at the first look counts as typed when
+    /// cx started, before anything was shown, and not at a time that the `App` uses for "never".
+    clear_at: i64 = 0,
     typed_from: i64 = 0,
     /// Input was read outside of the loop: do not wait for more before acting on it.
     recheck: bool = false,
@@ -194,6 +195,7 @@ pub const Ui = struct {
             .load = .{ .o = &ui.o, .arena = .init(o.gpa) },
         };
         ui.app = .init(o.gpa, ui.tty.size());
+        ui.clear_at = ui.now();
     }
 
     pub fn now(ui: *const Ui) i64 {

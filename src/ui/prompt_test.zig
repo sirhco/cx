@@ -30,6 +30,20 @@ fn ask(ui: *Ui, what: bridge.What) !void {
 
 const may_run: bridge.What = .{ .permission = .{ .seq = 1, .call = .{ .id = "1", .name = "shell", .args_json = "{\"command\":\"ls\"}" }, .preview = null } };
 
+test "R3, R10: an Enter that waits already at the loop's first look sends: no answer came before it" {
+    const t = try TestUi.init("");
+    defer t.deinit();
+    const ui = &t.ui;
+    ui.app.phase = .loading; // so that it is queued and starts no turn
+    defer ui.app.phase = .idle;
+    try t.pty.write("early\r");
+    try untilInput(ui);
+    try std.testing.expect((try ui.wait(0)).input);
+    try ui.readInput(ui.now(), ui.typed_from);
+    try std.testing.expectEqualStrings("early", ui.app.queued orelse "");
+    try std.testing.expectEqualStrings("", ui.app.editor.text.items);
+}
+
 test "R15: what was typed by the time the prompt is on the terminal is read at once, for the draft" {
     const t = try TestUi.init("");
     defer t.deinit();
