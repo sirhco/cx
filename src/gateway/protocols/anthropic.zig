@@ -6,6 +6,28 @@ const event = @import("../event.zig");
 const sse = @import("../sse.zig");
 const rawjson = @import("rawjson.zig");
 
+/// The most `cache_control` marks Anthropic takes in one request.
+pub const max_cache_marks = 4;
+
+/// The index of the last message `buildRequest` sends, or null.
+fn lastSent(msgs: []const chat.Message) ?usize {
+    var i = msgs.len;
+    while (i > 0) {
+        i -= 1;
+        const m = msgs[i];
+        if (if (m.role == .tool) m.tool_result != null else chat.sendable(m)) return i;
+    }
+    return null;
+}
+
+fn cacheControl(js: *std.json.Stringify) !void {
+    try js.objectField("cache_control");
+    try js.beginObject();
+    try js.objectField("type");
+    try js.write("ephemeral");
+    try js.endObject();
+}
+
 /// Builds the JSON body for POST /v1/messages (streaming). Caller owns the result.
 pub fn buildRequest(gpa: std.mem.Allocator, req: event.Request) ![]u8 {
     var out: std.Io.Writer.Allocating = .init(gpa);
@@ -26,14 +48,13 @@ pub fn buildRequest(gpa: std.mem.Allocator, req: event.Request) ![]u8 {
         try js.write("text");
         try js.objectField("text");
         try js.write(req.system);
-        try js.objectField("cache_control");
-        try js.beginObject();
-        try js.objectField("type");
-        try js.write("ephemeral");
-        try js.endObject();
+        try cacheControl(&js);
         try js.endObject();
         try js.endArray();
     }
+    // R23 (M2b): the system prompt, the summary message and the last message are cached.
+    const last = lastSent(req.messages);
+    var marks_left: usize = max_cache_marks - @as(usize, @intFromBool(req.system.len > 0));
     if (req.tools.len > 0) {
         try js.objectField("tools");
         try js.beginArray();
@@ -58,11 +79,24 @@ pub fn buildRequest(gpa: std.mem.Allocator, req: event.Request) ![]u8 {
         if (m.role != .tool and !chat.sendable(m)) continue;
         switch (m.role) {
             .user => {
+                // One mark is kept for the last message.
+                const mark = i == last or (m.compacted != null and marks_left > 1);
+                if (mark) marks_left -= 1;
                 try js.beginObject();
                 try js.objectField("role");
                 try js.write("user");
                 try js.objectField("content");
-                try js.write(m.text);
+                if (mark) {
+                    try js.beginArray();
+                    try js.beginObject();
+                    try js.objectField("type");
+                    try js.write("text");
+                    try js.objectField("text");
+                    try js.write(m.text);
+                    try cacheControl(&js);
+                    try js.endObject();
+                    try js.endArray();
+                } else try js.write(m.text);
                 try js.endObject();
             },
             .assistant => {
@@ -71,15 +105,17 @@ pub fn buildRequest(gpa: std.mem.Allocator, req: event.Request) ![]u8 {
                 try js.write("assistant");
                 try js.objectField("content");
                 try js.beginArray();
+                const mark = i == last;
                 if (!chat.isBlank(m.text)) {
                     try js.beginObject();
                     try js.objectField("type");
                     try js.write("text");
                     try js.objectField("text");
                     try js.write(m.text);
+                    if (mark and m.tool_calls.len == 0) try cacheControl(&js);
                     try js.endObject();
                 }
-                for (m.tool_calls) |c| {
+                for (m.tool_calls, 0..) |c, ci| {
                     try js.beginObject();
                     try js.objectField("type");
                     try js.write("tool_use");
@@ -89,6 +125,7 @@ pub fn buildRequest(gpa: std.mem.Allocator, req: event.Request) ![]u8 {
                     try js.write(c.name);
                     try js.objectField("input");
                     try rawjson.writeObjectOrEmpty(gpa, &js, c.args_json);
+                    if (mark and ci + 1 == m.tool_calls.len) try cacheControl(&js);
                     try js.endObject();
                 }
                 try js.endArray();
@@ -108,7 +145,9 @@ pub fn buildRequest(gpa: std.mem.Allocator, req: event.Request) ![]u8 {
                 try js.write("user");
                 try js.objectField("content");
                 try js.beginArray();
-                for (req.messages[i..j]) |tm| {
+                // The run holds the last message: its last result carries the mark.
+                const mark_at: ?usize = if (last) |l| (if (l >= i and l < j) l else null) else null;
+                for (req.messages[i..j], i..) |tm, k| {
                     const r = tm.tool_result orelse continue;
                     try js.beginObject();
                     try js.objectField("type");
@@ -121,6 +160,7 @@ pub fn buildRequest(gpa: std.mem.Allocator, req: event.Request) ![]u8 {
                         try js.objectField("is_error");
                         try js.write(true);
                     }
+                    if (mark_at == k) try cacheControl(&js);
                     try js.endObject();
                 }
                 try js.endArray();
@@ -391,7 +431,8 @@ test "buildRequest never sends empty or blank content (encoder contract)" {
     try std.testing.expectEqual(@as(usize, 1), blocks.len);
     try std.testing.expectEqualStrings("tool_use", blocks[0].object.get("type").?.string);
     try std.testing.expectEqual(@as(usize, 1), m[2].object.get("content").?.array.items.len);
-    try std.testing.expectEqualStrings("next", m[3].object.get("content").?.string);
+    // The last message carries the cache mark (R23 of M2b), so its content is a block.
+    try std.testing.expectEqualStrings("next", m[3].object.get("content").?.array.items[0].object.get("text").?.string);
 }
 
 test "buildRequest skips a run of tool rows with no results" {
@@ -402,6 +443,48 @@ test "buildRequest skips a run of tool rows with no results" {
     const v = try std.json.parseFromSlice(std.json.Value, gpa, body, .{});
     defer v.deinit();
     try std.testing.expectEqual(@as(usize, 1), v.value.object.get("messages").?.array.items.len);
+}
+
+test "R23: cache marks on the system prompt, the summary message and the last message" {
+    const gpa = std.testing.allocator;
+    const msgs = [_]chat.Message{
+        .{ .role = .user, .text = "[Summary…]", .compacted = .{ .quoted = &.{"one"}, .summary = "S" } },
+        .{ .role = .assistant, .text = "Understood. Continuing from the summary." },
+        .{ .role = .user, .text = "two" },
+        .{ .role = .assistant, .text = "ok", .tool_calls = &.{ .{ .id = "a", .name = "read", .args_json = "{}" }, .{ .id = "b", .name = "read", .args_json = "{}" } } },
+        .{ .role = .tool, .tool_result = .{ .call_id = "a", .name = "read", .content = "A" } },
+        .{ .role = .tool, .tool_result = .{ .call_id = "b", .name = "read", .content = "B" } },
+    };
+    const body = try buildRequest(gpa, .{ .model = "claude-sonnet-5-5", .system = "sys", .messages = &msgs, .tools = &.{} });
+    defer gpa.free(body);
+    try std.testing.expectEqual(@as(usize, 3), std.mem.count(u8, body, "\"cache_control\""));
+    const v = try std.json.parseFromSlice(std.json.Value, gpa, body, .{});
+    defer v.deinit();
+    const m = v.value.object.get("messages").?.array.items;
+    const summary = m[0].object.get("content").?.array.items;
+    try std.testing.expectEqualStrings("[Summary…]", summary[0].object.get("text").?.string);
+    try std.testing.expectEqualStrings("ephemeral", summary[0].object.get("cache_control").?.object.get("type").?.string);
+    try std.testing.expectEqualStrings("two", m[2].object.get("content").?.string);
+    const results = m[4].object.get("content").?.array.items;
+    try std.testing.expect(results[0].object.get("cache_control") == null);
+    try std.testing.expect(results[1].object.get("cache_control") != null);
+
+    // The last message is the model's: its last block is marked. No system prompt, no summary.
+    const two = [_]chat.Message{ msgs[2], msgs[3] };
+    const b2 = try buildRequest(gpa, .{ .model = "m", .system = "", .messages = &two, .tools = &.{} });
+    defer gpa.free(b2);
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, b2, "\"cache_control\""));
+    const v2 = try std.json.parseFromSlice(std.json.Value, gpa, b2, .{});
+    defer v2.deinit();
+    const blocks = v2.value.object.get("messages").?.array.items[1].object.get("content").?.array.items;
+    try std.testing.expect(blocks[2].object.get("cache_control") != null);
+    try std.testing.expect(blocks[0].object.get("cache_control") == null);
+
+    // A summary that is the last message is marked once.
+    const only = [_]chat.Message{msgs[0]};
+    const b3 = try buildRequest(gpa, .{ .model = "m", .system = "sys", .messages = &only, .tools = &.{} });
+    defer gpa.free(b3);
+    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, b3, "\"cache_control\""));
 }
 
 test "cached tokens count as input, and null counts do not drop the stop reason" {
