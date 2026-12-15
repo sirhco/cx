@@ -71,12 +71,22 @@ pub const Done = struct {
     charges: []const Charge,
 };
 
-pub const Outcome = union(enum) { nothing, summarised: Done, stubbed: Done, cancelled };
+/// Neither a summary nor a stub: the history is as it was.
+pub const Failed = struct {
+    /// Why there is no summary.
+    reason: []const u8,
+    /// Each is in the log already, as a usage record with its model.
+    charges: []const Charge,
+};
+
+pub const Outcome = union(enum) { nothing, summarised: Done, stubbed: Done, failed: Failed, cancelled };
 
 /// Compacts `ctx.history` for the limit of `ctx.model_ref`, with `focus` (the text of
 /// `/compact`) in the request. Strings of the outcome live in `arena`. History and log change
-/// only for `summarised` and `stubbed`. Run it with the task's cancellation blocked: the
-/// summary request is the one wait that is unblocked, and a cancel there gives `.cancelled`.
+/// only for `summarised` and `stubbed`; for `failed` and `cancelled` the log gains only the
+/// usage records of the requests made. Old outputs stored as blobs (R9) stay on disk whatever
+/// the outcome. Run it with the task's cancellation blocked: the summary request is the one
+/// wait that is unblocked, and a cancel there gives `.cancelled`.
 pub fn compact(ctx: Ctx, arena: std.mem.Allocator, focus: []const u8) !Outcome {
     if (ctx.cancel.load(.acquire)) return .cancelled;
     const lim = budget.limit(ctx.model_ref, ctx.cfg.compaction);
@@ -94,9 +104,14 @@ pub fn compact(ctx: Ctx, arena: std.mem.Allocator, focus: []const u8) !Outcome {
     const chosen = try chooseModel(ctx, arena);
     var reason: []const u8 = "the conversation is too long to summarise";
     for ([_][]const u8{ chosen, ctx.model_ref }) |m| {
-        const text = try requestFor(arena, input, m, std.mem.eql(u8, m, ctx.model_ref)) orelse continue;
+        const raw = try requestFor(arena, input, m, std.mem.eql(u8, m, ctx.model_ref)) orelse continue;
+        // R15: the summarised history may go to another provider.
+        const text = try gateway.secrets.redact(ctx.gw, arena, &.{ m, ctx.model_ref }, raw);
         switch (try send(ctx, arena, m, text, &charges)) {
-            .cancelled => return .cancelled,
+            .cancelled => {
+                try logCharges(ctx, charges.items);
+                return .cancelled;
+            },
             .failed => |why| reason = why,
             .summary => |s| {
                 const clean = try gateway.secrets.redact(ctx.gw, arena, &.{ m, ctx.model_ref }, try prompt.cutSummary(arena, s));
@@ -105,7 +120,7 @@ pub fn compact(ctx: Ctx, arena: std.mem.Allocator, focus: []const u8) !Outcome {
             },
         }
     }
-    try commitStubs(ctx, arena, handles, charges.items);
+    if (!try commitStubs(ctx, arena, handles, charges.items)) return .{ .failed = .{ .reason = reason, .charges = charges.items } };
     return .{ .stubbed = .{ .before = before, .after = budget.estimate(ctx.gauge.*, ctx.history.items), .reason = reason, .charges = charges.items } };
 }
 
@@ -203,8 +218,16 @@ fn commit(ctx: Ctx, rec: compact_apply.Compaction, charges: []const Charge) !voi
     try ctx.session.sync();
 }
 
-/// R13's fallback: every output before the last 2 turns that is longer than its stub.
-fn commitStubs(ctx: Ctx, arena: std.mem.Allocator, handles: []const prompt.Handle, charges: []const Charge) !void {
+/// The usage records of a compaction that changed nothing.
+fn logCharges(ctx: Ctx, charges: []const Charge) !void {
+    if (charges.len == 0) return;
+    for (charges) |c| try ctx.session.append(.{ .usage = .of(c.usage, c.model) });
+    try ctx.session.sync();
+}
+
+/// R13's fallback: every output before the last 2 turns that is longer than its stub. False
+/// when there is none: then only the charges are logged.
+fn commitStubs(ctx: Ctx, arena: std.mem.Allocator, handles: []const prompt.Handle, charges: []const Charge) !bool {
     const k = lastTwoTurns(ctx.history.items);
     var stubs: std.ArrayList(compact_apply.Stub) = .empty;
     for (ctx.history.items[0..k]) |m| {
@@ -216,9 +239,12 @@ fn commitStubs(ctx: Ctx, arena: std.mem.Allocator, handles: []const prompt.Handl
         if (r.content.len <= text.len) continue;
         try stubs.append(arena, .{ .call_id = r.call_id, .text = text });
     }
-    if (stubs.items.len > 0) return commit(ctx, .{ .keep_from = k, .summary = null, .stubs = stubs.items }, charges);
-    for (charges) |c| try ctx.session.append(.{ .usage = .of(c.usage, c.model) });
-    try ctx.session.sync();
+    if (stubs.items.len == 0) {
+        try logCharges(ctx, charges);
+        return false;
+    }
+    try commit(ctx, .{ .keep_from = k, .summary = null, .stubs = stubs.items }, charges);
+    return true;
 }
 
 /// Where the last 2 turns start, or 0.

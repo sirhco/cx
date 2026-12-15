@@ -101,6 +101,8 @@ pub const Conversation = struct {
         try self.history.appendSlice(a, h.messages);
         // A compaction's usage says nothing about how full the context is (R18).
         for (h.records) |r| try self.ledger.add(r.model, r.usage, if (r.step) r.usage.input_tokens +| r.usage.output_tokens else 0);
+        // A compaction after the last step: the estimate without a reported response (R1).
+        if (h.compacted_last) self.ledger.context_tokens = (chat.historyBytes(self.history.items) +| self.gauge.system_bytes) / 4;
         try self.logRepairs(h);
     }
 
@@ -412,4 +414,38 @@ test "R18: a compaction's usage is charged to its model and says nothing about t
     try std.testing.expectEqualStrings("anthropic/claude-haiku-5-5", again.ledger.rows.items[1].model);
     try std.testing.expectEqual(@as(?u64, 15), again.ledger.context_tokens);
     try std.testing.expectEqual(null, again.gauge.reported);
+}
+
+test "R18: after a compaction that follows the last step, a resumed session estimates the context from its history" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(home);
+    var store = session.Store.init(gpa, io, home);
+    var d: Diag = .{};
+    const c = try Conversation.start(&store, "/p", .{ .new = "fake/m" }, &d);
+    const id = try gpa.dupe(u8, c.sess.id);
+    defer gpa.free(id);
+    for ([_]session.Record{
+        .{ .turn_start = .{ .model = "fake/m" } },
+        .{ .message = .{ .role = .user, .text = "one" } },
+        .{ .message = .{ .role = .assistant, .text = "A" } },
+        .{ .message = .{ .role = .user, .text = "two" } },
+        .{ .message = .{ .role = .assistant, .text = "B" } },
+        .{ .usage = .{ .input_tokens = 50_000, .output_tokens = 5 } },
+        .{ .compaction = .{ .keep_from = 2, .summary = "S", .model = "fake/m" } },
+        .{ .usage = .{ .input_tokens = 100, .output_tokens = 7, .model = "fake/m" } },
+    }) |r| try c.sess.append(r);
+    c.close();
+    const again = try Conversation.start(&store, "/p", .{ .id = id }, &d);
+    try std.testing.expectEqual(@as(usize, 4), again.history.items.len);
+    try std.testing.expectEqual(@as(?u64, chat.historyBytes(again.history.items) / 4), again.ledger.context_tokens);
+    // A step after the compaction says again how full the context is.
+    try again.sess.append(.{ .usage = .{ .input_tokens = 900, .output_tokens = 9 } });
+    again.close();
+    const third = try Conversation.start(&store, "/p", .{ .id = id }, &d);
+    defer third.close();
+    try std.testing.expectEqual(@as(?u64, 909), third.ledger.context_tokens);
 }

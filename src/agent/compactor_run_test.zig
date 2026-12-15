@@ -258,3 +258,55 @@ test "compact frees everything when memory runs out, and leaves the history as i
     };
     try std.testing.checkAllAllocationFailures(std.testing.allocator, F.compactOnce, .{});
 }
+
+test "R13: when no summary is written and no output can be dropped, it failed and the log keeps only the charge" {
+    const h = try LoopHarness.init("{\"usage\":{\"input_tokens\":7,\"output_tokens\":3}}\n{\"fail\":{\"status\":400}}\n", 10, &.{});
+    defer h.deinit();
+    h.cfg.compaction.model = "fake/small";
+    try seed(h, &three_turns);
+    var arena = std.heap.ArenaAllocator.init(h.gpa);
+    defer arena.deinit();
+    const failed = (try run.compact(ctxOf(h), arena.allocator(), "")).failed;
+    try std.testing.expectEqualStrings("fake/m answered HTTP 400", failed.reason);
+    try std.testing.expectEqual(@as(usize, 1), failed.charges.len);
+    try std.testing.expectEqual(three_turns.len, h.history.items.len);
+    const log = try h.sessionLog();
+    try std.testing.expect(std.mem.indexOf(u8, log, "{\"compaction\":") == null);
+    try std.testing.expect(std.mem.indexOf(u8, log, "\"model\":\"fake/small\"}}") != null);
+}
+
+test "R14: a cancel after a failed attempt logs that attempt's charge, and nothing else changes" {
+    const h = try LoopHarness.init("{\"usage\":{\"input_tokens\":7,\"output_tokens\":3}}\n{\"sleep_ms\":30000,\"text\":\"late\"}\n", 10, &.{});
+    defer h.deinit();
+    h.cfg.compaction.model = "fake/small";
+    try seed(h, &three_turns);
+    const log_before = try h.sessionLog();
+    var arena = std.heap.ArenaAllocator.init(h.gpa);
+    defer arena.deinit();
+    h.cancelAfterMs(200);
+    try std.testing.expectEqual(run.Outcome.cancelled, try run.compact(ctxOf(h), arena.allocator(), ""));
+    try std.testing.expectEqual(three_turns.len, h.history.items.len);
+    const log = try h.sessionLog();
+    try std.testing.expect(std.mem.startsWith(u8, log, log_before));
+    try std.testing.expectEqualStrings("{\"usage\":{\"input_tokens\":7,\"output_tokens\":3,\"cache_read_tokens\":0,\"cache_write_tokens\":0,\"model\":\"fake/small\"}}\n", log[log_before.len..]);
+}
+
+test "R15: credentials in the summarised history are redacted from the summary request" {
+    const h = try LoopHarness.init("{\"text\":\"S\"}\n", 10, &.{});
+    defer h.deinit();
+    try h.env.put("OPENAI_API_KEY", "sk-test-secret-123456");
+    try seed(h, &.{
+        .{ .role = .user, .text = "one sk-test-secret-123456" },
+        .{ .role = .assistant, .text = "A" },
+        .{ .role = .user, .text = "two" },
+        .{ .role = .assistant, .text = "B" },
+        .{ .role = .user, .text = "three" },
+        .{ .role = .assistant, .text = "C" },
+    });
+    var arena = std.heap.ArenaAllocator.init(h.gpa);
+    defer arena.deinit();
+    _ = (try run.compact(ctxOf(h), arena.allocator(), "")).summarised;
+    const fake = try h.readFakeLog();
+    try std.testing.expect(std.mem.indexOf(u8, fake, "sk-test-secret-123456") == null);
+    try std.testing.expect(std.mem.indexOf(u8, (try fakeLines(h))[0].last_user, "one [REDACTED]") != null);
+}

@@ -8,7 +8,9 @@ const compact_apply = @import("compact_apply.zig");
 
 /// `repaired_tail`: how many of the last messages are repairs. Those are the ones to
 /// persist; a repair placed before a later message is redone on every load instead.
-pub const History = struct { messages: []chat.Message, usage: chat.Usage, records: []const UsageRecord = &.{}, repaired: usize, repaired_tail: usize = 0 };
+/// `compacted_last`: a compaction was applied after the last step's usage record, so that
+/// record no longer says how full the context is (R18).
+pub const History = struct { messages: []chat.Message, usage: chat.Usage, records: []const UsageRecord = &.{}, repaired: usize, repaired_tail: usize = 0, compacted_last: bool = false };
 
 /// One usage record with its model: the record's own (a compaction's), else the turn's; empty if
 /// the log says neither. `step`: of a model step, whose counts say how full the context is.
@@ -29,6 +31,7 @@ pub fn load(arena: std.mem.Allocator, log_bytes: []const u8) !History {
     var records: std.ArrayList(UsageRecord) = .empty;
     var model: []const u8 = "";
     var repaired: usize = 0;
+    var compacted_last = false;
     const complete_end = if (std.mem.lastIndexOfScalar(u8, log_bytes, '\n')) |i| i + 1 else 0;
     var lines = std.mem.splitScalar(u8, log_bytes[0..complete_end], '\n');
     while (lines.next()) |line| {
@@ -47,6 +50,7 @@ pub fn load(arena: std.mem.Allocator, log_bytes: []const u8) !History {
                 usage.cache_read_tokens +|= c.cache_read_tokens;
                 usage.cache_write_tokens +|= c.cache_write_tokens;
                 try records.append(arena, .{ .model = u.model orelse model, .usage = c, .step = u.model == null });
+                if (u.model == null) compacted_last = false;
             },
             .turn_start => |t| model = t.model,
             .turn_end => {},
@@ -58,11 +62,12 @@ pub fn load(arena: std.mem.Allocator, log_bytes: []const u8) !History {
                 };
                 repaired += fixed.repaired;
                 msgs = .fromOwnedSlice(next);
+                compacted_last = true;
             },
         }
     }
     const fixed = try repair(arena, msgs.items);
-    return .{ .messages = fixed.messages, .usage = usage, .records = records.items, .repaired = repaired + fixed.repaired, .repaired_tail = fixed.tail };
+    return .{ .messages = fixed.messages, .usage = usage, .records = records.items, .repaired = repaired + fixed.repaired, .repaired_tail = fixed.tail, .compacted_last = compacted_last };
 }
 
 const Repaired = struct { messages: []chat.Message, repaired: usize, tail: usize };

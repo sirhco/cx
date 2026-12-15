@@ -216,29 +216,31 @@ pub const Credentials = struct {
                 if (try st.get(s, key)) |c| if (c == .oauth) return true;
                 if (auth != .google_cloud) return false;
                 const path = (try google_cloud.adcPath(s, self.env)) orelse return false;
-                std.Io.Dir.cwd().access(self.io, path, .{}) catch return false;
+                std.Io.Dir.cwd().access(self.io, path, .{}) catch |e| switch (e) {
+                    error.Canceled => return error.Canceled,
+                    else => return false,
+                };
                 return true;
             },
         }
     }
 
+    /// The most values `knownSecrets` and `knownHeaderValues` leave in one list; the rest are
+    /// left out.
+    pub const max_known_secrets = 256;
+
     /// Appends to `out` (in `arena`, which should wipe) every credential value cx holds for
-    /// `provider_id` without asking anyone: `<ID>_API_KEY`, the config's `apiKey` and extra
-    /// header values, the auth store's entry (a key, or an access and a refresh token), and a
-    /// Google or ChatGPT token cached in memory. No network. Store errors leave that part out.
+    /// `provider_id` without asking anyone: `<ID>_API_KEY`, the config's `apiKey`, the auth
+    /// store's entry (a key, or an access and a refresh token), and a Google or ChatGPT token
+    /// cached in memory. No network. Store errors leave that part out. Stops at
+    /// `max_known_secrets` values in `out`. Extra header values: `knownHeaderValues`.
     pub fn knownSecrets(self: *Credentials, arena: std.mem.Allocator, provider_id: []const u8, out: *std.ArrayList([]const u8)) error{ Canceled, OutOfMemory }!void {
         if (!validProviderId(provider_id)) return;
         var name_buf: [max_env_name_len]u8 = undefined;
         if (apiKeyEnvName(&name_buf, provider_id)) |name| {
-            if (nonEmpty(self.env.get(name))) |k| try out.append(arena, try arena.dupe(u8, std.mem.trim(u8, k, " \t\r\n")));
+            if (nonEmpty(self.env.get(name))) |k| try keep(arena, out, std.mem.trim(u8, k, " \t\r\n"));
         } else |_| {}
-        if (self.cfg.provider.map.get(provider_id)) |p| {
-            if (nonEmpty(p.apiKey)) |k| try out.append(arena, try arena.dupe(u8, std.mem.trim(u8, k, " \t\r\n")));
-            if (p.headers) |extra| {
-                var it = extra.map.iterator();
-                while (it.next()) |e| try out.append(arena, try arena.dupe(u8, e.value_ptr.*));
-            }
-        }
+        if (self.cfg.provider.map.get(provider_id)) |p| if (nonEmpty(p.apiKey)) |k| try keep(arena, out, std.mem.trim(u8, k, " \t\r\n"));
         var st = store.Store.init(self.gpa, self.io, self.env, self.home);
         const entry = st.get(arena, provider_id) catch |e| {
             const any: anyerror = e;
@@ -247,16 +249,31 @@ pub const Credentials = struct {
             return;
         };
         if (entry) |c| switch (c) {
-            .api_key => |k| try out.append(arena, std.mem.trim(u8, k, " \t\r\n")),
+            .api_key => |k| try keep(arena, out, std.mem.trim(u8, k, " \t\r\n")),
             .oauth => |o| {
-                try out.append(arena, o.access_token);
-                try out.append(arena, o.refresh_token);
+                try keep(arena, out, o.access_token);
+                try keep(arena, out, o.refresh_token);
             },
         };
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
-        if (self.chatgpt) |c| if (std.mem.eql(u8, provider_id, chatgpt.store_key)) try out.append(arena, try c.tokens.cached(self.io, arena));
-        if (self.google) |g| if (self.isGoogleId(provider_id)) try out.append(arena, try g.tokens.cached(self.io, arena));
+        if (self.chatgpt) |c| if (std.mem.eql(u8, provider_id, chatgpt.store_key)) try keep(arena, out, try c.tokens.cached(self.io, arena));
+        if (self.google) |g| if (self.isGoogleId(provider_id)) try keep(arena, out, try g.tokens.cached(self.io, arena));
+    }
+
+    /// Appends to `out` (in `arena`, which should wipe) the values of the config's extra headers
+    /// for `provider_id`, which may hold credentials. Stops at `max_known_secrets` values in `out`.
+    pub fn knownHeaderValues(self: *Credentials, arena: std.mem.Allocator, provider_id: []const u8, out: *std.ArrayList([]const u8)) error{OutOfMemory}!void {
+        const p = self.cfg.provider.map.get(provider_id) orelse return;
+        const extra = p.headers orelse return;
+        var it = extra.map.iterator();
+        while (it.next()) |e| try keep(arena, out, e.value_ptr.*);
+    }
+
+    /// Appends a copy of `v` unless `out` is full.
+    fn keep(arena: std.mem.Allocator, out: *std.ArrayList([]const u8), v: []const u8) error{OutOfMemory}!void {
+        if (out.items.len >= max_known_secrets) return;
+        try out.append(arena, try arena.dupe(u8, v));
     }
 
     /// The auth header for `provider_id`, allocated in `arena`, or null when

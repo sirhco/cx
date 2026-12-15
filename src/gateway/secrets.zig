@@ -2,7 +2,6 @@
 //! one (compaction R10, R20), and a text with every credential cx could send replaced (R15).
 const std = @import("std");
 const shared = @import("../shared/shared.zig");
-const auth = @import("../auth/auth.zig");
 const models = @import("models.zig");
 const providers = @import("providers.zig");
 const stream = @import("stream.zig");
@@ -26,32 +25,44 @@ pub fn hasCredential(gw: *Gateway, model_ref: []const u8) error{ Canceled, OutOf
 const max_secrets = 64;
 
 /// `text` with "[REDACTED]" in place of every credential cx holds for the providers of
-/// `model_refs` (`Credentials.knownSecrets`: the environment, the config, the auth store and
-/// tokens already cached in memory), every `<ID>_API_KEY` in the environment for the built-in
-/// providers and the configured ones, and every `apiKey` of the config. Nothing is fetched or
-/// refreshed: no network. Values shorter than `stream.min_header_secret_len` are left.
-/// Allocated in `arena`; the collected secrets live in wiped memory only.
+/// `model_refs`, the built-in providers and the configured ones (`Credentials.knownSecrets`:
+/// the environment, the config, the auth store and tokens already cached in memory), then the
+/// config's extra header values. Nothing is fetched or refreshed: no network. Values shorter
+/// than `stream.min_header_secret_len` are left; repeats count once; past `max_secrets`, the
+/// later ones are left, so keys and tokens come before header values. Allocated in `arena`;
+/// the collected secrets live in wiped memory only.
 pub fn redact(gw: *Gateway, arena: std.mem.Allocator, model_refs: []const []const u8, text: []const u8) error{ Canceled, OutOfMemory }![]u8 {
     var wiping: shared.secret.Wiping = .init(gw.gpa);
     var scratch = std.heap.ArenaAllocator.init(wiping.allocator());
     defer scratch.deinit();
     const s = scratch.allocator();
+    // Each list stops at `Credentials.max_known_secrets`.
     var all: std.ArrayList([]const u8) = .empty;
     for (model_refs) |r| {
         const ref = models.splitRef(r) catch continue;
         const prov = providers.resolve(ref.provider, ref.model, gw.cfg.provider.map.get(ref.provider)) catch continue;
         try gw.creds.knownSecrets(s, prov.id, &all);
     }
-    const builtin_ids = [_][]const u8{ "anthropic", "openai", "google" };
+    // Store keys too: custom providers with ChatGPT or Google Cloud sign-in use these entries.
+    const builtin_ids = [_][]const u8{ "anthropic", "openai", "google", "copilot", "chatgpt", "google-cloud" };
     for (builtin_ids) |id| try gw.creds.knownSecrets(s, id, &all);
     var it = gw.cfg.provider.map.iterator();
     while (it.next()) |e| try gw.creds.knownSecrets(s, e.key_ptr.*, &all);
+    var header_values: std.ArrayList([]const u8) = .empty;
+    it = gw.cfg.provider.map.iterator();
+    while (it.next()) |e| try gw.creds.knownHeaderValues(s, e.key_ptr.*, &header_values);
     var list: std.ArrayList([]const u8) = .empty;
-    for (all.items) |v| {
-        if (v.len < stream.min_header_secret_len or list.items.len == max_secrets) continue;
+    for ([_][]const []const u8{ all.items, header_values.items }) |values| for (values) |v| {
+        if (list.items.len == max_secrets) break;
+        if (v.len < stream.min_header_secret_len or contains(list.items, v)) continue;
         try list.append(s, v);
-    }
+    };
     return shared.secret.redact(arena, text, list.items);
+}
+
+fn contains(list: []const []const u8, v: []const u8) bool {
+    for (list) |x| if (std.mem.eql(u8, x, v)) return true;
+    return false;
 }
 
 test "hasCredential follows the provider of the reference" {
@@ -79,4 +90,44 @@ test "R15: redact hides the keys of the environment and the config, and leaves s
     try h.env.put("LOCAL_API_KEY", "short");
     const out = try redact(&h.gw, a, &.{ "fake/m", "openai/gpt-5.4-mini" }, "used sk-openai-test-9876 and local-key-abcdef, not short");
     try std.testing.expectEqualStrings("used [REDACTED] and [REDACTED], not short", out);
+}
+
+test "R15: redact hides the OAuth tokens of every built-in provider, used or not" {
+    const kit = @import("stream_testkit.zig");
+    const store = @import("../auth/auth.zig").store;
+    const h = try kit.Harness.init("");
+    defer h.deinit();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var st = store.Store.init(std.testing.allocator, std.testing.io, &h.env, h.home);
+    try st.put("copilot", .{ .oauth = .{ .refresh_token = "copilot-refresh-fake-1", .access_token = "copilot-access-fake-1" } });
+    try st.put("chatgpt", .{ .oauth = .{ .refresh_token = "chatgpt-refresh-fake-1", .access_token = "chatgpt-access-fake-1" } });
+    try st.put("google-cloud", .{ .oauth = .{ .refresh_token = "gcloud-refresh-fake-1", .access_token = "gcloud-access-fake-1" } });
+    const out = try redact(&h.gw, arena.allocator(), &.{"fake/m"}, "copilot-access-fake-1 copilot-refresh-fake-1 chatgpt-access-fake-1 chatgpt-refresh-fake-1 gcloud-access-fake-1 gcloud-refresh-fake-1");
+    try std.testing.expectEqualStrings("[REDACTED] [REDACTED] [REDACTED] [REDACTED] [REDACTED] [REDACTED]", out);
+}
+
+test "R15: keys and tokens win the cap over extra-header values, and repeats take one place" {
+    const kit = @import("stream_testkit.zig");
+    const store = @import("../auth/auth.zig").store;
+    const h = try kit.Harness.init("");
+    defer h.deinit();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // `Harness.deinit` frees the config's map with the testing allocator; the rest lives in `arena`.
+    var headers: std.json.ArrayHashMap([]const u8) = .{};
+    for (0..max_secrets + 10) |i| try headers.map.put(a, try std.fmt.allocPrint(a, "x-h{d}", .{i}), try std.fmt.allocPrint(a, "header-value-{d:0>4}", .{i}));
+    try h.cfg.provider.map.put(std.testing.allocator, "openai", .{ .apiKey = "same-key-fake-123", .headers = headers });
+    try h.env.put("OPENAI_API_KEY", "same-key-fake-123");
+    var names: [max_secrets + 10][]const u8 = undefined;
+    for (&names, 0..) |*n, i| {
+        n.* = try std.fmt.allocPrint(a, "p{d}", .{i});
+        try h.cfg.provider.map.put(std.testing.allocator, n.*, .{ .apiKey = "same-key-fake-123" });
+    }
+    try h.cfg.provider.map.put(std.testing.allocator, "zz", .{ .apiKey = "other-key-fake-456" });
+    var st = store.Store.init(std.testing.allocator, std.testing.io, &h.env, h.home);
+    try st.put("copilot", .{ .oauth = .{ .refresh_token = "copilot-refresh-fake-1", .access_token = "copilot-access-fake-1" } });
+    const out = try redact(&h.gw, a, &.{"fake/m"}, "same-key-fake-123 copilot-access-fake-1 other-key-fake-456 header-value-0000");
+    try std.testing.expectEqualStrings("[REDACTED] [REDACTED] [REDACTED] [REDACTED]", out);
 }

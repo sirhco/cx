@@ -11,6 +11,8 @@ const TurnResult = loop.TurnResult;
 pub const max_per_turn = 3;
 pub const cap_text = std.fmt.comptimePrint("the conversation was compacted {d} times in this turn and is still too long; use /compact with a focus, or start a new session", .{max_per_turn});
 pub const nothing_text = "nothing to compact yet";
+/// No summary and no tool output to drop (R13): nothing changed.
+pub const failed_fmt = "couldn't summarise: {s}";
 pub const too_long_fmt = "the conversation is too long for {s} even after compacting; use /compact with a focus, or start a new session";
 
 pub const Reason = enum { auto, overflow, manual };
@@ -38,16 +40,21 @@ pub fn run(t: *Turn, result: *TurnResult, reason: Reason, focus: []const u8) !Ne
     const out = try compactor.run.compact(ctxOf(t), arena.allocator(), focus);
     switch (out) {
         .nothing => return .nothing,
+        .failed => |f| {
+            // Not counted toward the cap: the history did not change.
+            charge(t, result, f.charges);
+            t.surface.onNotice(try std.fmt.allocPrint(arena.allocator(), failed_fmt, .{f.reason}));
+            if (reason == .manual) return .stop;
+            try fail(t, result, try std.fmt.allocPrint(arena.allocator(), too_long_fmt, .{t.model_ref}));
+            return .stop;
+        },
         .cancelled => {
             result.status = .cancelled;
             return .stop;
         },
         .summarised, .stubbed => |d| {
             result.compactions += 1;
-            for (d.charges) |c| {
-                loop.addUsage(&result.usage, c.usage);
-                t.surface.onCompactionUsage(c.model, c.usage);
-            }
+            charge(t, result, d.charges);
             const stubbed = out == .stubbed;
             t.surface.onCompacted(.{ .before = d.before, .after = d.after, .model = d.model, .fallback = if (stubbed) d.reason else null });
             if (stubbed and reason != .manual and compactor.budget.estimate(t.gauge.*, t.history.items) >= limit(t)) {
@@ -56,6 +63,13 @@ pub fn run(t: *Turn, result: *TurnResult, reason: Reason, focus: []const u8) !Ne
             }
             return .go;
         },
+    }
+}
+
+fn charge(t: *Turn, result: *TurnResult, charges: []const compactor.run.Charge) void {
+    for (charges) |c| {
+        loop.addUsage(&result.usage, c.usage);
+        t.surface.onCompactionUsage(c.model, c.usage);
     }
 }
 

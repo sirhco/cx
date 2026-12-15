@@ -167,12 +167,45 @@ test "R2: /compact runs with auto off, takes the focus, and writes no turn recor
     try h.expectReplayable();
 }
 
-test "R13: when no summary can be written, the fallback is reported" {
+test "R13: when no summary is written and no output can be dropped, /compact says so and claims no drop" {
     const fail = "{\"fail\":{\"status\":400}}\n";
     const h = try LoopHarness.init("{\"text\":\"A\"}\n{\"text\":\"B\"}\n{\"text\":\"C\"}\n" ++ fail ++ fail, 10, &.{});
     defer h.deinit();
     _ = try turns(h, &.{ "one", "two", "three" });
-    _ = try compact.compactNow(h.turn(), "");
+    const r = try compact.compactNow(h.turn(), "");
+    try std.testing.expectEqual(loop.TurnResult.Status.done, r.status);
+    try std.testing.expectEqual(@as(u32, 0), r.compactions);
+    try std.testing.expectEqual(@as(u32, 0), h.surface_state.compacted);
+    try std.testing.expect(!h.surface_state.fallback);
+    try std.testing.expectEqualStrings("couldn't summarise: fake/m answered HTTP 400", h.surface_state.notice());
+    try std.testing.expectEqual(@as(usize, 0), try count(h, "{\"compaction\":"));
+}
+
+test "R13: when no summary is written, old tool output is dropped and the fallback is reported" {
+    const fail = "{\"fail\":{\"status\":400}}\n";
+    const h = try LoopHarness.init("{\"tool_calls\":[{\"name\":\"big\"}]}\n{\"text\":\"A\"}\n{\"text\":\"B\"}\n{\"text\":\"C\"}\n" ++ fail ++ fail, 10, &big_tools);
+    defer h.deinit();
+    h.cfg.compaction.auto = false;
+    _ = try turns(h, &.{ "one", "two", "three" });
+    const r = try compact.compactNow(h.turn(), "");
+    try std.testing.expectEqual(loop.TurnResult.Status.done, r.status);
+    try std.testing.expectEqual(@as(u32, 1), r.compactions);
     try std.testing.expectEqual(@as(u32, 1), h.surface_state.compacted);
     try std.testing.expect(h.surface_state.fallback);
+    try std.testing.expectEqual(@as(usize, 1), try count(h, "\"summary\":null"));
+    try h.expectReplayable();
+}
+
+test "R3, R13: an overflow that can be neither summarised nor stubbed fails the turn, uncounted" {
+    const fail = "{\"fail\":{\"status\":400}}\n";
+    const h = try LoopHarness.init("{\"text\":\"A\"}\n{\"text\":\"B\"}\n" ++ overflow ++ fail ++ fail, 10, &.{});
+    defer h.deinit();
+    h.cfg.compaction.auto = false;
+    const r = try turns(h, &.{ "one", "two", "three" });
+    try std.testing.expectEqual(loop.TurnResult.Status.failed, r.status);
+    try std.testing.expectEqual(@as(u32, 0), r.compactions);
+    try std.testing.expectEqual(@as(u32, 0), h.surface_state.compacted);
+    try std.testing.expectEqualStrings("couldn't summarise: fake/m answered HTTP 400", h.surface_state.notice());
+    try std.testing.expectEqualStrings("the conversation is too long for fake/m even after compacting; use /compact with a focus, or start a new session", h.surface_state.failure());
+    try std.testing.expectEqual(@as(usize, 0), try count(h, "{\"compaction\":"));
 }
