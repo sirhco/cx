@@ -15,7 +15,8 @@ pub const Offers = struct {
 
 /// Only what would let the whole call run by itself.
 pub fn offers(arena: std.mem.Allocator, p: decide_mod.Policy, targets: []const Target, v: decide_mod.Verdict) std.mem.Allocator.Error!Offers {
-    if (v.decision != .ask or v.why == .danger or v.why == .unverified) return .{};
+    // A hook that asks is asked again at every call: nothing to remember (M2c R18).
+    if (v.decision != .ask or v.why == .danger or v.why == .unverified or v.why == .hook) return .{};
     const a = candidate(p, targets[v.target]) orelse return .{};
     var with = p;
     with.session_approvals = try std.mem.concat(arena, Approval, &.{ p.session_approvals, &.{a} });

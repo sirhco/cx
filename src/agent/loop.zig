@@ -25,6 +25,7 @@ const gateway = @import("../gateway/gateway.zig");
 const tools = @import("../tools/tools.zig");
 const session = @import("../session/session.zig");
 const permissions = @import("../permissions/permissions.zig");
+const skills = @import("../skills/skills.zig");
 const prompt = @import("prompt.zig");
 const gate = @import("gate.zig");
 const surface = @import("surface.zig");
@@ -66,6 +67,8 @@ pub const Turn = struct {
     net: *shared.net.Client,
     /// What the estimate of context use starts from (compaction R1); the conversation's.
     gauge: *chat.Gauge,
+    /// The conversation's skills (M2c R28); null: none.
+    skills: ?*const skills.Set = null,
 };
 
 pub const TurnResult = struct {
@@ -398,7 +401,7 @@ fn judge(t: *Turn, tool: tools.Tool, call: chat.ToolCall, slot: *Slot) ?gate.Jud
     const was = t.io.swapCancelProtection(.unblocked);
     defer _ = t.io.swapCancelProtection(was);
     var ctx = context(t, slot.facts.allocator());
-    const j = gate.judge(t.permissions, &ctx, tool, call) catch |e| {
+    const j = gate.judge(t.permissions, &ctx, tool, call, .{ .skill_roots = if (t.skills) |s| s.dirs else &.{} }) catch |e| {
         if (e == error.Canceled) keepCanceled(t);
         return null;
     };
@@ -473,6 +476,7 @@ pub fn context(t: *Turn, arena: std.mem.Allocator) tools.Context {
         .fetches = &t.tool_state.fetches,
         .mounts = &t.tool_state.mounts,
         .asker = t.surface.asker,
+        .skills = t.skills,
     };
 }
 

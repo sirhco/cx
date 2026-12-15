@@ -805,7 +805,7 @@ test "R21: the files that a command reads are looked up only when a rule is abou
     for ([_][]const permissions.Rule{ &.{}, &rule }) |rules| {
         h.permissions.user_rules = rules;
         var ctx = context(h.turn(), arena.allocator());
-        const j = try gate.judge(&h.permissions, &ctx, tools.shell_tool.tool, .{ .id = "1", .name = "shell", .args_json = "{\"command\":\"cat a\"}" });
+        const j = try gate.judge(&h.permissions, &ctx, tools.shell_tool.tool, .{ .id = "1", .name = "shell", .args_json = "{\"command\":\"cat a\"}" }, .{});
         try std.testing.expectEqual(rules.len, j.facts.targets[0].subject.command.reads.len);
     }
 }
@@ -829,7 +829,7 @@ test "R5: a mode that changes while the facts are collected counts" {
     var own: Alloc = .{ .arena = .init(h.gpa), .state = &h.permissions };
     defer own.arena.deinit();
     var ctx = context(h.turn(), .{ .ptr = &own, .vtable = &.{ .alloc = Alloc.alloc, .resize = std.mem.Allocator.noResize, .remap = std.mem.Allocator.noRemap, .free = std.mem.Allocator.noFree } });
-    const j = try gate.judge(&h.permissions, &ctx, tools.file_tools.write, .{ .id = "1", .name = "write", .args_json = "{\"path\":\"a\",\"content\":\"\"}" });
+    const j = try gate.judge(&h.permissions, &ctx, tools.file_tools.write, .{ .id = "1", .name = "write", .args_json = "{\"path\":\"a\",\"content\":\"\"}" }, .{});
     try std.testing.expectEqual(permissions.Decision.allow, j.verdict.decision);
     try std.testing.expectEqual(permissions.Mode.accept_edits, j.policy.mode);
 }
@@ -871,7 +871,7 @@ test "an allocation that fails once never makes a call run that asks or is denie
             defer arena.deinit();
             var mem: TestMemory = .{ .child = arena.allocator(), .left = n };
             var ctx = context(h.turn(), mem.allocator());
-            const j = gate.judge(&h.permissions, &ctx, tool, .{ .id = "1", .name = c[0], .args_json = c[1] }) catch |e| {
+            const j = gate.judge(&h.permissions, &ctx, tool, .{ .id = "1", .name = c[0], .args_json = c[1] }, .{}) catch |e| {
                 try std.testing.expectEqual(error.OutOfMemory, e);
                 continue;
             };

@@ -13,6 +13,8 @@ pub const Policy = struct {
     project_approvals: []const types.Approval = &.{},
     session_approvals: []const types.Approval = &.{},
     places: patterns.Places,
+    /// A user's hook allowed this call (M2c R18): a one-time approval of it.
+    hook_allows: bool = false,
 
     /// Whether a rule needs to know what a command reads.
     pub fn asksAboutReading(p: Policy) bool {
@@ -36,6 +38,10 @@ pub const Why = union(enum) {
     /// The settings of git or cx.
     guarded,
     mode,
+    /// A PreToolUse hook asks (M2c R18); its config file.
+    hook: []const u8,
+    /// A read in the folder of a skill (M2c R32).
+    skill,
 };
 
 pub const Verdict = struct {
@@ -82,12 +88,29 @@ fn one(p: Policy, t: Target) Verdict {
     // Danger is told first: it is what the user has to look at.
     if (p.mode != .full_access) if (t.danger) |what| return .{ .decision = .ask, .why = .{ .danger = what } };
     if (unsure) |r| return .{ .decision = .ask, .why = .{ .unverified = r } };
+    if (inSkill(p.places, t)) return .{ .decision = .allow, .why = .skill };
     if (last(p.project_rules, t, p.places)) |r| return .{ .decision = .ask, .why = .{ .project_rule = r } };
     for ([_][]const types.Approval{ p.session_approvals, p.project_approvals }) |list| for (list) |a| {
         if (patterns.approval(a, t)) return .{ .decision = .allow, .why = .approval };
     };
+    if (p.hook_allows) return .{ .decision = .allow, .why = .approval };
     if (last(p.user_rules, t, p.places)) |r| return .{ .decision = r.action, .why = .{ .user_rule = r } };
     return byMode(p.mode, t);
+}
+
+/// R32: a read of what is in a found skill's folder, judged by the real path. A folder that is
+/// the project's root or holds it counts for nothing: a project skill that links there would
+/// otherwise let the whole project, or more, be read without asking.
+fn inSkill(at: patterns.Places, t: Target) bool {
+    const x = switch (t.subject) {
+        .read => |x| x,
+        else => return false,
+    };
+    for (at.skill_roots) |root| {
+        if (patterns.below(at.real_root, root) != null or patterns.below(at.root, root) != null) continue;
+        if (patterns.below(x.real, root) != null) return true;
+    }
+    return false;
 }
 
 /// The last rule that matches and does not deny. One that may match counts for "ask" only.
@@ -173,4 +196,66 @@ test "R6, R21: each rule may be about a call of which cx cannot tell what it tou
         try std.testing.expect(offers.session == null and offers.project == null);
     }
     try std.testing.expectEqual(run, decide(.{ .mode = .full_access, .places = at }, &.{unknown}));
+}
+
+test "M2c R32: what is in a found skill's folder is read without asking, after deny rules, danger and unverified" {
+    const at: patterns.Places = .{ .root = "/p", .real_root = "/p", .home = "/h", .skill_roots = &.{ "/h/.cx/skills/pdf", "/p/.cx/skills/lint" } };
+    const C = struct { Target, []const types.Rule, []const types.Rule, Verdict };
+    const in_user: Target = .{ .subject = .{ .read = .{ .given = "/h/.cx/skills/pdf/forms.md", .real = "/h/.cx/skills/pdf/forms.md", .inside = false } }, .text = "forms.md" };
+    const in_project: Target = .{ .subject = .{ .read = .{ .given = "/p/.cx/skills/lint", .real = "/p/.cx/skills/lint", .inside = true, .folder = true } }, .text = "lint" };
+    const next_to: Target = .{ .subject = .{ .read = .{ .given = "/h/.cx/skills/pdfx/a", .real = "/h/.cx/skills/pdfx/a", .inside = false } }, .text = "a" };
+    const secret: Target = .{ .subject = .{ .read = .{ .given = "/h/.cx/skills/pdf/.env", .real = "/h/.cx/skills/pdf/.env", .inside = false } }, .text = ".env", .danger = "secret file" };
+    const write: Target = .{ .subject = .{ .edit = .{ .given = "/h/.cx/skills/pdf/forms.md", .real = "/h/.cx/skills/pdf/forms.md", .inside = false } }, .text = "forms.md" };
+    const shell: Target = .{ .subject = .{ .command = .{ .all = &.{}, .parsed = true } }, .text = "cat /h/.cx/skills/pdf/forms.md" };
+    const ask_reads: types.Rule = .{ .tool = .read, .action = .ask };
+    const deny_reads: types.Rule = .{ .tool = .read, .action = .deny };
+    const unclear: types.Rule = .{ .tool = .read, .action = .deny, .unclear = true };
+    const skill: Verdict = .{ .decision = .allow, .why = .skill };
+    for ([_]C{
+        .{ in_user, &.{}, &.{}, skill },
+        .{ in_project, &.{}, &.{}, skill },
+        .{ in_user, &.{}, &.{ask_reads}, skill },
+        .{ in_user, &.{ask_reads}, &.{}, skill },
+        .{ in_user, &.{deny_reads}, &.{}, .{ .decision = .deny, .why = .{ .user_rule = deny_reads } } },
+        .{ in_user, &.{}, &.{deny_reads}, .{ .decision = .deny, .why = .{ .project_rule = deny_reads } } },
+        .{ in_user, &.{}, &.{unclear}, .{ .decision = .ask, .why = .{ .unverified = unclear } } },
+        .{ secret, &.{}, &.{}, .{ .decision = .ask, .why = .{ .danger = "secret file" } } },
+        .{ next_to, &.{}, &.{}, .{ .decision = .ask, .why = .outside } },
+        .{ write, &.{}, &.{}, .{ .decision = .ask, .why = .outside } },
+        .{ shell, &.{}, &.{}, .{ .decision = .ask, .why = .mode } },
+    }) |c| {
+        errdefer std.debug.print("{s}\n", .{c[0].text});
+        try std.testing.expectEqualDeep(c[3], decide(.{ .mode = .ask, .user_rules = c[1], .project_rules = c[2], .places = at }, &.{c[0]}));
+    }
+}
+
+test "M2c R18: a user hook's allow is a one-time approval: deny rules, the project's asks and danger still hold" {
+    const at: patterns.Places = .{ .root = "/p", .real_root = "/p", .home = null };
+    const edit: Target = .{ .subject = .{ .edit = .{ .given = "/p/a", .real = "/p/a", .inside = true } }, .text = "a" };
+    const risky: Target = .{ .subject = .{ .edit = .{ .given = "/p/a", .real = "/p/a", .inside = true } }, .text = "a", .danger = "secret file" };
+    const ask_edits: types.Rule = .{ .tool = .edit, .action = .ask };
+    const deny_edits: types.Rule = .{ .tool = .edit, .action = .deny };
+    const C = struct { Target, []const types.Rule, []const types.Rule, Verdict };
+    for ([_]C{
+        .{ edit, &.{}, &.{}, .{ .decision = .allow, .why = .approval } },
+        .{ edit, &.{ask_edits}, &.{}, .{ .decision = .allow, .why = .approval } },
+        .{ edit, &.{}, &.{ask_edits}, .{ .decision = .ask, .why = .{ .project_rule = ask_edits } } },
+        .{ edit, &.{deny_edits}, &.{}, .{ .decision = .deny, .why = .{ .user_rule = deny_edits } } },
+        .{ risky, &.{}, &.{}, .{ .decision = .ask, .why = .{ .danger = "secret file" } } },
+    }) |c| {
+        try std.testing.expectEqualDeep(c[3], decide(.{ .mode = .ask, .user_rules = c[1], .project_rules = c[2], .places = at, .hook_allows = true }, &.{c[0]}));
+    }
+    // Without it the mode asks.
+    try std.testing.expectEqualDeep(Verdict{ .decision = .ask, .why = .mode }, decide(.{ .mode = .ask, .places = at }, &.{edit}));
+}
+
+test "M2c R32: a skill folder that is the project's root or holds it lets nothing be read without asking" {
+    const at: patterns.Places = .{ .root = "/p", .real_root = "/p", .home = "/h", .skill_roots = &.{ "/p", "/", "/h/.cx/skills/pdf" } };
+    const outside: Target = .{ .subject = .{ .read = .{ .given = "/etc/passwd", .real = "/etc/passwd", .inside = false } }, .text = "/etc/passwd" };
+    const in_root: Target = .{ .subject = .{ .read = .{ .given = "/p/a", .real = "/p/a", .inside = true } }, .text = "a" };
+    const in_skill: Target = .{ .subject = .{ .read = .{ .given = "/h/.cx/skills/pdf/a", .real = "/h/.cx/skills/pdf/a", .inside = false } }, .text = "a" };
+    const ask_reads: types.Rule = .{ .tool = .read, .action = .ask };
+    try std.testing.expectEqualDeep(Verdict{ .decision = .ask, .why = .outside }, decide(.{ .mode = .ask, .places = at }, &.{outside}));
+    try std.testing.expectEqualDeep(Verdict{ .decision = .ask, .why = .{ .project_rule = ask_reads } }, decide(.{ .mode = .ask, .project_rules = &.{ask_reads}, .places = at }, &.{in_root}));
+    try std.testing.expectEqualDeep(Verdict{ .decision = .allow, .why = .skill }, decide(.{ .mode = .ask, .project_rules = &.{ask_reads}, .places = at }, &.{in_skill}));
 }

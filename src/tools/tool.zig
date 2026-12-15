@@ -6,6 +6,7 @@ const shared = @import("../shared/shared.zig");
 const config = @import("../config/config.zig");
 const session = @import("../session/session.zig");
 const permissions = @import("../permissions/permissions.zig");
+const skills = @import("../skills/skills.zig");
 const chat = shared.chat;
 
 pub const ReadTracker = @import("read_tracker.zig").ReadTracker;
@@ -53,6 +54,8 @@ pub const Context = struct {
     fetches: *FetchJobs,
     mounts: *Mounts,
     asker: ?Asker,
+    /// The conversation's skills, for the `skill` tool (M2c R29); null outside of turns.
+    skills: ?*const skills.Set = null,
     /// The paths that a decision was made about, as they were then. A file tool fails when
     /// it opens something else under one of them.
     decided: []const Decided = &.{},

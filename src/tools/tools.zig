@@ -16,6 +16,7 @@ pub const Preview = preview_mod.Preview;
 pub const search_tools = @import("search_tools.zig");
 pub const shell_tool = @import("shell_tool.zig");
 pub const web_tools = @import("web_tools.zig");
+pub const skill_tool = @import("skill_tool.zig");
 pub const html_md = @import("html_md.zig");
 pub const targets = @import("targets.zig");
 pub const Mounts = tool.Mounts;
@@ -92,7 +93,8 @@ pub const State = struct {
     }
 };
 
-const builtin_list = file_tools.list ++ search_tools.list ++ [_]Tool{ shell_tool.tool, web_tools.web_fetch } ++ meta_tools.list;
+/// `skill` comes last: the agent leaves it out while no skill is found (M2c R29).
+const builtin_list = file_tools.list ++ search_tools.list ++ [_]Tool{ shell_tool.tool, web_tools.web_fetch } ++ meta_tools.list ++ [_]Tool{skill_tool.tool};
 
 /// The built-in tools offered to the model. `web_search` is left out until a search
 /// backend exists (R18: hidden); `cfg` is where that backend will be configured.
@@ -169,7 +171,7 @@ test "builtin list hides web_search and includes core tools" {
     const list = builtin(&cfg);
     var names: [32][]const u8 = undefined;
     for (list, 0..) |t, i| names[i] = t.name;
-    for ([_][]const u8{ "read", "write", "edit", "apply_patch", "glob", "grep", "shell", "web_fetch", "todo", "question", "read_tool_result" }) |want| {
+    for ([_][]const u8{ "read", "write", "edit", "apply_patch", "glob", "grep", "shell", "web_fetch", "todo", "question", "read_tool_result", "skill" }) |want| {
         var found = false;
         for (names[0..list.len]) |n| found = found or std.mem.eql(u8, n, want);
         try std.testing.expect(found);
@@ -198,6 +200,7 @@ test {
     _ = @import("web_tools.zig");
     _ = @import("fetch_jobs.zig");
     _ = @import("html_md.zig");
+    _ = @import("skill_tool.zig");
     _ = @import("search_tools.zig");
     _ = @import("search/ignore.zig");
     _ = @import("search/walk.zig");

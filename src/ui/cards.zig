@@ -46,6 +46,7 @@ const known_tools = [_]KnownTool{
     .{ .name = "todo", .main = null, .args = &.{"todos"} },
     .{ .name = "question", .main = "question", .args = &.{ "question", "options" } },
     .{ .name = "read_tool_result", .main = "handle", .args = &.{ "handle", "offset", "limit" } },
+    .{ .name = "skill", .main = "name", .args = &.{"name"} },
 };
 
 fn knownTool(name: []const u8) ?KnownTool {

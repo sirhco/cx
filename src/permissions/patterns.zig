@@ -20,6 +20,9 @@ pub const Places = struct {
     /// Where it really is could not be found out: `real_root` or `real_home` is only as given.
     root_unknown: bool = false,
     home_unknown: bool = false,
+    /// Real paths of the folders of the skills that were found (M2c R32): what is in them is read
+    /// without asking.
+    skill_roots: []const []const u8 = &.{},
 };
 
 /// Fewer than the steps after which `wildmatch` gives up and says that nothing matches.

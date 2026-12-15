@@ -17,6 +17,7 @@ pub const denied_noninteractive_text = "permission required: rerun with --yes to
 pub const denied_rule_asks_text = "permission required: a rule in the config asks before this call; rerun with --yes to approve it (denied by policy: no one could approve this call, so it did not run)";
 pub const denied_danger_text = "permission required: this call is dangerous or touches secret files, which --yes does not approve, and no one could be asked, so it did not run";
 pub const denied_unverified_text = "permission required: a \"deny\" rule may cover this call and cx cannot tell; only the user can allow it, so it did not run";
+pub const denied_hook_asks_text = "permission required: a hook asks before this call; rerun with --yes to approve it (denied by policy: no one could approve this call, so it did not run)";
 pub const denied_by_user_rule_text = "permission denied by a rule in the user's config: this call did not run";
 pub const out_of_memory_text = "not run: out of memory or file handles while checking the permission";
 /// Most bytes of a project's pattern shown to the model.
@@ -40,16 +41,45 @@ pub const Judged = struct {
     }
 };
 
+/// What a decision takes besides the state: the conversation's skills and what PreToolUse hooks
+/// said (M2c R18, R32).
+pub const Extra = struct {
+    /// Real paths of the found skills' folders.
+    skill_roots: []const []const u8 = &.{},
+    /// A user's hook allowed the call.
+    hook_allows: bool = false,
+    /// A hook asks; its config file.
+    hook_asks: ?[]const u8 = null,
+};
+
 /// `ctx.arena` holds the result. Notices a cancel of the task, so call it with that unblocked.
-pub fn judge(state: *permissions.State, ctx: *tools.Context, tool: tools.Tool, call: chat.ToolCall) error{ OutOfMemory, Canceled }!Judged {
+pub fn judge(state: *permissions.State, ctx: *tools.Context, tool: tools.Tool, call: chat.ToolCall, extra: Extra) error{ OutOfMemory, Canceled }!Judged {
     const policy = try ctx.arena.create(permissions.decide.Policy);
     // `collect` looks up what a command reads only when a rule is about that.
-    policy.* = try state.policy(ctx.arena);
+    policy.* = try policyWith(state, ctx.arena, extra);
     ctx.policy = policy;
     const facts = try tools.targets.collect(ctx, state.places, tool, call);
     // Once more, as the facts can take a while: the mode may have changed.
-    policy.* = try state.policy(ctx.arena);
-    return .{ .facts = facts, .policy = policy, .verdict = permissions.decide.decide(policy.*, facts.targets) };
+    policy.* = try policyWith(state, ctx.arena, extra);
+    var verdict = permissions.decide.decide(policy.*, facts.targets);
+    if (extra.hook_asks) |source| verdict = hookAsks(verdict, source);
+    return .{ .facts = facts, .policy = policy, .verdict = verdict };
+}
+
+fn policyWith(state: *permissions.State, arena: std.mem.Allocator, extra: Extra) error{OutOfMemory}!permissions.decide.Policy {
+    var p = try state.policy(arena);
+    p.places.skill_roots = extra.skill_roots;
+    p.hook_allows = extra.hook_allows;
+    return p;
+}
+
+/// A hook that asks makes the call ask, whatever rules, approvals and the mode allow (R18). A
+/// "deny" still denies, and danger or a rule that may deny stay the reason: `--yes` must not run
+/// those.
+fn hookAsks(v: Verdict, source: []const u8) Verdict {
+    if (v.decision == .deny) return v;
+    if (v.decision == .ask and (v.why == .danger or v.why == .unverified)) return v;
+    return .{ .decision = .ask, .why = .{ .hook = source }, .target = v.target };
 }
 
 pub const Answer = union(enum) {
@@ -94,6 +124,7 @@ pub fn settle(arena: std.mem.Allocator, state: *permissions.State, s: surface.Su
             .danger => denied_danger_text,
             .unverified => denied_unverified_text,
             .user_rule, .project_rule => denied_rule_asks_text,
+            .hook => denied_hook_asks_text,
             else => denied_noninteractive_text,
         } },
         .allow_session => .session,
@@ -118,7 +149,8 @@ fn reasonText(arena: std.mem.Allocator, v: Verdict) std.mem.Allocator.Error![]co
         .project_rule => "this project's config asks",
         .outside => "outside the project",
         .guarded => "settings of git or cx",
-        .approval, .mode => "",
+        .hook => |source| try std.fmt.allocPrint(arena, "a hook asks ({s})", .{try shared.sanitize.line(arena, source)}),
+        .approval, .mode, .skill => "",
     };
 }
 
@@ -781,7 +813,7 @@ test "R6, R10: without file handles a call that asks or is denied does not run" 
                 try std.posix.setrlimit(.NOFILE, .{ .cur = @intCast(@as(u32, @intCast(free)) + n), .max = was.max });
             }
             // Tests run one after the other, and nothing else is opened before the limit is back.
-            const judged = judge(&h.permissions, &ctx, tool, .{ .id = "1", .name = c[0], .args_json = c[1] });
+            const judged = judge(&h.permissions, &ctx, tool, .{ .id = "1", .name = c[0], .args_json = c[1] }, .{});
             std.posix.setrlimit(.NOFILE, was) catch @panic("the limit stays");
             const j = judged catch |e| {
                 try std.testing.expect(e == error.OutOfMemory and handles != null);
@@ -792,4 +824,51 @@ test "R6, R10: without file handles a call that asks or is denied does not run" 
         }
     }
     try std.testing.expect(without > 0);
+}
+
+test "M2c R18, R32: a hook that asks asks over approvals and the mode, offers no approval, and --yes runs it; skills' reads run" {
+    const h = try LoopHarness.init("", 10, tools.builtin(&.{}));
+    defer h.deinit();
+    const io = h.io;
+    h.permissions.setMode(.auto);
+    var cancel = std.atomic.Value(bool).init(false);
+    try h.permissions.rememberUnless(.session, .{ .command = .{ .words = &.{ "touch", "a" }, .start = false } }, &cancel);
+    try h.tmp.dir.createDirPath(io, "home/skills/pdf");
+    try h.tmp.dir.writeFile(io, .{ .sub_path = "home/skills/pdf/forms.md", .data = "x" });
+    const skill_dir = try std.fs.path.join(h.history_arena.allocator(), &.{ h.base, "home/skills/pdf" });
+    const C = struct { name: []const u8, args: []const u8, extra: Extra, decision: permissions.Decision, why: std.meta.Tag(permissions.decide.Why) };
+    const hook: ?[]const u8 = "/p/cx.jsonc";
+    const forms = try std.fmt.allocPrint(h.history_arena.allocator(), "{{\"path\":\"{s}/forms.md\"}}", .{skill_dir});
+    for ([_]C{
+        .{ .name = "read", .args = "{\"path\":\"a\"}", .extra = .{}, .decision = .allow, .why = .mode },
+        .{ .name = "read", .args = "{\"path\":\"a\"}", .extra = .{ .hook_asks = hook }, .decision = .ask, .why = .hook },
+        .{ .name = "shell", .args = "{\"command\":\"touch a\"}", .extra = .{}, .decision = .allow, .why = .approval },
+        .{ .name = "shell", .args = "{\"command\":\"touch a\"}", .extra = .{ .hook_asks = hook }, .decision = .ask, .why = .hook },
+        .{ .name = "shell", .args = "{\"command\":\"rm -rf b\"}", .extra = .{ .hook_asks = hook }, .decision = .ask, .why = .danger },
+        .{ .name = "write", .args = "{\"path\":\"b\",\"content\":\"\"}", .extra = .{ .hook_allows = true }, .decision = .allow, .why = .approval },
+        .{ .name = "read", .args = forms, .extra = .{}, .decision = .ask, .why = .outside },
+        .{ .name = "read", .args = forms, .extra = .{ .skill_roots = &.{skill_dir} }, .decision = .allow, .why = .skill },
+    }) |c| {
+        errdefer std.debug.print("{s} {s}\n", .{ c.name, c.args });
+        var arena = std.heap.ArenaAllocator.init(h.gpa);
+        defer arena.deinit();
+        const t = h.turn();
+        var ctx = loop.context(t, arena.allocator());
+        const tool = t.registry.find(c.name).?;
+        const call: chat.ToolCall = .{ .id = "1", .name = c.name, .args_json = c.args };
+        const j = try judge(&h.permissions, &ctx, tool, call, c.extra);
+        try std.testing.expectEqual(c.decision, j.verdict.decision);
+        try std.testing.expectEqual(c.why, std.meta.activeTag(j.verdict.why));
+        if (c.why != .hook) continue;
+        // Only one-time answers, and the hook is named.
+        var q: Asked = .{ .answers = &.{ .allow, .deny_noninteractive } };
+        const s = q.install(t).surface;
+        try std.testing.expect(try settle(arena.allocator(), &h.permissions, s, false, &j, call, null, &cancel) == .run);
+        try std.testing.expectEqualStrings("a hook asks (/p/cx.jsonc)", q.reason(0));
+        try std.testing.expect(!q.offered[0]);
+        try std.testing.expectEqualStrings(denied_hook_asks_text, (try settle(arena.allocator(), &h.permissions, s, false, &j, call, null, &cancel)).nobody);
+        // --yes runs it without asking.
+        try std.testing.expect(try settle(arena.allocator(), &h.permissions, s, true, &j, call, null, &cancel) == .run);
+        try std.testing.expectEqual(@as(usize, 2), q.n);
+    }
 }
