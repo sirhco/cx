@@ -145,7 +145,13 @@ fn one(f: *Found, dir: []const u8, origin: Origin, inside: ?[]const u8) !void {
     const real_file = try realPath(a, f.io, file) orelse return;
     if (inside) |root| if (!below(real_dir, root) or !below(real_file, root))
         return f.skipped.append(a, .{ .dir = dir, .origin = origin, .reason = outside_text });
-    const text = shared.regular_file.readAlloc(f.io, file, a, max_file_bytes + 1) catch |e| {
+    // The text, and what `parse` builds from it, live in a scratch arena freed when this file is
+    // done: the set lives for the whole conversation, and a repository could fill it with up to
+    // 768 files of 256 KiB. Only paths, the name and the one-line description are copied into it;
+    // a skipped skill's reason is a constant of `frontmatter` or made here in `a`.
+    var scratch: std.heap.ArenaAllocator = .init(f.gpa);
+    defer scratch.deinit();
+    const text = shared.regular_file.readAlloc(f.io, file, scratch.allocator(), max_file_bytes + 1) catch |e| {
         if (e == error.Canceled) return error.Canceled;
         if (e == error.OutOfMemory) return error.OutOfMemory;
         if (e == error.IsDir) return;
@@ -156,18 +162,18 @@ fn one(f: *Found, dir: []const u8, origin: Origin, inside: ?[]const u8) !void {
         };
         return f.skipped.append(a, .{ .dir = dir, .origin = origin, .reason = reason });
     };
-    const front = switch (try frontmatter.parse(a, text)) {
+    const front = switch (try frontmatter.parse(scratch.allocator(), text)) {
         .bad => |why| return f.skipped.append(a, .{ .dir = dir, .origin = origin, .reason = why }),
         .ok => |x| x,
     };
     for (f.skills.items) |s| if (std.mem.eql(u8, s.name, front.name))
-        return f.shadowed.append(a, .{ .name = front.name, .dir = dir, .origin = origin, .by = s.origin });
+        return f.shadowed.append(a, .{ .name = try a.dupe(u8, front.name), .dir = dir, .origin = origin, .by = s.origin });
     if (f.skills.items.len == max_skills) {
         f.left_out += 1;
         return;
     }
     const line = try shared.sanitize.line(a, front.description);
-    try f.skills.append(a, .{ .name = front.name, .description = line, .dir = dir, .file = file, .origin = origin });
+    try f.skills.append(a, .{ .name = try a.dupe(u8, front.name), .description = line, .dir = dir, .file = file, .origin = origin });
     try f.dirs.append(a, real_dir);
 }
 
@@ -360,6 +366,33 @@ test "R27: a project's links outside the root are skipped; the user's may link a
         if (std.mem.eql(u8, k.name, "out")) try std.testing.expectEqualStrings(out, d);
         if (std.mem.eql(u8, k.name, "inside")) try std.testing.expect(std.mem.endsWith(u8, d, "repo/docs/in"));
     }
+}
+
+test "R27: the text of a SKILL.md is not kept, whether the skill is found, shadowed or skipped" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    const heads = [_]struct { []const u8, []const u8 }{
+        .{ "home/skills/a", "---\nname: big\ndescription: d\n---\n" },
+        .{ "repo/.cx/skills/b", "---\nname: big\ndescription: d\n---\n" },
+        .{ "repo/.claude/skills/c", "---\nname: Bad\ndescription: d\n---\n" },
+    };
+    for (heads) |h| {
+        const data = try gpa.alloc(u8, max_file_bytes);
+        defer gpa.free(data);
+        @memset(data, 'x');
+        @memcpy(data[0..h[1].len], h[1]);
+        try f.tmp.dir.createDirPath(io, h[0]);
+        try f.tmp.dir.writeFile(io, .{ .sub_path = try std.fs.path.join(f.arena.allocator(), &.{ h[0], "SKILL.md" }), .data = data });
+    }
+    var s = try f.find_();
+    defer s.deinit();
+    try std.testing.expect(s.get("big") != null);
+    try std.testing.expectEqual(@as(usize, 1), s.shadowed.len);
+    try std.testing.expectEqual(@as(usize, 1), s.skipped.len);
+    // Three files of 256 KiB were read; the set holds paths and names only.
+    try std.testing.expect(s.arena.queryCapacity() < 64 * 1024);
 }
 
 test "R27: a SKILL.md that is a pipe is skipped without waiting" {
