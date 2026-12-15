@@ -9,6 +9,7 @@ test {
     _ = @import("auth/github_device.zig");
     _ = @import("config/jsonc.zig");
     _ = @import("config/permission_rules.zig");
+    _ = @import("config/hook_rules.zig");
     _ = @import("permissions/permissions_fuzz.zig");
     _ = @import("permissions/store.zig");
     _ = @import("gateway/sse.zig");

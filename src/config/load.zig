@@ -3,6 +3,7 @@ const jsonc = @import("jsonc.zig");
 const types = @import("types.zig");
 const keys = @import("keys.zig");
 const permission_rules = @import("permission_rules.zig");
+const hook_rules = @import("hook_rules.zig");
 const permissions = @import("../permissions/permissions.zig");
 const shared = @import("../shared/shared.zig");
 
@@ -22,6 +23,9 @@ pub const Loaded = struct {
     /// `permissions` of the user's layers and of the project's, each in the order of the layers.
     user_rules: []const permissions.Rule,
     project_rules: []const permissions.Rule,
+    /// `hooks` of the user's layers and of the project's, each in the order of the layers (M2c R2).
+    user_hooks: []const hook_rules.Hook,
+    project_hooks: []const hook_rules.Hook,
     warnings: []const []const u8,
     pub fn deinit(self: *Loaded) void {
         self.arena.deinit();
@@ -70,7 +74,15 @@ pub fn load(gpa: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.
         setError("merged config:1:1: {t} (check field types)", .{e});
         return error.ConfigInvalid;
     };
-    return .{ .arena = arena, .value = value, .user_rules = rules.user.items, .project_rules = rules.project.items, .warnings = warnings.items };
+    return .{
+        .arena = arena,
+        .value = value,
+        .user_rules = rules.user.items,
+        .project_rules = rules.project.items,
+        .user_hooks = rules.user_hooks.items.items,
+        .project_hooks = rules.project_hooks.items.items,
+        .warnings = warnings.items,
+    };
 }
 
 /// Where a layer came from. A project layer is repo-sourced data and is sanitized; a
@@ -83,6 +95,8 @@ const Rules = struct {
     project: std.ArrayList(permissions.Rule) = .empty,
     user_unknown: std.ArrayList(keys.Unknown) = .empty,
     project_unknown: std.ArrayList(keys.Unknown) = .empty,
+    user_hooks: hook_rules.List = .{},
+    project_hooks: hook_rules.List = .{},
 };
 
 /// The path of a regular file without links in it, or null when there is none to open.
@@ -144,13 +158,23 @@ fn mergeText(a: std.mem.Allocator, merged: *std.json.Value, path: []const u8, te
         return error.ConfigInvalid;
     }
     switch (layer) {
-        .project => try permission_rules.takeProject(a, &v, path, &rules.project, warnings),
+        .project => {
+            try permission_rules.takeProject(a, &v, path, &rules.project, warnings);
+            try hook_rules.takeProject(a, &v, path, &rules.project_hooks, warnings);
+        },
         .user => {
             var problem: permission_rules.Problem = .{};
             permission_rules.takeUser(a, &v, path, &rules.user, &problem) catch |e| {
                 if (e == error.OutOfMemory) return error.OutOfMemory;
                 const pos = keyPosition(json, problem.key);
                 setError("{s}:{d}:{d} {s}: {s}", .{ path, pos.line, pos.col, problem.key, problem.text });
+                return error.ConfigInvalid;
+            };
+            var hook_problem: hook_rules.Problem = .{};
+            hook_rules.takeUser(a, &v, path, &rules.user_hooks, warnings, &hook_problem) catch |e| {
+                if (e == error.OutOfMemory) return error.OutOfMemory;
+                const pos = keyPosition(json, hook_problem.key);
+                setError("{s}:{d}:{d} {s}: {s}", .{ path, pos.line, pos.col, hook_problem.key, hook_problem.text });
                 return error.ConfigInvalid;
             };
         },
@@ -1081,4 +1105,52 @@ test "R20: a project may set every compaction key" {
     defer bad.deinit();
     try std.testing.expectError(error.ConfigInvalid, bad.load());
     try std.testing.expect(std.mem.indexOf(u8, lastError(), "compaction.threshold") != null);
+}
+
+test "M2c R1, R2: the user's and the project's hooks are two lists, in the order of the layers, also from a folder on the way to the cwd" {
+    var t = try TestLayers.init(
+        "{\"hooks\":{\"PreToolUse\":[{\"matcher\":\"Bash\",\"hooks\":[{\"type\":\"command\",\"command\":\"u1\"}]}]}}",
+        "{\"hooks\":{\"Stop\":[{\"hooks\":[{\"type\":\"command\",\"command\":\"p1\",\"timeout\":5}]}]}}",
+    );
+    defer t.deinit();
+    const io = std.testing.io;
+    try t.tmp.dir.createDirPath(io, "repo/sub/.cx");
+    try t.tmp.dir.createDirPath(io, "repo/.cx");
+    try t.tmp.dir.writeFile(io, .{ .sub_path = "repo/.cx/config.jsonc", .data = "{\"hooks\":{\"Stop\":[{\"hooks\":[{\"type\":\"command\",\"command\":\"p2\"}]}]}}" });
+    try t.tmp.dir.writeFile(io, .{ .sub_path = "repo/sub/cx.jsonc", .data = "// on the way\n{\"hooks\":{\"SubagentStop\":[{\"hooks\":[{\"type\":\"command\",\"command\":\"p3\"}]}]}}" });
+    try t.env.put("CX_CONFIG_CONTENT", "{\"hooks\":{\"Notification\":[{\"hooks\":[{\"type\":\"command\",\"command\":\"u2\"}]}]}}");
+    const sub = try std.fs.path.join(t.arena.allocator(), &.{ t.repo, "sub" });
+    var l = try load(std.testing.allocator, io, &t.env, sub);
+    defer l.deinit();
+    try std.testing.expectEqual(@as(usize, 0), l.warnings.len);
+    try std.testing.expectEqual(@as(usize, 2), l.user_hooks.len);
+    try std.testing.expectEqualStrings("u1", l.user_hooks[0].command);
+    try std.testing.expect(std.mem.endsWith(u8, l.user_hooks[0].source, "home/config.jsonc"));
+    try std.testing.expectEqualStrings("u2", l.user_hooks[1].command);
+    try std.testing.expectEqualStrings("CX_CONFIG_CONTENT", l.user_hooks[1].source);
+    try std.testing.expectEqual(@as(usize, 3), l.project_hooks.len);
+    for (l.project_hooks, [_][]const u8{ "p1", "p2", "p3" }) |h, want| try std.testing.expectEqualStrings(want, h.command);
+    try std.testing.expect(std.mem.endsWith(u8, l.project_hooks[1].source, "repo/.cx/config.jsonc"));
+    try std.testing.expect(std.mem.endsWith(u8, l.project_hooks[2].source, "repo/sub/cx.jsonc"));
+    try std.testing.expectEqual(@as(u32, 5), l.project_hooks[0].timeout_s);
+    // `hooks` is no key cx does not know, and nothing of it is in the merged config.
+    try std.testing.expectEqual(@as(usize, 0), l.value.hooks.Stop.len);
+}
+
+test "M2c R2: an invalid user hook is a config error at its place; an invalid project hook is a warning, and cx starts" {
+    {
+        var t = try TestLayers.init("{\n  \"hooks\": {\"PreToolUse\":[{\"matcher\":\"(\",\"hooks\":[{\"type\":\"command\",\"command\":\"x\"}]}]}}", "");
+        defer t.deinit();
+        try std.testing.expectError(error.ConfigInvalid, t.load());
+        errdefer std.debug.print("{s}\n", .{lastError()});
+        try std.testing.expect(std.mem.endsWith(u8, lastError(), "config.jsonc:2:3 hooks: PreToolUse entry 1: matcher \"(\" is not a valid regular expression"));
+    }
+    var t = try TestLayers.init("", "{\"hooks\":{\"PreToolUse\":[{\"matcher\":\"(\",\"hooks\":[{\"type\":\"command\",\"command\":\"x\"}]},{\"hooks\":[{\"type\":\"command\",\"command\":\"ok\"}]}]}}");
+    defer t.deinit();
+    var l = try t.load();
+    defer l.deinit();
+    try std.testing.expectEqual(@as(usize, 1), l.project_hooks.len);
+    try std.testing.expectEqualStrings("ok", l.project_hooks[0].command);
+    try std.testing.expectEqual(@as(usize, 1), l.warnings.len);
+    try std.testing.expect(std.mem.endsWith(u8, l.warnings[0], "repo/cx.jsonc: skipped 1 hooks entry that cx does not understand (PreToolUse entry 1: matcher \"(\" is not a valid regular expression)"));
 }

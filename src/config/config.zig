@@ -13,6 +13,9 @@ pub const load = load_mod.load;
 pub const lastError = load_mod.lastError;
 pub const mergeValues = load_mod.mergeValues;
 pub const sanitizeProject = load_mod.sanitizeProject;
+pub const hook_rules = @import("hook_rules.zig");
+pub const Hook = hook_rules.Hook;
+pub const HookEvent = hook_rules.Event;
 
 test {
     std.testing.refAllDecls(@This());
@@ -20,6 +23,7 @@ test {
     _ = @import("types.zig");
     _ = @import("load.zig");
     _ = @import("permission_rules.zig");
+    _ = @import("hook_rules.zig");
     _ = @import("keys.zig");
     _ = @import("schema.zig");
 }

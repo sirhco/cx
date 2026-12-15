@@ -66,6 +66,9 @@ pub const Config = struct {
     /// For the schema only. Always empty after loading: the rules are in `Loaded`, where the
     /// user's and the project's are apart.
     permissions: []const PermissionRule = &.{},
+    /// For the schema only (M2c R1). Always empty after loading: the hooks are in `Loaded`, where
+    /// the user's and the project's are apart.
+    hooks: Hooks = .{},
 
     /// What the types do not say, for the schema.
     pub const schema_more = struct {
@@ -87,5 +90,36 @@ pub const PermissionRule = struct {
 
     pub const schema_more = struct {
         pub const pattern = std.fmt.comptimePrint("\"maxLength\":{d}", .{max_pattern_bytes});
+    };
+};
+
+/// Claude Code's `hooks` (M2c R1): for each event, groups with a matcher and their commands.
+pub const Hooks = struct {
+    SessionStart: []const HookGroup = &.{},
+    UserPromptSubmit: []const HookGroup = &.{},
+    PreToolUse: []const HookGroup = &.{},
+    PostToolUse: []const HookGroup = &.{},
+    PreCompact: []const HookGroup = &.{},
+    Stop: []const HookGroup = &.{},
+    Notification: []const HookGroup = &.{},
+    /// Accepted; it fires from M3 on.
+    SubagentStop: []const HookGroup = &.{},
+};
+
+pub const HookGroup = struct {
+    /// A regular expression for the tool's name, for PreToolUse and PostToolUse. Absent, "" or "*": every tool.
+    matcher: ?[]const u8 = null,
+    hooks: []const HookCommand,
+};
+
+pub const HookCommand = struct {
+    type: enum { command },
+    command: []const u8,
+    /// Seconds.
+    timeout: u32 = 60,
+
+    pub const schema_more = struct {
+        pub const command = "\"maxLength\":4096";
+        pub const timeout = "\"minimum\":1,\"maximum\":600";
     };
 };
