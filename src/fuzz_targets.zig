@@ -13,6 +13,7 @@ test {
     _ = @import("permissions/permissions_fuzz.zig");
     _ = @import("permissions/store.zig");
     _ = @import("gateway/sse.zig");
+    _ = @import("hooks/verdict.zig");
     _ = @import("gateway/recovery.zig");
     _ = @import("gateway/fake.zig");
     _ = @import("gateway/protocols/anthropic.zig");
