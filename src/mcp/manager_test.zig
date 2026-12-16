@@ -417,3 +417,76 @@ test "R8: a call waiting at Don't trust is woken and ends as unavailable" {
     const again = try r.m.call(r.a(), "h", "hang", "{}", null);
     try std.testing.expectEqualStrings("MCP server h is unavailable (not trusted); the user can reconnect it with /mcp", again.text);
 }
+
+const Race = struct {
+    fn start(m: *manager.Manager, places: manager.Places) error{OutOfMemory}!void {
+        return m.start(places, false);
+    }
+    fn trust(m: *manager.Manager) void {
+        m.setProjectTrusted(true);
+    }
+};
+
+test "R8: start and a Trust answered at once on two tasks connect each project server once" {
+    // Each round alone may miss the window; the rounds and both orders together hit it often.
+    for (0..12) |round| {
+        const r = try Rig.init();
+        defer r.deinit();
+        r.m = try manager.Manager.init(gpa, io, &r.env, null, &.{}, &.{try r.server("p", "{\"log\":\"LOG\"}", true)});
+        // Odd rounds: no connect task starts, so both launches would go to the queue.
+        if (round % 2 == 1) r.m.fail_task_starts = 2;
+        var first = try io.concurrent(Race.start, .{ &r.m, r.places() });
+        var second = try io.concurrent(Race.trust, .{&r.m});
+        try first.await(io);
+        second.await(io);
+        _ = try r.waitState("p", .ready, 5000);
+        // A second connect would have started its own process by now.
+        try io.sleep(.fromMilliseconds(200), .awake);
+        try expectOneConnect(r);
+    }
+}
+
+test "R8: a Trust answered before start is kept, and start does not launch twice" {
+    const r = try Rig.init();
+    defer r.deinit();
+    r.m = try manager.Manager.init(gpa, io, &r.env, null, &.{}, &.{try r.server("p", "{\"log\":\"LOG\"}", true)});
+    r.m.setProjectTrusted(true);
+    try r.m.start(r.places(), false);
+    _ = try r.waitState("p", .ready, 5000);
+    try io.sleep(.fromMilliseconds(200), .awake);
+    try expectOneConnect(r);
+}
+
+/// One process of the server started, and one `initialize` reached it (the log's "replied"
+/// lines also name the method, so the requests are counted by their id field).
+fn expectOneConnect(r: *Rig) !void {
+    const log = try r.p.log();
+    errdefer std.debug.print("log:\n{s}\n", .{log});
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, log, "\"event\":\"start\""));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, log, "\"id\":1,\"method\":\"initialize\""));
+}
+
+const Answer = struct {
+    m: *manager.Manager,
+    answers: []const bool,
+
+    fn run(ctx: *anyopaque) void {
+        const x: *Answer = @ptrCast(@alignCast(ctx));
+        for (x.answers) |yes| x.m.setProjectTrusted(yes);
+    }
+};
+
+test "R8: a Trust, or Don't trust and Trust, answered between start's lock and its launches starts the project server once" {
+    // Stored no, then Trust; stored yes, then Don't trust and Trust.
+    for ([_]struct { stored: bool, answers: []const bool }{ .{ .stored = false, .answers = &.{true} }, .{ .stored = true, .answers = &.{ false, true } } }) |case| {
+        const r = try Rig.init();
+        defer r.deinit();
+        r.m = try manager.Manager.init(gpa, io, &r.env, null, &.{}, &.{try r.server("p", "{\"log\":\"LOG\"}", true)});
+        var answer: Answer = .{ .m = &r.m, .answers = case.answers };
+        r.m.in_start = .{ .ctx = &answer, .f = Answer.run };
+        try r.m.start(r.places(), case.stored);
+        _ = try r.waitState("p", .ready, 5000);
+        try io.sleep(.fromMilliseconds(200), .awake);
+        try expectOneConnect(r);
+    }
+}

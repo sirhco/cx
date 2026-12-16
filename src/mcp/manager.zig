@@ -141,11 +141,16 @@ pub const Manager = struct {
     redactor: ?Redactor = null,
     /// Tests: this many connect tasks fail to start.
     fail_task_starts: usize = 0,
+    /// Tests: runs in `start` after its lock and before its launches, where a Trust or Don't
+    /// trust answered on another task can come in.
+    in_start: ?Wake = null,
     mutex: Io.Mutex = .init,
     places: ?Places = null,
     started: bool = false,
     closing: bool = false,
     project_trusted: bool = false,
+    /// `setProjectTrusted` ran before `start`: its answer wins over `start`'s stored one.
+    trust_answered: bool = false,
     queue: std.ArrayList(usize) = .empty,
     follow_up: ?Task = null,
     follow_running: bool = false,
@@ -203,17 +208,28 @@ pub const Manager = struct {
             .user_path = try a.dupe(u8, places.user_path),
             .project_path = if (places.project_path) |p| try a.dupe(u8, p) else null,
         };
+        // Which servers to launch, and the generation each had, decided under the lock: a
+        // Trust answered meanwhile on another task (`setProjectTrusted`) launches the same
+        // project servers with the same generation, and `launch` lets only the first through.
+        var todo: [max_servers]Launch = undefined;
+        var n: usize = 0;
         m.mutex.lockUncancelable(m.io);
         m.places = kept;
         m.started = true;
-        m.project_trusted = trusted_project;
+        if (!m.trust_answered) m.project_trusted = trusted_project;
         // Under the lock: a `waitStarting` right after `start` sees every allowed server starting.
-        for (m.servers) |*s| if (m.allowed(s)) {
+        for (m.servers, 0..) |*s, i| if (m.allowed(s)) {
             s.state = .starting;
+            todo[n] = .{ .i = i, .gen = s.gen };
+            n += 1;
         };
         m.mutex.unlock(m.io);
-        for (m.servers, 0..) |*s, i| if (m.allowed(s)) m.launch(i, null);
+        if (builtin.is_test) if (m.in_start) |w| w.f(w.ctx);
+        for (todo[0..n]) |l| m.launch(l.i, l.gen);
     }
+
+    /// A server to launch and the generation it had when that was decided.
+    const Launch = struct { i: usize, gen: u64 };
 
     /// R8: Trust starts the project's servers; Don't trust stops them. The states change at
     /// once; the stopping runs on the manager's own tasks (`chores`), never on the caller's (the
@@ -222,10 +238,18 @@ pub const Manager = struct {
         // What no chore could take, ended here after the lock (at most `max_servers`: `init`).
         var inline_: [max_servers]Detached = undefined;
         var n: usize = 0;
+        var todo: [max_servers]Launch = undefined;
+        var k: usize = 0;
         m.mutex.lockUncancelable(m.io);
         const was = m.project_trusted;
         m.project_trusted = yes;
+        if (!m.started) m.trust_answered = true;
         const started = m.started and !m.closing;
+        // Trust: the project's servers and their generations, under the same lock as `was`.
+        if (started and !was and yes) for (m.servers, 0..) |*s, i| if (s.cfg.project and s.cfg.enabled) {
+            todo[k] = .{ .i = i, .gen = s.gen };
+            k += 1;
+        };
         if (started and was and !yes) for (m.servers, 0..) |*s, i| {
             if (!s.cfg.project or !s.cfg.enabled) continue;
             const d = m.detachLocked(i);
@@ -240,16 +264,22 @@ pub const Manager = struct {
         };
         m.mutex.unlock(m.io);
         for (inline_[0..n]) |d| m.dispose(d);
-        if (started and !was and yes) for (m.servers, 0..) |*s, i| if (s.cfg.project and s.cfg.enabled) m.launch(i, null);
+        for (todo[0..k]) |l| m.launch(l.i, l.gen);
     }
 
-    /// `expect`: the generation a Reconnect left; a retire since then (Don't trust, another
-    /// Reconnect, `shutdown`) makes this launch do nothing.
-    fn launch(m: *Manager, i: usize, expect: ?u64) void {
+    /// `expect`: the server's generation when its launch was decided, under the lock. Another
+    /// launch or a retire since then (Trust and `start` at once, Don't trust, another
+    /// Reconnect, `shutdown`) makes this one do nothing, so a server never has two connect
+    /// tasks, nor a place in the queue twice.
+    fn launch(m: *Manager, i: usize, expect: u64) void {
         m.mutex.lockUncancelable(m.io);
         const s = &m.servers[i];
-        // Rechecked under the lock: Don't trust or `shutdown` may have come in between.
-        if (m.closing or !m.allowed(s) or (expect != null and expect.? != s.gen)) {
+        // Rechecked under the lock: Don't trust or `shutdown` may have come in between. The
+        // last three only guard: a server with a task, a place in the queue or the follow-up
+        // task's attention has had its generation bumped by that launch.
+        if (m.closing or !m.allowed(s) or expect != s.gen or s.task != null or m.follow_index == i or
+            std.mem.indexOfScalar(usize, m.queue.items, i) != null)
+        {
             m.mutex.unlock(m.io);
             return;
         }
@@ -835,4 +865,20 @@ test "R31: the secret set of each kind of entry" {
         .bearer_env = "GH_TOKEN",
     } }, .source = "s" };
     try std.testing.expectEqualDeep(@as([]const []const u8, &.{ "Basic xy", "xy", "longvalue1", "t0k", "abcdefgh123" }), try secretsOf(a, remote, &env));
+}
+
+test "R10: a launch decided at an old generation, or for a server that has a task, does nothing" {
+    var env: std.process.Environ.Map = .init(std.testing.allocator);
+    defer env.deinit();
+    const remote: config.McpServer = .{ .name = "web", .kind = .{ .remote = .{ .url = "https://example.com/mcp" } }, .source = "s" };
+    var m = try Manager.init(std.testing.allocator, std.testing.io, &env, null, &.{remote}, &.{});
+    defer m.deinit();
+    try m.start(.{ .home = "/", .root = "/", .user_path = "/dev/null", .project_path = null }, false);
+    const gen = m.servers[0].gen;
+    try std.testing.expect(m.servers[0].task != null);
+    m.launch(0, gen - 1);
+    try std.testing.expectEqual(gen, m.servers[0].gen);
+    m.launch(0, gen);
+    try std.testing.expectEqual(gen, m.servers[0].gen);
+    try std.testing.expectEqual(@as(usize, 0), m.queue.items.len);
 }
