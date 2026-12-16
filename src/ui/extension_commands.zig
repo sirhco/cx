@@ -64,23 +64,35 @@ pub fn hooksText(a: std.mem.Allocator, v: HookView) error{OutOfMemory}![]const u
 /// `[<source>: ]<Event> <matcher or *>: <command line 1>[ (timeout N s)]`, then the second
 /// command line indented by 4 more; "…" where a line or the command goes on.
 fn writeHook(a: std.mem.Allocator, out: *std.ArrayList(u8), h: config.Hook, indent: []const u8, full: bool) error{OutOfMemory}!void {
-    if (full) try out.print(a, "{s}: ", .{h.source});
+    // Repo text: shown whole, never hidden by what a terminal (or `sanitize.strip`) would act on.
+    if (full) try out.print(a, "{s}: ", .{try shown(a, h.source)});
+    try out.print(a, "{s} ", .{@tagName(h.event)});
     const matcher = if (h.matcher.len == 0 or std.mem.eql(u8, h.matcher, "*")) "*" else h.matcher;
-    try out.print(a, "{s} {s}: ", .{ @tagName(h.event), matcher });
+    try appendLine(a, out, try shown(a, matcher), false);
+    try out.appendSlice(a, ": ");
     var lines = std.mem.splitScalar(u8, std.mem.trimEnd(u8, h.command, "\r\n"), '\n');
     const first = lines.next().?;
     const second = lines.next();
     const more = lines.next() != null;
-    try appendLine(a, out, first, false);
+    try appendLine(a, out, try shown(a, std.mem.trimEnd(u8, first, "\r")), false);
     if (full) try out.print(a, " (timeout {d} s)", .{h.timeout_s});
-    if (second) |s| {
+    if (second) |sec| {
         try out.print(a, "\n{s}    ", .{indent});
-        try appendLine(a, out, s, more);
+        try appendLine(a, out, try shown(a, std.mem.trimEnd(u8, sec, "\r")), more);
     }
 }
 
-fn appendLine(a: std.mem.Allocator, out: *std.ArrayList(u8), line_: []const u8, more: bool) error{OutOfMemory}!void {
-    const line = std.mem.trimEnd(u8, line_, "\r");
+/// `text` on one line with every control written out (`\x1b`), so `sanitize.strip` in the
+/// `App` has nothing left to remove: what the hook runs is all on the screen (R7).
+fn shown(a: std.mem.Allocator, text: []const u8) error{OutOfMemory}![]const u8 {
+    const out = try shared.sanitize.visible(a, text);
+    std.mem.replaceScalar(u8, out, '\n', ' ');
+    std.mem.replaceScalar(u8, out, '\t', ' ');
+    return out;
+}
+
+/// `line`, cut to `max_line_bytes` with "…"; `more`: "…" after it anyway.
+fn appendLine(a: std.mem.Allocator, out: *std.ArrayList(u8), line: []const u8, more: bool) error{OutOfMemory}!void {
     if (line.len > max_line_bytes) {
         var end: usize = max_line_bytes;
         while (end > 0 and line[end] & 0xC0 == 0x80) end -= 1; // not inside a character
@@ -104,9 +116,9 @@ pub fn skillsText(a: std.mem.Allocator, set: *const skills.Set) error{OutOfMemor
         if (isBuiltin(s.name)) try out.print(a, " (/{s} is a built-in command and wins; the skill tool still loads it)", .{s.name});
     }
     if (set.shadowed.len > 0) try out.appendSlice(a, "\nshadowed:");
-    for (set.shadowed) |s| try out.print(a, "\n  {s} ({s}): the one in {s} wins", .{ s.name, folder(s.origin), folder(s.by) });
+    for (set.shadowed) |s| try out.print(a, "\n  {s} ({s}): the one in {s} wins", .{ try shown(a, s.name), folder(s.origin), folder(s.by) });
     if (set.skipped.len > 0) try out.appendSlice(a, "\nskipped:");
-    for (set.skipped) |s| try out.print(a, "\n  {s} ({s}): {s}", .{ s.dir, folder(s.origin), s.reason });
+    for (set.skipped) |s| try out.print(a, "\n  {s} ({s}): {s}", .{ try shown(a, s.dir), folder(s.origin), try shown(a, s.reason) });
     for (set.notes) |n| try out.print(a, "\n{s}", .{n});
     return out.items;
 }
