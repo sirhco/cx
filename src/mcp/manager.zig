@@ -166,6 +166,8 @@ pub const Manager = struct {
     chores: Io.Group = .init,
     /// R17: set by `shutdown`; every stdio shutdown waits for its process only until then.
     stop_deadline: std.atomic.Value(u64) = .init(0),
+    /// R17: some transport had to leave a task that no cancel reached (`leaked`).
+    leaks: std.atomic.Value(bool) = .init(false),
 
     pub fn init(gpa: std.mem.Allocator, io: Io, env: *const std.process.Environ.Map, net: ?*shared.net.Client, user: []const config.McpServer, project: []const config.McpServer) error{OutOfMemory}!Manager {
         var m: Manager = .{ .gpa = gpa, .io = io, .env = env, .net = net, .arena = .init(gpa), .servers = &.{} };
@@ -561,8 +563,18 @@ pub const Manager = struct {
             if (n == 0) break;
             m.io.sleep(.fromMilliseconds(10), .awake) catch {};
         }
-        if (c.stdio) |p| p.destroy();
-        if (c.http) |h| h.destroy();
+        // A transport that had to leave a stuck task keeps its memory; the process must then end
+        // through `std.process.exit` (`leaked`).
+        if (c.stdio) |p| {
+            p.shutdown();
+            if (p.leaked) m.leaks.store(true, .release);
+            p.destroy();
+        }
+        if (c.http) |h| {
+            h.shutdown();
+            if (h.isLeaked()) m.leaks.store(true, .release);
+            h.destroy();
+        }
         c.client.deinit();
         c.arena.deinit();
         m.gpa.destroy(c);
@@ -601,7 +613,7 @@ pub const Manager = struct {
     /// R17: every server at once. Every joined server's stdin is closed first, and every stdio
     /// shutdown waits only until one shared deadline 500 ms on (`stop_deadline`), so the whole
     /// is about 600 ms even when the retirements run one after another; a remote server's
-    /// shutdown adds at most 1.5 s (its tasks and the DELETE; Task 15): about 1.6 s at most. Clears `wake` under the lock:
+    /// shutdown waits at most 1.4 s for its tasks and the DELETE (Task 15), so the whole stays within 1.5 s. Clears `wake` under the lock:
     /// no task pokes the UI after this. A second call does nothing.
     pub fn shutdown(m: *Manager) void {
         const was = m.io.swapCancelProtection(.blocked);
@@ -651,6 +663,14 @@ pub const Manager = struct {
 
     fn retireTask(m: *Manager, i: usize) void {
         m.retire(i);
+    }
+
+    /// R17: whether a server's transport had to leave a task stuck where no cancel reaches it
+    /// (a stdio write to a pipe a stray process holds open, an HTTP host lookup). Its memory is
+    /// kept for it, and std's exit would wait for its thread: the caller then ends the process
+    /// with `std.process.exit` after `shutdown`, once its output is flushed.
+    pub fn leaked(m: *const Manager) bool {
+        return m.leaks.load(.acquire);
     }
 
     /// R12: until no allowed server is starting. Each is bounded by its own `timeout_ms`.

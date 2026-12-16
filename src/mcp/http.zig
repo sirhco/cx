@@ -31,7 +31,11 @@ pub const http_status_code: i64 = -32000;
 /// How long `shutdown` waits for the session's DELETE (R17).
 const delete_wait_ms = 1000;
 /// R17: how long `shutdown` waits for its tasks and the DELETE in all.
-const stop_wait_ms = delete_wait_ms + 500;
+const stop_wait_ms = 1400;
+/// What `stopTask` keeps of the deadline for itself after the DELETE.
+const delete_margin_ms = 100;
+
+const StopState = enum(u8) { ending, deleting, leaked };
 /// R18: how long a cancel notification's POST may take, and how many may wait at once.
 const later_wait_ms = 1000;
 pub const max_later = 8;
@@ -176,7 +180,17 @@ pub const Http = struct {
     stopper: ?Io.Future(void) = null,
     stopped: Io.Event = .unset,
     /// `shutdown` stopped waiting for a stuck task: `destroy` frees nothing.
-    leaked: bool = false,
+    leaked: std.atomic.Value(bool) = .init(false),
+    /// Whether `stopTask` may still begin the DELETE (`ending`), began it, or must not.
+    stop_state: std.atomic.Value(StopState) = .init(.ending),
+    /// Awake clock, ms: when `shutdown` stops waiting. Set before `stopTask` starts.
+    stop_deadline_ms: u64 = 0,
+    /// `destroy` ran on a leaked transport (tests: `reclaimForTest` frees it).
+    destroyed: bool = false,
+    /// Tests: tasks that came back after `shutdown` and stopped at the `shut` check.
+    test_turned_back: std.atomic.Value(u32) = .init(0),
+    /// Tests: DELETEs begun (before any header check).
+    test_deletes: std.atomic.Value(u32) = .init(0),
     /// Tests: each POST first waits this long where no cancel reaches it, as a stuck host
     /// lookup does.
     test_stall_ms: u32 = 0,
@@ -202,15 +216,21 @@ pub const Http = struct {
     }
 
     /// R17: the POSTs, the cancel notifications and the event stream end; a streamable session
-    /// gets a DELETE with its id, given up after 1 s. Idempotent; not cancellable.
+    /// gets a DELETE with its id, given up by the deadline. Idempotent; not cancellable.
     ///
     /// The ending runs on a task of its own (`stopTask`), and this waits for it at most
     /// `stop_wait_ms`: a cancel cannot cut off a host lookup (std 0.17.1 calls the system's
     /// blocking `getaddrinfo` on macOS and glibc), so a task stuck in one would hold a plain
     /// `Group.cancel` for as long as the lookup takes. Past the wait the transport is `leaked`,
-    /// as `Stdio` does with a stuck writer: `destroy` then frees nothing, so the stuck task
-    /// finds its memory when it comes back. It then touches no client: its next step is a
-    /// cancellation point (`error.Canceled`), and `fail` does nothing once `shut` is set.
+    /// as `Stdio` does with a stuck writer: `destroy` then frees nothing, so the stuck task finds
+    /// its memory when it comes back, and the process must end through `std.process.exit`
+    /// (`Manager.leaked`), as std's exit would join that task's thread.
+    ///
+    /// What a stuck task does when it comes back: inside std, the next step after the lookup is
+    /// a cancellation point (`error.Canceled`); in cx's code, every task checks `shut` before it
+    /// touches the snapshot, a header, `net` or the client (`post`, `stream`, `take`, `fail`),
+    /// and `stopTask` makes no DELETE once the leak is declared (`stop_state`). So nothing
+    /// reaches a `net.Client` or a client that the caller frees after `destroy`.
     pub fn shutdown(h: *Http) void {
         const was = h.io.swapCancelProtection(.blocked);
         defer _ = h.io.swapCancelProtection(was);
@@ -219,6 +239,7 @@ pub const Http = struct {
         h.closed.store(true, .release);
         h.mutex.unlock(h.io);
         h.endpoint_ready.set(h.io);
+        h.stop_deadline_ms = client.awakeMs(h.io) + stop_wait_ms;
         h.stopper = h.io.concurrent(stopTask, .{h}) catch {
             // No task: the ending runs here, unbounded only by a stuck lookup (rare twice over).
             stopTask(h);
@@ -226,7 +247,9 @@ pub const Http = struct {
         };
         h.stopped.waitTimeout(h.io, .{ .duration = .{ .raw = .fromMilliseconds(stop_wait_ms), .clock = .awake } }) catch {};
         if (!h.stopped.isSet()) {
-            h.leaked = true;
+            // Before `leaked`: a `stopTask` that has not begun its DELETE now never does.
+            _ = h.stop_state.cmpxchgStrong(.ending, .leaked, .acq_rel, .acquire);
+            h.leaked.store(true, .release);
             return;
         }
         // Done: only awaited.
@@ -234,10 +257,16 @@ pub const Http = struct {
         h.stopper = null;
     }
 
-    /// The group's tasks end, then the DELETE, given up after `delete_wait_ms`.
+    /// The group's tasks end, then the DELETE, given up at the deadline less a margin.
     fn stopTask(h: *Http) void {
         defer h.stopped.set(h.io);
         h.tasks.cancel(h.io);
+        // `shutdown` gave up on this task: it touches nothing more (the caller may have freed
+        // the `net.Client` meanwhile).
+        if (h.stop_state.cmpxchgStrong(.ending, .deleting, .acq_rel, .acquire) != null) return;
+        const left = h.stop_deadline_ms -| client.awakeMs(h.io) -| delete_margin_ms;
+        const wait_ms = @min(delete_wait_ms, left);
+        if (wait_ms == 0) return;
         // The snapshot holds the session id: its memory is wiped when it is freed.
         var wiping: shared.secret.Wiping = .init(h.gpa);
         var arena = std.heap.ArenaAllocator.init(wiping.allocator());
@@ -247,21 +276,30 @@ pub const Http = struct {
         var done: Io.Event = .unset;
         // On a task of its own, so that a server that does not answer is given up.
         var task = h.io.concurrent(deleteSession, .{ h, arena.allocator(), st, &done }) catch return;
-        done.waitTimeout(h.io, .{ .duration = .{ .raw = .fromMilliseconds(delete_wait_ms), .clock = .awake } }) catch {};
+        done.waitTimeout(h.io, .{ .duration = .{ .raw = .fromMilliseconds(@intCast(wait_ms)), .clock = .awake } }) catch {};
         // The DELETE task's own result.
         task.cancel(h.io) catch {};
+    }
+
+    /// Whether `shutdown` had to leave a task that no cancel reached.
+    pub fn isLeaked(h: *const Http) bool {
+        return h.leaked.load(.acquire);
     }
 
     /// Frees the transport, unless `shutdown` had to leave it to a stuck task (`leaked`): then
     /// its secrets are wiped in place and its memory is left to that task.
     pub fn destroy(h: *Http) void {
         h.shutdown();
-        if (h.leaked) {
-            h.wipeSecrets();
+        h.wipeSecrets();
+        if (h.leaked.load(.acquire)) {
+            h.destroyed = true;
             return;
         }
+        h.free();
+    }
+
+    fn free(h: *Http) void {
         const gpa = h.gpa;
-        h.wipeSecrets();
         if (h.auth) |x| gpa.free(x);
         if (h.session) |x| gpa.free(x);
         if (h.version) |x| gpa.free(x);
@@ -281,14 +319,19 @@ pub const Http = struct {
         if (h.session) |x| std.crypto.secureZero(u8, x);
     }
 
-    /// Tests: waits for a leaked transport's stuck task, so that `destroy` frees it.
-    pub fn reclaimForTest(h: *Http) void {
+    /// Tests: waits for a leaked transport's stuck task, then frees what `destroy` left.
+    /// Returns what the test counters say.
+    pub fn reclaimForTest(h: *Http) Reclaimed {
         if (!builtin.is_test) @compileError("tests only");
         h.stopped.waitUncancelable(h.io);
         if (h.stopper) |*f| f.await(h.io);
         h.stopper = null;
-        h.leaked = false;
+        const n: Reclaimed = .{ .turned_back = h.test_turned_back.load(.acquire), .deletes = h.test_deletes.load(.acquire) };
+        if (h.destroyed) h.free();
+        return n;
     }
+
+    pub const Reclaimed = struct { turned_back: u32, deletes: u32 };
 
     fn send(ctx: *anyopaque, bytes: []const u8) client.Transport.Error!void {
         const h: *Http = @ptrCast(@alignCast(ctx));
@@ -414,6 +457,11 @@ pub const Http = struct {
             h.io.sleep(.fromMilliseconds(h.test_stall_ms), .awake) catch {};
             _ = h.io.swapCancelProtection(was);
         }
+        // A task that comes back after `shutdown` (a stuck lookup's) touches nothing more.
+        if (h.shut.load(.acquire)) {
+            if (builtin.is_test) _ = h.test_turned_back.fetchAdd(1, .monotonic);
+            return error.Canceled;
+        }
         // The snapshot and the headers hold the session id and the bearer token: wiped when freed.
         var wiping: shared.secret.Wiping = .init(h.gpa);
         var arena = std.heap.ArenaAllocator.init(wiping.allocator());
@@ -500,6 +548,7 @@ pub const Http = struct {
     }
 
     fn stream(h: *Http, a: std.mem.Allocator, p: Post) error{ Canceled, OutOfMemory }!void {
+        if (h.shut.load(.acquire)) return error.Canceled;
         const st = try h.snapshot(a);
         var s = h.net.open(.GET, h.url, try h.headersFor(a, st, "text/event-stream"), null) catch |e| return netError(p, e);
         defer s.deinit();
@@ -550,6 +599,7 @@ pub const Http = struct {
     /// One message from the server. The version of an `initialize` reply is kept before the
     /// client sees the reply, so `notifications/initialized` already carries it.
     fn take(h: *Http, a: std.mem.Allocator, p: Post, msg: []const u8, initializing: bool) error{OutOfMemory}!void {
+        if (h.shut.load(.acquire)) return; // the client may be gone
         if (initializing) try h.keepVersion(a, msg);
         if (p.j) |j| if (!j.answered) if (j.id) |id| {
             j.answered = try answers(a, msg, id);
@@ -672,6 +722,7 @@ fn failed(p: Post, reason: []const u8) bool {
 
 fn deleteSession(h: *Http, a: std.mem.Allocator, st: Snapshot, done: *Io.Event) Io.Cancelable!void {
     defer done.set(h.io);
+    if (builtin.is_test) _ = h.test_deletes.fetchAdd(1, .monotonic);
     const headers = h.headersFor(a, st, "application/json, text/event-stream") catch return;
     var s = h.net.open(.DELETE, h.url, headers, null) catch |e| {
         if (e == error.Canceled) return error.Canceled;

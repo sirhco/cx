@@ -455,30 +455,44 @@ test "M3a R18: Esc against a server slow to take the cancel notice leaves the se
 
 const hung_request = "{\"jsonrpc\":\"2.0\",\"id\":77,\"method\":\"tools/call\",\"params\":{\"name\":\"echo\",\"arguments\":{}}}";
 
-test "M3a R17: shutdown stops waiting for a POST that no cancel reaches, and leaves it its memory" {
+test "M3a R17: shutdown stops waiting for a POST that no cancel reaches; when it comes back it touches nothing and no DELETE is sent" {
     const sv = try Served.start("{\"mode\":\"http\",\"port_file\":\"PORT\",\"log\":\"LOG\",\"session_id\":\"sess-1\"}");
     defer sv.deinit();
-    const k = try Link.open(sv.url, &.{}, "tok-123", &.{});
-    defer k.deinit();
+    // By hand, not `Link`: the transport outlives `destroy` here, and the client and the
+    // `net.Client` are freed while its stuck task still waits, as on cx's exit.
+    var env: std.process.Environ.Map = .init(gpa);
+    defer env.deinit();
+    var net_client = try shared.net.Client.init(gpa, io, &env);
+    var c = client.Client.init(gpa, io, "web");
+    const h = try http.Http.create(gpa, io, &net_client, &c, .{ .url = sv.url, .bearer = "tok-123", .timeout_ms = 3000 });
+    c.attach(h.transport());
     var why: []const u8 = "";
-    _ = try k.c.connect(sv.a(), 3000, &why);
-    // As a host lookup does: no cancel reaches it for 3 s.
-    k.h.test_stall_ms = 3000;
-    const t = k.h.transport();
+    _ = try c.connect(sv.a(), 3000, &why);
+    // As a host lookup does: no cancel reaches it for 2.5 s.
+    h.test_stall_ms = 2500;
+    const t = h.transport();
     try t.send(t.ctx, hung_request);
     try io.sleep(.fromMilliseconds(100), .awake);
     const t0 = Io.Timestamp.now(io, .awake).toMilliseconds();
-    k.h.shutdown();
+    h.shutdown();
     const took = Io.Timestamp.now(io, .awake).toMilliseconds() - t0;
-    try std.testing.expect(took < 2500);
-    try std.testing.expect(k.h.leaked);
+    try std.testing.expect(took < 1500);
+    try std.testing.expect(h.isLeaked());
     // Its secrets are wiped at once, though its memory stays.
-    k.h.destroy();
-    try std.testing.expect(std.mem.allEqual(u8, k.h.auth.?, 0));
-    try std.testing.expect(std.mem.allEqual(u8, k.h.session.?, 0));
-    // The stuck POST came back, met the cancel, and sent nothing (no tools/call was logged).
-    k.h.reclaimForTest();
-    try std.testing.expect(std.mem.indexOf(u8, try sv.p.log(), "\"id\":77") == null);
+    h.destroy();
+    try std.testing.expect(std.mem.allEqual(u8, h.auth.?, 0));
+    try std.testing.expect(std.mem.allEqual(u8, h.session.?, 0));
+    // What the caller frees after `destroy`, freed while the task is stuck.
+    c.deinit();
+    net_client.deinit();
+    // The stuck POST came back and stopped at the `shut` check: not at a header check (the
+    // wiped token), not at the server. And `stopTask` sent no DELETE.
+    const got = h.reclaimForTest();
+    try std.testing.expectEqual(@as(u32, 1), got.turned_back);
+    try std.testing.expectEqual(@as(u32, 0), got.deletes);
+    const log = try sv.p.log();
+    try std.testing.expect(std.mem.indexOf(u8, log, "\"id\":77") == null);
+    try std.testing.expect(std.mem.indexOf(u8, log, "\"method\":\"DELETE\"") == null);
 }
 
 test "M3a R17: shutdown ends a POST to a listener that never accepts, without leaking" {
@@ -494,6 +508,45 @@ test "M3a R17: shutdown ends a POST to a listener that never accepts, without le
     const t0 = Io.Timestamp.now(io, .awake).toMilliseconds();
     k.h.shutdown();
     try std.testing.expect(Io.Timestamp.now(io, .awake).toMilliseconds() - t0 < 1000);
-    try std.testing.expect(!k.h.leaked);
+    try std.testing.expect(!k.h.isLeaked());
     try std.testing.expect(!k.c.isClosed());
+}
+
+test "M3a R17: the manager reports a transport that had to leave a stuck task, and not one that ended" {
+    const sv = try Served.start("{\"mode\":\"http\",\"port_file\":\"PORT\",\"log\":\"LOG\",\"session_id\":\"sess-1\"}");
+    defer sv.deinit();
+    var env: std.process.Environ.Map = .init(gpa);
+    defer env.deinit();
+    var net_client = try shared.net.Client.init(gpa, io, &env);
+    defer net_client.deinit();
+    const remote: config.McpServer = .{ .name = "web", .kind = .{ .remote = .{ .url = sv.url } }, .timeout_ms = 3000, .source = "/test/config.jsonc" };
+    for ([_]bool{ false, true }) |stuck| {
+        var m = try manager.Manager.init(gpa, io, &env, &net_client, &.{remote}, &.{});
+        defer m.deinit();
+        try m.start(.{ .home = sv.p.base, .root = sv.p.base, .user_path = "/usr/bin:/bin", .project_path = null }, false);
+        try m.waitStarting(null);
+        const h = m.servers[0].conn.?.http.?;
+        const Call = struct {
+            fn run(mm: *manager.Manager) void {
+                var arena = std.heap.ArenaAllocator.init(gpa);
+                defer arena.deinit();
+                _ = mm.call(arena.allocator(), "web", "echo", "{}", null) catch {};
+            }
+        };
+        var g: Io.Group = .init;
+        defer g.cancel(io);
+        if (stuck) {
+            // As a host lookup does: no cancel reaches the call's POST for 2.5 s.
+            h.test_stall_ms = 2500;
+            try g.concurrent(io, Call.run, .{&m});
+            try io.sleep(.fromMilliseconds(150), .awake);
+        }
+        const t0 = Io.Timestamp.now(io, .awake).toMilliseconds();
+        m.shutdown();
+        try std.testing.expect(Io.Timestamp.now(io, .awake).toMilliseconds() - t0 < 2000);
+        try std.testing.expectEqual(stuck, m.leaked());
+        try g.await(io);
+        // The transport kept its memory for the stuck task: freed here once it came back.
+        if (stuck) try std.testing.expectEqual(@as(u32, 1), h.reclaimForTest().turned_back);
+    }
 }

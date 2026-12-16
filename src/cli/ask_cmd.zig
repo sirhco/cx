@@ -126,6 +126,9 @@ pub const Ctx = struct {
     /// Plain mode streams text only to a terminal; otherwise it holds each step's text
     /// until the step completed, so a retried stream is not repeated (`sinks.PlainSink.hold`).
     stdout_tty: bool = false,
+    /// M3a R17: set after the servers ended: whether one left a task stuck where no cancel
+    /// reaches it (`Manager.leaked`), so that the process must end through `std.process.exit`.
+    mcp_leaked: ?*bool = null,
 };
 
 /// argv after "ask". Returns the exit code.
@@ -153,7 +156,8 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer
     }
     const cwd = try shared.paths.cwdAlloc(gpa, io);
     defer gpa.free(cwd);
-    return execute(.{
+    var leaked = false;
+    const result = execute(.{
         .gpa = gpa,
         .io = io,
         .env = init.environ_map,
@@ -161,7 +165,20 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer
         .stdin_text = stdin_text,
         .handle_sigint = true,
         .stdout_tty = std.Io.File.stdout().isTty(io) catch false,
+        .mcp_leaked = &leaked,
     }, a, out, err);
+    if (leaked) {
+        // std's exit would join the thread of the stuck task: end here, output flushed first.
+        const code = result catch |e| blk: {
+            err.print("cx: {t}\n", .{e}) catch {};
+            break :blk 1;
+        };
+        out.flush() catch {};
+        err.flush() catch {};
+        shared.process.killAll();
+        std.process.exit(code);
+    }
+    return result;
 }
 
 fn usageError(err: *std.Io.Writer, e: ParseError) !u8 {
@@ -194,6 +211,12 @@ pub fn execute(ctx: Ctx, a: AskArgs, out: *std.Io.Writer, err: *std.Io.Writer) !
         return 1;
     };
     defer rt.deinit();
+    // Before `rt.deinit` (defers run last first): the servers end here, and the caller learns
+    // whether one left a stuck task behind.
+    defer if (ctx.mcp_leaked) |flag| {
+        rt.mcp.shutdown();
+        flag.* = rt.mcp.leaked();
+    };
     if (a.mode) |m| rt.permissions.setMode(m);
     // R10: nobody can be asked, so only a stored "yes" or the flag lets the project's hooks run.
     rt.hooks.setProjectRuns(ctx.io, a.trust_project or rt.trust_answer == true);

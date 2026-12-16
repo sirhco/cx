@@ -60,6 +60,9 @@ const Harness = struct {
         var err: std.Io.Writer.Allocating = .init(h.gpa);
         defer err.deinit();
         const parsed = try ask.parseAskArgs(args);
+        // Every run goes through the servers' end before `rt.deinit`; none leaks here.
+        var leaked = false;
+        defer std.testing.expect(!leaked) catch @panic("an MCP transport leaked");
         const code = try ask.execute(.{
             .gpa = h.gpa,
             .io = h.io,
@@ -67,6 +70,7 @@ const Harness = struct {
             .cwd = h.repo,
             .stdin_text = stdin_text,
             .handle_sigint = false,
+            .mcp_leaked = &leaked,
         }, parsed, &out.writer, &err.writer);
         const a = h.arena.allocator();
         return .{ .code = code, .out = try a.dupe(u8, out.written()), .err = try a.dupe(u8, err.written()) };
