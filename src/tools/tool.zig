@@ -94,6 +94,8 @@ pub const Tool = struct {
     schema_json: []const u8,
     effect: permissions.Effect,
     run: *const fn (ctx: *Context, args: std.json.Value) anyerror!Output,
+    /// `schema_json` is full JSON Schema (M3a R21); see `chat.ToolSpec.json_schema`.
+    json_schema: bool = false,
 };
 
 /// Bytes reserved under `max_bytes` for the registry's truncation notice and `read_tool_result`'s footer.

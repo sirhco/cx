@@ -30,17 +30,7 @@ pub fn programPath(ctx: *Context, real_root: []const u8, git_dir: []const u8) !?
         const common = std.fs.path.dirnamePosix(std.fs.path.dirnamePosix(git_dir) orelse return null) orelse return null;
         main = if (std.mem.eql(u8, std.fs.path.basename(common), ".git")) std.fs.path.dirnamePosix(common) else common;
     }
-    var out: std.ArrayList(u8) = .empty;
-    var dirs = std.mem.splitScalar(u8, ctx.env.get("PATH") orelse return null, ':');
-    while (dirs.next()) |dir| {
-        if (dir.len == 0 or dir[0] != '/') continue;
-        const real = try state_guard.realPath(a, ctx.io, dir) orelse continue;
-        if (permissions.patterns.below(real, real_root) != null) continue;
-        if (main) |m| if (permissions.patterns.below(real, m) != null) continue;
-        if (out.items.len > 0) try out.append(a, ':');
-        try out.appendSlice(a, dir);
-    }
-    return if (out.items.len == 0) null else out.items;
+    return shared.paths.programPath(a, ctx.io, ctx.env.get("PATH"), real_root, if (main) |m| &.{m} else &.{});
 }
 
 fn find(ctx: *Context, real_root: []const u8) !?[]const u8 {

@@ -148,6 +148,9 @@ pub const ToolSpec = struct {
     description: []const u8,
     /// JSON Schema object text for the arguments.
     schema_json: []const u8,
+    /// Full JSON Schema (an MCP tool's): Gemini takes it as `parametersJsonSchema`, not as
+    /// its OpenAPI-subset `parameters` (M3a R21).
+    json_schema: bool = false,
 };
 
 test "message round-trips through std.json" {

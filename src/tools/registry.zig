@@ -28,7 +28,7 @@ pub const Registry = struct {
     /// Tool specs for the model request, in registration order.
     pub fn specs(self: *const Registry, arena: std.mem.Allocator) ![]const chat.ToolSpec {
         const out = try arena.alloc(chat.ToolSpec, self.list.len);
-        for (self.list, out) |t, *s| s.* = .{ .name = t.name, .description = t.description, .schema_json = t.schema_json };
+        for (self.list, out) |t, *s| s.* = .{ .name = t.name, .description = t.description, .schema_json = t.schema_json, .json_schema = t.json_schema };
         return out;
     }
 
@@ -377,4 +377,21 @@ test "fuzz: tool_args" {
     const t = try TestEnv.initAlloc(std.heap.smp_allocator, 1024);
     defer t.deinit();
     try std.testing.fuzz(t, Probe.run, .{ .corpus = &(@import("fuzz_seed").slices(.{ "{}", "{\"todos\":[]}", "{\"handle\":\"b0000000000000000\"}" }) ++ @import("fuzz_corpus").tool_args.*) });
+}
+
+test "R21: specs copies json_schema" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const noop = struct {
+        fn run(_: *Context, _: std.json.Value) anyerror!tool_mod.Output {
+            return .{ .text = "" };
+        }
+    }.run;
+    const list = [_]Tool{
+        .{ .name = "a", .description = "", .schema_json = "{}", .effect = .read, .run = noop },
+        .{ .name = "b", .description = "", .schema_json = "{}", .effect = .exec, .run = noop, .json_schema = true },
+    };
+    const r = Registry.init(&list);
+    const specs = try r.specs(arena.allocator());
+    try std.testing.expect(!specs[0].json_schema and specs[1].json_schema);
 }

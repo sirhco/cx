@@ -1,4 +1,6 @@
 const std = @import("std");
+const builtin = @import("builtin");
+const regular_file = @import("regular_file.zig");
 
 pub fn cxHome(gpa: std.mem.Allocator, env: *const std.process.Environ.Map) ![]u8 {
     if (env.get("CX_HOME")) |h| if (h.len > 0) return gpa.dupe(u8, h);
@@ -54,6 +56,65 @@ pub fn projectRoot(gpa: std.mem.Allocator, io: std.Io, cwd_abs: []const u8) ![]u
         if (std.Io.Dir.cwd().access(io, probe, .{})) |_| return gpa.dupe(u8, dir) else |_| {}
         dir = std.fs.path.dirname(dir) orelse return gpa.dupe(u8, cwd_abs);
     }
+}
+
+/// M2a R13's `PATH` rule, for git and for MCP servers (M3a R14): the entries of `path_value`
+/// that are absolute and resolve, symlinks included, to a folder that is not `real_root` or below
+/// it, nor one of `extra_excluded` or below it. Kept in order and as written; null when none is
+/// left (an empty `PATH` would be the current folder for some programs).
+pub fn programPath(arena: std.mem.Allocator, io: std.Io, path_value: ?[]const u8, real_root: []const u8, extra_excluded: []const []const u8) error{ OutOfMemory, Canceled }!?[]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    var dirs = std.mem.splitScalar(u8, path_value orelse return null, ':');
+    next: while (dirs.next()) |dir| {
+        if (dir.len == 0 or dir[0] != '/') continue;
+        // As `state_guard` does: the prefix first, before the system resolves anything.
+        if (builtin.os.tag == .macos and std.mem.startsWith(u8, dir, "/.resolve/")) continue;
+        const real = std.Io.Dir.realPathFileAbsoluteAlloc(io, dir, arena) catch |e| switch (e) {
+            error.OutOfMemory, error.Canceled => |x| return x,
+            else => continue,
+        };
+        if (builtin.os.tag == .macos and std.mem.startsWith(u8, real, "/.resolve/")) continue;
+        if (below(real, real_root)) continue;
+        for (extra_excluded) |x| if (below(real, x)) continue :next;
+        if (out.items.len > 0) try out.append(arena, ':');
+        try out.appendSlice(arena, dir);
+    }
+    return if (out.items.len == 0) null else out.items;
+}
+
+/// For a linked worktree, whose `.git` is a file `gitdir: <common>/worktrees/<name>`, the
+/// repository's main folder: the folder that holds `<common>` when that is a `.git`, else
+/// `<common>` (a bare repository). Null for anything else, or when it cannot be read.
+pub fn worktreeMain(arena: std.mem.Allocator, io: std.Io, real_root: []const u8) error{ OutOfMemory, Canceled }!?[]const u8 {
+    const dot_git = try std.fs.path.join(arena, &.{ real_root, ".git" });
+    // Only a regular file: a `.git` that is a named pipe would block the opening for good (this
+    // runs on the UI's `Load` task, Task 12). A folder (a plain repository), a missing file,
+    // a device or a file of 4 KiB or more is no linked worktree.
+    const text = regular_file.readAlloc(io, dot_git, arena, 4096) catch |e| switch (e) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.Canceled => return error.Canceled,
+        else => return null,
+    };
+    const line = std.mem.trim(u8, text, " \r\n");
+    if (!std.mem.startsWith(u8, line, "gitdir: ")) return null;
+    const given = line["gitdir: ".len..];
+    const git_dir = try std.fs.path.resolve(arena, &.{ real_root, given });
+    const worktrees = std.fs.path.dirname(git_dir) orelse return null;
+    if (!std.mem.eql(u8, std.fs.path.basename(worktrees), "worktrees")) return null;
+    const common = std.fs.path.dirname(worktrees) orelse return null;
+    const main = if (std.mem.eql(u8, std.fs.path.basename(common), ".git")) std.fs.path.dirname(common) orelse return null else common;
+    return std.Io.Dir.realPathFileAbsoluteAlloc(io, main, arena) catch |e| switch (e) {
+        error.OutOfMemory, error.Canceled => |x| return x,
+        else => main,
+    };
+}
+
+/// `path` is `folder` or inside it, by the text.
+fn below(path: []const u8, folder: []const u8) bool {
+    const f = std.mem.trimEnd(u8, folder, "/");
+    if (!std.mem.startsWith(u8, path, f)) return false;
+    const rest = path[f.len..];
+    return rest.len == 0 or rest[0] == '/';
 }
 
 pub fn projectHash(root: []const u8) [16]u8 {
@@ -138,4 +199,79 @@ test "projectHash is 16 lowercase hex chars and stable" {
     const h = projectHash("/x/y");
     try std.testing.expectEqualSlices(u8, &h, &projectHash("/x/y"));
     for (h) |c| try std.testing.expect(std.ascii.isHex(c) and !std.ascii.isUpper(c));
+}
+
+test "R14: programPath drops empty, relative, unresolvable and project entries, and those of the extra folders" {
+    const io = std.testing.io;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "repo/node_modules/.bin");
+    try tmp.dir.createDirPath(io, "main/tools");
+    try tmp.dir.createDirPath(io, "tools");
+    try tmp.dir.createDirPath(io, "links");
+    try tmp.dir.symLink(io, "../repo/node_modules", "links/n", .{});
+    try tmp.dir.symLink(io, "loop", "links/loop", .{});
+    const base = try tmp.dir.realPathFileAlloc(io, ".", a);
+    const root = try std.fs.path.join(a, &.{ base, "repo" });
+    const main = try std.fs.path.join(a, &.{ base, "main" });
+    const C = struct { []const u8, ?[]const u8 };
+    for ([_]C{
+        .{ "ROOT/node_modules/.bin:/usr/bin:/bin", "/usr/bin:/bin" },
+        .{ "/usr/bin:/bin:./node_modules/.bin", "/usr/bin:/bin" },
+        .{ "node_modules/.bin:/bin", "/bin" },
+        .{ "/usr/bin::/bin:", "/usr/bin:/bin" },
+        .{ "BASE/links/n/.bin:/bin", "/bin" },
+        .{ "BASE/tools/../repo:BASE/links/loop:/bin", "/bin" },
+        .{ "BASE/missing:/bin", "/bin" },
+        .{ "BASE/main/tools:BASE/tools:/bin", "BASE/tools:/bin" },
+        .{ "ROOT/node_modules/.bin:.:", null },
+        .{ "", null },
+    }) |c| {
+        errdefer std.debug.print("{s}\n", .{c[0]});
+        const value = try std.mem.replaceOwned(u8, a, try std.mem.replaceOwned(u8, a, c[0], "ROOT", root), "BASE", base);
+        const got = try programPath(a, io, value, root, &.{main});
+        if (c[1]) |w| {
+            const want = try std.mem.replaceOwned(u8, a, w, "BASE", base);
+            try std.testing.expectEqualStrings(want, got.?);
+        } else try std.testing.expectEqual(@as(?[]const u8, null), got);
+    }
+    try std.testing.expectEqual(@as(?[]const u8, null), try programPath(a, io, null, root, &.{}));
+}
+
+test "R14: worktreeMain finds the main folder of a linked worktree, and nothing for a plain repository" {
+    const io = std.testing.io;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "main/.git/worktrees/tree");
+    try tmp.dir.createDirPath(io, "tree");
+    try tmp.dir.createDirPath(io, "bare.git/worktrees/w");
+    try tmp.dir.createDirPath(io, "w");
+    const base = try tmp.dir.realPathFileAlloc(io, ".", a);
+    try tmp.dir.writeFile(io, .{ .sub_path = "tree/.git", .data = try std.fmt.allocPrint(a, "gitdir: {s}/main/.git/worktrees/tree\n", .{base}) });
+    try tmp.dir.writeFile(io, .{ .sub_path = "w/.git", .data = "gitdir: ../bare.git/worktrees/w\n" });
+    try std.testing.expectEqualStrings(try std.fs.path.join(a, &.{ base, "main" }), (try worktreeMain(a, io, try std.fs.path.join(a, &.{ base, "tree" }))).?);
+    try std.testing.expectEqualStrings(try std.fs.path.join(a, &.{ base, "bare.git" }), (try worktreeMain(a, io, try std.fs.path.join(a, &.{ base, "w" }))).?);
+    try std.testing.expectEqual(@as(?[]const u8, null), try worktreeMain(a, io, try std.fs.path.join(a, &.{ base, "main" })));
+    try std.testing.expectEqual(@as(?[]const u8, null), try worktreeMain(a, io, base));
+}
+
+test "R14: worktreeMain does not open a .git that is a named pipe" {
+    const io = std.testing.io;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "fifo");
+    const base = try tmp.dir.realPathFileAlloc(io, ".", a);
+    const root = try std.fs.path.join(a, &.{ base, "fifo" });
+    try regular_file.makePipe(try std.fs.path.join(a, &.{ root, ".git" }));
+    // Opening a pipe for reading waits for a writer: without the check this never returns.
+    try std.testing.expectEqual(@as(?[]const u8, null), try worktreeMain(a, io, root));
 }

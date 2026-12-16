@@ -108,8 +108,9 @@ pub fn childEnv(gpa: std.mem.Allocator, env: *const std.process.Environ.Map) !st
     return out;
 }
 
-/// Most commands at once; with more, `Command.spawn` fails.
-pub const max_groups = 32;
+/// Most commands at once; with more, `Command.spawn` fails. Room for the shell's foreground
+/// command and background jobs, a wave of hooks and 32 MCP servers (`runtime` asserts it).
+pub const max_groups = 96;
 
 /// The groups of the commands that run, by their leader's process id. An id is here only while
 /// its leader runs or is a zombie, so that it cannot belong to another process by now.

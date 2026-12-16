@@ -122,7 +122,8 @@ pub fn buildRequest(gpa: std.mem.Allocator, req: event.Request) ![]u8 {
             try js.write(t.name);
             try js.objectField("description");
             try js.write(t.description);
-            try js.objectField("parameters");
+            // R21: `parameters` takes an OpenAPI subset; MCP schemas need full JSON Schema.
+            try js.objectField(if (t.json_schema) "parametersJsonSchema" else "parameters");
             try rawjson.writeObjectOrEmpty(gpa, &js, t.schema_json);
             try js.endObject();
         }
@@ -510,4 +511,30 @@ test "fuzz: gemini_decode" {
     try std.testing.fuzz({}, Probe.run, .{ .corpus = &(@import("fuzz_seed").slices(.{
         "{\"candidates\":[{\"content\":{\"parts\":[{\"functionCall\":{\"name\":\"n\",\"args\":{}}}]},\"finishReason\":\"STOP\"}]}",
     }) ++ @import("fuzz_corpus").gemini_decode.*) });
+}
+
+test "R21: an MCP schema goes out whole: parametersJsonSchema for Gemini, input_schema and parameters for the others; built-in tools keep parameters" {
+    const gpa = std.testing.allocator;
+    const schema = "{\"$schema\":\"http://json-schema.org/draft-07/schema#\",\"type\":\"object\",\"$defs\":{\"p\":{\"type\":\"string\"}},\"properties\":{\"a\":{\"$ref\":\"#/$defs/p\"}},\"additionalProperties\":false}";
+    const msgs = [_]chat.Message{.{ .role = .user, .text = "hi" }};
+    const tools_ = [_]chat.ToolSpec{
+        .{ .name = "read", .description = "R", .schema_json = "{\"type\":\"object\"}" },
+        .{ .name = "mcp__s__t", .description = "[MCP s] T", .schema_json = schema, .json_schema = true },
+    };
+    const req: event.Request = .{ .model = "m", .system = "sys", .messages = &msgs, .tools = &tools_ };
+    const g = try buildRequest(gpa, req);
+    defer gpa.free(g);
+    try std.testing.expect(std.mem.indexOf(u8, g, "\"parametersJsonSchema\":" ++ schema) != null);
+    try std.testing.expect(std.mem.indexOf(u8, g, "\"parameters\":{\"type\":\"object\"}") != null);
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, g, "\"parameters\""));
+    const an = try @import("anthropic.zig").buildRequest(gpa, req);
+    defer gpa.free(an);
+    try std.testing.expect(std.mem.indexOf(u8, an, "\"input_schema\":" ++ schema) != null);
+    const oc = try @import("openai_chat.zig").buildRequest(gpa, req);
+    defer gpa.free(oc);
+    try std.testing.expect(std.mem.indexOf(u8, oc, "\"parameters\":" ++ schema) != null);
+    const or_ = try @import("openai_responses.zig").buildRequest(gpa, req, .{});
+    defer gpa.free(or_);
+    try std.testing.expect(std.mem.indexOf(u8, or_, "\"parameters\":" ++ schema) != null);
+    for ([_][]const u8{ an, oc, or_ }) |body| try std.testing.expect(std.mem.indexOf(u8, body, "parametersJsonSchema") == null);
 }
