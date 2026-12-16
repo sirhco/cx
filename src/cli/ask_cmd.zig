@@ -201,6 +201,10 @@ pub fn execute(ctx: Ctx, a: AskArgs, out: *std.Io.Writer, err: *std.Io.Writer) !
         var buf: [256]u8 = undefined;
         sinks.warning(err, skippedLine(&buf, rt.hooks.project.len, rt.hooks.projectServers())) catch {};
     }
+    // M3a R8, R10: the user's servers, and the project's when the answer above lets them. The
+    // trust goes only through `startMcp` (`hooks.projectRuns`): never `setProjectTrusted` here.
+    try rt.startMcp();
+    printMcpEvents(rt, err);
     // R28: once per run; the conversation borrows the set.
     var skill_set = try skills.find(gpa, ctx.io, rt.home, rt.root);
     defer skill_set.deinit();
@@ -214,6 +218,22 @@ pub fn execute(ctx: Ctx, a: AskArgs, out: *std.Io.Writer, err: *std.Io.Writer) !
         return 1;
     }
 
+    // M3a R12: a new session waits for starting servers before it exists, so that SIGINT
+    // meanwhile leaves no empty session behind. A resumed one waits in `prepareTools` below.
+    if (!resumed) {
+        if (ctx.handle_sigint) installCancelSignals(&rt.cancel);
+        const waited = rt.mcp.waitStarting(&rt.cancel);
+        if (ctx.handle_sigint) restoreCancelSignals();
+        printMcpEvents(rt, err);
+        waited catch |e| switch (e) {
+            error.Canceled => return e,
+            error.Cancelled => {
+                err.writeAll("cx: cancelled while MCP servers started; no session was created\n") catch {};
+                err.flush() catch {};
+                return exitCode(.cancelled);
+            },
+        };
+    }
     const conv = openConversation(rt, a, a.model orelse fallback_model orelse "", err) catch |e| switch (e) {
         error.Reported => return 1,
         else => |x| return x,
@@ -262,7 +282,26 @@ pub fn execute(ctx: Ctx, a: AskArgs, out: *std.Io.Writer, err: *std.Io.Writer) !
     };
 
     if (ctx.handle_sigint) installCancelSignals(&rt.cancel);
-    const outcome = agent.runTurn(&turn, prompt);
+    // M3a R12, R13: the first request waits for starting servers (a resumed session's wait; a
+    // new one's is over), SIGINT meanwhile cancels the turn; then the turn uses the set fixed
+    // here. Its errors become the outcome, so that the old handlers are put back below.
+    var waited = std.heap.ArenaAllocator.init(gpa);
+    defer waited.deinit();
+    const prepared = rt.prepareTools(waited.allocator(), conv);
+    printMcpEvents(rt, err);
+    const outcome: anyerror!agent.TurnResult = if (prepared) |line| run: {
+        if (line) |text| sinks.warning(err, text) catch {};
+        turn.registry = &conv.mcp.?.registry;
+        turn.mcp = conv.mcp;
+        break :run agent.runTurn(&turn, prompt);
+    } else |e| switch (e) {
+        error.OutOfMemory => error.OutOfMemory,
+        error.Canceled => error.Canceled,
+        error.Cancelled => .{ .status = .cancelled, .steps = 0, .usage = .{} },
+    };
+    // Cancelled while waiting: no request was sent, so the meta stays as it was.
+    const waited_out = if (prepared) |_| false else |_| true;
+    printMcpEvents(rt, err);
     // Once the old handlers are back, a signal ends cx at once, and nothing else would end the jobs.
     rt.tool_state.shells.killRunning(ctx.io);
     defer if (ctx.handle_sigint) restoreCancelSignals();
@@ -278,13 +317,14 @@ pub fn execute(ctx: Ctx, a: AskArgs, out: *std.Io.Writer, err: *std.Io.Writer) !
         code = exitCode(r.status);
         blocked = r.status == .blocked;
     } else |e| {
-        if (e == error.OutOfMemory) return e;
+        // The handlers are back (the `defer` above runs on this return).
+        if (e == error.OutOfMemory or e == error.Canceled) return e;
         // Most likely the output went away (a closed pipe) or the session disk failed.
         err.print("cx: the turn stopped: {t}\n", .{e}) catch {};
         err.flush() catch {};
     }
 
-    if (!blocked) conv.updateMeta(model, prompt) catch |e| {
+    if (!blocked and !waited_out) conv.updateMeta(model, prompt) catch |e| {
         err.print("cx: warning: could not update the session meta: {t}\n", .{e}) catch {};
     };
     var id_buf: [20]u8 = undefined;
@@ -304,6 +344,15 @@ pub fn execute(ctx: Ctx, a: AskArgs, out: *std.Io.Writer, err: *std.Io.Writer) !
 fn nonEmpty(s: ?[]const u8) ?[]const u8 {
     const v = s orelse return null;
     return if (v.len == 0) null else v;
+}
+
+/// M3a R29: what the servers did since the last look, as `cx: warning: MCP …` lines (the
+/// manager redacted them; `sinks.warning` cleans each of terminal controls).
+fn printMcpEvents(rt: *runtime.Runtime, err: *std.Io.Writer) void {
+    var arena = std.heap.ArenaAllocator.init(rt.gpa);
+    defer arena.deinit();
+    const lines = rt.mcp.takeEvents(arena.allocator()) catch return;
+    for (lines) |l| sinks.warning(err, l) catch {};
 }
 
 /// Prints `cx: <msg>` in one line, safe for a terminal: messages may quote repo text.

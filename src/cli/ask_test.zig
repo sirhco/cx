@@ -511,3 +511,37 @@ test "R16, R28: every run fires SessionStart with its source, attaches the conte
     const second = std.mem.indexOf(u8, starts, "\"source\":\"resume\"").?;
     try std.testing.expect(first < second);
 }
+
+test "M3a R12, R29: a server that cannot start is a warning line, and the turn goes on without it" {
+    const h = try Harness.init(text_script);
+    defer h.deinit();
+    try h.env.put("HOME", h.home);
+    try h.tmp.dir.writeFile(h.io, .{ .sub_path = "home/config.jsonc", .data = "{\"mcp\":{\"gone\":{\"type\":\"local\",\"command\":[\"/nonexistent/cx-test-server\"]}}}" });
+    const o = try h.ask_(&.{ "--model", "fake/m", "hi" }, null);
+    try std.testing.expectEqual(@as(u8, 0), o.code);
+    try std.testing.expectEqualStrings("hello from fake\n", o.out);
+    const failed = std.mem.indexOf(u8, o.err, "cx: warning: MCP gone failed: /nonexistent/cx-test-server was not found or cannot be run (/mcp)\n").?;
+    const going = std.mem.indexOf(u8, o.err, "cx: warning: MCP: going on without gone (/mcp)\n").?;
+    try std.testing.expect(failed < going);
+}
+
+test "M3a R8, R9: an untrusted project's server does not start and is named in the skipped line; --trust-project starts it" {
+    const h = try Harness.init(text_script);
+    defer h.deinit();
+    try h.env.put("PATH", "/usr/bin:/bin");
+    try h.tmp.dir.writeFile(h.io, .{ .sub_path = "repo/cx.jsonc", .data = "{\"mcp\":{\"p\":{\"type\":\"local\",\"command\":[\"/bin/sh\",\"-c\",\": > started; exec /bin/sleep 5\"],\"timeout_ms\":1000}}}" });
+    const o = try h.ask_(&.{ "--model", "fake/m", "hi" }, null);
+    try std.testing.expectEqual(@as(u8, 0), o.code);
+    try std.testing.expect(contains(o.err, "cx: warning: 1 project MCP server skipped: this project is not trusted; answer the question in cx, or pass --trust-project\n"));
+    try std.testing.expect(!contains(o.err, "going on without"));
+    try std.testing.expect(!h.exists("repo/started"));
+
+    try h.setScript(text_script);
+    const b = try h.ask_(&.{ "--trust-project", "--model", "fake/m", "hi" }, null);
+    try std.testing.expectEqual(@as(u8, 0), b.code);
+    try std.testing.expect(!contains(b.err, "skipped"));
+    try std.testing.expect(contains(b.err, "cx: warning: MCP p failed: "));
+    try std.testing.expect(contains(b.err, "cx: warning: MCP: going on without p (/mcp)\n"));
+    try std.testing.expect(h.exists("repo/started"));
+    try std.testing.expect(!h.exists("home/trusted.json"));
+}
