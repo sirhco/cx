@@ -330,6 +330,14 @@ pub fn effect(arena: std.mem.Allocator, call: chat.ToolCall, preview: ?tools.Pre
         if (p.texts) return sheet.finish();
         try sheet.put(&.{.{ .text = "too large to compare; the whole call:", .style = faint }}, &.{}, "");
     }
+    // M3a R24: an MCP call's server, tool and arguments, written out.
+    if (tools.mcp_tools.splitName(call.name)) |n| {
+        for ([_][2][]const u8{ .{ "server: ", n.server }, .{ "tool: ", n.tool }, .{ "arguments: ", try cutArgs(arena, call.args_json) } }) |row| {
+            const a = sheet.start();
+            try sheet.putValue(row[0], try written.text(a, row[1]));
+        }
+        return sheet.finish();
+    }
     // Keys and the main argument stay until the end.
     var held = std.heap.ArenaAllocator.init(arena);
     const args = try parse(held.allocator(), call.name, call.args_json) orelse {
@@ -349,6 +357,17 @@ pub fn effect(arena: std.mem.Allocator, call: chat.ToolCall, preview: ?tools.Pre
     sheet.more += args.more;
     sheet.uncounted = args.more > 0;
     return sheet.finish();
+}
+
+/// The most bytes of an MCP call's arguments that the question shows (M3a R24).
+const max_mcp_args_bytes = 2048;
+
+/// The first `max_mcp_args_bytes` of `args`, at a character's start, then "…".
+fn cutArgs(arena: std.mem.Allocator, args: []const u8) ![]const u8 {
+    if (args.len <= max_mcp_args_bytes) return args;
+    var end: usize = max_mcp_args_bytes;
+    while (end > 0 and args[end] & 0xC0 == 0x80) end -= 1;
+    return std.mem.concat(arena, u8, &.{ args[0..end], "…" });
 }
 
 /// How many rows at the start of an `effect` say that a part of it was left out.
@@ -1043,4 +1062,19 @@ test "R14: only labels and titles of cx start in the first column" {
     try std.testing.expectEqualStrings("  stop job 3\n", try promptOf(a, "shell", "{\"command\":\"stop job 3\"}", null, 40));
     try std.testing.expectEqualStrings("stop job 3\naction: stop\nid: 3\n", try promptOf(a, "shell", "{\"action\":\"stop\",\"id\":3}", null, 40));
     try std.testing.expectEqualStrings("  123456789 \n  id: 1\nid: 2\n", try promptOf(a, "shell", "{\"command\":\"123456789 id: 1\",\"id\":2}", null, 12));
+}
+
+test "M3a R24: the question for an MCP call shows its server, its tool and its arguments, cut at 2 KiB" {
+    const a = TestArena.init();
+    defer TestArena.arena.deinit();
+    const rows = try shown(a, try effect(a, .{ .id = "", .name = "mcp__github__list_issues", .args_json = "{\"q\":\"a\\u001b[2Jb\"}" }, null, 80));
+    try std.testing.expectEqualStrings("server: github\ntool: list_issues\narguments: {\"q\":\"a\\u001b[2Jb\"}\n", rows);
+    // A raw ESC (no JSON escape) is written out, never sent to the terminal.
+    const raw = try shown(a, try effect(a, .{ .id = "", .name = "mcp__github__x", .args_json = "{\"q\":\"a\x1b[2Jb\"}" }, null, 80));
+    try std.testing.expectEqualStrings("server: github\ntool: x\narguments: {\"q\":\"a\\x1b[2Jb\"}\n", raw);
+    const big = try a.alloc(u8, 3000);
+    @memset(big, 'x');
+    const long = try shown(a, try effect(a, .{ .id = "", .name = "mcp__s__t", .args_json = big }, null, 80));
+    try std.testing.expect(std.mem.indexOf(u8, long, "…") != null);
+    try std.testing.expectEqual(@as(usize, 2048), std.mem.count(u8, long, "x"));
 }

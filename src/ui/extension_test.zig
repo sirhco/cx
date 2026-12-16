@@ -536,3 +536,115 @@ test "M3a R7: a project whose only servers are disabled or skipped, and that has
     defer asked.deinit();
     try expect(asked.ui.app.trusting);
 }
+
+const runtime = @import("../runtime/runtime.zig");
+const mcp_commands = @import("mcp_commands.zig");
+
+const mcp_views = [_]runtime.McpView{.{ .name = "gh", .project = false, .source = "/h/c.jsonc", .state = .ready, .reason = "", .local = true }};
+
+test "M3a R28: /mcp lists the servers; a chosen one asks for its detail; Reconnect and Back act; the trust row opens the question" {
+    var h = Harness.init();
+    defer h.deinit();
+    try h.app.loaded("fake/m", h.now);
+    try h.typed("/mcp\r");
+    try expect(h.action().? == .list_mcp);
+    try h.app.showMcp(&mcp_views, null);
+    _ = try h.screen();
+    try h.typed("\r");
+    const chosen = h.action().?;
+    defer gpa.free(chosen.mcp_server);
+    try std.testing.expectEqualStrings("gh", chosen.mcp_server);
+    try h.app.showMcpServer("MCP gh (user, /h/c.jsonc): ready", "gh", true);
+    _ = try h.screen(); // the detail is a note: it goes to the transcript
+    try expect(contains(h.transcript.items, "MCP gh (user, /h/c.jsonc): ready"));
+    try h.typed("\r"); // Reconnect is the first row
+    const again = h.action().?;
+    defer gpa.free(again.reconnect);
+    try std.testing.expectEqualStrings("gh", again.reconnect);
+    try h.app.showMcpServer("MCP gh (project, /r/cx.jsonc): not trusted", "gh", false);
+    _ = try h.screen();
+    try h.typed("\r"); // only Back
+    try expect(h.action().? == .list_mcp);
+    try h.app.showMcp(&mcp_views, false);
+    _ = try h.screen();
+    try h.typed("\x1b[B");
+    _ = try h.screen();
+    try h.typed("\r");
+    try expect(h.app.list.?.of == .trust);
+    try expect(h.app.list.?.picker.selected == 1); // not trusted now
+    try h.app.showMcp(&.{}, null);
+    _ = try h.screen();
+    try expect(contains(h.transcript.items, mcp_commands.no_servers_text));
+}
+
+test "M3a R8, R29: Trust starts the project's server, and its failure is a dim line" {
+    const t = try TestUi.initFiles("{\"text\":\"Done.\"}\n", "{\"model\":\"fake/m\"}", null, &.{.{
+        "repo/cx.jsonc",
+        \\{"mcp":{"p":{"type":"local","command":["/bin/sh","-c",": > started; exec /bin/sleep 5"],"timeout_ms":500}}}
+    }});
+    defer t.deinit();
+    const ui = &t.ui;
+    const rt = ui.rt.?;
+    const io = std.testing.io;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const started = try std.fs.path.join(arena.allocator(), &.{ rt.root, "started" });
+    try expect(ui.app.trusting);
+    try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(io, started, .{}));
+    try ui.paint();
+    try t.typed("\x1b[A", ui.now());
+    try ui.paint(); // Enter takes only a row that a frame showed
+    try t.typed("\r", ui.now() + prompt_mod.guard_ms); // Trust
+    try ui.act();
+    var i: usize = 0;
+    while (true) : (i += 1) {
+        try ui.takeMcpEvents();
+        if (try dimIn(ui, "MCP p failed: no answer within 500 ms (/mcp)")) break;
+        if (i == 500) return error.NoLine;
+        try io.sleep(.fromMilliseconds(10), .awake);
+    }
+    try std.Io.Dir.cwd().access(io, started, .{});
+}
+
+const bridge = @import("bridge.zig");
+const run_mod = @import("run.zig");
+
+const slow_server_config = "{\"model\":\"fake/m\",\"mcp\":{\"slow\":{\"type\":\"local\",\"command\":[\"/bin/sleep\",\"30\"],\"timeout_ms\":60000}}}";
+
+test "M3a R12: the first turn waits for a starting server before its session exists, and Esc leaves no session" {
+    const io = std.testing.io;
+    const t = try TestUi.initWith("{\"text\":\"never\"}\n", slow_server_config, null);
+    defer t.deinit();
+    const ui = &t.ui;
+    const rt = ui.rt.?;
+    rt.cancel.store(false, .release);
+    var task = try io.concurrent(run_mod.Ui.turnTask, .{ ui, try gpa.dupe(u8, "go"), try gpa.dupe(u8, "fake/m") });
+    // The server never answers: the turn waits, and no session is created meanwhile.
+    try io.sleep(.fromMilliseconds(300), .awake);
+    try expect(@atomicLoad(?*@import("../runtime/runtime.zig").Conversation, &ui.conv, .acquire) == null);
+    rt.cancel.store(true, .release); // Esc
+    task.await(io);
+    var items: std.ArrayList(bridge.Item) = .empty;
+    defer items.deinit(gpa);
+    defer for (items.items) |*i| i.deinit();
+    try std.testing.expectEqual(bridge.Outcome{ .status = .cancelled }, try t.end(&items));
+    try expect(ui.conv == null);
+}
+
+test "M3a R12: a server that failed is named in a dim line, and the turn goes on" {
+    const t = try TestUi.initWith("{\"text\":\"Done.\"}\n", "{\"model\":\"fake/m\",\"mcp\":{\"gone\":{\"type\":\"local\",\"command\":[\"/nonexistent/cx-test-server\"]}}}", null);
+    defer t.deinit();
+    const ui = &t.ui;
+    ui.rt.?.cancel.store(false, .release);
+    run_mod.Ui.turnTask(ui, try gpa.dupe(u8, "go"), try gpa.dupe(u8, "fake/m"));
+    var items: std.ArrayList(bridge.Item) = .empty;
+    defer items.deinit(gpa);
+    defer for (items.items) |*i| i.deinit();
+    try std.testing.expectEqual(bridge.Outcome{ .status = .done }, try t.end(&items));
+    var said = false;
+    for (items.items) |i| if (i.what == .hook_notice and contains(i.what.hook_notice, "MCP: going on without gone (/mcp)")) {
+        said = true;
+    };
+    try expect(said);
+    try expect(ui.conv != null and ui.conv.?.mcp != null);
+}

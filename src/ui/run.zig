@@ -13,6 +13,7 @@ const skills_mod = @import("../skills/skills.zig");
 const app_mod = @import("app.zig");
 const bridge = @import("bridge.zig");
 const extension_commands = @import("extension_commands.zig");
+const mcp_commands = @import("mcp_commands.zig");
 const keys = @import("keys.zig");
 const permission_commands = @import("permission_commands.zig");
 const picker = @import("picker.zig");
@@ -118,6 +119,11 @@ pub const Load = struct {
         };
         l.rt = rt;
         if (o.mode) |m| rt.permissions.setMode(m);
+        // M3a R8, R10: after the first paint, as everything here (on macOS, collecting the
+        // provider secrets may run `security`). A dim line wakes the loop: the pipe's write end
+        // is non-blocking, and `leave` shuts the servers down before it closes the pipe.
+        rt.mcp.wake = .{ .ctx = @constCast(l.tty.?), .f = Ui.wake };
+        try rt.startMcp();
         l.warnings = warn.written();
         var diag: runtime.conversation.Diag = .{};
         const choice: ?runtime.Conversation.Choice = if (o.cont) .newest else if (o.resume_id) |id| .{ .id = id } else null;
@@ -256,6 +262,7 @@ pub const Ui = struct {
             if (ui.bridge != null) {
                 const ran = ui.turn != null;
                 try ui.drain();
+                try ui.takeMcpEvents();
                 if (ran and ui.turn == null) ui.startWalk(); // it may have made files
             }
             try ui.act();
@@ -546,6 +553,18 @@ pub const Ui = struct {
                 try ui.app.showHooks(.{ .user = rt.hooks.user, .project = rt.hooks.project, .runs_project = rt.hooks.projectRuns(ui.o.io), .has_servers = rt.hooks.projectServers() > 0 });
             },
             .list_skills => try ui.app.showSkills(&ui.skills),
+            .list_mcp => try ui.showMcp(),
+            .mcp_server => |name| {
+                defer ui.o.gpa.free(name);
+                try ui.showMcpServer(name);
+            },
+            .reconnect => |name| {
+                defer ui.o.gpa.free(name);
+                if (ui.rt.?.mcp.reconnect(name))
+                    try ui.app.noteFmt("MCP {s}: connecting again", .{name}, .{ .fg = .gray })
+                else
+                    try ui.app.noteFmt("MCP {s} cannot be reconnected now", .{name}, .{ .fg = .yellow });
+            },
             .compact => |focus| try ui.startCompact(focus),
             .cancel => ui.cancelTurn(),
             .quit => ui.quitting = true,
@@ -624,6 +643,8 @@ pub const Ui = struct {
         const rt = ui.rt.?;
         rt.hooks.setProjectRuns(ui.o.io, yes);
         rt.trust_answer = yes;
+        // M3a R8: Trust starts the project's servers; Don't trust stops them. The only caller.
+        rt.mcp.setProjectTrusted(yes);
         const servers = rt.hooks.projectServers() > 0;
         const what = if (yes)
             (if (servers) "this project's hooks run, and its MCP servers start" else "this project's hooks run")
@@ -637,6 +658,32 @@ pub const Ui = struct {
             return ui.app.noteFmt("{s} until cx ends, but the answer could not be stored: {t}", .{ what, e }, .{ .fg = .red });
         };
         try ui.app.note(what, .{ .fg = .gray });
+    }
+
+    /// M3a R28: the servers, and the trust choice when the project has hooks or servers.
+    fn showMcp(ui: *Ui) !void {
+        const rt = ui.rt.?;
+        var arena = std.heap.ArenaAllocator.init(ui.o.gpa);
+        defer arena.deinit();
+        const runs: ?bool = if (rt.hooks.hasProject()) rt.hooks.projectRuns(ui.o.io) else null;
+        try ui.app.showMcp(try rt.mcp.views(arena.allocator()), runs);
+    }
+
+    fn showMcpServer(ui: *Ui, name: []const u8) !void {
+        const rt = ui.rt.?;
+        var arena = std.heap.ArenaAllocator.init(ui.o.gpa);
+        defer arena.deinit();
+        const a = arena.allocator();
+        for (try rt.mcp.views(a)) |v| if (std.mem.eql(u8, v.name, name))
+            return ui.app.showMcpServer(try mcp_commands.detailText(a, v), name, mcp_commands.canReconnect(v));
+    }
+
+    /// M3a R29: the servers' lines since the last look, dim.
+    pub fn takeMcpEvents(ui: *Ui) !void {
+        const rt = ui.rt orelse return;
+        var arena = std.heap.ArenaAllocator.init(ui.o.gpa);
+        defer arena.deinit();
+        for (try rt.mcp.takeEvents(arena.allocator())) |line| try ui.app.note(line, .{ .fg = .gray });
     }
 
     fn listSessions(ui: *Ui) !void {
@@ -727,6 +774,11 @@ pub const Ui = struct {
         // R30: the skill's body with the text after its name; the log and the UI show the line.
         const text: []const u8 = if (!ui.turn_skill) prompt else (try ui.expandSkill(arena.allocator(), surface, prompt)) orelse return .{ .status = .failed };
         if (ui.conv == null) {
+            // M3a R12: before the session exists, so that Esc leaves none behind.
+            rt.mcp.waitStarting(&rt.cancel) catch |e| switch (e) {
+                error.Canceled => return e,
+                error.Cancelled => return .{ .status = .cancelled },
+            };
             var diag: runtime.conversation.Diag = .{};
             const conv = runtime.Conversation.start(&rt.store, rt.root, .{ .new = model }, &diag) catch |e| switch (e) {
                 error.Canceled, error.OutOfMemory => |x| return x, // `diag` has no text
@@ -740,6 +792,13 @@ pub const Ui = struct {
             @atomicStore(?*runtime.Conversation, &ui.conv, conv, .release);
         }
         const conv = ui.conv.?;
+        // M3a R12, R13: the set of a new or a resumed conversation is fixed at its first turn,
+        // on this task, after `startMcp` (the `Load` task ran it before any turn could start).
+        const going_on = rt.prepareTools(arena.allocator(), conv) catch |e| switch (e) {
+            error.OutOfMemory, error.Canceled => |x| return x,
+            error.Cancelled => return .{ .status = .cancelled },
+        };
+        if (going_on) |line| surface.onHookWarning(line);
         var turn = ui.turnFor(conv, surface, model);
         const r = agent.runTurnShown(&turn, text, if (ui.turn_skill) prompt else null);
         if (r) |res| {
@@ -774,7 +833,9 @@ pub const Ui = struct {
             .env = ui.o.env,
             .cfg = &rt.cfg,
             .gw = &rt.gw,
-            .registry = &rt.registry,
+            // M3a R13: both from the conversation's set, together.
+            .registry = if (conv.mcp) |s| &s.registry else &rt.registry,
+            .mcp = conv.mcp,
             .session = conv.sess,
             .history = &conv.history,
             .history_arena = conv.arena.allocator(),
@@ -861,6 +922,10 @@ pub const Ui = struct {
         }
         // Before the old handlers are back: from then on a signal ends cx at once.
         if (ui.rt) |rt| rt.tool_state.shells.killRunning(ui.o.io);
+        // M3a R17: the servers end before `closeTty` closes the wake pipe that `rt.mcp.wake`
+        // writes to; `shutdown` clears `wake` under the manager's lock, so a connect or reader
+        // task that still runs never writes to a closed or reused descriptor. About 600 ms.
+        if (ui.rt) |rt| rt.mcp.shutdown();
         // It may hang on the disk, and uses the runtime.
         const walk_ended = ui.waitForWalk(began + ui.walk_grace_ms);
         ui.lastPaint();

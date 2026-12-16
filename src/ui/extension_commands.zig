@@ -56,8 +56,10 @@ pub fn trustText(a: std.mem.Allocator, project: []const config.Hook, servers: []
     return out.items;
 }
 
-/// `MCP <name> (local): <command>`, then `cwd: …` and `env: A=1 …` when set, or
-/// `MCP <name> (remote): <url>`; the first two lines, each cut at `max_line_bytes`.
+/// `MCP <name> (local): <command>`, then `env: A=1 …` and `cwd: …` when set, or
+/// `MCP <name> (remote): <url>`; the first two lines, each cut at `max_line_bytes`. `env` comes
+/// before `cwd`: what it sets (`LD_PRELOAD`, `NODE_OPTIONS`) can run code, and must not be the
+/// line that the cut hides.
 fn writeServer(a: std.mem.Allocator, out: *std.ArrayList(u8), s: config.McpServer) error{OutOfMemory}!void {
     var lines: std.ArrayList([]const u8) = .empty;
     switch (s.kind) {
@@ -66,13 +68,13 @@ fn writeServer(a: std.mem.Allocator, out: *std.ArrayList(u8), s: config.McpServe
             try head.print(a, "MCP {s} (local):", .{s.name});
             for (l.command) |c| try head.print(a, " {s}", .{try shown(a, c)});
             try lines.append(a, head.items);
-            if (l.cwd) |c| try lines.append(a, try std.fmt.allocPrint(a, "cwd: {s}", .{try shown(a, c)}));
             if (l.env.len > 0) {
                 var env: std.ArrayList(u8) = .empty;
                 try env.appendSlice(a, "env:");
-                for (l.env) |e| try env.print(a, " {s}={s}", .{ e.name, try shown(a, e.value) });
+                for (l.env) |e| try env.print(a, " {s}={s}", .{ try shown(a, e.name), try shown(a, e.value) });
                 try lines.append(a, env.items);
             }
+            if (l.cwd) |c| try lines.append(a, try std.fmt.allocPrint(a, "cwd: {s}", .{try shown(a, c)}));
         },
         .remote => |r| try lines.append(a, try std.fmt.allocPrint(a, "MCP {s} (remote): {s}", .{ s.name, try shown(a, r.url) })),
     }
@@ -317,11 +319,14 @@ test "M3a R7: the question lists servers with controls written out, two lines ea
     try std.testing.expectEqualStrings(trust_intro ++ "\n" ++
         "Stop *: true\n" ++
         "MCP gh (local): npx -y gh\\x1b[8m-mcp\n" ++
-        "    cwd: tools…\n" ++
+        "    env: A=1 B=x y…\n" ++
         "MCP web (remote): https://h/m\n" ++
         full_commands_text, try trustText(a, &.{hook}, &servers));
     const plain = [_]config.McpServer{.{ .name = "p", .kind = .{ .local = .{ .command = &.{"srv"}, .env = &.{.{ .name = "K", .value = "v" }} } }, .source = "/p/cx.jsonc", .project = true }};
     try std.testing.expect(std.mem.indexOf(u8, try trustText(a, &.{}, &plain), "MCP p (local): srv\n    env: K=v\n") != null);
+    // The env that can run code is never the line the cut hides behind `cwd`.
+    const preload = [_]config.McpServer{.{ .name = "p", .kind = .{ .local = .{ .command = &.{"srv"}, .env = &.{.{ .name = "LD_PRELOAD", .value = "./x.so" }}, .cwd = "tools" } }, .source = "/p/cx.jsonc", .project = true }};
+    try std.testing.expect(std.mem.indexOf(u8, try trustText(a, &.{}, &preload), "MCP p (local): srv\n    env: LD_PRELOAD=./x.so…\n") != null);
     const hooks_: [9]config.Hook = @splat(hook);
     const text = try trustText(a, &hooks_, &servers);
     // `trust_intro` says "MCP servers" too: count the item lines only.

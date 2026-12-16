@@ -881,3 +881,11 @@ test "R20: a list ends with the session, and Ctrl-C leaves a stuck turn from a l
         h.app.stopping = null;
     }
 }
+
+test "M3a R24: /permissions lists an approval of one MCP tool" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const items = try entryItems(arena.allocator(), &.{.{ .scope = .project, .approval = .{ .tool = "mcp__gh__list_issues" } }});
+    try std.testing.expectEqualStrings("the MCP tool mcp__gh__list_issues", items[1].label);
+    try std.testing.expectEqualStrings("this project · ", items[1].lead);
+}

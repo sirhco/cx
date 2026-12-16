@@ -11,6 +11,7 @@ const config = @import("../config/config.zig");
 const skills = @import("../skills/skills.zig");
 const bridge = @import("bridge.zig");
 const extension_commands = @import("extension_commands.zig");
+const mcp_commands = @import("mcp_commands.zig");
 const cards = @import("cards.zig");
 const commands = @import("commands.zig");
 const editor_mod = @import("editor.zig");
@@ -80,13 +81,19 @@ pub const Action = union(enum) {
     list_hooks,
     /// Pass the skills to `App.showSkills`.
     list_skills,
+    /// Pass the MCP servers to `App.showMcp` (M3a R28).
+    list_mcp,
+    /// Pass this server's detail to `App.showMcpServer`. Owned.
+    mcp_server: []u8,
+    /// Connect this server again (M3a R20). Owned.
+    reconnect: []u8,
 
     fn deinit(a: Action, gpa: std.mem.Allocator) void {
         switch (a) {
-            .send, .read_output, .open_session, .compact, .skill => |t| gpa.free(t),
+            .send, .read_output, .open_session, .compact, .skill, .mcp_server, .reconnect => |t| gpa.free(t),
             .answer => |x| if (x.answer == .text) gpa.free(x.answer.text),
             .forget => |f| f.deinit(),
-            .cancel, .quit, .abandon, .clear, .list_sessions, .set_mode, .list_permissions, .trust, .list_hooks, .list_skills => {},
+            .cancel, .quit, .abandon, .clear, .list_sessions, .set_mode, .list_permissions, .trust, .list_hooks, .list_skills, .list_mcp => {},
         }
     }
 };
@@ -188,7 +195,19 @@ pub const App = struct {
     const List = struct {
         picker: picker.Picker,
         /// Lists in the order of the items; before `approvals` there is one to keep all.
-        of: union(enum) { models, sessions: []const []const u8, modes, full_access, approvals: []const permission_commands.Entry, trust },
+        of: union(enum) {
+            models,
+            sessions: []const []const u8,
+            modes,
+            full_access,
+            approvals: []const permission_commands.Entry,
+            trust,
+            /// The servers' names, in the order of the rows; a row after them is the trust choice,
+            /// which opens at `runs` (M3a R28).
+            mcp_servers: struct { names: []const []const u8, runs: bool },
+            /// The server whose `Reconnect`/`Back` this is.
+            mcp_actions: []const u8,
+        },
         /// The user has seen the row that is chosen now.
         seen: bool = false,
         /// The first frame that showed the list was on the terminal then.
@@ -474,7 +493,7 @@ pub const App = struct {
                 if (app.phase == .loading) return app.say("cx is still loading", now);
                 if (app.phase == .running) return app.say(turn_runs_text, now);
             },
-            .mode, .permissions, .hooks, .skills => if (app.phase == .loading) return app.say("cx is still loading", now),
+            .mode, .permissions, .hooks, .skills, .mcp => if (app.phase == .loading) return app.say("cx is still loading", now),
             .cost, .help, .quit => {},
         }
         var arena = std.heap.ArenaAllocator.init(app.gpa);
@@ -502,6 +521,7 @@ pub const App = struct {
             .permissions => try app.actions.append(app.gpa, .list_permissions),
             .hooks => try app.actions.append(app.gpa, .list_hooks),
             .skills => try app.actions.append(app.gpa, .list_skills),
+            .mcp => try app.actions.append(app.gpa, .list_mcp),
             .clear => try app.actions.append(app.gpa, .clear),
             .@"resume" => try app.actions.append(app.gpa, .list_sessions),
             .compact => |focus| {
@@ -608,6 +628,12 @@ pub const App = struct {
                     app.closeList();
                     return app.chooseMode(m);
                 }
+                // M3a R28: the trust row of `/mcp` opens the question in the list's place.
+                if (l.of == .mcp_servers and i >= l.of.mcp_servers.names.len) {
+                    const runs = l.of.mcp_servers.runs;
+                    app.closeList();
+                    return app.openTrust(if (runs) 0 else 1);
+                }
                 defer app.closeList();
                 switch (l.of) {
                     .modes => unreachable,
@@ -624,6 +650,16 @@ pub const App = struct {
                         errdefer f.deinit();
                         try app.actions.append(app.gpa, .{ .forget = f });
                     },
+                    .mcp_servers => |s| {
+                        const own = try app.gpa.dupe(u8, s.names[i]);
+                        errdefer app.gpa.free(own);
+                        try app.actions.append(app.gpa, .{ .mcp_server = own });
+                    },
+                    .mcp_actions => |name| if (std.mem.eql(u8, l.picker.items[i].label, mcp_commands.actions[0].label)) {
+                        const own = try app.gpa.dupe(u8, name);
+                        errdefer app.gpa.free(own);
+                        try app.actions.append(app.gpa, .{ .reconnect = own });
+                    } else try app.actions.append(app.gpa, .list_mcp),
                     .trust => {
                         try app.actions.append(app.gpa, .{ .trust = i == 0 });
                         if (app.trusting) {
@@ -656,7 +692,7 @@ pub const App = struct {
         app.trusting = true;
     }
 
-    fn openTrust(app: *App, selected: usize) !void {
+    pub fn openTrust(app: *App, selected: usize) !void {
         var p = try picker.Picker.init(app.gpa, extension_commands.trust_title, &extension_commands.trust_items);
         p.filters = false;
         p.selected = selected;
@@ -677,6 +713,30 @@ pub const App = struct {
         var arena = std.heap.ArenaAllocator.init(app.gpa);
         defer arena.deinit();
         try app.note(try extension_commands.skillsText(arena.allocator(), set), .{});
+    }
+
+    /// M3a R28: the servers, and the trust choice when the project has hooks or servers.
+    pub fn showMcp(app: *App, views: []const runtime.McpView, trust: ?bool) !void {
+        if (views.len == 0 and trust == null) return app.note(mcp_commands.no_servers_text, .{});
+        var arena = std.heap.ArenaAllocator.init(app.gpa);
+        defer arena.deinit();
+        var p = try picker.Picker.init(app.gpa, mcp_commands.title, try mcp_commands.serverItems(arena.allocator(), views, trust != null));
+        errdefer p.deinit();
+        const names = try p.arena.allocator().alloc([]const u8, views.len);
+        for (names, views) |*n, v| n.* = try p.arena.allocator().dupe(u8, v.name);
+        app.closeList();
+        app.list = .{ .picker = p, .of = .{ .mcp_servers = .{ .names = names, .runs = trust orelse false } } };
+    }
+
+    /// M3a R28: one server's detail, then `Reconnect` (when it is offered) and `Back`.
+    pub fn showMcpServer(app: *App, text: []const u8, name: []const u8, reconnect: bool) !void {
+        try app.note(text, .{});
+        var p = try picker.Picker.init(app.gpa, mcp_commands.title, if (reconnect) &mcp_commands.actions else mcp_commands.actions[1..]);
+        errdefer p.deinit();
+        p.filters = false;
+        const own = try p.arena.allocator().dupe(u8, name);
+        app.closeList();
+        app.list = .{ .picker = p, .of = .{ .mcp_actions = own } };
     }
 
     /// The skills that `/` completes and `/<name>` sends (R28, R30). A built-in command of the

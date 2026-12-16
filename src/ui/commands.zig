@@ -24,6 +24,8 @@ pub const Command = union(enum) {
     hooks,
     /// List the skills (M2c R31).
     skills,
+    /// List the MCP servers (M3a R28).
+    mcp,
     /// The rest of the line: what the summary should keep in view. May be empty.
     compact: []const u8,
     /// Looks like a command and is none.
@@ -43,7 +45,7 @@ pub fn parse(text: []const u8) ?Command {
     if (std.mem.eql(u8, name, "model")) return .{ .model = arg };
     if (std.mem.eql(u8, name, "mode")) return .{ .mode = arg };
     if (arg != null) return .unknown;
-    inline for (.{ "clear", "resume", "cost", "help", "quit", "permissions", "hooks", "skills" }) |n| if (std.mem.eql(u8, name, n)) return @field(Command, n);
+    inline for (.{ "clear", "resume", "cost", "help", "quit", "permissions", "hooks", "skills", "mcp" }) |n| if (std.mem.eql(u8, name, n)) return @field(Command, n);
     return .unknown;
 }
 
@@ -58,6 +60,7 @@ pub const help_text =
     \\/permissions             show rules and remembered approvals, and remove an approval
     \\/hooks                   list hooks, and trust or distrust this project's hooks
     \\/skills                  list skills; /<skill> [text] sends one with your text
+    \\/mcp                     list MCP servers, reconnect one, and trust or distrust this project
     \\/compact [focus]         summarise older messages to free context; focus says what to keep
     \\/clear                   start a new session
     \\/resume                  go on with another session of this project
@@ -761,4 +764,13 @@ test "R9, R31: /hooks and /skills are commands without an argument, and /help li
     try std.testing.expect(std.mem.indexOf(u8, help_text, "/hooks") != null);
     try std.testing.expect(std.mem.indexOf(u8, help_text, "/skills") != null);
     try std.testing.expect(std.mem.indexOf(u8, help_text, "/<skill> [text]") != null);
+}
+
+test "M3a R28: /mcp is a command without an argument, in /help and in / completion" {
+    try std.testing.expect(parse("/mcp").? == .mcp);
+    try std.testing.expect(parse("/mcp x").? == .unknown);
+    try std.testing.expect(std.mem.indexOf(u8, help_text, "/mcp ") != null);
+    for (@import("complete.zig").commands) |c| {
+        if (std.mem.eql(u8, c, "/mcp")) break;
+    } else return error.NotCompleted;
 }

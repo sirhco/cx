@@ -35,5 +35,6 @@ test {
     _ = @import("run.zig");
     _ = @import("run_test.zig");
     _ = @import("extension_commands.zig");
+    _ = @import("mcp_commands.zig");
     _ = @import("extension_test.zig");
 }

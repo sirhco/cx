@@ -18,6 +18,9 @@ const mcp = @import("../mcp/mcp.zig");
 pub const conversation = @import("conversation.zig");
 pub const Conversation = conversation.Conversation;
 pub const Ledger = @import("ledger.zig").Ledger;
+/// What `/mcp` shows of a server (M3a R28), and its state.
+pub const McpView = mcp.manager.View;
+pub const McpState = mcp.manager.State;
 
 pub const Runtime = struct {
     /// Must be thread-safe: concurrent tools allocate from it (see `agent.Turn.gpa`).

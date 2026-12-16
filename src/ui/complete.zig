@@ -12,7 +12,7 @@ pub const max_rows = 8;
 pub const Mention = struct { at: usize, query: []const u8 };
 
 /// What `/` completes, in the order of `/help`.
-pub const commands = [_][]const u8{ "/model", "/mode", "/permissions", "/hooks", "/skills", "/compact", "/clear", "/resume", "/cost", "/help", "/quit" };
+pub const commands = [_][]const u8{ "/model", "/mode", "/permissions", "/hooks", "/skills", "/mcp", "/compact", "/clear", "/resume", "/cost", "/help", "/quit" };
 
 /// A skill that `/` completes after the commands (R30): its name without `/`, and its
 /// description on one line.
@@ -387,7 +387,7 @@ test "R22: slash commands complete, /compact among them" {
     e.clear();
     _ = try e.insert("/m");
     c.update(&e);
-    try std.testing.expectEqual(@as(usize, 2), c.len); // /model, /mode
+    try std.testing.expectEqual(@as(usize, 3), c.len); // /model, /mode, /mcp
     try std.testing.expect(try c.key(&e, .{ .code = .down }));
     try std.testing.expect(try c.key(&e, .{ .code = .enter }));
     try std.testing.expectEqualStrings("/mode ", e.text.items);
