@@ -1,0 +1,425 @@
+//! Tests of the trust question, `/hooks`, `/skills` and `/<skill>` in the UI (M2c R7–R9, R16,
+//! R22, R28, R30, R31).
+const std = @import("std");
+const config = @import("../config/config.zig");
+const hooks = @import("../hooks/hooks.zig");
+const ext = @import("extension_commands.zig");
+const test_ui = @import("test_ui.zig");
+const Harness = test_ui.Harness;
+const TestUi = test_ui.TestUi;
+
+const expect = std.testing.expect;
+const gpa = std.testing.allocator;
+
+fn contains(hay: []const u8, needle: []const u8) bool {
+    return std.mem.indexOf(u8, hay, needle) != null;
+}
+
+fn hook(event: config.HookEvent, command: []const u8) config.Hook {
+    return .{ .event = event, .command = command, .source = "/p/cx.jsonc" };
+}
+
+const project = [_]config.Hook{hook(.SessionStart, "echo hi")};
+
+test "R7: the trust question waits for its answer, and so does a message typed before it" {
+    var h = Harness.init();
+    defer h.deinit();
+    try h.typed("early\r"); // still loading: it waits
+    try h.app.askTrust(&project);
+    try h.app.loaded("fake/m", h.now);
+    try expect(h.action() == null);
+    try h.has(ext.trust_title);
+    try h.has("Don't trust");
+    try expect(contains(h.transcript.items, "SessionStart *: echo hi"));
+    try h.typed("\r");
+    const a = h.action().?;
+    try expect(a == .trust and a.trust);
+    try h.sent("early");
+    try expect(h.app.list == null and !h.app.trusting);
+}
+
+test "R7: Don't trust, and a question closed without an answer" {
+    for ([_][]const u8{ "\x1b[B", "\x1b" }) |keys| {
+        var h = Harness.init();
+        defer h.deinit();
+        try h.typed("early\r");
+        try h.app.askTrust(&project);
+        try h.app.loaded("fake/m", h.now);
+        _ = try h.screen();
+        try h.typed(keys);
+        if (keys.len > 1) {
+            // Enter takes only a row that a frame showed as the chosen one (`listKey`'s `seen`).
+            try h.typed("\r");
+            try expect(h.action() == null);
+            _ = try h.screen();
+            try h.typed("\r");
+            const a = h.action().?;
+            try expect(a == .trust and !a.trust);
+        } else {
+            _ = try h.screen();
+            // The transcript has one line per row, and the text is wider than the harness.
+            try expect(contains(h.transcript.items, ext.no_answer_text[0..42]));
+        }
+        try h.sent("early");
+        try expect(h.action() == null);
+    }
+}
+
+test "R9: /hooks lists the hooks, and its question starts at the current answer" {
+    var h = Harness.init();
+    defer h.deinit();
+    try h.app.loaded("fake/m", h.now);
+    try h.typed("/hooks\r");
+    try expect(h.action().? == .list_hooks);
+    try h.app.showHooks(.{ .user = &.{}, .project = &project, .runs_project = false });
+    try h.has(ext.trust_title);
+    try expect(contains(h.transcript.items, "project hooks (not trusted: they do not run):"));
+    try h.typed("\r"); // "Don't trust" is chosen: the current answer
+    const a = h.action().?;
+    try expect(a == .trust and !a.trust);
+    try h.app.showHooks(.{ .user = &.{}, .project = &.{}, .runs_project = false });
+    _ = try h.screen();
+    try expect(h.app.list == null);
+    try expect(contains(h.transcript.items, ext.no_hooks_text));
+}
+
+test "R30: /<skill> [text] sends the skill's line; // and unknown names do not, a built-in wins" {
+    var h = Harness.init();
+    defer h.deinit();
+    try h.app.loaded("fake/m", h.now);
+    try h.app.setSkills(&.{ .{ .name = "deploy", .description = "Deploys the app" }, .{ .name = "help", .description = "never offered" } });
+    try h.typed("/dep");
+    try h.has("/deploy");
+    try h.has("Deploys the app");
+    try h.typed("\t");
+    try std.testing.expectEqualStrings("/deploy ", h.app.editor.text.items);
+    try h.typed("now\r");
+    const a = h.action().?;
+    defer gpa.free(a.skill);
+    try std.testing.expectEqualStrings("/deploy now", a.skill);
+    _ = try h.screen();
+    try expect(contains(h.transcript.items, "> /deploy now"));
+    try h.app.turnEnded(.{ .status = .done }, h.now);
+    try h.typed("//deploy now\r");
+    try h.sent("/deploy now");
+    try h.app.turnEnded(.{ .status = .done }, h.now);
+    try h.typed("/help\r");
+    try expect(h.action() == null); // the built-in printed its list
+    try h.typed("/nope\r");
+    try h.has("no such command");
+    try expect(h.action() == null);
+}
+
+test "R28, R30: a skill typed while loading is sent once the skills are known; another /word comes back" {
+    {
+        var h = Harness.init();
+        defer h.deinit();
+        try h.typed("/deploy x\r");
+        try h.app.setSkills(&.{.{ .name = "deploy", .description = "d" }});
+        try h.app.loaded("fake/m", h.now);
+        const a = h.action().?;
+        defer gpa.free(a.skill);
+        try std.testing.expectEqualStrings("/deploy x", a.skill);
+    }
+    var h = Harness.init();
+    defer h.deinit();
+    try h.typed("/nope x\r");
+    try h.app.loaded("fake/m", h.now);
+    try expect(h.action() == null);
+    try std.testing.expectEqualStrings("/nope x", h.app.editor.text.items);
+    try h.has("no such command");
+}
+
+test "R22: a hook line is dim in the transcript" {
+    var h = Harness.init();
+    defer h.deinit();
+    try h.app.loaded("fake/m", h.now);
+    try h.event(.{ .hook_notice = "hook added context (12 bytes)" });
+    _ = try h.screen();
+    try expect(contains(h.transcript.items, "hook added context (12 bytes)"));
+}
+
+/// Carries out what was typed and waits until the turn has ended.
+fn runTurn(t: *TestUi) !void {
+    const ui = &t.ui;
+    try ui.act();
+    for (0..10_000) |_| {
+        try ui.drain();
+        if (ui.turn == null) return;
+        try std.testing.io.sleep(.fromMilliseconds(1), .awake);
+    }
+    return error.TurnNeverEnded;
+}
+
+const skill_md = "---\nname: deploy\ndescription: Deploys the app\n---\nDEPLOY-BODY: run task deploy.\n";
+
+/// The open conversation's log holds a skill message for `line`, expanded with `name`'s body.
+fn loggedSkill(ui: *@import("run.zig").Ui, name: []const u8, line: []const u8) !void {
+    const log = try ui.conv.?.sess.logBytes(gpa);
+    defer gpa.free(log);
+    var buf: [200]u8 = undefined;
+    try expect(contains(log, try std.fmt.bufPrint(&buf, "<skill name=\\\"{s}\\\">", .{name})));
+    try expect(contains(log, try std.fmt.bufPrint(&buf, "\"shown\":\"{s}\"", .{line})));
+}
+
+test "R16, R22, R28, R30: the skill's body is sent and the line is logged as shown; /clear and /resume find skills again" {
+    const t = try TestUi.initFiles("{\"text\":\"Done.\"}\n{\"text\":\"Done.\"}\n{\"text\":\"Done.\"}\n",
+        \\{"model":"fake/m","hooks":{"SessionStart":[{"hooks":[{"type":"command","command":"echo from-user-hook"}]}]}}
+    , null, &.{.{ "home/skills/deploy/SKILL.md", skill_md }});
+    defer t.deinit();
+    const ui = &t.ui;
+    try expect(ui.skills.get("deploy") != null);
+    try t.typed("/deploy now\r", 1);
+    try runTurn(t);
+    try ui.paint();
+    const out = try t.written();
+    try expect(contains(out, "/deploy now"));
+    try expect(contains(out, "hook added context ("));
+    try expect(!contains(out, "DEPLOY-BODY"));
+    const log = try ui.conv.?.sess.logBytes(gpa);
+    defer gpa.free(log);
+    try expect(contains(log, "<skill name=\\\"deploy\\\">"));
+    try expect(contains(log, "DEPLOY-BODY: run task deploy."));
+    try expect(contains(log, "\"/deploy now\""));
+    try expect(contains(log, "from-user-hook"));
+    try expect(ui.conv.?.skills == &ui.skills);
+
+    try t.tmp.dir.createDirPath(std.testing.io, "home/skills/late");
+    try t.tmp.dir.writeFile(std.testing.io, .{ .sub_path = "home/skills/late/SKILL.md", .data = "---\nname: late\ndescription: Came later\n---\nbody\n" });
+    try t.typed("/clear\r", 2);
+    try ui.act();
+    try expect(ui.skills.get("late") != null);
+    try expect(ui.app.complete.skills.len == 2);
+    // A skill found by /clear works as the new session's first message.
+    try t.typed("/late again\r", 3);
+    try runTurn(t);
+    try std.testing.expectEqual(hooks.Source.clear, ui.conv.?.hook_session.source);
+    try expect(ui.conv.?.skills == &ui.skills);
+    try loggedSkill(ui, "late", "/late again");
+    const cleared = try gpa.dupe(u8, ui.conv.?.sess.id);
+    defer gpa.free(cleared);
+
+    // /resume finds the skills again too, and a skill is the first message there.
+    try t.tmp.dir.createDirPath(std.testing.io, "home/skills/later");
+    try t.tmp.dir.writeFile(std.testing.io, .{ .sub_path = "home/skills/later/SKILL.md", .data = "---\nname: later\ndescription: Came last\n---\nLATER-BODY\n" });
+    try t.typed("/resume\r", 4);
+    try ui.act();
+    try expect(ui.app.list.?.of == .sessions);
+    try ui.paint(); // Enter takes only a row that a frame showed
+    _ = try t.written();
+    try t.typed("\r", 5);
+    try ui.act();
+    try expect(!std.mem.eql(u8, cleared, ui.conv.?.sess.id)); // the first session, opened again
+    try expect(ui.skills.get("later") != null);
+    try expect(ui.app.complete.skills.len == 3);
+    try expect(ui.conv.?.skills == &ui.skills);
+    try std.testing.expectEqual(hooks.Source.startup, ui.fresh_source); // `/clear`'s source is spent
+    try t.typed("/later go\r", 6);
+    try runTurn(t);
+    try std.testing.expectEqual(hooks.Source.@"resume", ui.conv.?.hook_session.source);
+    try loggedSkill(ui, "later", "/later go");
+}
+
+test "R16: a session closed because its log cannot be read is followed by a startup one, not a clear one" {
+    const t = try TestUi.initFiles("{\"text\":\"Done.\"}\n{\"text\":\"Done.\"}\n", "{\"model\":\"fake/m\"}", null, &.{});
+    defer t.deinit();
+    const ui = &t.ui;
+    try t.typed("/clear\r", 1);
+    try ui.act();
+    try std.testing.expectEqual(hooks.Source.clear, ui.fresh_source);
+    try t.typed("one\r", 2);
+    try runTurn(t);
+    // `reloadSession` gives up on an unreadable log and closes the session.
+    // The session reads its log through the open handle, as in run_test's own case.
+    try ui.conv.?.sess.log.setLength(std.testing.io, 1);
+    try ui.reloadSession();
+    try std.testing.expectEqual(null, ui.conv);
+    try std.testing.expectEqual(hooks.Source.startup, ui.fresh_source);
+    try t.typed("two\r", 3);
+    try runTurn(t);
+    try std.testing.expectEqual(hooks.Source.startup, ui.conv.?.hook_session.source);
+}
+
+test "R23: a Notification hook fires when a permission prompt waits, and the prompt does not wait for it" {
+    const t = try TestUi.initFiles("{\"tool_calls\":[{\"name\":\"shell\",\"args\":{\"command\":\"touch made\"}}]}\n{\"text\":\"ok\"}\n",
+        \\{"model":"fake/m","hooks":{"Notification":[{"hooks":[{"type":"command","command":"cat > notified.json; sleep 2"}]}]}}
+    , null, &.{});
+    defer t.deinit();
+    const ui = &t.ui;
+    const io = std.testing.io;
+    const from = std.Io.Timestamp.now(io, .awake).toMilliseconds();
+    try t.typed("go\r", 1);
+    try ui.act();
+    const asked_after = for (0..10_000) |_| {
+        try ui.drain();
+        if (ui.app.prompt != null) break std.Io.Timestamp.now(io, .awake).toMilliseconds() - from;
+        try io.sleep(.fromMilliseconds(1), .awake);
+    } else return error.NothingAsked;
+    try expect(asked_after < 1500); // the hook sleeps 2 s
+    // The hook got the payload while the prompt waits.
+    const note = for (0..2000) |_| {
+        if (t.tmp.dir.readFileAlloc(io, "repo/notified.json", t.arena.allocator(), .limited(1 << 20))) |b| {
+            if (b.len > 0 and b[b.len - 1] == '}') break b;
+        } else |_| {}
+        try io.sleep(.fromMilliseconds(5), .awake);
+    } else return error.NotNotified;
+    try expect(contains(note, "\"hook_event_name\":\"Notification\""));
+    try expect(contains(note, "\"message\":\"cx needs your permission to use shell\""));
+    // Answered long after it was shown: no, and the turn ends.
+    try ui.paint();
+    _ = try t.written();
+    try t.typed("n", ui.now() + 5000);
+    try ui.flushKeys();
+    try ui.act();
+    for (0..10_000) |_| {
+        try ui.drain();
+        if (ui.turn == null) break;
+        try io.sleep(.fromMilliseconds(1), .awake);
+    } else return error.TurnNeverEnded;
+    try expect(if (t.tmp.dir.access(io, "repo/made", .{})) |_| false else |_| true);
+}
+
+test "R7, R8, R9: the answer is applied at once and stored for the hooks' fingerprint" {
+    const t = try TestUi.initFiles("{\"text\":\"Done.\"}\n", "{\"model\":\"fake/m\"}", null, &.{.{
+        "repo/cx.jsonc",
+        \\{"hooks":{"SessionStart":[{"hooks":[{"type":"command","command":"echo from-project"}]}]}}
+    }});
+    defer t.deinit();
+    const ui = &t.ui;
+    const rt = ui.rt.?;
+    try expect(ui.app.trusting);
+    try expect(ui.app.list.?.of == .trust);
+    try expect(!rt.hooks.projectRuns(std.testing.io));
+    try ui.paint();
+    try t.typed("\r", 1); // Trust
+    try ui.act();
+    try expect(!ui.app.trusting);
+    try expect(rt.hooks.projectRuns(std.testing.io));
+    try expect(rt.trust_answer.?);
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const looked = try hooks.trust.lookup(arena.allocator(), std.testing.io, rt.home, rt.permissions.places.real_root, &rt.hooks.print);
+    try expect(looked.answer.?);
+    _ = try t.written();
+    try t.typed("go\r", 2);
+    try runTurn(t);
+    try ui.paint();
+    try expect(contains(try t.written(), "hook added context ("));
+}
+
+/// The finished rows that hold `text` all have the dim (gray) style there.
+fn dimIn(ui: *@import("run.zig").Ui, text: []const u8) !bool {
+    var found = false;
+    for (ui.app.finished.items) |r| for (r.spans) |s| if (contains(s.text, text)) {
+        found = true;
+        try expect(s.style.fg == .gray);
+    };
+    return found;
+}
+
+test "R14, R22: the bridge passes hook lines on, and a failed hook's warning is dim too" {
+    const t = try TestUi.initWith("{\"text\":\"Done.\"}\n",
+        \\{"model":"fake/m","hooks":{"SessionStart":[{"hooks":[{"type":"command","command":"echo ctx"}]}],"Stop":[{"hooks":[{"type":"command","command":"exit 3"}]}]}}
+    , null);
+    defer t.deinit();
+    const ui = &t.ui;
+    try t.typed("go\r", 1);
+    try runTurn(t);
+    // Before a frame takes them: the rows as the `App` made them.
+    try expect(try dimIn(ui, "hook added context ("));
+    try expect(try dimIn(ui, "hook Stop (CX_CONFIG_CONTENT): exit code 3"));
+    try ui.paint();
+    try expect(contains(try t.written(), "exit code 3"));
+    // R14: the warning is not in the session log.
+    const log = try ui.conv.?.sess.logBytes(gpa);
+    defer gpa.free(log);
+    try expect(!contains(log, "exit code 3"));
+}
+
+test "R17: a message that a hook blocks ends the turn; its reason is shown, nothing is logged, Up brings it back" {
+    const t = try TestUi.initWith("{\"text\":\"Done.\"}\n",
+        \\{"model":"fake/m","hooks":{"UserPromptSubmit":[{"hooks":[{"type":"command","command":"echo no-secrets-here >&2; exit 2"}]}]}}
+    , null);
+    defer t.deinit();
+    const ui = &t.ui;
+    try t.typed("secret plan\r", 1);
+    try runTurn(t);
+    try expect(ui.app.phase == .idle and ui.app.queued == null and ui.app.prompt == null);
+    try ui.paint();
+    const out = try t.written();
+    try expect(contains(out, "no-secrets-here"));
+    const log = try ui.conv.?.sess.logBytes(gpa);
+    defer gpa.free(log);
+    try expect(!contains(log, "secret plan"));
+    // No title from a message that was not logged.
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const rt = ui.rt.?;
+    const all = try rt.store.list(arena.allocator(), rt.root, 10);
+    try expect(all.len == 1 and all[0].title.len == 0);
+    // The message is not lost: Up brings it back, and the next one can be sent.
+    try t.typed("\x1b[A", 2);
+    try std.testing.expectEqualStrings("secret plan", ui.app.editor.text.items);
+}
+
+test "R32: in the UI, a read inside a found skill's folder runs without asking" {
+    const t = try TestUi.initFiles(
+        "{\"tool_calls\":[{\"name\":\"read\",\"args\":{\"path\":\"../home/skills/deploy/notes.md\"}}]}\n{\"text\":\"ok\"}\n",
+        "{\"model\":\"fake/m\"}",
+        null,
+        &.{ .{ "home/skills/deploy/SKILL.md", skill_md }, .{ "home/skills/deploy/notes.md", "NOTES-INSIDE" } },
+    );
+    defer t.deinit();
+    const ui = &t.ui;
+    try std.testing.expectEqual(.ask, ui.rt.?.permissions.getMode());
+    try t.typed("go\r", 1);
+    try ui.act();
+    for (0..10_000) |_| {
+        try ui.drain();
+        try expect(ui.app.prompt == null); // nothing was asked
+        if (ui.turn == null) break;
+        try std.testing.io.sleep(.fromMilliseconds(1), .awake);
+    } else return error.TurnNeverEnded;
+    var read = false;
+    for (ui.conv.?.history.items) |m| if (m.tool_result) |r| {
+        read = contains(r.content, "NOTES-INSIDE");
+    };
+    try expect(read);
+}
+
+test "R7, R8: Don't trust is stored as no and applied; a project without hooks is not asked and nothing is stored" {
+    {
+        const t = try TestUi.initFiles("{\"text\":\"Done.\"}\n", "{\"model\":\"fake/m\"}", null, &.{.{
+            "repo/cx.jsonc",
+            \\{"hooks":{"SessionStart":[{"hooks":[{"type":"command","command":"echo from-project"}]}]}}
+        }});
+        defer t.deinit();
+        const ui = &t.ui;
+        const rt = ui.rt.?;
+        try expect(ui.app.trusting);
+        try ui.paint();
+        try t.typed("\x1b[B", 1);
+        try ui.paint(); // Enter takes only a row that a frame showed
+        try t.typed("\r", 2);
+        try ui.act();
+        try expect(!ui.app.trusting and ui.app.list == null);
+        try expect(!rt.hooks.projectRuns(std.testing.io));
+        try expect(rt.trust_answer.? == false);
+        var arena = std.heap.ArenaAllocator.init(gpa);
+        defer arena.deinit();
+        const looked = try hooks.trust.lookup(arena.allocator(), std.testing.io, rt.home, rt.permissions.places.real_root, &rt.hooks.print);
+        try expect(looked.answer.? == false); // the next start does not ask
+        _ = try t.written();
+        try t.typed("go\r", 3);
+        try runTurn(t);
+        const log = try ui.conv.?.sess.logBytes(gpa);
+        defer gpa.free(log);
+        try expect(!contains(log, "from-project"));
+    }
+    const t = try TestUi.initFiles("{\"text\":\"Done.\"}\n", "{\"model\":\"fake/m\"}", null, &.{});
+    defer t.deinit();
+    try expect(!t.ui.app.trusting and t.ui.app.list == null);
+    try t.typed("go\r", 1);
+    try runTurn(t);
+    try expect(if (t.tmp.dir.access(std.testing.io, "home/trusted.json", .{})) |_| false else |_| true);
+}

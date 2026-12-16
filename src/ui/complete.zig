@@ -12,7 +12,11 @@ pub const max_rows = 8;
 pub const Mention = struct { at: usize, query: []const u8 };
 
 /// What `/` completes, in the order of `/help`.
-pub const commands = [_][]const u8{ "/model", "/mode", "/permissions", "/compact", "/clear", "/resume", "/cost", "/help", "/quit" };
+pub const commands = [_][]const u8{ "/model", "/mode", "/permissions", "/hooks", "/skills", "/compact", "/clear", "/resume", "/cost", "/help", "/quit" };
+
+/// A skill that `/` completes after the commands (R30): its name without `/`, and its
+/// description on one line.
+pub const SkillItem = struct { name: []const u8, description: []const u8 };
 
 /// The command word that the cursor is in: the first word, when it starts with `/` (not `//`)
 /// and has a letter after it.
@@ -41,8 +45,10 @@ pub const Complete = struct {
     path: u64 = 0,
     /// The `@` whose list the user closed.
     closed: ?usize = null,
-    /// What `matches` index: `files`, or `commands`.
+    /// What `matches` index: `files`, or `commands` and then `skills`.
     source: enum { files, commands } = .files,
+    /// Borrowed; never a built-in name (the `App` leaves those out).
+    skills: []const SkillItem = &.{},
     /// The command word whose list the user closed (its first bytes). The list stays closed
     /// while the word still starts with it, and opens again for any other word.
     slash_closed_buf: [16]u8 = undefined,
@@ -60,13 +66,15 @@ pub const Complete = struct {
                 if (std.mem.startsWith(u8, word, c.slash_closed_buf[0..n])) return;
                 c.slash_closed = null;
             }
-            for (commands, 0..) |name, i| {
+            const typed = word[1..];
+            for (0..commands.len + c.skills.len) |i| {
                 if (c.len == max_rows) break;
-                if (std.mem.eql(u8, name, word)) {
-                    c.len = 0; // a whole command: nothing to complete
+                const name = c.nameAt(i);
+                if (std.mem.eql(u8, name, typed)) {
+                    c.len = 0; // a whole name: nothing to complete
                     break;
                 }
-                if (std.mem.startsWith(u8, name, word)) {
+                if (std.mem.startsWith(u8, name, typed)) {
                     c.matches[c.len] = @intCast(i);
                     c.len += 1;
                 }
@@ -88,6 +96,11 @@ pub const Complete = struct {
         };
         c.word = word;
         c.select(c.selected);
+    }
+
+    /// A command's name without `/`, or a skill's: the commands come first.
+    fn nameAt(c: *const Complete, i: usize) []const u8 {
+        return if (i < commands.len) commands[i][1..] else c.skills[i - commands.len].name;
     }
 
     fn hash(path: []const u8) u64 {
@@ -120,7 +133,7 @@ pub const Complete = struct {
             },
             .enter, .tab => {
                 if (c.source == .commands) {
-                    try putCommand(e, commands[c.matches[c.selected]]);
+                    try putCommand(e, c.nameAt(c.matches[c.selected]));
                 } else {
                     // A path that itself starts with `@` is no word to complete.
                     if (try put(e, c.files.?[c.matches[c.selected]])) c.closed = if (mention(e.text.items, e.cursor)) |m| m.at else null;
@@ -154,13 +167,13 @@ pub const Complete = struct {
         return false;
     }
 
-    /// Puts `name` and a space in place of the first word.
+    /// Puts `/`, `name` and a space in place of the first word.
     fn putCommand(e: *Editor, name: []const u8) !void {
         const t = e.text.items;
         var end: usize = 0;
         while (end < t.len and !std.ascii.isWhitespace(t[end])) end += 1;
         const apart = end < t.len;
-        const text = try std.mem.concat(e.gpa, u8, &.{ name, if (apart) "" else " " });
+        const text = try std.mem.concat(e.gpa, u8, &.{ "/", name, if (apart) "" else " " });
         defer e.gpa.free(text);
         const cursor = e.cursor;
         e.cursor = end;
@@ -174,7 +187,10 @@ pub const Complete = struct {
 
     pub fn rows(c: *const Complete, arena: std.mem.Allocator, width: usize, limit: usize) ![]const Row {
         var items: [max_rows]picker.Item = undefined;
-        for (c.matches[0..c.len], items[0..c.len]) |m, *i| i.* = .{ .label = if (c.source == .commands) commands[m] else c.files.?[m] };
+        for (c.matches[0..c.len], items[0..c.len]) |m, *i| i.* = if (c.source == .files) .{ .label = c.files.?[m] } else .{
+            .label = try std.mem.concat(arena, u8, &.{ "/", c.nameAt(m) }),
+            .detail = if (m < commands.len) "" else c.skills[m - commands.len].description,
+        };
         return picker.listRows(arena, items[0..c.len], c.selected, width, limit);
     }
 };
@@ -391,4 +407,31 @@ test "R22: slash commands complete, /compact among them" {
     _ = try e.insert("/he");
     c.update(&e);
     try std.testing.expectEqual(@as(usize, 1), (try c.rows(arena.allocator(), 40, 8)).len);
+}
+
+test "R30: skills complete after the commands, with their descriptions" {
+    var e = Editor.init(std.testing.allocator);
+    defer e.deinit();
+    var c: Complete = .{ .skills = &.{ .{ .name = "deploy", .description = "Deploys the app" }, .{ .name = "cleanup", .description = "Removes build output" } } };
+    _ = try e.insert("/c");
+    c.update(&e);
+    try std.testing.expectEqual(@as(usize, 4), c.len); // /compact, /clear, /cost, /cleanup
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const rows_ = try c.rows(arena.allocator(), 60, 8);
+    var last: std.ArrayList(u8) = .empty;
+    for (rows_[rows_.len - 1].spans) |s| try last.appendSlice(arena.allocator(), s.text);
+    try std.testing.expect(std.mem.indexOf(u8, last.items, "/cleanup") != null);
+    try std.testing.expect(std.mem.indexOf(u8, last.items, "Removes build output") != null);
+    for (0..3) |_| try std.testing.expect(try c.key(&e, .{ .code = .down }));
+    try std.testing.expect(try c.key(&e, .{ .code = .tab }));
+    try std.testing.expectEqualStrings("/cleanup ", e.text.items);
+    e.clear();
+    _ = try e.insert("/deploy");
+    c.update(&e);
+    try std.testing.expect(!c.isOpen()); // a whole name
+    e.clear();
+    _ = try e.insert("/ho");
+    c.update(&e);
+    try std.testing.expectEqualStrings("/hooks", commands[c.matches[0]]);
 }

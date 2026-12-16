@@ -34,4 +34,6 @@ test {
     _ = @import("walk.zig");
     _ = @import("run.zig");
     _ = @import("run_test.zig");
+    _ = @import("extension_commands.zig");
+    _ = @import("extension_test.zig");
 }

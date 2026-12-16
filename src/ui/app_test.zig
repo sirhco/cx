@@ -593,3 +593,44 @@ test "M2c R22: after a compaction, Up gives a skill message back as it was typed
         try std.testing.expectEqualStrings("//plain", h.app.editor.text.items);
     }
 }
+
+test "M2c R22: a typed //x shows as /x, live and resumed, and Up gives //x back" {
+    const gpa = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    {
+        var h = Harness.init();
+        defer h.deinit();
+        try h.app.loaded("fake/m", h.now);
+        try h.typed("//x\r");
+        try h.sent("/x");
+        _ = try h.screen();
+        try std.testing.expect(std.mem.indexOf(u8, h.transcript.items, "> /x\n") != null);
+    }
+    // With hook context, the log has `shown` as typed; and a summary quotes it as typed.
+    const hist = [_]shared.chat.Message{
+        .{ .role = .user, .text = "<hook_output event=\"SessionStart\">c</hook_output>\n\n/x", .shown = "//x" },
+        .{ .role = .assistant, .text = "one" },
+        .{ .role = .assistant, .text = "two" }, // kept by the compaction
+    };
+    for ([_]bool{ false, true }) |compacted| {
+        var h = Harness.init();
+        defer h.deinit();
+        var conv: runtime.Conversation = undefined;
+        conv.ledger = .init(gpa);
+        defer conv.ledger.deinit();
+        conv.history = .empty;
+        defer conv.history.deinit(gpa);
+        if (compacted)
+            try conv.history.appendSlice(gpa, try session.compact_apply.apply(arena.allocator(), &hist, .{ .keep_from = 2, .summary = "S", .quotes_typed = true }))
+        else
+            try conv.history.appendSlice(gpa, &hist);
+        try h.app.resumed(&conv);
+        try h.app.loaded("fake/m", h.now);
+        _ = try h.screen();
+        try std.testing.expect(std.mem.indexOf(u8, h.transcript.items, "> /x\n") != null);
+        try std.testing.expect(std.mem.indexOf(u8, h.transcript.items, "//x") == null);
+        try h.typed("\x1b[A");
+        try std.testing.expectEqualStrings("//x", h.app.editor.text.items);
+    }
+}

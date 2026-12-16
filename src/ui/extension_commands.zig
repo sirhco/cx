@@ -1,0 +1,221 @@
+//! Texts and items of `/hooks`, `/skills` and the trust question (R7, R9, R31), and what a
+//! `/<skill> [text]` line holds (R30). Pure: the `App` shows them, `run.zig` acts on them.
+const std = @import("std");
+const shared = @import("../shared/shared.zig");
+const config = @import("../config/config.zig");
+const skills = @import("../skills/skills.zig");
+const complete = @import("complete.zig");
+const picker = @import("picker.zig");
+
+pub const SkillItem = complete.SkillItem;
+
+pub const trust_title = "Trust this project's hooks?";
+pub const trust_items = [_]picker.Item{ .{ .label = "Trust" }, .{ .label = "Don't trust" } };
+pub const trust_intro = "This project's config has hooks: commands that cx runs by itself at points of a session.";
+pub const no_answer_text = "no answer: this project's hooks do not run; cx asks again next time, and /hooks changes it";
+pub const no_hooks_text = "no hooks; docs/hooks.md says how to add them";
+pub const no_skills_text = "no skills; a skill is <folder>/<name>/SKILL.md in ~/.cx/skills, .cx/skills, .claude/skills or .agents/skills";
+/// Hooks that the trust question lists; the rest are counted (R7).
+pub const max_listed = 10;
+/// Bytes of one command line shown, before "…".
+pub const max_line_bytes = 200;
+
+/// What `/hooks` shows.
+pub const HookView = struct {
+    user: []const config.Hook,
+    project: []const config.Hook,
+    runs_project: bool,
+};
+
+/// R7: what the trust question lists above its choices.
+pub fn trustText(a: std.mem.Allocator, project: []const config.Hook) error{OutOfMemory}![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    try out.appendSlice(a, trust_intro);
+    for (project[0..@min(project.len, max_listed)]) |h| {
+        try out.append(a, '\n');
+        try writeHook(a, &out, h, "", false);
+    }
+    if (project.len > max_listed) try out.print(a, "\n+{d} more", .{project.len - max_listed});
+    return out.items;
+}
+
+/// R9: every hook, by list, and whether the list runs.
+pub fn hooksText(a: std.mem.Allocator, v: HookView) error{OutOfMemory}![]const u8 {
+    if (v.user.len == 0 and v.project.len == 0) return no_hooks_text;
+    var out: std.ArrayList(u8) = .empty;
+    if (v.user.len > 0) {
+        try out.appendSlice(a, "user hooks (they run):");
+        for (v.user) |h| {
+            try out.appendSlice(a, "\n  ");
+            try writeHook(a, &out, h, "  ", true);
+        }
+    }
+    if (v.project.len > 0) {
+        if (out.items.len > 0) try out.append(a, '\n');
+        try out.appendSlice(a, if (v.runs_project) "project hooks (trusted: they run):" else "project hooks (not trusted: they do not run):");
+        for (v.project) |h| {
+            try out.appendSlice(a, "\n  ");
+            try writeHook(a, &out, h, "  ", true);
+        }
+    }
+    return out.items;
+}
+
+/// `[<source>: ]<Event> <matcher or *>: <command line 1>[ (timeout N s)]`, then the second
+/// command line indented by 4 more; "…" where a line or the command goes on.
+fn writeHook(a: std.mem.Allocator, out: *std.ArrayList(u8), h: config.Hook, indent: []const u8, full: bool) error{OutOfMemory}!void {
+    if (full) try out.print(a, "{s}: ", .{h.source});
+    const matcher = if (h.matcher.len == 0 or std.mem.eql(u8, h.matcher, "*")) "*" else h.matcher;
+    try out.print(a, "{s} {s}: ", .{ @tagName(h.event), matcher });
+    var lines = std.mem.splitScalar(u8, std.mem.trimEnd(u8, h.command, "\r\n"), '\n');
+    const first = lines.next().?;
+    const second = lines.next();
+    const more = lines.next() != null;
+    try appendLine(a, out, first, false);
+    if (full) try out.print(a, " (timeout {d} s)", .{h.timeout_s});
+    if (second) |s| {
+        try out.print(a, "\n{s}    ", .{indent});
+        try appendLine(a, out, s, more);
+    }
+}
+
+fn appendLine(a: std.mem.Allocator, out: *std.ArrayList(u8), line_: []const u8, more: bool) error{OutOfMemory}!void {
+    const line = std.mem.trimEnd(u8, line_, "\r");
+    if (line.len > max_line_bytes) {
+        var end: usize = max_line_bytes;
+        while (end > 0 and line[end] & 0xC0 == 0x80) end -= 1; // not inside a character
+        try out.appendSlice(a, line[0..end]);
+        return out.appendSlice(a, "…");
+    }
+    try out.appendSlice(a, line);
+    if (more) try out.appendSlice(a, "…");
+}
+
+/// R31: the skills with their folder and description, then the shadowed and skipped ones.
+pub fn skillsText(a: std.mem.Allocator, set: *const skills.Set) error{OutOfMemory}![]const u8 {
+    if (set.skills.len == 0 and set.shadowed.len == 0 and set.skipped.len == 0 and set.notes.len == 0) return no_skills_text;
+    const folder = skills.discover.folderName;
+    var out: std.ArrayList(u8) = .empty;
+    try out.appendSlice(a, "skills:");
+    if (set.skills.len == 0) try out.appendSlice(a, "\n  none");
+    for (set.skills) |s| {
+        try out.print(a, "\n  {s} ({s}): ", .{ s.name, folder(s.origin) });
+        for (s.description) |b| try out.append(a, if (b == '\n' or b == '\r' or b == '\t') ' ' else b);
+        if (isBuiltin(s.name)) try out.print(a, " (/{s} is a built-in command and wins; the skill tool still loads it)", .{s.name});
+    }
+    if (set.shadowed.len > 0) try out.appendSlice(a, "\nshadowed:");
+    for (set.shadowed) |s| try out.print(a, "\n  {s} ({s}): the one in {s} wins", .{ s.name, folder(s.origin), folder(s.by) });
+    if (set.skipped.len > 0) try out.appendSlice(a, "\nskipped:");
+    for (set.skipped) |s| try out.print(a, "\n  {s} ({s}): {s}", .{ s.dir, folder(s.origin), s.reason });
+    for (set.notes) |n| try out.print(a, "\n{s}", .{n});
+    return out.items;
+}
+
+/// A command of cx's own has this name (without `/`).
+pub fn isBuiltin(name: []const u8) bool {
+    for (complete.commands) |c| if (std.mem.eql(u8, c[1..], name)) return true;
+    return false;
+}
+
+pub const Call = struct { name: []const u8, text: []const u8 };
+
+/// `/<name> [text]`: the name and the trimmed text after it. Null for `//…`, a bare `/`, and
+/// text that does not start with `/`.
+pub fn splitCall(line: []const u8) ?Call {
+    if (line.len < 2 or line[0] != '/' or line[1] == '/') return null;
+    const rest = line[1..];
+    const end = std.mem.indexOfAny(u8, rest, &std.ascii.whitespace) orelse rest.len;
+    if (end == 0) return null;
+    return .{ .name = rest[0..end], .text = std.mem.trim(u8, rest[end..], &std.ascii.whitespace) };
+}
+
+/// The skill that `line` calls, when its name is in `known` (which holds no built-in names).
+pub fn skillCall(line: []const u8, known: []const SkillItem) ?Call {
+    const c = splitCall(line) orelse return null;
+    for (known) |s| if (std.mem.eql(u8, s.name, c.name)) return c;
+    return null;
+}
+
+test "R7: the trust question lists event, matcher and two lines of each command, at most 10 hooks" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const h = struct {
+        fn f(event: config.HookEvent, matcher: []const u8, command: []const u8) config.Hook {
+            return .{ .event = event, .matcher = matcher, .command = command, .source = "/p/cx.jsonc" };
+        }
+    }.f;
+    const list = [_]config.Hook{ h(.SessionStart, "", "echo hi"), h(.PreToolUse, "Bash|Write", "./check.sh\n--strict\n--quiet"), h(.PostToolUse, "*", "a\r\nb\n") };
+    try std.testing.expectEqualStrings(trust_intro ++ "\n" ++
+        "SessionStart *: echo hi\n" ++
+        "PreToolUse Bash|Write: ./check.sh\n" ++
+        "    --strict…\n" ++
+        "PostToolUse *: a\n" ++
+        "    b", try trustText(a, &list));
+    const many: [12]config.Hook = @splat(h(.Stop, "", "true"));
+    const text = try trustText(a, &many);
+    try std.testing.expectEqual(@as(usize, 10), std.mem.count(u8, text, "Stop *: true"));
+    try std.testing.expect(std.mem.endsWith(u8, text, "\n+2 more"));
+    const long = try trustText(a, &.{h(.Stop, "", shared.text.repeat("é", 150))});
+    try std.testing.expect(std.mem.endsWith(u8, long, "é…"));
+    try std.testing.expect(std.unicode.utf8ValidateSlice(long));
+    try std.testing.expect(long.len < trust_intro.len + max_line_bytes + 20);
+}
+
+test "R9: /hooks names the source, event, matcher, command, timeout, and whether the list runs" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const user = [_]config.Hook{.{ .event = .PreToolUse, .matcher = "Bash", .command = "./guard.sh", .timeout_s = 30, .source = "/h/.cx/config.jsonc" }};
+    const proj = [_]config.Hook{.{ .event = .SessionStart, .command = "echo hi\nmore", .source = "/p/cx.jsonc" }};
+    try std.testing.expectEqualStrings(
+        "user hooks (they run):\n" ++
+            "  /h/.cx/config.jsonc: PreToolUse Bash: ./guard.sh (timeout 30 s)\n" ++
+            "project hooks (not trusted: they do not run):\n" ++
+            "  /p/cx.jsonc: SessionStart *: echo hi (timeout 60 s)\n" ++
+            "      more",
+        try hooksText(a, .{ .user = &user, .project = &proj, .runs_project = false }),
+    );
+    const trusted = try hooksText(a, .{ .user = &.{}, .project = &proj, .runs_project = true });
+    try std.testing.expect(std.mem.startsWith(u8, trusted, "project hooks (trusted: they run):\n"));
+    try std.testing.expectEqualStrings(no_hooks_text, try hooksText(a, .{ .user = &.{}, .project = &.{}, .runs_project = false }));
+}
+
+test "R31: /skills lists skills, shadowed and skipped ones with their reasons, and built-in names" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var set = skills.Set.empty(std.testing.allocator);
+    defer set.deinit();
+    try std.testing.expectEqualStrings(no_skills_text, try skillsText(a, &set));
+    set.skills = &.{
+        .{ .name = "deploy", .description = "Deploys\nthe app", .dir = "/h/skills/deploy", .file = "/h/skills/deploy/SKILL.md", .origin = .user },
+        .{ .name = "help", .description = "Says hello", .dir = "/p/.agents/skills/help", .file = "/p/.agents/skills/help/SKILL.md", .origin = .agents },
+    };
+    set.shadowed = &.{.{ .name = "deploy", .dir = "/p/.cx/skills/deploy", .origin = .cx, .by = .user }};
+    set.skipped = &.{.{ .dir = "/p/.claude/skills/bad", .origin = .claude, .reason = "no description" }};
+    set.notes = &.{"more than 200 skills; 3 left out"};
+    try std.testing.expectEqualStrings(
+        "skills:\n" ++
+            "  deploy (~/.cx/skills): Deploys the app\n" ++
+            "  help (.agents/skills): Says hello (/help is a built-in command and wins; the skill tool still loads it)\n" ++
+            "shadowed:\n" ++
+            "  deploy (.cx/skills): the one in ~/.cx/skills wins\n" ++
+            "skipped:\n" ++
+            "  /p/.claude/skills/bad (.claude/skills): no description\n" ++
+            "more than 200 skills; 3 left out",
+        try skillsText(a, &set),
+    );
+}
+
+test "R30: a skill line splits into the name and the text; // and a bare / are none" {
+    const c = splitCall("/deploy  now please \n").?;
+    try std.testing.expectEqualStrings("deploy", c.name);
+    try std.testing.expectEqualStrings("now please", c.text);
+    try std.testing.expectEqualStrings("", splitCall("/deploy").?.text);
+    for ([_][]const u8{ "//deploy x", "/", "/ x", "deploy", "" }) |l| try std.testing.expect(splitCall(l) == null);
+    const known = [_]SkillItem{.{ .name = "deploy", .description = "d" }};
+    try std.testing.expect(skillCall("/deploy x", &known) != null);
+    try std.testing.expect(skillCall("/deployx", &known) == null);
+    try std.testing.expect(isBuiltin("help") and isBuiltin("hooks") and !isBuiltin("deploy"));
+}

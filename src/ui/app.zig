@@ -7,7 +7,10 @@ const gateway = @import("../gateway/gateway.zig");
 const permissions = @import("../permissions/permissions.zig");
 const runtime = @import("../runtime/runtime.zig");
 const session = @import("../session/session.zig");
+const config = @import("../config/config.zig");
+const skills = @import("../skills/skills.zig");
 const bridge = @import("bridge.zig");
+const extension_commands = @import("extension_commands.zig");
 const cards = @import("cards.zig");
 const commands = @import("commands.zig");
 const editor_mod = @import("editor.zig");
@@ -21,6 +24,7 @@ const style = @import("style.zig");
 const view = @import("view.zig");
 const wrap_mod = @import("wrap.zig");
 const Complete = @import("complete.zig").Complete;
+pub const SkillItem = @import("complete.zig").SkillItem;
 const Cursor = @import("live.zig").Cursor;
 const Row = wrap_mod.Row;
 const Size = @import("tty.zig").Size;
@@ -68,13 +72,21 @@ pub const Action = union(enum) {
     forget: permission_commands.Forget,
     /// Compact the conversation with this focus (`/compact`). Owned.
     compact: []u8,
+    /// Run a turn with a skill: the line `/<name> [text]` as typed (M2c R30). Owned.
+    skill: []u8,
+    /// Apply and store this answer to "Trust this project's hooks?" (M2c R7, R9).
+    trust: bool,
+    /// Pass the hooks to `App.showHooks`.
+    list_hooks,
+    /// Pass the skills to `App.showSkills`.
+    list_skills,
 
     fn deinit(a: Action, gpa: std.mem.Allocator) void {
         switch (a) {
-            .send, .read_output, .open_session, .compact => |t| gpa.free(t),
+            .send, .read_output, .open_session, .compact, .skill => |t| gpa.free(t),
             .answer => |x| if (x.answer == .text) gpa.free(x.answer.text),
             .forget => |f| f.deinit(),
-            .cancel, .quit, .abandon, .clear, .list_sessions, .set_mode, .list_permissions => {},
+            .cancel, .quit, .abandon, .clear, .list_sessions, .set_mode, .list_permissions, .trust, .list_hooks, .list_skills => {},
         }
     }
 };
@@ -160,6 +172,10 @@ pub const App = struct {
     mode: ?permissions.Mode = null,
     /// The open session's; borrowed.
     ledger: ?*runtime.Ledger = null,
+    /// The trust question of the start is open: nothing is sent until it is answered (M2c R7).
+    trusting: bool = false,
+    /// Holds `complete.skills`.
+    skills_arena: std.heap.ArenaAllocator,
 
     const Kind = enum { none, user, reply, card, note };
     const Running = struct { id: []u8, label: []u8, since: i64 };
@@ -172,7 +188,7 @@ pub const App = struct {
     const List = struct {
         picker: picker.Picker,
         /// Lists in the order of the items; before `approvals` there is one to keep all.
-        of: union(enum) { models, sessions: []const []const u8, modes, full_access, approvals: []const permission_commands.Entry },
+        of: union(enum) { models, sessions: []const []const u8, modes, full_access, approvals: []const permission_commands.Entry, trust },
         /// The user has seen the row that is chosen now.
         seen: bool = false,
     };
@@ -184,7 +200,7 @@ pub const App = struct {
     };
 
     pub fn init(gpa: std.mem.Allocator, size: Size) App {
-        return .{ .gpa = gpa, .size = size, .out = .init(gpa), .md = .init(gpa), .editor = .init(gpa) };
+        return .{ .gpa = gpa, .size = size, .out = .init(gpa), .md = .init(gpa), .editor = .init(gpa), .skills_arena = .init(gpa) };
     }
 
     pub fn deinit(app: *App) void {
@@ -202,6 +218,7 @@ pub const App = struct {
         app.paste.deinit(app.gpa);
         if (app.queued) |q| app.gpa.free(q);
         if (app.model) |m| app.gpa.free(m);
+        app.skills_arena.deinit();
         app.* = undefined;
     }
 
@@ -246,7 +263,7 @@ pub const App = struct {
         // It takes back an answer that is not given yet, whatever has the prompt's place by now.
         if ((k.code == .esc or k.isCtrl('c')) and app.hasAnswer()) return app.stop(now);
         // A stuck turn says that Ctrl-C leaves, also while a list is open.
-        if (app.list != null and !(k.isCtrl('c') and app.saw_leave and app.stuck(now))) return app.listKey(k);
+        if (app.list != null and !(k.isCtrl('c') and app.saw_leave and app.stuck(now))) return app.listKey(k, now);
         if (try app.completeKey(k)) return;
         if (k.code == .tab and k.shift and !k.ctrl and !k.alt) {
             if (app.mode) |m| if (!app.complete.isOpen() and !app.tooSmall()) try app.setMode(m.next());
@@ -427,8 +444,13 @@ pub const App = struct {
     fn submit(app: *App, now: i64) !void {
         const text = app.editor.text.items;
         if (shared.chat.isBlank(text)) return;
-        if (commands.parse(text)) |c| return app.command(c, now);
-        if (app.phase != .idle) {
+        if (commands.parse(text)) |c| {
+            // `/<skill>` is a message (R30). While loading the skills are not known: it waits, and
+            // `sendQueued` checks it then.
+            const message = c == .unknown and (app.phase == .loading or extension_commands.skillCall(text, app.complete.skills) != null);
+            if (!message) return app.command(c, now);
+        }
+        if (app.phase != .idle or app.trusting) {
             if (app.queued != null) return app.say("a message is already queued", now);
             app.queued = try app.gpa.dupe(u8, text);
         } else {
@@ -448,7 +470,7 @@ pub const App = struct {
                 if (app.phase == .loading) return app.say("cx is still loading", now);
                 if (app.phase == .running) return app.say(turn_runs_text, now);
             },
-            .mode, .permissions => if (app.phase == .loading) return app.say("cx is still loading", now),
+            .mode, .permissions, .hooks, .skills => if (app.phase == .loading) return app.say("cx is still loading", now),
             .cost, .help, .quit => {},
         }
         var arena = std.heap.ArenaAllocator.init(app.gpa);
@@ -474,6 +496,8 @@ pub const App = struct {
                 app.list = .{ .picker = p, .of = .modes };
             },
             .permissions => try app.actions.append(app.gpa, .list_permissions),
+            .hooks => try app.actions.append(app.gpa, .list_hooks),
+            .skills => try app.actions.append(app.gpa, .list_skills),
             .clear => try app.actions.append(app.gpa, .clear),
             .@"resume" => try app.actions.append(app.gpa, .list_sessions),
             .compact => |focus| {
@@ -550,15 +574,15 @@ pub const App = struct {
     }
 
     /// Enter and Tab take only a row that the user has seen as the chosen one.
-    fn listKey(app: *App, k: keys.Key) !void {
+    fn listKey(app: *App, k: keys.Key, now: i64) !void {
         const l = &app.list.?;
-        if (k.isCtrl('c')) return app.closeList();
+        if (k.isCtrl('c')) return app.dropList(now);
         if (k.code == .tab and !k.plain()) return; // Shift-Tab is for the mode
         if ((k.code == .enter or k.code == .tab) and !l.seen) return;
         switch (try l.picker.key(k)) {
             .open => l.seen = false, // another row may be the chosen one now
             .ignored => {},
-            .closed => app.closeList(),
+            .closed => try app.dropList(now),
             .chosen => |i| {
                 // Choosing a mode may open another list in its place.
                 if (l.of == .modes) {
@@ -582,9 +606,74 @@ pub const App = struct {
                         errdefer f.deinit();
                         try app.actions.append(app.gpa, .{ .forget = f });
                     },
+                    .trust => {
+                        try app.actions.append(app.gpa, .{ .trust = i == 0 });
+                        if (app.trusting) {
+                            app.trusting = false;
+                            try app.sendQueued(now);
+                        }
+                    },
                 }
             },
         }
+    }
+
+    /// Closes the list without a choice. The trust question of the start then has no answer:
+    /// the project's hooks do not run, and what waited is sent.
+    fn dropList(app: *App, now: i64) !void {
+        const was_trust = app.list.?.of == .trust;
+        app.closeList();
+        if (!was_trust or !app.trusting) return;
+        app.trusting = false;
+        try app.note(extension_commands.no_answer_text, faint);
+        try app.sendQueued(now);
+    }
+
+    /// R7: lists the project's hooks and asks whether they may run.
+    pub fn askTrust(app: *App, project: []const config.Hook) !void {
+        var arena = std.heap.ArenaAllocator.init(app.gpa);
+        defer arena.deinit();
+        try app.note(try extension_commands.trustText(arena.allocator(), project), .{});
+        try app.openTrust(0);
+        app.trusting = true;
+    }
+
+    fn openTrust(app: *App, selected: usize) !void {
+        var p = try picker.Picker.init(app.gpa, extension_commands.trust_title, &extension_commands.trust_items);
+        p.filters = false;
+        p.selected = selected;
+        app.closeList();
+        app.list = .{ .picker = p, .of = .trust };
+    }
+
+    /// R9: every hook; with project hooks, the question again, at the current answer.
+    pub fn showHooks(app: *App, v: extension_commands.HookView) !void {
+        var arena = std.heap.ArenaAllocator.init(app.gpa);
+        defer arena.deinit();
+        try app.note(try extension_commands.hooksText(arena.allocator(), v), .{});
+        if (v.project.len > 0) try app.openTrust(if (v.runs_project) 0 else 1);
+    }
+
+    /// R31.
+    pub fn showSkills(app: *App, set: *const skills.Set) !void {
+        var arena = std.heap.ArenaAllocator.init(app.gpa);
+        defer arena.deinit();
+        try app.note(try extension_commands.skillsText(arena.allocator(), set), .{});
+    }
+
+    /// The skills that `/` completes and `/<name>` sends (R28, R30). A built-in command of the
+    /// same name wins, so such a skill is left out.
+    pub fn setSkills(app: *App, list: []const SkillItem) !void {
+        app.complete.skills = &.{};
+        _ = app.skills_arena.reset(.free_all);
+        const a = app.skills_arena.allocator();
+        var own: std.ArrayList(SkillItem) = .empty;
+        for (list) |s| {
+            if (extension_commands.isBuiltin(s.name)) continue;
+            try own.append(a, .{ .name = try a.dupe(u8, s.name), .description = try shared.sanitize.line(a, s.description) });
+        }
+        app.complete.skills = own.items;
+        app.complete.update(&app.editor);
     }
 
     fn closeList(app: *App) void {
@@ -622,6 +711,7 @@ pub const App = struct {
 
     /// Starts a turn with a copy of the message.
     fn start(app: *App, typed: []const u8, now: i64) !void {
+        const is_skill = extension_commands.skillCall(typed, app.complete.skills) != null;
         const text = commands.message(typed);
         try app.actions.ensureUnusedCapacity(app.gpa, 1);
         const own = try app.gpa.dupe(u8, text);
@@ -629,7 +719,8 @@ pub const App = struct {
             errdefer app.gpa.free(own);
             try app.user(text);
         }
-        app.actions.appendAssumeCapacity(.{ .send = own }); // owns it from here on
+        // Owns it from here on. A skill's line is shown as typed; `run.zig` sends the body (R30).
+        app.actions.appendAssumeCapacity(if (is_skill) .{ .skill = own } else .{ .send = own });
         app.phase = .running;
         app.stopping = null;
         app.saw_leave = false;
@@ -665,7 +756,7 @@ pub const App = struct {
         app.model = try app.gpa.dupe(u8, model);
         app.mode = app.mode orelse .ask;
         app.phase = .idle;
-        if (app.queued == null) return;
+        if (app.queued == null or app.trusting) return;
         if (model.len == 0) {
             try app.takeBack();
             return app.say(no_model_text, now);
@@ -722,11 +813,13 @@ pub const App = struct {
                 // A summary is no prompt of the user's; the messages it quotes are (R5). Quotes of
                 // M2c's compactor are in typed form; older ones are sent texts (M2c R22).
                 for (c.quoted) |q| try app.recall(q, c.quotes_typed);
-                shown = if (c.quoted.len > 0) c.quoted[c.quoted.len - 1] else null;
+                const last = if (c.quoted.len > 0) c.quoted[c.quoted.len - 1] else null;
+                shown = if (last) |q| (if (c.quotes_typed) commands.message(q) else q) else null;
             } else {
-                // Of a message with skill or hook text, what the user typed (M2c R22).
+                // Of a message with skill or hook text, what the user typed (M2c R22), shown as
+                // `start` shows it live: a typed `//x` is `/x`.
                 try app.recall(m.shown orelse m.text, m.shown != null);
-                shown = m.shown orelse m.text;
+                shown = if (m.shown) |typed| commands.message(typed) else m.text;
             }
         };
         const at = last_user orelse return app.note("the session is empty", faint);
@@ -749,6 +842,15 @@ pub const App = struct {
 
     fn sendQueued(app: *App, now: i64) !void {
         const q = app.queued orelse return;
+        // Typed while loading: only now is it known whether `/<word>` is a skill.
+        if (commands.parse(q)) |c| if (c == .unknown and extension_commands.skillCall(q, app.complete.skills) == null) {
+            try app.takeBack();
+            return app.say(commands.unknown_text, now);
+        };
+        if (app.model.?.len == 0) {
+            try app.takeBack();
+            return app.say(no_model_text, now);
+        }
         app.queued = null;
         defer app.gpa.free(q);
         try app.start(q, now);
@@ -788,6 +890,7 @@ pub const App = struct {
                 try app.noteFmt("error: {s}", .{text}, .{ .fg = .red });
             },
             .notice => |text| try app.note(text, .{ .fg = .yellow }),
+            .hook_notice => |text| try app.note(text, faint),
             .tool_start => |t| {
                 var arena = std.heap.ArenaAllocator.init(app.gpa);
                 defer arena.deinit();

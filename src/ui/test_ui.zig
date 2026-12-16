@@ -103,6 +103,12 @@ pub const TestUi = struct {
 
     /// The same with another config and `--mode`.
     pub fn initWith(script: []const u8, config: []const u8, mode: @FieldType(run.Options, "mode")) !*TestUi {
+        return initFiles(script, config, mode, &.{});
+    }
+
+    /// The same, with `files` (a path relative to the temp folder, such as `repo/cx.jsonc` or
+    /// `home/skills/x/SKILL.md`, and its bytes) written before loading.
+    pub fn initFiles(script: []const u8, config: []const u8, mode: @FieldType(run.Options, "mode"), files: []const [2][]const u8) !*TestUi {
         const gpa = std.testing.allocator;
         const io = std.testing.io;
         const t = try gpa.create(TestUi);
@@ -115,6 +121,10 @@ pub const TestUi = struct {
         try t.tmp.dir.createDirPath(io, "repo/.git");
         try t.tmp.dir.createDirPath(io, "home");
         try t.tmp.dir.writeFile(io, .{ .sub_path = "script.jsonl", .data = script });
+        for (files) |f| {
+            if (std.fs.path.dirname(f[0])) |d| try t.tmp.dir.createDirPath(io, d);
+            try t.tmp.dir.writeFile(io, .{ .sub_path = f[0], .data = f[1] });
+        }
         const base = try t.tmp.dir.realPathFileAlloc(io, ".", a);
         for ([_][2][]const u8{
             .{ "HOME", base },

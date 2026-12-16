@@ -8,8 +8,11 @@ const agent = @import("../agent/agent.zig");
 const permissions = @import("../permissions/permissions.zig");
 const runtime = @import("../runtime/runtime.zig");
 const session = @import("../session/session.zig");
+const hooks_mod = @import("../hooks/hooks.zig");
+const skills_mod = @import("../skills/skills.zig");
 const app_mod = @import("app.zig");
 const bridge = @import("bridge.zig");
+const extension_commands = @import("extension_commands.zig");
 const keys = @import("keys.zig");
 const permission_commands = @import("permission_commands.zig");
 const picker = @import("picker.zig");
@@ -83,6 +86,8 @@ pub const Load = struct {
     // Valid once `done` is set:
     rt: ?*runtime.Runtime = null,
     conv: ?*runtime.Conversation = null,
+    /// Found after the runtime and the conversation (R28); `finishLoading` takes them.
+    skills: ?skills_mod.Set = null,
     /// Empty when none is set.
     model: []const u8 = "",
     /// Lines for the transcript.
@@ -121,6 +126,8 @@ pub const Load = struct {
             l.failure = try a.dupe(u8, diag.text);
             return;
         };
+        // R28: after the first paint, like everything here.
+        l.skills = try skills_mod.find(o.gpa, o.io, rt.home, rt.root);
         // As in `cx ask`: the option, the session's model, the config, the environment.
         const recorded = if (l.conv) |c| c.recorded_model else "";
         l.model = try a.dupe(u8, o.model orelse if (recorded.len > 0) recorded else rt.cfg.model orelse o.env.get("CX_MODEL") orelse "");
@@ -184,6 +191,12 @@ pub const Ui = struct {
     walk_grace_ms: i64 = grace_ms,
     /// What the completion list points into.
     files: ?std.heap.ArenaAllocator = null,
+    /// The open conversation's skills (R28), found again on `/clear` and `/resume`.
+    skills: skills_mod.Set,
+    /// The SessionStart source of the conversation that the next message creates (R16).
+    fresh_source: hooks_mod.Source = .startup,
+    /// The turn that runs was asked for by a `/<skill>` line (R30).
+    turn_skill: bool = false,
 
     pub fn init(ui: *Ui, o: Options) !void {
         ui.* = .{
@@ -193,6 +206,7 @@ pub const Ui = struct {
             .live = .init(o.gpa, if (o.env.get("NO_COLOR")) |v| v.len == 0 else true),
             .frame_arena = .init(o.gpa),
             .load = .{ .o = &ui.o, .arena = .init(o.gpa) },
+            .skills = .empty(o.gpa),
         };
         ui.app = .init(o.gpa, ui.tty.size());
         ui.clear_at = ui.now();
@@ -400,13 +414,43 @@ pub const Ui = struct {
             ui.quitting = true;
             return;
         }
-        ui.bridge = .init(ui.o.gpa, ui.o.io, .{ .ctx = &ui.tty, .f = wake }, &l.rt.?.cancel);
+        const rt = l.rt.?;
+        ui.bridge = .init(ui.o.gpa, ui.o.io, .{ .ctx = &ui.tty, .f = wake }, &rt.cancel);
+        if (l.skills) |s| {
+            ui.skills.deinit();
+            ui.skills = s;
+            l.skills = null;
+        }
+        try ui.giveSkills();
         var lines = std.mem.tokenizeScalar(u8, l.warnings, '\n');
         while (lines.next()) |line| try ui.app.note(line, .{ .fg = .yellow });
-        if (ui.conv) |c| try ui.app.resumed(c);
-        ui.app.mode = l.rt.?.permissions.getMode();
+        if (ui.conv) |c| {
+            c.skills = &ui.skills;
+            try ui.app.resumed(c);
+        }
+        ui.app.mode = rt.permissions.getMode();
+        // R7: before anything that was typed is sent.
+        if (rt.hooks.project.len > 0 and rt.trust_answer == null) try ui.app.askTrust(rt.hooks.project);
         try ui.app.loaded(l.model, ui.now());
         ui.startWalk();
+    }
+
+    /// The skills for `/` completion and `/<name>`.
+    fn giveSkills(ui: *Ui) !void {
+        var arena = std.heap.ArenaAllocator.init(ui.o.gpa);
+        defer arena.deinit();
+        const list = try arena.allocator().alloc(app_mod.SkillItem, ui.skills.skills.len);
+        for (ui.skills.skills, list) |s, *item| item.* = .{ .name = s.name, .description = s.description };
+        try ui.app.setSkills(list);
+    }
+
+    /// R28: the skills again, for the conversation that comes next. No turn runs.
+    fn findSkills(ui: *Ui) !void {
+        const rt = ui.rt.?;
+        const fresh = try skills_mod.find(ui.o.gpa, ui.o.io, rt.home, rt.root);
+        ui.skills.deinit();
+        ui.skills = fresh;
+        try ui.giveSkills();
     }
 
     pub fn startWalk(ui: *Ui) void {
@@ -488,7 +532,14 @@ pub const Ui = struct {
 
     fn perform(ui: *Ui, action: app_mod.Action) !void {
         switch (action) {
-            .send => |prompt| try ui.startTurn(prompt),
+            .send => |prompt| try ui.startTurn(prompt, false),
+            .skill => |line| try ui.startTurn(line, true),
+            .trust => |yes| try ui.trust(yes),
+            .list_hooks => {
+                const rt = ui.rt.?;
+                try ui.app.showHooks(.{ .user = rt.hooks.user, .project = rt.hooks.project, .runs_project = rt.hooks.projectRuns(ui.o.io) });
+            },
+            .list_skills => try ui.app.showSkills(&ui.skills),
             .compact => |focus| try ui.startCompact(focus),
             .cancel => ui.cancelTurn(),
             .quit => ui.quitting = true,
@@ -507,6 +558,7 @@ pub const Ui = struct {
             // `App` gives these only while no turn runs, which would use the session.
             .clear => if (ui.turn == null) {
                 try ui.replaceSession(null);
+                ui.fresh_source = .clear;
                 try ui.app.note("new session", .{ .fg = .gray });
             },
             .list_sessions => if (ui.turn == null) try ui.listSessions(),
@@ -545,7 +597,29 @@ pub const Ui = struct {
         if (ui.conv) |c| c.close();
         ui.rt.?.permissions.endSession();
         ui.conv = next;
+        // R16: a session made after this one is a `startup` one, unless `/clear` says otherwise
+        // right after this call. So a session that `reloadSession` closed, or one after
+        // `/resume`, never inherits an earlier `/clear`'s source.
+        ui.fresh_source = .startup;
+        try ui.findSkills();
+        if (next) |c| c.skills = &ui.skills;
         try ui.app.sessionClosed(jobs);
+    }
+
+    /// R7, R9: from the next hook that fires, and stored for these hooks' fingerprint.
+    fn trust(ui: *Ui, yes: bool) !void {
+        const rt = ui.rt.?;
+        rt.hooks.setProjectRuns(ui.o.io, yes);
+        rt.trust_answer = yes;
+        const what = if (yes) "this project's hooks run" else "this project's hooks do not run";
+        var arena = std.heap.ArenaAllocator.init(ui.o.gpa);
+        defer arena.deinit();
+        const now_ms = std.Io.Timestamp.now(ui.o.io, .real).toMilliseconds();
+        hooks_mod.trust.store(arena.allocator(), ui.o.io, rt.home, rt.permissions.places.real_root, &rt.hooks.print, yes, now_ms) catch |e| {
+            if (e == error.Canceled) return e;
+            return ui.app.noteFmt("{s} until cx ends, but the answer could not be stored: {t}", .{ what, e }, .{ .fg = .red });
+        };
+        try ui.app.note(what, .{ .fg = .gray });
     }
 
     fn listSessions(ui: *Ui) !void {
@@ -601,14 +675,15 @@ pub const Ui = struct {
         ui.cancelled_at = ui.cancelled_at orelse ui.now();
     }
 
-    /// Takes over `prompt`.
-    fn startTurn(ui: *Ui, prompt: []u8) !void {
+    /// Takes over `prompt`. `skill`: it is a `/<name> [text]` line (R30).
+    fn startTurn(ui: *Ui, prompt: []u8, skill: bool) !void {
         errdefer ui.o.gpa.free(prompt);
         const model = try ui.o.gpa.dupe(u8, ui.app.model.?);
         errdefer ui.o.gpa.free(model);
         ui.rt.?.cancel.store(false, .release);
         ui.cancelled_at = null;
         ui.turn_broke = false;
+        ui.turn_skill = skill;
         ui.turn = ui.o.io.concurrent(turnTask, .{ ui, prompt, model }) catch |e| {
             try ui.app.turnEnded(.{ .err = e }, ui.now());
             ui.o.gpa.free(prompt);
@@ -630,6 +705,10 @@ pub const Ui = struct {
     fn runTurn(ui: *Ui, b: *Bridge, prompt: []const u8, model: []const u8) !bridge.Outcome {
         const rt = ui.rt.?;
         const surface = b.surface();
+        var arena = std.heap.ArenaAllocator.init(ui.o.gpa);
+        defer arena.deinit();
+        // R30: the skill's body with the text after its name; the log and the UI show the line.
+        const text: []const u8 = if (!ui.turn_skill) prompt else (try ui.expandSkill(arena.allocator(), surface, prompt)) orelse return .{ .status = .failed };
         if (ui.conv == null) {
             var diag: runtime.conversation.Diag = .{};
             const conv = runtime.Conversation.start(&rt.store, rt.root, .{ .new = model }, &diag) catch |e| switch (e) {
@@ -639,16 +718,35 @@ pub const Ui = struct {
                     return .{ .status = .failed };
                 },
             };
+            conv.skills = &ui.skills;
+            conv.hook_session.source = ui.fresh_source;
             @atomicStore(?*runtime.Conversation, &ui.conv, conv, .release);
         }
         const conv = ui.conv.?;
         var turn = ui.turnFor(conv, surface, model);
-        const r = agent.runTurn(&turn, prompt);
-        if (r) |_| {} else |_| ui.turn_broke = true;
-        // A blocked message was not logged (M2c R17): it is no title either.
-        const blocked = if (r) |x| x.status == .blocked else |_| false;
-        if (!blocked) try updateMeta(conv, surface, model, prompt);
+        const r = agent.runTurnShown(&turn, text, if (ui.turn_skill) prompt else null);
+        if (r) |res| {
+            // R17: nothing was logged, so the session's title and time stay.
+            if (res.status == .blocked) return .{ .status = .blocked };
+        } else |_| ui.turn_broke = true;
+        try updateMeta(conv, surface, model, prompt);
         return .{ .status = (try r).status };
+    }
+
+    /// `/<name> [text]` with the skill's body, read fresh (R30); null when it cannot be read,
+    /// which is reported.
+    fn expandSkill(ui: *Ui, a: std.mem.Allocator, surface: agent.Surface, line: []const u8) !?[]const u8 {
+        const call = extension_commands.splitCall(line).?;
+        const why: []const u8 = blk: {
+            const skill = ui.skills.get(call.name) orelse break :blk "it is no longer installed";
+            switch (try skills_mod.load(a, ui.o.io, skill)) {
+                .body => |body| return try skills_mod.expand(a, call.name, body, call.text),
+                .failed => |w| break :blk w,
+            }
+        };
+        const msg = try std.fmt.allocPrint(a, "skill \"{s}\" could not be read: {s}", .{ call.name, why });
+        try surface.onEvent(.{ .failure = .{ .kind = .internal, .message = msg } });
+        return null;
     }
 
     fn turnFor(ui: *Ui, conv: *runtime.Conversation, surface: agent.Surface, model: []const u8) agent.Turn {
@@ -675,6 +773,7 @@ pub const Ui = struct {
             .gauge = &conv.gauge,
             .hooks = &rt.hooks,
             .hook_session = &conv.hook_session,
+            .skills = conv.skills,
         };
     }
 
@@ -764,6 +863,8 @@ pub const Ui = struct {
         ui.live.deinit();
         ui.frame_arena.deinit();
         ui.load.arena.deinit();
+        ui.skills.deinit();
+        if (ui.load.skills) |*s| s.deinit();
         if (ui.rt) |rt| {
             _ = rt.tool_state.resetSession(ui.o.io);
             if (rt.busy()) ui.endProcess();

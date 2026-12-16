@@ -45,6 +45,8 @@ pub const What = union(enum) {
     retry: gateway.event.Retry,
     failure: []const u8,
     notice: []const u8,
+    /// A dim line about hooks: added context, a system message, a stop, a warning (M2c R14, R15, R22).
+    hook_notice: []const u8,
     tool_start: struct { id: []const u8, name: []const u8, arg: []const u8 },
     tool_end: ToolEnd,
     /// `model`: the summary model's, for a compaction's usage (context_tokens 0); null: the turn's.
@@ -145,6 +147,7 @@ pub const Bridge = struct {
             .onUsageFn = onUsage,
             .askPermissionFn = askPermission,
             .onNoticeFn = onNotice,
+            .onHookNoticeFn = onHookNotice,
             .onCompactingFn = onCompacting,
             .onCompactedFn = onCompacted,
             .onCompactionUsageFn = onCompactionUsage,
@@ -270,6 +273,13 @@ pub const Bridge = struct {
         const b = of(ctx);
         var item = b.new();
         item.what = .{ .notice = dupeCut(item.arena.allocator(), text) catch return item.deinit() };
+        b.push(&item) catch item.deinit();
+    }
+
+    fn onHookNotice(ctx: *anyopaque, text: []const u8) void {
+        const b = of(ctx);
+        var item = b.new();
+        item.what = .{ .hook_notice = dupeCut(item.arena.allocator(), text) catch return item.deinit() };
         b.push(&item) catch item.deinit();
     }
 

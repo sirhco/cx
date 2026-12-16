@@ -20,6 +20,10 @@ pub const Command = union(enum) {
     /// The mode named after it; null opens the list.
     mode: ?[]const u8,
     permissions,
+    /// List the hooks, and change this project's trust answer (M2c R9).
+    hooks,
+    /// List the skills (M2c R31).
+    skills,
     /// The rest of the line: what the summary should keep in view. May be empty.
     compact: []const u8,
     /// Looks like a command and is none.
@@ -39,7 +43,7 @@ pub fn parse(text: []const u8) ?Command {
     if (std.mem.eql(u8, name, "model")) return .{ .model = arg };
     if (std.mem.eql(u8, name, "mode")) return .{ .mode = arg };
     if (arg != null) return .unknown;
-    inline for (.{ "clear", "resume", "cost", "help", "quit", "permissions" }) |n| if (std.mem.eql(u8, name, n)) return @field(Command, n);
+    inline for (.{ "clear", "resume", "cost", "help", "quit", "permissions", "hooks", "skills" }) |n| if (std.mem.eql(u8, name, n)) return @field(Command, n);
     return .unknown;
 }
 
@@ -52,6 +56,8 @@ pub const help_text =
     \\/model [provider/model]  choose the model for the next turns
     \\/mode [mode]             choose what runs without asking: ask, accept-edits, auto, full-access
     \\/permissions             show rules and remembered approvals, and remove an approval
+    \\/hooks                   list hooks, and trust or distrust this project's hooks
+    \\/skills                  list skills; /<skill> [text] sends one with your text
     \\/compact [focus]         summarise older messages to free context; focus says what to keep
     \\/clear                   start a new session
     \\/resume                  go on with another session of this project
@@ -746,4 +752,13 @@ test "R2, R22: /compact takes the rest of the line as its focus, and /help lists
     try std.testing.expectEqualStrings("", parse("/compact").?.compact);
     try std.testing.expectEqualStrings("the parser and its tests", parse("/compact   the parser and its tests \n").?.compact);
     try std.testing.expect(std.mem.indexOf(u8, help_text, "/compact [focus]") != null);
+}
+
+test "R9, R31: /hooks and /skills are commands without an argument, and /help lists them" {
+    try std.testing.expect(parse("/hooks").? == .hooks);
+    try std.testing.expect(parse("/skills").? == .skills);
+    try std.testing.expect(parse("/skills x").? == .unknown);
+    try std.testing.expect(std.mem.indexOf(u8, help_text, "/hooks") != null);
+    try std.testing.expect(std.mem.indexOf(u8, help_text, "/skills") != null);
+    try std.testing.expect(std.mem.indexOf(u8, help_text, "/<skill> [text]") != null);
 }
