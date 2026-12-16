@@ -60,6 +60,17 @@ pub fn build(b: *std.Build) void {
     const fixtures = b.createModule(.{ .root_source_file = b.path("tests/fixtures/fixtures.zig"), .target = target, .optimize = optimize });
     const pty = b.createModule(.{ .root_source_file = b.path("tests/e2e/pty.zig"), .target = target, .optimize = optimize });
     const vt = b.createModule(.{ .root_source_file = b.path("tests/e2e/vt.zig"), .target = target, .optimize = optimize });
+    // The fake MCP server (M3a): built for tests, never installed. Every module that can load
+    // `src/mcp/` gets its path, as Zig resolves the imports of test blocks too.
+    const fake_mcp = b.addExecutable(.{ .name = "fake_mcp", .root_module = b.createModule(.{ .root_source_file = b.path("tests/fake_mcp/fake_mcp.zig"), .target = target, .optimize = optimize }) });
+    const mcp_test_opts = b.addOptions();
+    mcp_test_opts.addOptionPath("fake_mcp_path", fake_mcp.getEmittedBin());
+    const mcp_test_options = mcp_test_opts.createModule();
+    // The exe never runs a test block: an empty path, so `zig build` (and a release build)
+    // never compiles the fake server.
+    const mcp_exe_opts = b.addOptions();
+    mcp_exe_opts.addOption([]const u8, "fake_mcp_path", "");
+    const mcp_exe_options = mcp_exe_opts.createModule();
     for ([_]*std.Build.Module{ exe_mod, test_mod }) |m| {
         m.addImport("fuzz_corpus", fuzz_corpus);
         m.addImport("fuzz_seed", fuzz_seed);
@@ -67,6 +78,8 @@ pub fn build(b: *std.Build) void {
         m.addImport("pty", pty);
         m.addImport("vt", vt);
     }
+    exe_mod.addImport("mcp_test_options", mcp_exe_options);
+    test_mod.addImport("mcp_test_options", mcp_test_options);
 
     const schema_mod = b.createModule(.{ .root_source_file = b.path("src/config/schema_main.zig"), .target = b.graph.host, .optimize = .debug });
     const schema_exe = b.addExecutable(.{ .name = "cx-schema", .root_module = schema_mod });
@@ -81,6 +94,8 @@ pub fn build(b: *std.Build) void {
     const run_unit = b.addRunArtifact(unit_tests);
     // A filtered run is for repeating a test; never answer it from the cache.
     run_unit.has_side_effects = test_filter != null;
+    // Paths that the build hands to tests (`mcp_test_options`) are relative to the build root.
+    run_unit.setCwd(b.path("."));
     test_step.dependOn(&run_unit.step);
     test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .name = "fuzz_seed", .root_module = fuzz_seed })).step);
     test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .name = "vt", .root_module = vt })).step);
@@ -90,6 +105,7 @@ pub fn build(b: *std.Build) void {
     fuzz_mod.addImport("fuzz_corpus", fuzz_corpus);
     fuzz_mod.addImport("fuzz_seed", fuzz_seed);
     fuzz_mod.addImport("fixtures", fixtures);
+    fuzz_mod.addImport("mcp_test_options", mcp_test_options);
     var filters: std.ArrayList([]const u8) = .empty;
     for (registry.targets) |t| {
         if (fuzz_target) |only| if (!std.mem.eql(u8, only, t.name)) continue;
@@ -108,6 +124,7 @@ pub fn build(b: *std.Build) void {
         const e2e_mod = b.createModule(.{ .root_source_file = b.path("tests/e2e/e2e.zig"), .target = target, .optimize = optimize });
         e2e_mod.addImport("pty", pty);
         e2e_mod.addImport("vt", vt);
+        e2e_mod.addImport("mcp_test_options", mcp_test_options);
         e2e_mod.addImport("width", b.createModule(.{ .root_source_file = b.path("src/ui/width.zig"), .target = target, .optimize = optimize }));
         const e2e_tests = b.addTest(.{ .root_module = e2e_mod });
         const run_e2e = b.addRunArtifact(e2e_tests);

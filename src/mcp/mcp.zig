@@ -4,10 +4,13 @@ const std = @import("std");
 pub const names = @import("names.zig");
 pub const content = @import("content.zig");
 pub const jsonrpc = @import("jsonrpc.zig");
+pub const stdio = @import("stdio.zig");
 
 test {
     std.testing.refAllDecls(@This());
     _ = @import("names.zig");
     _ = @import("content.zig");
     _ = @import("jsonrpc.zig");
+    _ = @import("stdio.zig");
+    _ = @import("stdio_test.zig");
 }
