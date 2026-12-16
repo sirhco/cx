@@ -10,6 +10,7 @@ test {
     _ = @import("config/jsonc.zig");
     _ = @import("config/permission_rules.zig");
     _ = @import("config/hook_rules.zig");
+    _ = @import("config/mcp_rules.zig");
     _ = @import("permissions/permissions_fuzz.zig");
     _ = @import("permissions/store.zig");
     _ = @import("hooks/trust.zig");

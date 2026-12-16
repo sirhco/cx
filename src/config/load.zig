@@ -4,6 +4,7 @@ const types = @import("types.zig");
 const keys = @import("keys.zig");
 const permission_rules = @import("permission_rules.zig");
 const hook_rules = @import("hook_rules.zig");
+const mcp_rules = @import("mcp_rules.zig");
 const permissions = @import("../permissions/permissions.zig");
 const shared = @import("../shared/shared.zig");
 
@@ -26,6 +27,10 @@ pub const Loaded = struct {
     /// `hooks` of the user's layers and of the project's, each in the order of the layers (M2c R2).
     user_hooks: []const hook_rules.Hook,
     project_hooks: []const hook_rules.Hook,
+    /// `mcp` of the user's layers and of the project's (M3a R2, R3): the project's after every
+    /// skip, with each local server's folder resolved.
+    user_mcp: []const mcp_rules.Server,
+    project_mcp: []const mcp_rules.Server,
     warnings: []const []const u8,
     pub fn deinit(self: *Loaded) void {
         self.arena.deinit();
@@ -67,6 +72,14 @@ pub fn load(gpa: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.
     };
     if (env.get("CX_CONFIG_CONTENT")) |content| try mergeText(a, &merged, "CX_CONFIG_CONTENT", content, user, &rules, &warnings);
 
+    var mcp_problem: mcp_rules.Problem = .{};
+    mcp_rules.finish(a, io, root, &rules.user_mcp, &rules.project_mcp, &warnings, &mcp_problem) catch |e| switch (e) {
+        error.OutOfMemory, error.Canceled => |x| return x,
+        error.Invalid => {
+            setError("{s}", .{mcp_problem.text});
+            return error.ConfigInvalid;
+        },
+    };
     try keys.warn(a, &.{ rules.user_unknown.items, rules.project_unknown.items }, &warnings);
     try permission_rules.warnOfStars(a, &.{ rules.user.items, rules.project.items }, &warnings);
 
@@ -81,6 +94,8 @@ pub fn load(gpa: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.
         .project_rules = rules.project.items,
         .user_hooks = rules.user_hooks.items.items,
         .project_hooks = rules.project_hooks.items.items,
+        .user_mcp = rules.user_mcp.items.items,
+        .project_mcp = rules.project_mcp.items.items,
         .warnings = warnings.items,
     };
 }
@@ -97,6 +112,8 @@ const Rules = struct {
     project_unknown: std.ArrayList(keys.Unknown) = .empty,
     user_hooks: hook_rules.List = .{},
     project_hooks: hook_rules.List = .{},
+    user_mcp: mcp_rules.List = .{},
+    project_mcp: mcp_rules.List = .{},
 };
 
 /// The path of a regular file without links in it, or null when there is none to open.
@@ -161,6 +178,7 @@ fn mergeText(a: std.mem.Allocator, merged: *std.json.Value, path: []const u8, te
         .project => {
             try permission_rules.takeProject(a, &v, path, &rules.project, warnings);
             try hook_rules.takeProject(a, &v, path, &rules.project_hooks, warnings);
+            try mcp_rules.takeProject(a, &v, path, &rules.project_mcp, warnings);
         },
         .user => {
             var problem: permission_rules.Problem = .{};
@@ -175,6 +193,13 @@ fn mergeText(a: std.mem.Allocator, merged: *std.json.Value, path: []const u8, te
                 if (e == error.OutOfMemory) return error.OutOfMemory;
                 const pos = keyPosition(json, hook_problem.key);
                 setError("{s}:{d}:{d} {s}: {s}", .{ path, pos.line, pos.col, hook_problem.key, hook_problem.text });
+                return error.ConfigInvalid;
+            };
+            var mcp_problem: mcp_rules.Problem = .{};
+            mcp_rules.takeUser(a, &v, path, &rules.user_mcp, &mcp_problem) catch |e| {
+                if (e == error.OutOfMemory) return error.OutOfMemory;
+                const pos = keyPosition(json, mcp_problem.key);
+                setError("{s}:{d}:{d} {s}: {s}", .{ path, pos.line, pos.col, mcp_problem.key, mcp_problem.text });
                 return error.ConfigInvalid;
             };
         },

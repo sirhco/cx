@@ -69,6 +69,8 @@ pub const Config = struct {
     /// For the schema only (M2c R1). Always empty after loading: the hooks are in `Loaded`, where
     /// the user's and the project's are apart.
     hooks: Hooks = .{},
+    /// For the schema only (M3a R1). Always empty after loading: the servers are in `Loaded`.
+    mcp: std.json.ArrayHashMap(McpEntry) = .{},
 
     /// What the types do not say, for the schema.
     pub const schema_more = struct {
@@ -121,5 +123,30 @@ pub const HookCommand = struct {
     pub const schema_more = struct {
         pub const command = "\"maxLength\":4096";
         pub const timeout = "\"minimum\":1,\"maximum\":600";
+    };
+};
+
+/// One MCP server (M3a R1): `local` takes `command`, `env` and `cwd`; `remote` takes `url`,
+/// `headers` and `bearer_env`. `mcp_rules.zig` checks which keys go with which type.
+pub const McpEntry = struct {
+    type: enum { local, remote },
+    command: ?[]const []const u8 = null,
+    env: ?std.json.ArrayHashMap([]const u8) = null,
+    cwd: ?[]const u8 = null,
+    url: ?[]const u8 = null,
+    headers: ?std.json.ArrayHashMap([]const u8) = null,
+    bearer_env: ?[]const u8 = null,
+    /// Milliseconds to wait for the server to start.
+    timeout_ms: u32 = 10_000,
+    enabled: bool = true,
+
+    pub const schema_more = struct {
+        pub const command = "\"minItems\":1,\"maxItems\":256";
+        pub const env = "\"maxProperties\":64";
+        pub const cwd = "\"maxLength\":4096";
+        pub const url = "\"maxLength\":2048";
+        pub const headers = "\"maxProperties\":32";
+        pub const bearer_env = "\"pattern\":\"^[A-Za-z_][A-Za-z0-9_]*$\",\"maxLength\":256";
+        pub const timeout_ms = "\"minimum\":1,\"maximum\":60000";
     };
 };

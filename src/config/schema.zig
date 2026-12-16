@@ -89,8 +89,9 @@ test "R29: the schema has the modes, what a rule needs, and its limits" {
         errdefer std.debug.print("{s}\n", .{part});
         try std.testing.expect(std.mem.indexOf(u8, s, part) != null);
     }
-    // One for a permission rule; two for each of the 8 events of `hooks` (a group, a command).
-    try std.testing.expectEqual(@as(usize, 1 + 2 * 8), std.mem.count(u8, s, "\"required\""));
+    // One for a permission rule; two for each of the 8 events of `hooks` (a group, a command);
+    // one for an `mcp` entry.
+    try std.testing.expectEqual(@as(usize, 1 + 2 * 8 + 1), std.mem.count(u8, s, "\"required\""));
 }
 
 test "R19: the schema has the compaction keys with their ranges" {
@@ -122,6 +123,25 @@ test "M2c R1, R33: the schema has hooks in Claude Code's shape, with their limit
         "\"timeout\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":600}",
         "\"required\":[\"type\",\"command\"]",
         "\"required\":[\"hooks\"]",
+    }) |part| {
+        errdefer std.debug.print("{s}\n", .{part});
+        try std.testing.expect(std.mem.indexOf(u8, s, part) != null);
+    }
+}
+
+test "M3a R1, R33: the schema has the mcp entry with its type and limits" {
+    var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer out.deinit();
+    try writeTypeBody(&out.writer, @import("types.zig").McpEntry);
+    const s = out.written();
+    for ([_][]const u8{
+        "\"type\":{\"enum\":[\"local\",\"remote\"]}",
+        "\"command\":{\"type\":\"array\",\"items\":{\"type\":\"string\"},\"minItems\":1,\"maxItems\":256}",
+        "\"timeout_ms\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":60000}",
+        "\"url\":{\"type\":\"string\",\"maxLength\":2048}",
+        "\"bearer_env\":{\"type\":\"string\",\"pattern\":\"^[A-Za-z_][A-Za-z0-9_]*$\",\"maxLength\":256}",
+        "\"headers\":{\"type\":\"object\",\"additionalProperties\":{\"type\":\"string\"},\"maxProperties\":32}",
+        "\"required\":[\"type\"]",
     }) |part| {
         errdefer std.debug.print("{s}\n", .{part});
         try std.testing.expect(std.mem.indexOf(u8, s, part) != null);
