@@ -67,7 +67,7 @@ Piped stdin is appended to the prompt:
 git diff | cx ask --model anthropic/claude-haiku-5-5 "review this diff"
 ```
 
-Without `--yes`, `cx ask` denies a tool call that needs permission, because nobody can answer the prompt. Exit codes: `0` done, `2` a tool was denied because nobody could allow it, `1` anything else.
+Without `--yes`, `cx ask` denies a tool call that needs permission, because nobody can answer the prompt. Exit codes: `0` done, `2` a tool was denied because nobody could allow it, or a hook blocked the prompt, `1` anything else.
 
 `--mode` chooses what runs without asking: `ask`, `accept-edits`, `auto` or `full-access`. [docs/permissions.md](docs/permissions.md) explains the modes, rules and approvals.
 
@@ -78,6 +78,8 @@ Long conversations are compacted: before a request that would fill the model's c
 ```json
 {"compaction": {"threshold": 0.7, "model": "anthropic/claude-haiku-5-5"}}
 ```
+
+Hooks run your own commands at points of a session, in Claude Code's format: [docs/hooks.md](docs/hooks.md). A project's hooks run only after you trust them in the UI; `cx ask` runs them when you did, or with `--trust-project`, which stores nothing. Skills (`SKILL.md` in `~/.cx/skills`, `.cx/skills`, `.claude/skills` or `.agents/skills`) are instructions the model loads when a task fits, or that you send with `/<name>`: [docs/skills.md](docs/skills.md).
 
 ## Privacy
 

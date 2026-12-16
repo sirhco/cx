@@ -113,6 +113,7 @@ pub fn build(b: *std.Build) void {
         const run_e2e = b.addRunArtifact(e2e_tests);
         run_e2e.step.dependOn(b.getInstallStep());
         run_e2e.has_side_effects = true; // always rerun; reads CX_BIN set by the Taskfile
+        run_e2e.setCwd(b.path(".")); // the R33 test reads docs/ and README.md, as `run_schema` does
 
         e2e_step.dependOn(&run_e2e.step);
     } else e2e_step.dependOn(&b.addSystemCommand(&.{ "echo", "no e2e tests" }).step);

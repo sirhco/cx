@@ -33,6 +33,9 @@ A paste never sends a message. If the end of a paste gets lost, cx says so, and 
 | `/model` | a list of models; `/model provider/model` takes any model, also one that is not in the list |
 | `/mode` | a list of permission modes; `/mode auto` sets one, see [Permissions](permissions.md) |
 | `/permissions` | shows the mode, rules and approvals, and removes an approval |
+| `/hooks` | lists every hook and whether it runs, and trusts or distrusts this project's hooks; see [Hooks](hooks.md) |
+| `/skills` | lists the skills, and the shadowed and skipped ones with the reason; see [Skills](skills.md) |
+| `/<skill> [text]` | sends the skill's instructions and your text; the transcript shows what you typed |
 | `/compact` | replaces the older part of the conversation with a summary now; `/compact text` tells the summary what to keep in view |
 | `/clear` | starts a new session |
 | `/resume` | a list of the project's other sessions, at most the 50 used last |
@@ -47,6 +50,10 @@ In the lists, type to filter, and choose with the arrow keys and Enter or Tab. E
 `/model`, `/compact`, `/clear` and `/resume` do not work while a turn runs. `/clear`, and choosing a session with `/resume`, stop background jobs and end the approvals of the session. The mode stays. Files that the model has read count as not read, so it must read them again before it can change them. Text that you typed and did not send is kept: in the composer, or with the Up key.
 
 Costs are estimates from list prices that are part of cx. Models without a price, and subscriptions, show tokens only.
+
+## Project hooks
+
+When the project's config has hooks that you have not answered for, cx asks "Trust this project's hooks?" right after it starts, and lists them, with control characters written out (`\x1b`) so that what you see is what runs. Messages you type meanwhile wait for the answer. Esc leaves the question open for next time: the hooks do not run. `/hooks` changes the answer later. Lines about hooks, such as `hook added context (N bytes)` or a hook's warning, are dim. See [Hooks](hooks.md).
 
 ## Compaction
 

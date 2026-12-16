@@ -300,4 +300,5 @@ test {
     _ = @import("ui.zig");
     _ = @import("leaving.zig");
     _ = @import("compaction.zig");
+    _ = @import("extensions.zig");
 }
