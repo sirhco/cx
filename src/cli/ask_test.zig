@@ -431,6 +431,7 @@ test "R10: a stored yes runs the project's hooks, a stored no skips them" {
 test "R17: a blocked message is not logged and the session keeps no title" {
     const h = try Harness.init(text_script);
     defer h.deinit();
+    try h.env.put("CX_FAKE_LOG", try std.fs.path.join(h.arena.allocator(), &.{ h.base, "fake.log" }));
     try h.env.put("CX_CONFIG_CONTENT",
         \\{"hooks":{"UserPromptSubmit":[{"hooks":[{"type":"command","command":"exit 2"}]}]}}
     );
@@ -441,6 +442,45 @@ test "R17: a blocked message is not logged and the session keeps no title" {
     try std.testing.expect(!contains(o.err, "blocked by hook: "));
     try std.testing.expect(contains(o.out, "\"status\":\"blocked\""));
     try std.testing.expect(!contains(o.out, "hello from fake"));
+    // Nothing reached the provider, the log holds no message, the meta no title.
+    try std.testing.expect(!h.exists("fake.log"));
+    const tag = "\"session\":\"";
+    const at = std.mem.indexOf(u8, o.out, tag).? + tag.len;
+    const id = try h.arena.allocator().dupe(u8, o.out[at..][0..20]);
+    try std.testing.expect(!contains(try h.sessionLog(id), "secret plan"));
+    try std.testing.expectEqualStrings("", (try h.meta(id)).title);
+
+    // A resumed session keeps the title it had.
+    _ = h.env.swapRemove("CX_CONFIG_CONTENT");
+    const first = try h.ask_(&.{ "--model", "fake/m", "first prompt" }, null);
+    try std.testing.expectEqual(@as(u8, 0), first.code);
+    const id2 = try h.arena.allocator().dupe(u8, Harness.sessionId(first));
+    const before = try h.meta(id2);
+    try h.env.put("CX_CONFIG_CONTENT",
+        \\{"hooks":{"UserPromptSubmit":[{"hooks":[{"type":"command","command":"exit 2"}]}]}}
+    );
+    const log_before = try h.tmp.dir.readFileAlloc(h.io, "fake.log", h.arena.allocator(), .limited(1 << 20));
+    const r = try h.ask_(&.{ "-r", id2, "--model", "fake/m", "secret plan" }, null);
+    try std.testing.expectEqual(@as(u8, 2), r.code);
+    const after = try h.meta(id2);
+    try std.testing.expectEqualStrings("first prompt", after.title);
+    try std.testing.expectEqual(before.updated_ms, after.updated_ms);
+    try std.testing.expect(!contains(try h.sessionLog(id2), "secret plan"));
+    try std.testing.expectEqualStrings(log_before, try h.tmp.dir.readFileAlloc(h.io, "fake.log", h.arena.allocator(), .limited(1 << 20)));
+}
+
+test "R14: a failed hook's line is a cx: warning on stderr; a note is not" {
+    const h = try Harness.init(text_script);
+    defer h.deinit();
+    try h.env.put("CX_CONFIG_CONTENT",
+        \\{"hooks":{"SessionStart":[{"hooks":[{"type":"command","command":"echo ctx"}]}],"Stop":[{"hooks":[{"type":"command","command":"exit 3"}]}]}}
+    );
+    const o = try h.ask_(&.{ "--model", "fake/m", "hi" }, null);
+    try std.testing.expectEqual(@as(u8, 0), o.code);
+    try std.testing.expectEqualStrings("hello from fake\n", o.out);
+    try std.testing.expect(contains(o.err, "\ncx: hook added context (") or std.mem.startsWith(u8, o.err, "cx: hook added context ("));
+    try std.testing.expect(contains(o.err, "cx: warning: hook Stop (CX_CONFIG_CONTENT): exit code 3\n"));
+    try std.testing.expect(!contains(o.err, "cx: hook Stop"));
 }
 
 test "R16, R28: every run fires SessionStart with its source, attaches the context, and finds the skills" {

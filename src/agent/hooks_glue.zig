@@ -60,10 +60,15 @@ fn noteFrom(t: *Turn, a: std.mem.Allocator, text: []const u8) error{ Canceled, O
     note(t, try redacted(t, a, text));
 }
 
-/// "hook <Event>: <why>", for what the glue itself says about a firing.
-fn noteEvent(t: *Turn, event: Event, why: []const u8) void {
+/// A dim line that is a warning (`cx ask`: `cx: warning:`). `text` is redacted already.
+fn warn(t: *Turn, text: []const u8) void {
+    t.surface.onHookWarning(text);
+}
+
+/// "hook <Event>: <why>", a warning for what the glue itself says about a firing.
+fn warnEvent(t: *Turn, event: Event, why: []const u8) void {
     var buf: [160]u8 = undefined;
-    note(t, std.fmt.bufPrint(&buf, "hook {t}: {s}", .{ event, why }) catch "hook: a line too long to show");
+    warn(t, std.fmt.bufPrint(&buf, "hook {t}: {s}", .{ event, why }) catch "hook: a line too long to show");
 }
 
 /// Fires `specific` for the user's hooks and, when they run, the project's; shows the
@@ -75,7 +80,7 @@ pub fn fire(t: *Turn, a: std.mem.Allocator, specific: hooks.payload.Specific, cx
     if (list.len == 0) return .{};
     const payload = try hooks.payload.build(a, try common(t, a), specific);
     const out = try hooks.fire(ctx(t), a, event, payload, list, cx_tool);
-    for (out.warnings) |w| try noteFrom(t, a, w);
+    for (out.warnings) |w| warn(t, try redacted(t, a, w));
     for (out.system_messages) |m| try noteFrom(t, a, try std.fmt.allocPrint(a, "hook: {s}", .{m}));
     return out;
 }
@@ -85,7 +90,7 @@ pub fn fireOrNote(t: *Turn, a: std.mem.Allocator, specific: hooks.payload.Specif
     return fire(t, a, specific, cx_tool) catch |e| switch (e) {
         error.Canceled => error.Canceled,
         error.OutOfMemory => {
-            noteEvent(t, hooks.payload.eventOf(specific), "out of memory");
+            warnEvent(t, hooks.payload.eventOf(specific), "out of memory");
             return .{};
         },
     };
@@ -95,7 +100,7 @@ pub fn fireOrNote(t: *Turn, a: std.mem.Allocator, specific: hooks.payload.Specif
 fn ignoreStop(t: *Turn, event: Event, out: Outcome) void {
     if (out.stop == null) return;
     var buf: [96]u8 = undefined;
-    noteEvent(t, event, std.fmt.bufPrint(&buf, "continue: false is ignored for {t}", .{event}) catch "continue: false is ignored");
+    warnEvent(t, event, std.fmt.bufPrint(&buf, "continue: false is ignored for {t}", .{event}) catch "continue: false is ignored");
 }
 
 /// R15: `continue: false` from PreToolUse, PostToolUse or Stop.
@@ -164,11 +169,11 @@ pub fn stopContinues(t: *Turn, a: std.mem.Allocator, final: bool) !bool {
     }
     if (out.decision != .block and out.decision != .deny) return false;
     if (st.stop_continues >= max_stop_continues) {
-        noteEvent(t, .Stop, std.fmt.comptimePrint("the turn continued {d} times after Stop; this block is ignored", .{max_stop_continues}));
+        warnEvent(t, .Stop, std.fmt.comptimePrint("the turn continued {d} times after Stop; this block is ignored", .{max_stop_continues}));
         return false;
     }
     if (final) {
-        noteEvent(t, .Stop, "no step is left; this block is ignored");
+        warnEvent(t, .Stop, "no step is left; this block is ignored");
         return false;
     }
     st.stop_continues += 1;
@@ -297,7 +302,7 @@ fn saidUpdatedInput(t: *Turn) void {
         if (s.said_updated_input) return;
         s.said_updated_input = true;
     }
-    noteEvent(t, .PreToolUse, "updatedInput is ignored");
+    warnEvent(t, .PreToolUse, "updatedInput is ignored");
 }
 
 /// R19: after a call ran, before its result is stored: what PostToolUse hooks say is
@@ -308,7 +313,7 @@ pub fn postToolUse(t: *Turn, a: std.mem.Allocator, call: chat.ToolCall, result: 
     if (!active(t)) return;
     post(t, a, call, result) catch |e| switch (e) {
         error.Canceled => return error.Canceled,
-        error.OutOfMemory => noteEvent(t, .PostToolUse, "out of memory"),
+        error.OutOfMemory => warnEvent(t, .PostToolUse, "out of memory"),
     };
 }
 

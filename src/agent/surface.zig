@@ -58,6 +58,10 @@ pub const Surface = struct {
     /// `systemMessage`, "hook added context (N bytes)". Redacted, valid during the call. Runs on
     /// the turn's task.
     onHookNoticeFn: ?*const fn (*anyopaque, text: []const u8) void = null,
+    /// Optional. A hook line that is a warning (a failed hook, `hook <Event> (<source>): <why>`,
+    /// or the glue's own `hook <Event>: <why>`), as `onHookNoticeFn`. Null: it goes to
+    /// `onHookNoticeFn` (the UI shows both dimmed); `cx ask` prints it as `cx: warning:`.
+    onHookWarningFn: ?*const fn (*anyopaque, text: []const u8) void = null,
     /// Optional. A compaction starts (R21's spinner). Runs on the turn's task, as do the next two.
     onCompactingFn: ?*const fn (*anyopaque) void = null,
     /// Optional. A compaction ended with a new history.
@@ -99,6 +103,9 @@ pub const Surface = struct {
     pub fn onHookNotice(self: Surface, text: []const u8) void {
         if (self.onHookNoticeFn) |f| f(self.ctx, text);
     }
+    pub fn onHookWarning(self: Surface, text: []const u8) void {
+        if (self.onHookWarningFn orelse self.onHookNoticeFn) |f| f(self.ctx, text);
+    }
     pub fn onCompacting(self: Surface) void {
         if (self.onCompactingFn) |f| f(self.ctx);
     }
@@ -112,4 +119,35 @@ pub const Surface = struct {
 
 test {
     std.testing.refAllDecls(@This());
+}
+
+test "M2c R14: a hook warning goes to onHookWarningFn, else to onHookNoticeFn" {
+    const Rec = struct {
+        notes: u32 = 0,
+        warnings: u32 = 0,
+        fn of(ctx: *anyopaque) *@This() {
+            return @ptrCast(@alignCast(ctx));
+        }
+        fn note(ctx: *anyopaque, _: []const u8) void {
+            of(ctx).notes += 1;
+        }
+        fn warning(ctx: *anyopaque, _: []const u8) void {
+            of(ctx).warnings += 1;
+        }
+        fn ask(_: *anyopaque, _: Ask) Decision {
+            return .deny;
+        }
+        fn ev(_: *anyopaque, _: gateway.Event) anyerror!void {}
+        fn start(_: *anyopaque, _: chat.ToolCall) anyerror!void {}
+        fn result(_: *anyopaque, _: chat.ToolResult) anyerror!void {}
+    };
+    var r: Rec = .{};
+    var s: Surface = .{ .ctx = &r, .onEventFn = Rec.ev, .onToolStartFn = Rec.start, .onToolResultFn = Rec.result, .askPermissionFn = Rec.ask, .asker = null, .onHookNoticeFn = Rec.note };
+    s.onHookWarning("hook Stop: x");
+    try std.testing.expectEqual(@as(u32, 1), r.notes);
+    s.onHookWarningFn = Rec.warning;
+    s.onHookWarning("hook Stop: x");
+    s.onHookNotice("hook added context (1 bytes)");
+    try std.testing.expectEqual(@as(u32, 2), r.notes);
+    try std.testing.expectEqual(@as(u32, 1), r.warnings);
 }

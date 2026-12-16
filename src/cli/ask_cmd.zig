@@ -350,6 +350,7 @@ pub const Ui = union(enum) {
             .interactive = false,
             .onNoticeFn = onNotice,
             .onHookNoticeFn = onHookNotice,
+            .onHookWarningFn = onNotice,
             .wants_previews = false,
             .asker = null,
         };
@@ -380,7 +381,8 @@ pub const Ui = union(enum) {
             inline else => |s| sinks.warning(s.err, text) catch {},
         }
     }
-    /// Hook lines (R14, R15, R22) go to stderr, so stdout keeps the reply or the events.
+    /// Hook lines (R14, R15, R22) go to stderr, so stdout keeps the reply or the events. A
+    /// failed hook's line is a warning and goes through `onNotice` (`cx: warning: hook …`).
     fn onHookNotice(ctx: *anyopaque, text: []const u8) void {
         switch (of(ctx).*) {
             inline else => |s| sinks.note(s.err, text) catch {},
