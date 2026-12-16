@@ -432,7 +432,7 @@ pub const Ui = struct {
         }
         ui.app.mode = rt.permissions.getMode();
         // R7: before anything that was typed is sent.
-        if (rt.hooks.project.len > 0 and rt.trust_answer == null) try ui.app.askTrust(rt.hooks.project);
+        if (rt.hooks.hasProject() and rt.trust_answer == null) try ui.app.askTrust(rt.hooks.project, rt.hooks.servers);
         try ui.app.loaded(l.model, ui.now());
         ui.startWalk();
     }
@@ -543,7 +543,7 @@ pub const Ui = struct {
             .trust => |yes| try ui.trust(yes),
             .list_hooks => {
                 const rt = ui.rt.?;
-                try ui.app.showHooks(.{ .user = rt.hooks.user, .project = rt.hooks.project, .runs_project = rt.hooks.projectRuns(ui.o.io) });
+                try ui.app.showHooks(.{ .user = rt.hooks.user, .project = rt.hooks.project, .runs_project = rt.hooks.projectRuns(ui.o.io), .has_servers = rt.hooks.projectServers() > 0 });
             },
             .list_skills => try ui.app.showSkills(&ui.skills),
             .compact => |focus| try ui.startCompact(focus),
@@ -624,7 +624,11 @@ pub const Ui = struct {
         const rt = ui.rt.?;
         rt.hooks.setProjectRuns(ui.o.io, yes);
         rt.trust_answer = yes;
-        const what = if (yes) "this project's hooks run" else "this project's hooks do not run";
+        const servers = rt.hooks.projectServers() > 0;
+        const what = if (yes)
+            (if (servers) "this project's hooks run, and its MCP servers start" else "this project's hooks run")
+        else
+            (if (servers) "this project's hooks do not run, and its MCP servers stop" else "this project's hooks do not run");
         var arena = std.heap.ArenaAllocator.init(ui.o.gpa);
         defer arena.deinit();
         const now_ms = std.Io.Timestamp.now(ui.o.io, .real).toMilliseconds();

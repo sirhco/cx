@@ -17,8 +17,17 @@ const sinks = @import("sinks.zig");
 const chat = shared.chat;
 
 pub const usage_text = "usage: cx ask [--json] [--model <p/m>] [--mode <mode>] [--yes] [--trust-project] [-c | -r <id>] <prompt>";
-/// R10: on stderr, once, when the project's hooks do not run. Arguments: the number, and "" or "s".
-pub const skipped_fmt = "{d} project hook{s} skipped: this project's hooks are not trusted; answer the question in cx, or pass --trust-project";
+/// M3a R9: on stderr, once, when the project's hooks and servers do not run; a part whose count
+/// is 0 is left out. The longest line, with two 20-digit counts, is under 200 bytes, so the
+/// writes into 256 bytes cannot fail.
+pub fn skippedLine(buf: *[256]u8, hooks_: usize, servers: usize) []const u8 {
+    var w: std.Io.Writer = .fixed(buf);
+    if (hooks_ > 0) w.print("{d} project hook{s}", .{ hooks_, if (hooks_ == 1) "" else "s" }) catch unreachable;
+    if (hooks_ > 0 and servers > 0) w.writeAll(" and ") catch unreachable;
+    if (servers > 0) w.print("{d} project MCP server{s}", .{ servers, if (servers == 1) "" else "s" }) catch unreachable;
+    w.writeAll(" skipped: this project is not trusted; answer the question in cx, or pass --trust-project") catch unreachable;
+    return w.buffered();
+}
 pub const no_model_text = "no model configured: pass --model provider/model or set \"model\" in ~/.cx/config.jsonc";
 /// Most bytes of the prompt words joined with spaces.
 pub const max_prompt_words_bytes = 64 * 1024;
@@ -188,10 +197,9 @@ pub fn execute(ctx: Ctx, a: AskArgs, out: *std.Io.Writer, err: *std.Io.Writer) !
     if (a.mode) |m| rt.permissions.setMode(m);
     // R10: nobody can be asked, so only a stored "yes" or the flag lets the project's hooks run.
     rt.hooks.setProjectRuns(ctx.io, a.trust_project or rt.trust_answer == true);
-    const project_hooks = rt.hooks.project.len;
-    if (project_hooks > 0 and !rt.hooks.projectRuns(ctx.io)) {
-        var buf: [200]u8 = undefined;
-        sinks.warning(err, std.fmt.bufPrint(&buf, skipped_fmt, .{ project_hooks, if (project_hooks == 1) "" else "s" }) catch unreachable) catch {};
+    if (rt.hooks.hasProject() and !rt.hooks.projectRuns(ctx.io)) {
+        var buf: [256]u8 = undefined;
+        sinks.warning(err, skippedLine(&buf, rt.hooks.project.len, rt.hooks.projectServers())) catch {};
     }
     // R28: once per run; the conversation borrows the set.
     var skill_set = try skills.find(gpa, ctx.io, rt.home, rt.root);
@@ -529,11 +537,11 @@ test "R10: --trust-project is a flag anywhere in the line" {
     try std.testing.expectEqualStrings("fix it", a.prompt_words_joined);
 }
 
-test "R10: the skipped-hooks line counts the hooks" {
-    var buf: [200]u8 = undefined;
-    try std.testing.expectEqualStrings(
-        "1 project hook skipped: this project's hooks are not trusted; answer the question in cx, or pass --trust-project",
-        try std.fmt.bufPrint(&buf, skipped_fmt, .{ 1, "" }),
-    );
-    try std.testing.expect(std.mem.startsWith(u8, try std.fmt.bufPrint(&buf, skipped_fmt, .{ 3, "s" }), "3 project hooks skipped: "));
+test "M3a R9: the skipped line counts hooks and servers and leaves out a part that is 0" {
+    var buf: [256]u8 = undefined;
+    try std.testing.expectEqualStrings("2 project hooks skipped: this project is not trusted; answer the question in cx, or pass --trust-project", skippedLine(&buf, 2, 0));
+    try std.testing.expectEqualStrings("1 project MCP server skipped: this project is not trusted; answer the question in cx, or pass --trust-project", skippedLine(&buf, 0, 1));
+    try std.testing.expectEqualStrings("1 project hook and 3 project MCP servers skipped: this project is not trusted; answer the question in cx, or pass --trust-project", skippedLine(&buf, 1, 3));
+    const most = std.math.maxInt(usize);
+    try std.testing.expect(std.mem.endsWith(u8, skippedLine(&buf, most, most), "--trust-project"));
 }

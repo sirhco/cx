@@ -95,10 +95,11 @@ pub const Runtime = struct {
                 warn.flush() catch {};
             },
         };
-        // M2c R6, R8: read only when the project has hooks. In the UI this runs after the first paint.
-        var hook_lists = hooks.Hooks.init(loaded.user_hooks, loaded.project_hooks, false);
+        // M2c R6, R8 (M3a R6): read only when the project has hooks or MCP servers. In the UI
+        // this runs after the first paint.
+        var hook_lists = hooks.Hooks.init(loaded.user_hooks, loaded.project_hooks, loaded.project_mcp, false);
         var trust_answer: ?bool = null;
-        if (hook_lists.project.len > 0) {
+        if (hook_lists.hasProject()) {
             const looked = try hooks.trust.lookup(parena.allocator(), io, home, state.places.real_root, &hook_lists.print);
             if (looked.warning) |text| {
                 writeWarning(gpa, warn, text) catch {};

@@ -385,7 +385,7 @@ fn contains(hay: []const u8, needle: []const u8) bool {
 const blocking_project =
     \\{"hooks":{"UserPromptSubmit":[{"hooks":[{"type":"command","command":"echo 'not on fridays' >&2; exit 2"}]}]}}
 ;
-const skipped_line = "cx: warning: 1 project hook skipped: this project's hooks are not trusted; answer the question in cx, or pass --trust-project\n";
+const skipped_line = "cx: warning: 1 project hook skipped: this project is not trusted; answer the question in cx, or pass --trust-project\n";
 
 /// Stores an answer for the project's hooks as they are now, as the UI would.
 fn storeAnswer(h: *Harness, yes: bool) !void {

@@ -23,14 +23,25 @@ pub const trust = @import("trust.zig");
 pub const Hooks = struct {
     user: []const Hook = &.{},
     project: []const Hook = &.{},
-    /// R5: of `project`.
+    /// The project's MCP servers after M3a R2/R3, disabled ones included: trust covers them too.
+    servers: []const config.McpServer = &.{},
+    /// R5 (M3a R6): of `project` and the enabled `servers`.
     print: [64]u8 = @splat('0'),
     mutex: std.Io.Mutex = .init,
     /// Under `mutex`.
     runs_project: bool = false,
 
-    pub fn init(user: []const Hook, project: []const Hook, runs_project: bool) Hooks {
-        return .{ .user = user, .project = project, .print = fingerprint(project), .runs_project = runs_project };
+    pub fn init(user: []const Hook, project: []const Hook, servers: []const config.McpServer, runs_project: bool) Hooks {
+        return .{ .user = user, .project = project, .servers = servers, .print = fingerprint(project, servers), .runs_project = runs_project };
+    }
+
+    /// The project has something to trust: hooks, or enabled MCP servers (M3a R7).
+    pub fn hasProject(h: *const Hooks) bool {
+        return h.project.len > 0 or h.projectServers() > 0;
+    }
+
+    pub fn projectServers(h: *const Hooks) usize {
+        return config.mcp_rules.enabledCount(h.servers);
     }
 
     pub fn projectRuns(h: *Hooks, io: std.Io) bool {
@@ -97,8 +108,8 @@ test "R8: the user's hooks always run, the project's only when they are trusted,
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    var h = Hooks.init(&user_list, &project_list, false);
-    try std.testing.expectEqualSlices(u8, &fingerprint(&project_list), &h.print);
+    var h = Hooks.init(&user_list, &project_list, &.{}, false);
+    try std.testing.expectEqualSlices(u8, &fingerprint(&project_list, &.{}), &h.print);
     try std.testing.expect(!h.projectRuns(io));
     const before = try h.select(io, a, .Stop);
     try std.testing.expectEqual(@as(usize, 1), before.len);
@@ -121,4 +132,13 @@ test "R8: the user's hooks always run, the project's only when they are trusted,
 test "a conversation's hook state starts with a new session" {
     const s: Session = .{};
     try std.testing.expect(!s.started and s.source == .startup and s.pending_context.len == 0 and !s.said_updated_input);
+}
+
+test "M3a R7: a project with only disabled servers and no hooks has nothing to trust" {
+    const off = [_]config.McpServer{.{ .name = "a", .kind = .{ .local = .{ .command = &.{"x"} } }, .enabled = false, .source = "p", .project = true }};
+    const on = [_]config.McpServer{.{ .name = "a", .kind = .{ .local = .{ .command = &.{"x"} } }, .source = "p", .project = true }};
+    try std.testing.expect(!Hooks.init(&.{}, &.{}, &off, false).hasProject());
+    try std.testing.expect(Hooks.init(&.{}, &.{}, &on, false).hasProject());
+    try std.testing.expectEqual(@as(usize, 0), Hooks.init(&.{}, &.{}, &off, false).projectServers());
+    try std.testing.expectEqual(@as(usize, 1), Hooks.init(&.{}, &.{}, &on, false).projectServers());
 }

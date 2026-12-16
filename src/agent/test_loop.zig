@@ -263,7 +263,7 @@ pub const LoopHarness = struct {
             .source = if (project) "test-project" else "test-user",
         };
         try (if (project) &h.project_hooks else &h.user_hooks).append(a, hook);
-        h.hooks_state = hooks.Hooks.init(h.user_hooks.items, h.project_hooks.items, true);
+        h.hooks_state = hooks.Hooks.init(h.user_hooks.items, h.project_hooks.items, &.{}, true);
     }
 
     /// A file in the project, as a hook left it; `error.FileNotFound` when there is none.
