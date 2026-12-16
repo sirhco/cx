@@ -27,6 +27,7 @@ pub fn offers(arena: std.mem.Allocator, p: decide_mod.Policy, targets: []const T
 fn candidate(p: decide_mod.Policy, t: Target) ?Approval {
     switch (t.subject) {
         .other => return null,
+        .mcp => |name| return .{ .tool = name },
         .web => |s| return if (s.len > 0) .{ .site = s } else null,
         .command => |c| {
             const words = c.plain orelse return null;
@@ -55,6 +56,12 @@ fn isSite(s: []const u8) bool {
     return s.len > 0;
 }
 
+/// An offered name (M3a R5). One in the file can have been changed by hand.
+fn isToolName(s: []const u8) bool {
+    for (s) |c| if (!std.ascii.isAlphanumeric(c) and c != '_' and c != '-') return false;
+    return s.len > 0;
+}
+
 /// What will be allowed, in one line. Words, folders and sites are quoted so that the line can be
 /// read in one way only. So is the first word of a command when the text of another approval
 /// starts with it. What a terminal would not show is in it as it is.
@@ -63,11 +70,12 @@ pub fn text(arena: std.mem.Allocator, a: Approval) std.mem.Allocator.Error![]con
         .edits => return "all edits in this project",
         .site => |s| return std.fmt.allocPrint(arena, "web pages of {s}", .{if (isSite(s)) s else try lex.quoteWord(arena, s)}),
         .folder => |f| return std.fmt.allocPrint(arena, "{s} everything in {s}", .{ if (f.edit) "edit" else "read", try lex.quoteWord(arena, f.path) }),
+        .tool => |n| return std.fmt.allocPrint(arena, "the MCP tool {s}", .{if (isToolName(n)) n else try lex.quoteWord(arena, n)}),
         .command => |c| {
             var out: std.ArrayList(u8) = .empty;
             for (c.words, 0..) |w, i| {
                 if (i > 0) try out.append(arena, ' ');
-                const ours = i == 0 and for ([_][]const u8{ "all", "web", "read", "edit" }) |x| {
+                const ours = i == 0 and for ([_][]const u8{ "all", "web", "read", "edit", "the" }) |x| {
                     if (std.mem.eql(u8, w, x)) break true;
                 } else false;
                 if (ours) try out.print(arena, "'{s}'", .{w}) else try out.appendSlice(arena, try lex.quoteWord(arena, w));

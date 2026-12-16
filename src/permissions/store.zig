@@ -18,7 +18,7 @@ const Permissions = std.Io.File.Permissions;
 const file_perm: Permissions = .fromMode(0o600);
 const dir_perm: Permissions = .fromMode(0o700);
 
-/// As in the file. One of the last four is set.
+/// As in the file. One of the last five is set.
 const Entry = struct {
     command: ?[]const []const u8 = null,
     /// Of `command`: more words may follow.
@@ -26,6 +26,8 @@ const Entry = struct {
     read: ?[]const u8 = null,
     edit: ?[]const u8 = null,
     site: ?[]const u8 = null,
+    /// An MCP tool's offered name (M3a R24).
+    tool: ?[]const u8 = null,
 };
 const File = struct { projects: std.json.ArrayHashMap([]const Entry) = .{} };
 
@@ -50,9 +52,10 @@ fn approvals(arena: std.mem.Allocator, list: []const Entry) error{ OutOfMemory, 
 /// Null for an approval that is too wide or makes no sense, or is not UTF-8. It is not used, but
 /// `change` keeps it in the file.
 fn fromEntry(e: Entry) error{Corrupt}!?Approval {
-    const set = @as(u8, @intFromBool(e.command != null)) + @intFromBool(e.read != null) + @intFromBool(e.edit != null) + @intFromBool(e.site != null);
+    const set = @as(u8, @intFromBool(e.command != null)) + @intFromBool(e.read != null) + @intFromBool(e.edit != null) + @intFromBool(e.site != null) + @intFromBool(e.tool != null);
     if (set != 1 or (e.start and e.command == null)) return error.Corrupt;
     for ([_]?[]const u8{ e.read, e.edit, e.site }) |x| if (x) |t| if (!std.unicode.utf8ValidateSlice(t)) return null;
+    if (e.tool) |n| return if (usableTool(n)) .{ .tool = n } else null;
     for (e.command orelse &.{}) |w| if (!std.unicode.utf8ValidateSlice(w)) return null;
     if (e.command) |w| return if (w.len > 0 and w[0].len > 0) .{ .command = .{ .words = w, .start = e.start } } else null;
     if (e.site) |s| return if (s.len > 0) .{ .site = s } else null;
@@ -69,11 +72,19 @@ fn usableFolder(path: []const u8) bool {
     return true;
 }
 
+/// An offered name: `mcp__`, at most 64 bytes of `[A-Za-z0-9_-]` (M3a R5).
+fn usableTool(name: []const u8) bool {
+    if (name.len > 64 or !std.mem.startsWith(u8, name, "mcp__")) return false;
+    for (name) |c| if (!std.ascii.isAlphanumeric(c) and c != '_' and c != '-') return false;
+    return true;
+}
+
 fn toEntry(a: Approval) ?Entry {
     return switch (a) {
         .edits => null, // only for a session
         .command => |c| .{ .command = c.words, .start = c.start },
         .site => |s| .{ .site = s },
+        .tool => |n| .{ .tool = n },
         .folder => |f| if (f.edit) .{ .edit = f.path } else .{ .read = f.path },
     };
 }
@@ -498,6 +509,19 @@ test "R18: after a cancel the file stays as it is, and nobody waits for the lock
     try std.testing.expectError(error.Canceled, one.change(a, .{ .add = .{ .site = "b" } }));
     try std.testing.expect(one.now() - began < 900);
     try std.testing.expectEqualStrings(before, try t.tmp.dir.readFileAlloc(io, file_name, a, .limited(1000)));
+}
+
+test "M3a R24: an approval of one MCP tool is stored as {\"tool\": …} and read back; a name that is not one is kept and not used" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const got = try parse(a, "{\"projects\":{\"/r\":[{\"tool\":\"mcp__github__list_issues\"},{\"tool\":\"not a name\"},{\"tool\":\"\"}]}}", "/r");
+    try std.testing.expectEqual(@as(usize, 1), got.len);
+    try std.testing.expectEqualStrings("mcp__github__list_issues", got[0].tool);
+    try std.testing.expectError(error.Corrupt, parse(a, "{\"projects\":{\"/r\":[{\"tool\":\"mcp__a__b\",\"site\":\"a.com\"}]}}", "/r"));
+    const entry = toEntry(.{ .tool = "mcp__a__b" }).?;
+    // As `write` writes entries: `start` is not optional, so it is always there.
+    try std.testing.expectEqualStrings("{\"start\":false,\"tool\":\"mcp__a__b\"}", try std.json.Stringify.valueAlloc(a, entry, .{ .emit_null_optional_fields = false }));
 }
 
 test "fuzz: permission_store" {

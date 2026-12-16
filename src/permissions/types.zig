@@ -30,7 +30,7 @@ pub const Mode = enum {
     }
 };
 
-pub const Tool = enum { read, edit, shell, web, any };
+pub const Tool = enum { read, edit, shell, web, mcp, any };
 
 pub const max_rules = 500;
 pub const max_pattern_bytes = 1024;
@@ -54,6 +54,8 @@ pub const Approval = union(enum) {
     command: Command,
     /// A host in lower case, with its port if that is not the usual one. See `patterns.siteMatches`.
     site: []const u8,
+    /// One MCP tool by its offered name, `mcp__<server>__<tool>` (M3a R24).
+    tool: []const u8,
 
     pub const Command = struct {
         words: []const []const u8,
@@ -67,6 +69,7 @@ pub const Approval = union(enum) {
             .edits => true,
             .folder => |x| x.edit == b.folder.edit and std.mem.eql(u8, x.path, b.folder.path),
             .site => |x| std.mem.eql(u8, x, b.site),
+            .tool => |x| std.mem.eql(u8, x, b.tool),
             .command => |x| same: {
                 if (x.start != b.command.start or x.words.len != b.command.words.len) break :same false;
                 for (x.words, b.command.words) |v, w| if (!std.mem.eql(u8, v, w)) break :same false;
@@ -81,6 +84,7 @@ pub const Approval = union(enum) {
             .edits => .edits,
             .folder => |x| .{ .folder = .{ .path = try arena.dupe(u8, x.path), .edit = x.edit } },
             .site => |x| .{ .site = try arena.dupe(u8, x) },
+            .tool => |x| .{ .tool = try arena.dupe(u8, x) },
             .command => |x| copy: {
                 const words = try arena.alloc([]const u8, x.words.len);
                 for (words, x.words) |*to, w| to.* = try arena.dupe(u8, w);
@@ -106,6 +110,8 @@ pub const Target = struct {
         web: []const u8,
         /// Of a tool that cx knows nothing more about.
         other,
+        /// An MCP tool by its offered name (M3a R24).
+        mcp: []const u8,
     };
     pub const Path = struct {
         /// Both absolute; `real` has symlinks resolved.

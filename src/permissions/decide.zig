@@ -150,7 +150,7 @@ fn byMode(mode: types.Mode, t: Target) Verdict {
             return if (mode == .ask) ask else run;
         },
         .command => |x| return if (mode == .auto and x.read_only) run else ask,
-        .web, .other => return ask,
+        .web, .other, .mcp => return ask,
     }
 }
 

@@ -94,6 +94,7 @@ fn ofSubject(r_: types.Rule, t: Target, at: Places) Match {
         .edit => t.subject == .edit,
         .shell => t.subject == .command,
         .web => t.subject == .web,
+        .mcp => t.subject == .mcp,
     };
     if (!for_it) return .no;
     if (r.unclear) return .maybe;
@@ -104,7 +105,18 @@ fn ofSubject(r_: types.Rule, t: Target, at: Places) Match {
         .read, .edit => |p| ofPath(r, p, at),
         .command => |c| ofCommand(r, c),
         .web => |site_| if (r.pattern) |p| ofSite(p, site_, t.text, r.action == .allow) else .yes,
+        .mcp => |name| ofMcp(r, name),
     };
+}
+
+/// M3a R24: a rule of tool `*` covers MCP calls only without a pattern (a lone `*` of a
+/// non-allow is gone by now); one of tool `mcp` by a glob over the offered name.
+fn ofMcp(r: types.Rule, name: []const u8) Match {
+    const pattern = r.pattern orelse return .yes;
+    if (r.tool == .any) return .no;
+    var work: u64 = 0;
+    const m = wildmatch.matchCounted(pattern, name, .{}, &work, max_work) orelse return if (r.action == .allow) .no else .maybe;
+    return yes(m);
 }
 
 fn yes(b: bool) Match {
@@ -140,8 +152,16 @@ pub fn problem(tool: types.Tool, pattern: []const u8) ?[]const u8 {
         .read, .edit => pathProblem(pattern),
         .shell => wordsProblem(pattern),
         .web => siteProblem(pattern),
+        .mcp => globProblem(pattern),
         .any => pathProblem(pattern) orelse wordsProblem(pattern),
     };
+}
+
+/// A glob over an offered name: no NUL, and no `\` at the end, where it would escape nothing.
+fn globProblem(pattern: []const u8) ?[]const u8 {
+    if (std.mem.indexOfScalar(u8, pattern, 0) != null) return "has a NUL byte";
+    if (pattern[pattern.len - 1] == '\\') return "may not end with \\";
+    return null;
 }
 
 /// As in `.gitignore`, without `!`, and either relative, absolute or with `~/` at its start.
@@ -481,6 +501,7 @@ pub fn approval(a: types.Approval, t: Target) bool {
             else => false,
         },
         .site => |s| t.subject == .web and std.mem.eql(u8, s, t.subject.web),
+        .tool => |n| t.subject == .mcp and std.mem.eql(u8, n, t.subject.mcp),
         .command => |c| t.subject == .command and ofApproval(c, t.subject.command),
     };
 }

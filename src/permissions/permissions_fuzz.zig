@@ -57,6 +57,8 @@ test "fuzz: permission_patterns" {
         "**/*.env\n/p/a/b.env",
         "*.a.com\nb.a.com",
         "~/x/[a-z]?\n/h/x/ab",
+        "mcp__github__*\nmcp__github__list_issues",
+        "mcp__g[a-z]?__*\nmcp__githubx__y",
     });
     try testing.fuzz({}, onePattern, .{ .corpus = &(seeds ++ @import("fuzz_corpus").permission_patterns.*) });
 }
@@ -80,14 +82,18 @@ fn onePattern(_: void, smith: *testing.Smith) !void {
         .{ .text = "", .subject = .{ .edit = .{ .given = text, .real = path, .inside = true } } },
         .{ .text = "", .subject = .{ .web = text } },
         .{ .text = "", .subject = .{ .command = .{ .all = line.every, .parsed = line.parsed, .plain = words, .read_only = false } } },
+        .{ .text = "", .subject = .{ .mcp = text } },
     };
-    for ([_]types.Tool{ .read, .edit, .web, .shell }, targets) |tool, t| {
+    for ([_]types.Tool{ .read, .edit, .web, .shell, .mcp }, targets) |tool, t| {
         if (!patterns.valid(tool, pattern)) continue;
         const deny = patterns.rule(.{ .tool = tool, .pattern = pattern, .action = .deny }, t, at);
         const allow = patterns.rule(.{ .tool = tool, .pattern = pattern, .action = .allow }, t, at);
         // What may run by a rule can be refused by the same pattern.
         if (allow == .yes) try testing.expect(deny != .no);
     }
+    // M3a R24: an approval of one MCP tool covers exactly that offered name.
+    try testing.expect(patterns.approval(.{ .tool = text }, targets[4]));
+    try testing.expectEqual(std.mem.eql(u8, pattern, text), patterns.approval(.{ .tool = pattern }, targets[4]));
     // What is remembered for a command covers that command, if cx understands it completely.
     if (words) |w| {
         const f = patterns.form(w);

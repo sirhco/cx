@@ -415,6 +415,7 @@ const rows = rows: {
         .{ .target = command_("make", false), .runs = .{ false, false, false, true } },
         .{ .target = .{ .text = "", .subject = .{ .web = "a.com" } }, .runs = .{ false, false, false, true } },
         .{ .target = .{ .text = "", .subject = .other }, .runs = .{ false, false, false, true } },
+        .{ .target = .{ .text = "mcp__a__b", .subject = .{ .mcp = "mcp__a__b" } }, .runs = .{ false, false, false, true } },
         .{ .target = file(false, "/q/a"), .runs = .{ false, false, false, true } },
         .{ .target = file(true, "/q/a"), .runs = .{ false, false, false, true } },
         .{ .target = file(true, "/p/.git/config"), .runs = .{ false, false, false, true } },
@@ -446,8 +447,9 @@ test "R6, R7: what holds for every combination" {
         &.{.{ .tool = .any, .action = .deny, .unclear = true }},
     };
     const all = [_]t.Approval{
-        .edits,               .{ .folder = .{ .path = "/q", .edit = false } },       .{ .folder = .{ .path = "/q", .edit = true } },
-        .{ .site = "a.com" }, .{ .command = .{ .words = &.{"ls"}, .start = true } }, .{ .command = .{ .words = &.{"make"}, .start = false } },
+        .edits,                   .{ .folder = .{ .path = "/q", .edit = false } },       .{ .folder = .{ .path = "/q", .edit = true } },
+        .{ .site = "a.com" },     .{ .command = .{ .words = &.{"ls"}, .start = true } }, .{ .command = .{ .words = &.{"make"}, .start = false } },
+        .{ .tool = "mcp__a__b" },
     };
     const lists = [_][]const t.Approval{ &.{}, &all };
     for (rows) |r| for (std.enums.values(t.Mode)) |m| for (sets, 0..) |user, u| for (sets, 0..) |project, k| for (lists) |session| for (lists) |stored| {
@@ -540,6 +542,8 @@ test "approvals: equal, and copied" {
         .{ .command = .{ .words = &.{ "a", "b" }, .start = false } },
         .{ .command = .{ .words = &.{"a"}, .start = true } },
         .{ .command = .{ .words = &.{ "a", "c" }, .start = true } },
+        .{ .tool = "mcp__a__b" },
+        .{ .tool = "mcp__a__c" },
     };
     var s = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer s.deinit();
@@ -551,6 +555,7 @@ test "approvals: equal, and copied" {
             .edits => {},
             .folder => |f| try expect(f.path.ptr != x.folder.path.ptr),
             .site => |w| try expect(w.ptr != x.site.ptr),
+            .tool => |w| try expect(w.ptr != x.tool.ptr),
             .command => |c| {
                 try expect(c.words.ptr != x.command.words.ptr);
                 for (c.words, x.command.words) |w, v| try expect(w.ptr != v.ptr);
@@ -590,4 +595,65 @@ test "R21: a star glued to the last word of a command is seen, and how to set it
 test "R2: names that a file system takes for guarded ones" {
     for ([_][]const u8{ "cx.j\u{17f}onc", "a/CX.JSONC", ".GIT/x", "x/.cx" }) |p| try expect(patterns.guarded(p));
     for ([_][]const u8{ "cx.json", "cx.jsoncx", ".gitignore", "a.cx", "c\u{e9}x.jsonc" }) |p| try expect(!patterns.guarded(p));
+}
+
+fn mcpCall(name: []const u8) t.Target {
+    return .{ .text = name, .subject = .{ .mcp = name } };
+}
+
+test "M3a R24: rules of tool mcp and *, approvals of one tool, deny first, a project's allow ignored" {
+    const gh = mcpCall("mcp__github__x");
+    const ghx = mcpCall("mcp__githubx__y");
+    const C = struct { d.Policy, t.Target, t.Decision };
+    const allow_gh: t.Rule = .{ .tool = .mcp, .pattern = "mcp__github__*", .action = .allow };
+    const allow_all: t.Rule = .{ .tool = .mcp, .action = .allow };
+    const any_allow: t.Rule = .{ .tool = .any, .action = .allow };
+    const any_star_allow: t.Rule = .{ .tool = .any, .pattern = "*", .action = .allow };
+    const any_star_deny: t.Rule = .{ .tool = .any, .pattern = "*", .action = .deny };
+    const any_x_deny: t.Rule = .{ .tool = .any, .pattern = "x", .action = .deny };
+    const deny_x: t.Rule = .{ .tool = .mcp, .pattern = "mcp__gith?b__[xy]", .action = .deny };
+    const ask_all: t.Rule = .{ .tool = .mcp, .action = .ask };
+    const shell_allow: t.Rule = .{ .tool = .shell, .action = .allow };
+    const approved = [_]t.Approval{.{ .tool = "mcp__github__x" }};
+    for ([_]C{
+        .{ .{ .places = places, .user_rules = &.{allow_gh} }, gh, .allow },
+        .{ .{ .places = places, .user_rules = &.{allow_gh} }, ghx, .ask },
+        .{ .{ .places = places, .user_rules = &.{allow_all} }, ghx, .allow },
+        .{ .{ .places = places, .user_rules = &.{any_allow} }, gh, .allow },
+        .{ .{ .places = places, .user_rules = &.{any_star_allow} }, gh, .ask },
+        .{ .{ .places = places, .user_rules = &.{any_star_deny}, .mode = .full_access }, gh, .deny },
+        .{ .{ .places = places, .user_rules = &.{any_x_deny}, .mode = .full_access }, gh, .allow },
+        .{ .{ .places = places, .user_rules = &.{shell_allow} }, gh, .ask },
+        .{ .{ .places = places, .user_rules = &.{deny_x}, .session_approvals = &approved, .mode = .full_access }, gh, .deny },
+        .{ .{ .places = places, .user_rules = &.{ask_all}, .mode = .full_access }, gh, .ask },
+        .{ .{ .places = places, .project_rules = &.{allow_all} }, gh, .ask },
+        .{ .{ .places = places, .session_approvals = &approved }, gh, .allow },
+        .{ .{ .places = places, .project_approvals = &approved }, gh, .allow },
+        .{ .{ .places = places, .session_approvals = &approved }, mcpCall("mcp__github__xy"), .ask },
+    }) |c| {
+        errdefer std.debug.print("{s} {t}\n", .{ c[1].text, c[2] });
+        try std.testing.expectEqual(c[2], d.decide(c[0], &.{c[1]}).decision);
+    }
+}
+
+test "M3a R24: the prompt offers that exact tool for the session and the project" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const p: d.Policy = .{ .places = places };
+    const call = mcpCall("mcp__github__list_issues");
+    const o = try suggest.offers(a, p, &.{call}, d.decide(p, &.{call}));
+    try std.testing.expectEqualStrings("mcp__github__list_issues", o.session.?.tool);
+    try std.testing.expectEqualStrings("mcp__github__list_issues", o.project.?.tool);
+    try std.testing.expectEqualStrings("the MCP tool mcp__github__list_issues", try suggest.text(a, o.session.?));
+    try std.testing.expectEqualStrings("'the' MCP tool x", try suggest.text(a, .{ .command = .{ .words = &.{ "the", "MCP", "tool", "x" }, .start = false } }));
+    try std.testing.expectEqualStrings("the MCP tool 'a b'", try suggest.text(a, .{ .tool = "a b" }));
+}
+
+test "M3a R24: patterns of tool mcp" {
+    try expect(patterns.valid(.mcp, "mcp__github__*"));
+    try expect(patterns.valid(.mcp, "*"));
+    try std.testing.expectEqualStrings("has a NUL byte", patterns.problem(.mcp, "a\x00").?);
+    try std.testing.expectEqualStrings("may not end with \\", patterns.problem(.mcp, "a\\").?);
+    try std.testing.expectEqualStrings("is empty", patterns.problem(.mcp, "").?);
 }

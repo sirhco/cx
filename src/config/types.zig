@@ -85,7 +85,7 @@ pub const max_rules = 500;
 pub const max_pattern_bytes = 1024;
 
 pub const PermissionRule = struct {
-    tool: enum { read, edit, shell, web, @"*" },
+    tool: enum { read, edit, shell, web, mcp, @"*" },
     /// Without it, the rule is for everything the tool does.
     pattern: ?[]const u8 = null,
     action: enum { allow, ask, deny },

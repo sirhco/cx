@@ -15,6 +15,7 @@ const tools = [_]struct { name: []const u8, tool: permissions.RuleTool }{
     .{ .name = "edit", .tool = .edit },
     .{ .name = "shell", .tool = .shell },
     .{ .name = "web", .tool = .web },
+    .{ .name = "mcp", .tool = .mcp },
     .{ .name = "*", .tool = .any },
 };
 
@@ -144,7 +145,7 @@ fn parse(a: std.mem.Allocator, v: std.json.Value, source: []const u8, why: *[]co
         return null;
     };
     const tool = toolOf(v) orelse {
-        why.* = "tool must be read, edit, shell, web or *";
+        why.* = "tool must be read, edit, shell, web, mcp or *";
         return null;
     };
     const action = act: {
@@ -200,4 +201,18 @@ test "R29: the limits and modes in the schema are those of the permissions" {
     try std.testing.expectEqual(permissions.max_rules, types.max_rules);
     try std.testing.expectEqual(permissions.max_pattern_bytes, types.max_pattern_bytes);
     for (types.modes, permissions.Mode.names) |x, y| try std.testing.expectEqualStrings(y, x);
+}
+
+test "M3a R24: rules of tool mcp" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var why: []const u8 = "";
+    const v = try std.json.parseFromSliceLeaky(std.json.Value, a, "{\"tool\":\"mcp\",\"pattern\":\"mcp__github__*\",\"action\":\"allow\"}", .{});
+    const r = (try parse(a, v, "s", &why)).?;
+    try std.testing.expectEqual(permissions.RuleTool.mcp, r.tool);
+    try std.testing.expectEqualStrings("mcp__github__*", r.pattern.?);
+    const bad = try std.json.parseFromSliceLeaky(std.json.Value, a, "{\"tool\":\"mcps\",\"action\":\"allow\"}", .{});
+    try std.testing.expectEqual(@as(?Rule, null), try parse(a, bad, "s", &why));
+    try std.testing.expectEqualStrings("tool must be read, edit, shell, web, mcp or *", why);
 }
