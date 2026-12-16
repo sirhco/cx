@@ -21,6 +21,7 @@ test {
     _ = @import("paths.zig");
     _ = @import("chat.zig");
     _ = @import("net.zig");
+    _ = @import("net_test.zig");
     _ = @import("deadlines.zig");
     _ = @import("process.zig");
     _ = @import("sanitize.zig");

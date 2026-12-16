@@ -114,7 +114,9 @@ pub const Client = struct {
             try st.req.sendBodyComplete(owned);
         } else try st.req.sendBodiless();
         st.resp = try st.req.receiveHead(&.{}); // redirects are unhandled, so no buffer
-        return .{ .state = st, .status = @backingInt(st.resp.head.status) };
+        var s: Stream = .{ .state = st, .status = @backingInt(st.resp.head.status) };
+        s.keepHeaders();
+        return s;
     }
 
     /// Reads the whole body, up to `limit` bytes. The caller frees `body` with `gpa`.
@@ -523,16 +525,46 @@ pub const Request = struct {
     }
 };
 
+/// The most of a response's `Content-Type` that `Stream.content_type` keeps.
+pub const max_content_type_bytes = 256;
+/// The longest valid `Mcp-Session-Id` (M3a R15). `Stream.session_id` keeps one byte more, so that
+/// a longer id is still seen as too long.
+pub const max_session_id_bytes = 1024;
+
 const State = struct {
     gpa: std.mem.Allocator,
     req: std.http.Client.Request,
     resp: std.http.Client.Response,
     transfer_buf: [64 * 1024]u8,
+    content_type_buf: [max_content_type_bytes]u8,
+    session_id_buf: [max_session_id_bytes + 1]u8,
 };
 
 pub const Stream = struct {
     state: *State,
     status: u16,
+    /// The response's `Content-Type`, "" when it has none. Valid until `deinit`, also after
+    /// `reader()`.
+    content_type: []const u8 = "",
+    /// The response's `Mcp-Session-Id`, null when it has none. Valid until `deinit`.
+    session_id: ?[]const u8 = null,
+
+    /// Copies the headers that MCP needs out of the head, which `reader()` makes invalid.
+    fn keepHeaders(self: *Stream) void {
+        const st = self.state;
+        var it = st.resp.head.iterateHeaders();
+        while (it.next()) |h| {
+            if (std.ascii.eqlIgnoreCase(h.name, "content-type")) {
+                const n = @min(h.value.len, st.content_type_buf.len);
+                @memcpy(st.content_type_buf[0..n], h.value[0..n]);
+                self.content_type = st.content_type_buf[0..n];
+            } else if (std.ascii.eqlIgnoreCase(h.name, "mcp-session-id")) {
+                const n = @min(h.value.len, st.session_id_buf.len);
+                @memcpy(st.session_id_buf[0..n], h.value[0..n]);
+                self.session_id = st.session_id_buf[0..n];
+            }
+        }
+    }
 
     /// The response body. Call once per Stream.
     pub fn reader(self: *Stream) *std.Io.Reader {
@@ -555,6 +587,7 @@ pub const Stream = struct {
         const gpa = self.state.gpa;
         self.state.req.deinit();
         std.crypto.secureZero(u8, &self.state.transfer_buf); // a body may hold a token
+        std.crypto.secureZero(u8, &self.state.session_id_buf); // a session id is a credential
         gpa.destroy(self.state);
     }
 };
@@ -751,92 +784,6 @@ fn watchdog(io: std.Io) void {
     @panic("net test timed out after 10 s");
 }
 
-test "open returns the status and Retry-After of a loopback response" {
-    const gpa = std.testing.allocator;
-    const io = std.testing.io;
-    var dog = try io.concurrent(watchdog, .{io});
-    defer dog.cancel(io);
-    var lb = try Loopback.listen(io);
-    defer lb.deinit(io);
-    const Server = struct {
-        fn serve(l: *Loopback, i: std.Io) void {
-            const target = l.acceptRequestTarget(std.testing.allocator, i) catch return;
-            std.testing.allocator.free(target);
-            l.respondRaw(i, "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 7\r\nContent-Length: 4\r\nConnection: close\r\n\r\nslow") catch {};
-        }
-    };
-    var fut = try io.concurrent(Server.serve, .{ &lb, io });
-    defer fut.cancel(io);
-    var env: std.process.Environ.Map = .init(gpa);
-    defer env.deinit();
-    var c = try Client.init(gpa, io, &env);
-    defer c.deinit();
-    const url = try std.fmt.allocPrint(gpa, "http://127.0.0.1:{d}/x", .{lb.port()});
-    defer gpa.free(url);
-    var s = try c.open(.GET, url, &.{}, null);
-    defer s.deinit();
-    try std.testing.expectEqual(@as(u16, 429), s.status);
-    try std.testing.expectEqual(@as(?u64, 7000), s.retryAfterMs());
-}
-
-test "acceptRequestTarget returns the request target" {
-    const gpa = std.testing.allocator;
-    const io = std.testing.io;
-    var dog = try io.concurrent(watchdog, .{io});
-    defer dog.cancel(io);
-    var lb = try Loopback.listen(io);
-    defer lb.deinit(io);
-    const Client2 = struct {
-        fn hit(port: u16, i: std.Io) void {
-            var env: std.process.Environ.Map = .init(std.testing.allocator);
-            defer env.deinit();
-            var c = Client.init(std.testing.allocator, i, &env) catch return;
-            defer c.deinit();
-            const u = std.fmt.allocPrint(std.testing.allocator, "http://127.0.0.1:{d}/callback?code=abc&state=s1", .{port}) catch return;
-            defer std.testing.allocator.free(u);
-            const f = c.fetchAll(std.testing.allocator, .GET, u, &.{}, null, 4096) catch return;
-            std.testing.allocator.free(f.body);
-        }
-    };
-    var fut = try io.concurrent(Client2.hit, .{ lb.port(), io });
-    defer fut.cancel(io);
-    const target = try lb.acceptRequestTarget(gpa, io);
-    defer gpa.free(target);
-    try lb.respondHtml(io, "<p>ok</p>");
-    try std.testing.expectEqualStrings("/callback?code=abc&state=s1", target);
-}
-
-test "fetchAll reads the body and stops at the limit" {
-    const gpa = std.testing.allocator;
-    const io = std.testing.io;
-    var dog = try io.concurrent(watchdog, .{io});
-    defer dog.cancel(io);
-    var lb = try Loopback.listen(io);
-    defer lb.deinit(io);
-    const Server = struct {
-        fn serve(l: *Loopback, i: std.Io) void {
-            for (0..2) |_| {
-                const target = l.acceptRequestTarget(std.testing.allocator, i) catch return;
-                std.testing.allocator.free(target);
-                l.respondRaw(i, "HTTP/1.1 200 OK\r\nContent-Length: 11\r\nConnection: close\r\n\r\nhello world") catch {};
-            }
-        }
-    };
-    var fut = try io.concurrent(Server.serve, .{ &lb, io });
-    defer fut.cancel(io);
-    var env: std.process.Environ.Map = .init(gpa);
-    defer env.deinit();
-    var c = try Client.init(gpa, io, &env);
-    defer c.deinit();
-    const url = try std.fmt.allocPrint(gpa, "http://127.0.0.1:{d}/x", .{lb.port()});
-    defer gpa.free(url);
-    const f = try c.fetchAll(gpa, .GET, url, &.{}, null, 4096);
-    defer gpa.free(f.body);
-    try std.testing.expectEqual(@as(u16, 200), f.status);
-    try std.testing.expectEqualStrings("hello world", f.body);
-    try std.testing.expectError(error.StreamTooLong, c.fetchAll(gpa, .GET, url, &.{}, null, 5));
-}
-
 test "open returns a redirect instead of following it" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
@@ -1028,81 +975,6 @@ test "noProxyMatch" {
             return err;
         };
     }
-}
-
-test "postForm sends one form Content-Type and the form body" {
-    const gpa = std.testing.allocator;
-    const io = std.testing.io;
-    var dog = try io.concurrent(watchdog, .{io});
-    defer dog.cancel(io);
-    var lb = try Loopback.listen(io);
-    defer lb.deinit(io);
-    const Server = struct {
-        fn serve(l: *Loopback, i: std.Io, got: *?Request) void {
-            const req = l.acceptRequest(std.testing.allocator, i, 4096) catch return;
-            got.* = req;
-            l.respondRaw(i, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok") catch {};
-        }
-    };
-    var got: ?Request = null;
-    defer if (got) |*r| r.deinit(gpa);
-    var fut = try io.concurrent(Server.serve, .{ &lb, io, &got });
-    var env: std.process.Environ.Map = .init(gpa);
-    defer env.deinit();
-    var c = try Client.init(gpa, io, &env);
-    defer c.deinit();
-    const url = try std.fmt.allocPrint(gpa, "http://127.0.0.1:{d}/token", .{lb.port()});
-    defer gpa.free(url);
-    const f = try c.postForm(gpa, url, "a=1&b=x%20y", 4096);
-    defer secret.zeroAndFree(gpa, f.body);
-    fut.await(io);
-    try std.testing.expectEqual(@as(u16, 200), f.status);
-    try std.testing.expectEqualStrings("ok", f.body);
-    const req = got orelse return error.NoRequest;
-    try std.testing.expectEqualStrings("POST", req.method);
-    try std.testing.expectEqualStrings("/token", req.target);
-    try std.testing.expectEqual(@as(usize, 1), req.content_type_count);
-    try std.testing.expectEqualStrings("application/x-www-form-urlencoded", req.content_type);
-    try std.testing.expectEqualStrings("a=1&b=x%20y", req.body);
-    // The body is read as it comes, so no encoding may be asked for.
-    try std.testing.expect(std.mem.indexOf(u8, req.head, "accept-encoding: identity\n") != null);
-    try std.testing.expect(std.mem.indexOf(u8, req.head, "gzip") == null);
-}
-
-test "postJson sends one JSON Content-Type and the body, and returns an error status" {
-    const gpa = std.testing.allocator;
-    const io = std.testing.io;
-    var dog = try io.concurrent(watchdog, .{io});
-    defer dog.cancel(io);
-    var lb = try Loopback.listen(io);
-    defer lb.deinit(io);
-    const Server = struct {
-        fn serve(l: *Loopback, i: std.Io, got: *?Request) void {
-            const req = l.acceptRequest(std.testing.allocator, i, 4096) catch return;
-            got.* = req;
-            l.respondRaw(i, "HTTP/1.1 403 Forbidden\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}") catch {};
-        }
-    };
-    var got: ?Request = null;
-    defer if (got) |*r| r.deinit(gpa);
-    var fut = try io.concurrent(Server.serve, .{ &lb, io, &got });
-    var env: std.process.Environ.Map = .init(gpa);
-    defer env.deinit();
-    var c = try Client.init(gpa, io, &env);
-    defer c.deinit();
-    const url = try std.fmt.allocPrint(gpa, "http://127.0.0.1:{d}/token", .{lb.port()});
-    defer gpa.free(url);
-    const f = try c.postJson(gpa, url, "{\"a\":1}", 4096);
-    defer secret.zeroAndFree(gpa, f.body);
-    fut.await(io);
-    try std.testing.expectEqual(@as(u16, 403), f.status);
-    try std.testing.expectEqualStrings("{}", f.body);
-    const req = got orelse return error.NoRequest;
-    try std.testing.expectEqualStrings("POST", req.method);
-    try std.testing.expectEqualStrings("/token", req.target);
-    try std.testing.expectEqual(@as(usize, 1), req.content_type_count);
-    try std.testing.expectEqualStrings("application/json", req.content_type);
-    try std.testing.expectEqualStrings("{\"a\":1}", req.body);
 }
 
 test "resolvePublic refuses non-public literals, embedded IPv4 and localhost" {
