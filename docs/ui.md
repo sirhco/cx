@@ -35,6 +35,7 @@ A paste never sends a message. If the end of a paste gets lost, cx says so, and 
 | `/permissions` | shows the mode, rules and approvals, and removes an approval |
 | `/hooks` | lists every hook and whether it runs, and trusts or distrusts this project's hooks; see [Hooks](hooks.md) |
 | `/skills` | lists the skills, and the shadowed and skipped ones with the reason; see [Skills](skills.md) |
+| `/mcp` | lists the MCP servers with their state, shows one (command, folder, tools, stderr), reconnects it, and trusts or distrusts this project; see [MCP servers](mcp.md) |
 | `/<skill> [text]` | sends the skill's instructions and your text; the transcript shows what you typed |
 | `/compact` | replaces the older part of the conversation with a summary now; `/compact text` tells the summary what to keep in view |
 | `/clear` | starts a new session |
@@ -53,7 +54,11 @@ Costs are estimates from list prices that are part of cx. Models without a price
 
 ## Project hooks
 
-When the project's config has hooks that you have not answered for, cx asks "Trust this project's hooks?" right after it starts, and lists them, with control characters written out (`\x1b`) so that a terminal sequence cannot hide part of a command. The question shows the first two lines of each command, cut at 200 bytes; `/hooks` shows every command whole. "Don't trust" is chosen at first, and Enter answers only a moment after the question is shown and after your last keystroke. Messages you type meanwhile wait for the answer. Trust covers the commands, not the scripts they run: a changed script is not asked about again. Esc leaves the question open for next time: the hooks do not run. `/hooks` changes the answer later. Lines about hooks, such as `hook added context (N bytes)` or a hook's warning, are dim. See [Hooks](hooks.md).
+When the project's config has hooks or MCP servers that you have not answered for, cx asks "Trust this project's hooks and MCP servers?" right after it starts, and lists them, with control characters written out (`\x1b`) so that a terminal sequence cannot hide part of a command. The question shows the first two lines of each command, cut at 200 bytes; `/hooks` shows every command whole. "Don't trust" is chosen at first, and Enter answers only a moment after the question is shown and after your last keystroke. Messages you type meanwhile wait for the answer. Trust covers the commands, not the scripts they run: a changed script is not asked about again. Esc leaves the question open for next time: the hooks do not run. `/hooks` changes the answer later. Lines about hooks, such as `hook added context (N bytes)` or a hook's warning, are dim. See [Hooks](hooks.md).
+
+## MCP servers
+
+MCP servers start after the first screen is drawn. The first message of a conversation waits until none is starting; Esc stops the wait, and Up brings the message back. A server that fails or stops shows one dim line, such as `MCP github failed: no answer within 10000 ms (/mcp)`. The permission question for an MCP tool shows its server, its tool and its arguments. See [MCP servers](mcp.md).
 
 ## Compaction
 

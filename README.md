@@ -81,9 +81,11 @@ Long conversations are compacted: before a request that would fill the model's c
 
 Hooks run your own commands at points of a session, in Claude Code's format: [docs/hooks.md](docs/hooks.md). A project's hooks run only after you trust them in the UI; `cx ask` runs them when you did, or with `--trust-project`, which stores nothing. Skills (`SKILL.md` in `~/.cx/skills`, `.cx/skills`, `.claude/skills` or `.agents/skills`) are instructions the model loads when a task fits, or that you send with `/<name>`: [docs/skills.md](docs/skills.md).
 
+MCP servers give the model more tools, from programs you configure under `mcp`: [docs/mcp.md](docs/mcp.md). A project's servers start only after you trust the project, as its hooks do; `/mcp` shows them.
+
 ## Privacy
 
-cx has no telemetry, analytics, crash reporting, or update checks. It connects only to the model providers you configure (and their sign-in endpoints) and to URLs a `web_fetch` tool call asks for.
+cx has no telemetry, analytics, crash reporting, or update checks. It connects only to the model providers you configure (and their sign-in endpoints), to configured MCP servers, and to URLs a `web_fetch` tool call asks for.
 
 cx refuses `https` through a proxy (`HTTPS_PROXY` or `ALL_PROXY`, also in lower case) and says so, because the standard library of this Zig version would send the request without encryption. Unset the variable for cx, or put the host in `NO_PROXY`. Earlier versions of cx did send such requests unencrypted: if you used one with a proxy for `https`, replace your API keys and sign in again.
 

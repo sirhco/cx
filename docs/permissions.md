@@ -120,6 +120,7 @@ In `~/.cx/config.jsonc`:
 | `read`, `edit` | a path as in `.gitignore`, without `!`. Only a pattern that starts with `/` or `~/` matches outside the project. |
 | `shell` | the words of a command. `*` as the last word stands for any further words; `touch` alone does not cover `touch a`. |
 | `web` | a site, or `*.` and a domain for the domain and everything below it. |
+| `mcp` | a glob over an MCP tool's offered name (`*` any characters, `?` one, brackets), such as `mcp__github__*`. |
 | `*` | none: all tools |
 
 Without a `pattern`, a rule covers everything of its tool. A file may have 500 rules.
@@ -138,6 +139,10 @@ Without a `pattern`, a rule covers everything of its tool. A file may have 500 r
 - When cx cannot read a command line and a "deny" rule could cover it, it asks, in every mode, and `--yes` does not answer.
 - Words before a subcommand are skipped only for `git`: `deny shell git push *` stops `git -C d push`, but `deny shell npm test` does not stop `npm --prefix d test`. A `*` glued to the last word (`git push*`) is that character only; cx warns.
 - On macOS `/tmp` is `/private/tmp`, and the same holds for any symlink: a "deny" has to name the real path. `{ "tool": "read", "pattern": "/private/tmp/data/**", "action": "deny" }` stops both spellings, a rule for `/tmp/data/**` only the first. An "allow" has to fit both spellings, as `/**/tmp/data/**` does, but that also allows `/var/tmp/data/` and every other `.../tmp/data/`.
+
+### MCP tools
+
+An MCP call asks in `ask`, `accept-edits` and `auto`, and runs in `full-access`, as a command that cx knows nothing about does. `{ "tool": "mcp", "pattern": "mcp__github__*", "action": "allow" }` allows every tool of the server `github` (and no tool of `githubx`); without a pattern a rule covers every MCP tool. A rule of tool `*` covers MCP calls only without a pattern, or with the pattern `*` as "ask" or "deny": `{ "tool": "*", "pattern": "*", "action": "allow" }` does not allow them. `a` and `p` in the prompt allow that one tool; a project approval is stored in `~/.cx/permissions.json` as `{"tool": "<name>"}`, and `/permissions` lists and removes it. A cx older than this one reads a file with such an entry as broken. A `toolbox` call is decided as the tool it names; a `toolbox` search runs without a question. See [MCP servers](mcp.md).
 
 ### Rules of a project
 
