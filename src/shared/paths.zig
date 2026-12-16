@@ -84,7 +84,8 @@ pub fn programPath(arena: std.mem.Allocator, io: std.Io, path_value: ?[]const u8
 
 /// For a linked worktree, whose `.git` is a file `gitdir: <common>/worktrees/<name>`, the
 /// repository's main folder: the folder that holds `<common>` when that is a `.git`, else
-/// `<common>` (a bare repository). Null for anything else, or when it cannot be read.
+/// `<common>` (a bare repository). Null for anything else, when it cannot be read, and when the
+/// main folder is `/`, `real_root` or a folder above it, or under macOS's `/.resolve/`.
 pub fn worktreeMain(arena: std.mem.Allocator, io: std.Io, real_root: []const u8) error{ OutOfMemory, Canceled }!?[]const u8 {
     const dot_git = try std.fs.path.join(arena, &.{ real_root, ".git" });
     // Only a regular file: a `.git` that is a named pipe would block the opening for good (this
@@ -103,10 +104,17 @@ pub fn worktreeMain(arena: std.mem.Allocator, io: std.Io, real_root: []const u8)
     if (!std.mem.eql(u8, std.fs.path.basename(worktrees), "worktrees")) return null;
     const common = std.fs.path.dirname(worktrees) orelse return null;
     const main = if (std.mem.eql(u8, std.fs.path.basename(common), ".git")) std.fs.path.dirname(common) orelse return null else common;
-    return std.Io.Dir.realPathFileAbsoluteAlloc(io, main, arena) catch |e| switch (e) {
+    // The text comes from the repository. As `programPath` does: the prefix first, before the
+    // system resolves anything.
+    if (builtin.os.tag == .macos and std.mem.startsWith(u8, main, "/.resolve/")) return null;
+    const real = std.Io.Dir.realPathFileAbsoluteAlloc(io, main, arena) catch |e| switch (e) {
         error.OutOfMemory, error.Canceled => |x| return x,
         else => main,
     };
+    if (builtin.os.tag == .macos and std.mem.startsWith(u8, real, "/.resolve/")) return null;
+    // `/` or a folder that holds the project would take every `PATH` entry under it away.
+    if (below(real_root, real)) return null;
+    return real;
 }
 
 /// `path` is `folder` or inside it, by the text.
@@ -274,4 +282,29 @@ test "R14: worktreeMain does not open a .git that is a named pipe" {
     try regular_file.makePipe(try std.fs.path.join(a, &.{ root, ".git" }));
     // Opening a pipe for reading waits for a writer: without the check this never returns.
     try std.testing.expectEqual(@as(?[]const u8, null), try worktreeMain(a, io, root));
+}
+
+test "M3a R14: worktreeMain refuses a main folder that is / or holds the project, or is under /.resolve/" {
+    const io = std.testing.io;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, ".git/worktrees/x");
+    for ([_][]const u8{ "root", "up", "dotdot", "self", "resolve" }) |d| try tmp.dir.createDirPath(io, d);
+    const base = try tmp.dir.realPathFileAlloc(io, ".", a);
+    // `/`: every `PATH` entry would be dropped.
+    try tmp.dir.writeFile(io, .{ .sub_path = "root/.git", .data = "gitdir: /.git/worktrees/x\n" });
+    // The folder that holds the project, by an absolute and by a relative gitdir.
+    try tmp.dir.writeFile(io, .{ .sub_path = "up/.git", .data = try std.fmt.allocPrint(a, "gitdir: {s}/.git/worktrees/x\n", .{base}) });
+    try tmp.dir.writeFile(io, .{ .sub_path = "dotdot/.git", .data = "gitdir: ../.git/worktrees/x\n" });
+    // The project itself.
+    try tmp.dir.writeFile(io, .{ .sub_path = "self/.git", .data = "gitdir: .git/worktrees/x\n" });
+    // macOS's `/.resolve/` paths are never given to the system to resolve.
+    try tmp.dir.writeFile(io, .{ .sub_path = "resolve/.git", .data = "gitdir: /.resolve/1/2/.git/worktrees/x\n" });
+    for ([_][]const u8{ "root", "up", "dotdot", "self" }) |d|
+        try std.testing.expectEqual(@as(?[]const u8, null), try worktreeMain(a, io, try std.fs.path.join(a, &.{ base, d })));
+    if (builtin.os.tag == .macos)
+        try std.testing.expectEqual(@as(?[]const u8, null), try worktreeMain(a, io, try std.fs.path.join(a, &.{ base, "resolve" })));
 }

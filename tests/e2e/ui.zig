@@ -925,7 +925,9 @@ test "R24, R27: what is typed right behind /model chooses nothing, and behind /c
     try t.see("Three.");
     try t.count("> second", 2);
     var lines = std.mem.splitBackwardsScalar(u8, std.mem.trim(u8, try p.fakeLog(), "\n"), '\n');
-    const last = lines.next().?;
+    // The messages only: the tools' descriptions are in the line too (M3a).
+    const last_line = lines.next().?;
+    const last = last_line[std.mem.indexOf(u8, last_line, "\"history\":").?..];
     try expect(contains(last, "second") and !contains(last, "first"));
     try quit(t);
 }

@@ -8,6 +8,16 @@ const event = @import("event.zig");
 pub const max_script_bytes = 8 << 20;
 /// The most bytes of each message's text or result that `CX_FAKE_LOG` records.
 const max_logged_bytes = 200;
+/// The same for each tool's description, and for the system prompt from its MCP section on.
+const max_logged_description_bytes = 1000;
+const max_logged_mcp_bytes = 4000;
+
+/// `s` cut to at most `max` bytes at a character boundary.
+fn cutText(s: []const u8, max: usize) []const u8 {
+    var n = @min(s.len, max);
+    while (n > 0 and n < s.len and s[n] & 0xC0 == 0x80) n -= 1;
+    return s[0..n];
+}
 
 pub const Step = struct {
     text: []const u8 = "",
@@ -115,7 +125,37 @@ pub const Script = struct {
             while (n > 0 and n < body.len and body[n] & 0xC0 == 0x80) n -= 1;
             b.* = .{ .role = @tagName(m.role), .text = body[0..n] };
         }
-        const line = try std.json.Stringify.valueAlloc(a, .{ .model = req.model, .system_len = req.system.len, .messages = req.messages.len, .tools = names.items, .last_user = last_user, .history = history }, .{});
+        // M3a: what the end-to-end tests compare between requests (R13, R22, R27).
+        var hash = std.hash.Wyhash.init(0);
+        const descriptions = try a.alloc([]const u8, req.tools.len);
+        for (req.tools, descriptions) |t, *d| {
+            for ([_][]const u8{ t.name, t.description, t.schema_json, if (t.json_schema) "1" else "0" }) |part| {
+                hash.update(part);
+                hash.update("\x00");
+            }
+            d.* = cutText(t.description, max_logged_description_bytes);
+        }
+        const at = std.mem.indexOf(u8, req.system, "\n\n<mcp_servers>");
+        // Up to the end of the section: what comes after it (skills) is not the section.
+        const system_mcp = if (at) |i| blk: {
+            const rest = req.system[i..];
+            const close = "</mcp_servers>";
+            const end = if (std.mem.indexOf(u8, rest, close)) |e| e + close.len else rest.len;
+            break :blk cutText(rest[0..end], max_logged_mcp_bytes);
+        } else "";
+        const line = try std.json.Stringify.valueAlloc(a, .{
+            .model = req.model,
+            .system_len = req.system.len,
+            .messages = req.messages.len,
+            .tools = names.items,
+            .last_user = last_user,
+            .tools_hash = hash.final(),
+            .system_hash = std.hash.Wyhash.hash(0, req.system),
+            .descriptions = descriptions,
+            .system_mcp = system_mcp,
+            // Last: end-to-end tests compare the history of two lines from here to the end.
+            .history = history,
+        }, .{});
         var f = try std.Io.Dir.cwd().createFile(io, path, .{ .truncate = false });
         defer f.close(io);
         const end = try f.length(io);
@@ -160,6 +200,43 @@ test "persisted step index survives a new Script" {
     var acc = event.Accumulator.init(gpa);
     defer acc.deinit();
     try std.testing.expectError(error.FakeScriptExhausted, s.play(gpa, io, &env, req, acc.sink(), &cancel));
+}
+
+test "M3a: the log has a hash of the tools, their descriptions, and the system prompt's MCP section" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "s.jsonl", .data = "{\"text\":\"one\"}\n{\"text\":\"two\"}\n" });
+    const base = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(base);
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var env: std.process.Environ.Map = .init(gpa);
+    defer env.deinit();
+    try env.put("CX_FAKE_SCRIPT", try std.fs.path.join(a, &.{ base, "s.jsonl" }));
+    try env.put("CX_FAKE_LOG", try std.fs.path.join(a, &.{ base, "log" }));
+    const cancel = std.atomic.Value(bool).init(false);
+    const long = try a.alloc(u8, 1500);
+    @memset(long, 'd');
+    const tools_one = [_]shared.chat.ToolSpec{.{ .name = "mcp__s__t", .description = long, .schema_json = "{\"type\":\"object\"}", .json_schema = true }};
+    const tools_two = [_]shared.chat.ToolSpec{.{ .name = "mcp__s__t", .description = long, .schema_json = "{\"type\":\"object\"}" }};
+    var s: Script = .{};
+    for ([_][]const shared.chat.ToolSpec{ &tools_one, &tools_two }) |list| {
+        var acc = event.Accumulator.init(gpa);
+        defer acc.deinit();
+        _ = try s.play(gpa, io, &env, .{ .model = "m", .system = "BASE\n\n<mcp_servers>\nX\n</mcp_servers>\n\n<skills>after</skills>", .messages = &.{}, .tools = list }, acc.sink(), &cancel);
+    }
+    const log = try tmp.dir.readFileAlloc(io, "log", a, .limited(1 << 20));
+    var lines = std.mem.tokenizeScalar(u8, log, '\n');
+    const Line = struct { tools_hash: u64, system_hash: u64, descriptions: []const []const u8, system_mcp: []const u8 };
+    const one = try std.json.parseFromSliceLeaky(Line, a, lines.next().?, .{ .ignore_unknown_fields = true });
+    const two = try std.json.parseFromSliceLeaky(Line, a, lines.next().?, .{ .ignore_unknown_fields = true });
+    try std.testing.expect(one.tools_hash != two.tools_hash);
+    try std.testing.expectEqual(one.system_hash, two.system_hash);
+    try std.testing.expectEqual(@as(usize, 1000), one.descriptions[0].len);
+    try std.testing.expectEqualStrings("\n\n<mcp_servers>\nX\n</mcp_servers>", one.system_mcp);
 }
 
 test "fuzz: fake_step" {

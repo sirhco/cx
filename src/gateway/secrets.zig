@@ -24,40 +24,45 @@ pub fn hasCredential(gw: *Gateway, model_ref: []const u8) error{ Canceled, OutOf
 /// The most secrets one call collects.
 const max_secrets = 64;
 
-/// `text` with "[REDACTED]" in place of every credential cx holds for the providers of
-/// `model_refs`, the built-in providers and the configured ones (`Credentials.knownSecrets`:
-/// the environment, the config, the auth store and tokens already cached in memory), then the
-/// config's extra header values. Nothing is fetched or refreshed: no network. Values shorter
-/// than `stream.min_header_secret_len` are left; repeats count once; past `max_secrets`, the
-/// later ones are left, so keys and tokens come before header values. Allocated in `arena`;
-/// the collected secrets live in wiped memory only.
-pub fn redact(gw: *Gateway, arena: std.mem.Allocator, model_refs: []const []const u8, text: []const u8) error{ Canceled, OutOfMemory }![]u8 {
-    var wiping: shared.secret.Wiping = .init(gw.gpa);
-    var scratch = std.heap.ArenaAllocator.init(wiping.allocator());
-    defer scratch.deinit();
-    const s = scratch.allocator();
+/// The secrets `redact` hides, in `arena` (the caller wipes it): every credential cx holds for
+/// the providers of `model_refs`, the built-in providers and the configured ones
+/// (`Credentials.knownSecrets`: the environment, the config, the auth store and tokens already
+/// cached in memory), then the config's extra header values. Nothing is fetched or refreshed:
+/// no network. Values shorter than `stream.min_header_secret_len` are left out; repeats count
+/// once; past `max_secrets`, the later ones are left out, so keys and tokens come before header
+/// values.
+pub fn known(gw: *Gateway, arena: std.mem.Allocator, model_refs: []const []const u8) error{ Canceled, OutOfMemory }![]const []const u8 {
     // Each list stops at `Credentials.max_known_secrets`.
     var all: std.ArrayList([]const u8) = .empty;
     for (model_refs) |r| {
         const ref = models.splitRef(r) catch continue;
         const prov = providers.resolve(ref.provider, ref.model, gw.cfg.provider.map.get(ref.provider)) catch continue;
-        try gw.creds.knownSecrets(s, prov.id, &all);
+        try gw.creds.knownSecrets(arena, prov.id, &all);
     }
     // Store keys too: custom providers with ChatGPT or Google Cloud sign-in use these entries.
     const builtin_ids = [_][]const u8{ "anthropic", "openai", "google", "copilot", "chatgpt", "google-cloud" };
-    for (builtin_ids) |id| try gw.creds.knownSecrets(s, id, &all);
+    for (builtin_ids) |id| try gw.creds.knownSecrets(arena, id, &all);
     var it = gw.cfg.provider.map.iterator();
-    while (it.next()) |e| try gw.creds.knownSecrets(s, e.key_ptr.*, &all);
+    while (it.next()) |e| try gw.creds.knownSecrets(arena, e.key_ptr.*, &all);
     var header_values: std.ArrayList([]const u8) = .empty;
     it = gw.cfg.provider.map.iterator();
-    while (it.next()) |e| try gw.creds.knownHeaderValues(s, e.key_ptr.*, &header_values);
+    while (it.next()) |e| try gw.creds.knownHeaderValues(arena, e.key_ptr.*, &header_values);
     var list: std.ArrayList([]const u8) = .empty;
     for ([_][]const []const u8{ all.items, header_values.items }) |values| for (values) |v| {
         if (list.items.len == max_secrets) break;
         if (v.len < stream.min_header_secret_len or contains(list.items, v)) continue;
-        try list.append(s, v);
+        try list.append(arena, v);
     };
-    return shared.secret.redact(arena, text, list.items);
+    return list.items;
+}
+
+/// `text` with "[REDACTED]" in place of every secret of `known`. Allocated in `arena`; the
+/// collected secrets live in wiped memory only.
+pub fn redact(gw: *Gateway, arena: std.mem.Allocator, model_refs: []const []const u8, text: []const u8) error{ Canceled, OutOfMemory }![]u8 {
+    var wiping: shared.secret.Wiping = .init(gw.gpa);
+    var scratch = std.heap.ArenaAllocator.init(wiping.allocator());
+    defer scratch.deinit();
+    return shared.secret.redact(arena, text, try known(gw, scratch.allocator(), model_refs));
 }
 
 fn contains(list: []const []const u8, v: []const u8) bool {

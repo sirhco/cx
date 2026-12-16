@@ -14,6 +14,7 @@ const session = @import("../session/session.zig");
 const permissions = @import("../permissions/permissions.zig");
 const tools = @import("../tools/tools.zig");
 const hooks = @import("../hooks/hooks.zig");
+const mcp = @import("../mcp/mcp.zig");
 pub const conversation = @import("conversation.zig");
 pub const Conversation = conversation.Conversation;
 pub const Ledger = @import("ledger.zig").Ledger;
@@ -47,6 +48,20 @@ pub const Runtime = struct {
     trust_answer: ?bool,
     /// Set to stop the running turn (SIGINT).
     cancel: std.atomic.Value(bool),
+    /// The MCP servers of the config (M3a). `startMcp` starts them.
+    mcp: mcp.Manager,
+    /// M3a R31: the provider secrets for `redactProviders`, in wiped memory. `secrets_mutex` is a
+    /// leaf lock: nothing is called while it is held but `shared.secret.redact`.
+    secrets_wiping: shared.secret.Wiping,
+    secrets_mutex: std.Io.Mutex = .init,
+    secrets_arena: ?std.heap.ArenaAllocator = null,
+    secrets_list: []const []const u8 = &.{},
+
+    comptime {
+        // Background shell jobs (two groups each), the foreground command, the hooks that run at
+        // once, and one group per MCP server.
+        std.debug.assert(shared.process.max_groups >= 2 * tools.max_shell_jobs + 1 + hooks.max_parallel + mcp.max_servers);
+    }
 
     /// Builds the runtime for the process cwd, printing config warnings to stderr.
     /// `init.gpa` is thread-safe (documented by `std.process.Init`).
@@ -108,6 +123,9 @@ pub const Runtime = struct {
             trust_answer = looked.answer;
             hook_lists.runs_project = looked.answer orelse false;
         }
+        // Before `rt.*`: nothing is started yet, so it may move.
+        var manager = try mcp.Manager.init(gpa, io, env, null, loaded.user_mcp, loaded.project_mcp);
+        errdefer manager.deinit();
         rt.* = .{
             .gpa = gpa,
             .io = io,
@@ -128,11 +146,73 @@ pub const Runtime = struct {
             .hooks = hook_lists,
             .trust_answer = trust_answer,
             .cancel = .init(false),
+            .mcp = manager,
+            .secrets_wiping = .init(gpa),
         };
         rt.creds = auth.Credentials.init(gpa, io, env, home, &rt.cfg, &rt.net);
         rt.gw = gateway.Gateway.init(gpa, io, env, &rt.cfg, &rt.net, &rt.creds);
         rt.registry = tools.Registry.init(tools.builtin(&rt.cfg));
+        rt.mcp.net = &rt.net;
+        rt.mcp.redactor = .{ .ctx = rt, .f = redactProviders };
         return rt;
+    }
+
+    /// M3a R31: what servers say, with every provider secret cx knows replaced, from the list
+    /// `refreshSecrets` collected: no store read, no process, no cancel point. Runs under the
+    /// manager's mutex and the transports' locks, so `secrets_mutex` is taken last and alone.
+    fn redactProviders(ctx: *anyopaque, a: std.mem.Allocator, text: []const u8) error{OutOfMemory}![]const u8 {
+        const self: *Runtime = @ptrCast(@alignCast(ctx));
+        self.secrets_mutex.lockUncancelable(self.io);
+        defer self.secrets_mutex.unlock(self.io);
+        return shared.secret.redact(a, text, self.secrets_list);
+    }
+
+    /// M3a R31: collects the provider secrets cx knows (the environment, the config, the auth
+    /// store; never the network) into wiped memory, for `redactProviders`. Collects outside
+    /// `secrets_mutex` and swaps under it.
+    pub fn refreshSecrets(self: *Runtime) error{ Canceled, OutOfMemory }!void {
+        var fresh = std.heap.ArenaAllocator.init(self.secrets_wiping.allocator());
+        errdefer fresh.deinit();
+        const list = try gateway.secrets.known(&self.gw, fresh.allocator(), &.{});
+        self.secrets_mutex.lockUncancelable(self.io);
+        var old = self.secrets_arena;
+        self.secrets_arena = fresh;
+        self.secrets_list = list;
+        self.secrets_mutex.unlock(self.io);
+        if (old) |*o| o.deinit();
+    }
+
+    /// M3a R8, R10, R14: starts the allowed servers, each on a task of its own, and returns at
+    /// once. Call it once, after the first paint, when the trust answer is known. A user server's
+    /// `PATH` is cx's without the project's folders (and a linked worktree's main folder).
+    pub fn startMcp(self: *Runtime) error{ OutOfMemory, Canceled }!void {
+        try self.refreshSecrets();
+        var arena = std.heap.ArenaAllocator.init(self.gpa);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const real_root = self.permissions.places.real_root;
+        const main = try shared.paths.worktreeMain(a, self.io, real_root);
+        const excluded: []const []const u8 = if (main) |m| try a.dupe([]const u8, &.{m}) else &.{};
+        const path = self.env.get("PATH");
+        const user_path = (try shared.paths.programPath(a, self.io, path, real_root, excluded)) orelse "/dev/null";
+        const home: ?[]const u8 = if (self.env.get("HOME")) |h| (if (h.len > 0 and std.fs.path.isAbsolute(h)) h else null) else null;
+        try self.mcp.start(.{ .home = home, .root = self.root, .user_path = user_path, .project_path = path }, self.hooks.projectRuns(self.io));
+    }
+
+    /// M3a R12, R13: before the first turn of `conv`, waits until no allowed server is starting
+    /// (`error.Cancelled` when `cancel` is set meanwhile), then fixes its set. Returns the line
+    /// that names the servers that are not ready, or null. Does nothing more once the set is
+    /// fixed; the secrets are collected again before every turn.
+    pub fn prepareTools(self: *Runtime, a: std.mem.Allocator, conv: *Conversation) error{ OutOfMemory, Canceled, Cancelled }!?[]const u8 {
+        // Every turn: a key stored since the last one (`cx auth login` in another terminal; cx
+        // has no sign-in inside a running session) is redacted from this turn on.
+        try self.refreshSecrets();
+        if (conv.mcp != null) return null;
+        try self.mcp.waitStarting(&self.cancel);
+        const snap = try self.mcp.snapshot(a);
+        conv.mcp = try tools.McpSet.create(self.gpa, &self.mcp, self.registry.list, snap.ready);
+        if (snap.missing.len == 0) return null;
+        return try std.fmt.allocPrint(a, "MCP: going on without {s} (/mcp)", .{try std.mem.join(a, ", ", snap.missing)});
     }
 
     /// Whether a request that was stopped has not ended yet, so that `deinit` would wait.
@@ -144,6 +224,9 @@ pub const Runtime = struct {
     /// everything. Close any session first: tools that use it have ended by then.
     pub fn deinit(self: *Runtime) void {
         const gpa = self.gpa;
+        // First: servers use env, net, the gateway (redaction) and the config's lists.
+        self.mcp.deinit();
+        if (self.secrets_arena) |*s| s.deinit();
         self.tool_state.deinit(self.io);
         self.permissions.deinit();
         self.permissions_arena.deinit();
@@ -336,4 +419,116 @@ test {
 test {
     _ = @import("conversation.zig");
     _ = @import("ledger.zig");
+}
+
+const McpRig = struct {
+    tmp: std.testing.TmpDir,
+    base: [:0]u8,
+    env: std.process.Environ.Map,
+    rt: *Runtime = undefined,
+    conv: *Conversation = undefined,
+
+    fn init(user_config: []const u8) !*McpRig {
+        const gpa = std.testing.allocator;
+        const io = std.testing.io;
+        const r = try gpa.create(McpRig);
+        r.* = .{ .tmp = std.testing.tmpDir(.{}), .base = undefined, .env = .init(gpa) };
+        try r.tmp.dir.createDirPath(io, "repo/.git");
+        try r.tmp.dir.createDirPath(io, "home/.cx");
+        try r.tmp.dir.writeFile(io, .{ .sub_path = "home/.cx/config.jsonc", .data = user_config });
+        r.base = try r.tmp.dir.realPathFileAlloc(io, ".", gpa);
+        var buf: [4096]u8 = undefined;
+        try r.env.put("HOME", try std.fmt.bufPrint(&buf, "{s}/home", .{r.base}));
+        try r.env.put("CX_HOME", try std.fmt.bufPrint(&buf, "{s}/home/.cx", .{r.base}));
+        try r.env.put("CX_NO_KEYCHAIN", "1");
+        try r.env.put("PATH", "/usr/bin:/bin");
+        try r.env.put("ANTHROPIC_API_KEY", "sk-ant-test-secret-1234567890");
+        var warn_buf: [2048]u8 = undefined;
+        var warn: std.Io.Writer = .fixed(&warn_buf);
+        r.rt = try Runtime.initWith(gpa, io, &r.env, try std.fmt.bufPrint(&buf, "{s}/repo", .{r.base}), &warn);
+        var diag: conversation.Diag = .{};
+        r.conv = try Conversation.start(&r.rt.store, r.rt.root, .{ .new = "fake/m" }, &diag);
+        return r;
+    }
+
+    fn deinit(r: *McpRig) void {
+        const gpa = std.testing.allocator;
+        r.conv.close();
+        r.rt.deinit();
+        r.env.deinit();
+        gpa.free(r.base);
+        r.tmp.cleanup();
+        gpa.destroy(r);
+    }
+};
+
+test "M3a R12, R13: the first turn's set waits, names the servers that are not ready, and is fixed once" {
+    const r = try McpRig.init("{\"model\":\"fake/m\",\"mcp\":{\"gone\":{\"type\":\"local\",\"command\":[\"/nonexistent/cx-test-server\"]}}}");
+    defer r.deinit();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try r.rt.startMcp();
+    try std.testing.expectEqualStrings("MCP: going on without gone (/mcp)", (try r.rt.prepareTools(a, r.conv)).?);
+    const set = r.conv.mcp.?;
+    try std.testing.expect(set.registry.find("read") != null);
+    try std.testing.expect(!set.toolbox);
+    try std.testing.expectEqual(@as(?[]const u8, null), try r.rt.prepareTools(a, r.conv));
+    try std.testing.expect(r.conv.mcp.? == set);
+}
+
+test "M3a R12: Esc while a server starts ends the wait, and the conversation has no set" {
+    const r = try McpRig.init("{\"mcp\":{\"slow\":{\"type\":\"local\",\"command\":[\"/bin/sleep\",\"30\"],\"timeout_ms\":60000}}}");
+    defer r.deinit();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    try r.rt.startMcp();
+    r.rt.cancel.store(true, .release);
+    try std.testing.expectError(error.Cancelled, r.rt.prepareTools(arena.allocator(), r.conv));
+    try std.testing.expect(r.conv.mcp == null);
+}
+
+test "M3a R31: the manager's redactor replaces the provider secrets that cx knows" {
+    const r = try McpRig.init("{}");
+    defer r.deinit();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    try r.rt.refreshSecrets();
+    const red = r.rt.mcp.redactor.?;
+    try std.testing.expectEqualStrings("key [REDACTED] x", try red.f(red.ctx, arena.allocator(), "key sk-ant-test-secret-1234567890 x"));
+}
+
+test "M3a R31: a stored key is redacted from the list collected once; redacting reads no store" {
+    const r = try McpRig.init("{}");
+    defer r.deinit();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var st = auth.store.Store.init(std.testing.allocator, std.testing.io, &r.env, r.rt.gw.creds.home);
+    try st.put("copilot", .{ .oauth = .{ .refresh_token = "copilot-refresh-fake-1", .access_token = "copilot-access-fake-1" } });
+    try r.rt.refreshSecrets();
+    // The store is empty now: a redactor that read it again (and, on macOS, spawned
+    // `security` for its key) would leave the token.
+    _ = try st.remove("copilot");
+    const red = r.rt.mcp.redactor.?;
+    try std.testing.expectEqualStrings("t [REDACTED] [REDACTED]", try red.f(red.ctx, arena.allocator(), "t copilot-access-fake-1 copilot-refresh-fake-1"));
+    // The next conversation's refresh sees the store as it is.
+    try r.rt.refreshSecrets();
+    try std.testing.expectEqualStrings("t copilot-access-fake-1", try red.f(red.ctx, arena.allocator(), "t copilot-access-fake-1"));
+}
+
+test "M3a R31: a key stored while a conversation runs (cx auth login elsewhere) is redacted from its next turn" {
+    const r = try McpRig.init("{}");
+    defer r.deinit();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    try r.rt.startMcp();
+    _ = try r.rt.prepareTools(arena.allocator(), r.conv);
+    try std.testing.expect(r.conv.mcp != null);
+    const red = r.rt.mcp.redactor.?;
+    try std.testing.expectEqualStrings("t copilot-access-fake-2", try red.f(red.ctx, arena.allocator(), "t copilot-access-fake-2"));
+    var st = auth.store.Store.init(std.testing.allocator, std.testing.io, &r.env, r.rt.gw.creds.home);
+    try st.put("copilot", .{ .oauth = .{ .refresh_token = "copilot-refresh-fake-2", .access_token = "copilot-access-fake-2" } });
+    // The second turn of the same conversation: its set is kept, its secrets are not.
+    _ = try r.rt.prepareTools(arena.allocator(), r.conv);
+    try std.testing.expectEqualStrings("t [REDACTED]", try red.f(red.ctx, arena.allocator(), "t copilot-access-fake-2"));
 }

@@ -6,6 +6,7 @@ const session = @import("../session/session.zig");
 const Ledger = @import("ledger.zig").Ledger;
 const hooks = @import("../hooks/hooks.zig");
 const skills = @import("../skills/skills.zig");
+const tools = @import("../tools/tools.zig");
 const chat = shared.chat;
 
 pub const no_session_text = "no session to continue in this project";
@@ -34,6 +35,9 @@ pub const Conversation = struct {
     /// The skills found when it was opened (M2c R28); borrowed from the UI or `cx ask`, which
     /// outlive it. Null: none.
     skills: ?*const skills.Set = null,
+    /// The MCP set its first turn fixed (M3a R13); owned. Null until then: `/clear`, `/resume`
+    /// and `cx -c` open a conversation that fixes a new one.
+    mcp: ?*tools.McpSet = null,
 
     /// Which session to open. `new` takes the model to record.
     pub const Choice = union(enum) { new: []const u8, newest, id: []const u8 };
@@ -92,6 +96,7 @@ pub const Conversation = struct {
         self.sess.close();
         self.ledger.deinit();
         self.arena.deinit();
+        if (self.mcp) |s| s.destroy();
         self.gpa.destroy(self);
     }
 

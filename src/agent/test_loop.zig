@@ -43,6 +43,9 @@ pub const RecordingSurface = struct {
     last_reason: [256]u8 = undefined,
     last_reason_len: usize = 0,
     offered: bool = false,
+    /// The name of the last call that was asked about.
+    asked_name: [128]u8 = undefined,
+    asked_name_len: usize = 0,
     /// `Surface.interactive`: false as in `cx ask`.
     interactive: bool = true,
     pub fn onCompacting(ctx: *anyopaque) void {
@@ -76,6 +79,9 @@ pub const RecordingSurface = struct {
     pub fn hookLines(self: *const RecordingSurface) []const u8 {
         return self.hook_lines[0..self.hook_lines_len];
     }
+    pub fn askedName(self: *const RecordingSurface) []const u8 {
+        return self.asked_name[0..self.asked_name_len];
+    }
     pub fn reason(self: *const RecordingSurface) []const u8 {
         return self.last_reason[0..self.last_reason_len];
     }
@@ -106,6 +112,8 @@ pub const RecordingSurface = struct {
         of(ctx).last_reason_len = @min(q.reason.len, of(ctx).last_reason.len);
         @memcpy(of(ctx).last_reason[0..of(ctx).last_reason_len], q.reason[0..of(ctx).last_reason_len]);
         of(ctx).offered = q.session != null or q.project != null;
+        of(ctx).asked_name_len = @min(q.call.name.len, of(ctx).asked_name.len);
+        @memcpy(of(ctx).asked_name[0..of(ctx).asked_name_len], q.call.name[0..of(ctx).asked_name_len]);
         if (of(ctx).ask_delay_ms > 0) std.testing.io.sleep(.fromMilliseconds(@intCast(of(ctx).ask_delay_ms)), .awake) catch {};
         return of(ctx).decision;
     }
@@ -150,6 +158,8 @@ pub const LoopHarness = struct {
     project_hooks: std.ArrayList(hooks.Hook),
     hook_files: u32,
     skills: ?*const skills.Set,
+    /// The conversation's MCP set (M3a); its registry replaces `registry` when set.
+    mcp: ?*const tools.McpSet,
 
     pub fn init(script: []const u8, max_steps: u32, list: []const tools.Tool) !*LoopHarness {
         const gpa = std.testing.allocator;
@@ -195,6 +205,7 @@ pub const LoopHarness = struct {
         h.project_hooks = .empty;
         h.hook_files = 0;
         h.skills = null;
+        h.mcp = null;
         return h;
     }
 
@@ -222,7 +233,8 @@ pub const LoopHarness = struct {
             .env = &h.env,
             .cfg = &h.cfg,
             .gw = &h.gw,
-            .registry = &h.registry,
+            .registry = if (h.mcp) |s| &s.registry else &h.registry,
+            .mcp = h.mcp,
             .session = h.sess,
             .history = &h.history,
             .history_arena = h.history_arena.allocator(),

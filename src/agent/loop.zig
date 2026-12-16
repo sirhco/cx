@@ -71,6 +71,8 @@ pub const Turn = struct {
     gauge: *chat.Gauge,
     /// The conversation's skills (M2c R28); null: none.
     skills: ?*const skills.Set = null,
+    /// The conversation's MCP set (M3a R13); `registry` is its registry. Null: none.
+    mcp: ?*const tools.McpSet = null,
     /// The process's hooks; null: none run.
     hooks: ?*hooks.Hooks = null,
     /// The conversation's: whether SessionStart fired, and its context that waits for a message.
@@ -126,7 +128,8 @@ pub fn runTurnShown(t: *Turn, user_text: []const u8, shown: ?[]const u8) !TurnRe
     var left_out: prompt.LeftOut = .{};
     const built = try prompt.build(ta, t.io, t.env, t.cfg, &.{ .user_rules = t.permissions.user_rules, .project_rules = t.permissions.project_rules, .places = t.permissions.places }, &t.tool_state.mounts, t.root, t.cwd, std.Io.Timestamp.now(t.io, .real).toMilliseconds(), &left_out);
     // R28: the conversation's skills, every turn.
-    const base_prompt = try prompt.withSkills(ta, built, t.skills);
+    // M3a R27: the servers' instructions after the skills.
+    const base_prompt = try prompt.withMcp(ta, try prompt.withSkills(ta, built, t.skills), t.mcp);
     if (try left_out.text(ta, t.root)) |text| if (t.tool_state.isNew(text)) t.surface.onNotice(text);
     var cut_off_replies: u32 = 0;
     var step: u32 = 1;
@@ -323,6 +326,9 @@ const Slot = struct {
     ran: bool = false,
     /// In `facts`. Null for a tool that cx does not know, and when `facts` is freed.
     judged: ?gate.Judged = null,
+    /// The call as hooks and the question see it: for a `toolbox` call, the tool it names (M3a
+    /// R25); else the call. Set before PreToolUse; in `arena`.
+    hooked: chat.ToolCall,
 
     fn freeFacts(s: *Slot) void {
         s.judged = null;
@@ -336,7 +342,7 @@ pub fn runBatch(t: *Turn, calls: []const chat.ToolCall, result: *TurnResult) ![]
     var batch_arena = std.heap.ArenaAllocator.init(t.gpa);
     defer batch_arena.deinit();
     const slots = try batch_arena.allocator().alloc(Slot, calls.len);
-    for (slots) |*s| s.* = .{ .arena = .init(t.gpa), .facts = .init(t.gpa) };
+    for (slots, calls) |*s, call| s.* = .{ .arena = .init(t.gpa), .facts = .init(t.gpa), .hooked = call };
     // Runs after the group is drained below (defers run in reverse).
     defer for (slots) |*s| {
         s.arena.deinit();
@@ -365,8 +371,11 @@ pub fn runBatch(t: *Turn, calls: []const chat.ToolCall, result: *TurnResult) ![]
         const alone = !concurrentSafe(tool);
         // Also before the question: what it shows may depend on those reads.
         if (alone) drain(t, &group, slots[0..i]);
+        // M3a R25: a `toolbox` call is hooked and asked about as the tool it names. The decision
+        // takes the call and the listed tool as they are: `targets.collect` finds the named tool.
+        slot.hooked = hookedCall(t, slot, call);
         // M2c R18: before the decision, which takes what the hooks say.
-        const pre = if (t.cancel.load(.acquire)) hooks_glue.Pre{} else hooks_glue.preToolUse(t, slot.arena.allocator(), call);
+        const pre = if (t.cancel.load(.acquire)) hooks_glue.Pre{} else hooks_glue.preToolUse(t, slot.arena.allocator(), slot.hooked);
         if (t.cancel.load(.acquire)) {
             settle(t, call, slot, .cancelled, cancelled_text);
             continue;
@@ -377,7 +386,7 @@ pub fn runBatch(t: *Turn, calls: []const chat.ToolCall, result: *TurnResult) ![]
         }
         const judged = if (t.cancel.load(.acquire)) null else judge(t, tool, call, slot, pre);
         if (judged != null and judged.?.verdict.decision == .ask and !t.yes) drain(t, &group, slots[0..i]);
-        const denied = if (t.cancel.load(.acquire)) null else if (judged) |*j| ask(t, call, slot, j, result) else gate.out_of_memory_text;
+        const denied = if (t.cancel.load(.acquire)) null else if (judged) |*j| ask(t, slot.hooked, slot, j, result) else gate.out_of_memory_text;
         // First, because a cancelled permission prompt answers `deny`.
         if (t.cancel.load(.acquire)) {
             settle(t, call, slot, .cancelled, cancelled_text);
@@ -400,8 +409,8 @@ pub fn runBatch(t: *Turn, calls: []const chat.ToolCall, result: *TurnResult) ![]
     drain(t, &group, slots);
     // M2c R19: one after the other on this task, before the results are stored. A cancel
     // stays pending and sets `Turn.cancel`: every call still gets its result stored.
-    for (calls, slots) |call, *s| if (s.ran and s.result.status != .cancelled and !t.cancel.load(.acquire))
-        hooks_glue.postToolUse(t, batch_arena.allocator(), call, &s.result) catch keepCanceled(t);
+    for (slots) |*s| if (s.ran and s.result.status != .cancelled and !t.cancel.load(.acquire))
+        hooks_glue.postToolUse(t, batch_arena.allocator(), s.hooked, &s.result) catch keepCanceled(t);
 
     const out = try t.history_arena.alloc(chat.ToolResult, calls.len);
     for (slots, out) |s, *r| r.* = try dupeResult(t.history_arena, s.result);
@@ -446,6 +455,14 @@ fn settle(t: *Turn, call: chat.ToolCall, slot: *Slot, status: chat.ToolStatus, t
 /// Read and bookkeeping tools may overlap. `question` talks to the user, so it runs alone.
 fn concurrentSafe(tool: tools.Tool) bool {
     return (tool.effect == .read or tool.effect == .meta) and !std.mem.eql(u8, tool.name, "question");
+}
+
+/// M3a R25: for a `toolbox` call, the call of the tool it names; else `call`. Out of memory, it
+/// is `call`: the decision then fails the same way and denies it.
+fn hookedCall(t: *Turn, slot: *Slot, call: chat.ToolCall) chat.ToolCall {
+    const set = t.mcp orelse return call;
+    const real = tools.mcp_tools.realCall(set, slot.arena.allocator(), call) catch return call;
+    return if (real) |r| r.call else call;
 }
 
 /// Null when memory ran out. A cancel of the task meanwhile sets `Turn.cancel`, which the caller
@@ -542,6 +559,7 @@ pub fn context(t: *Turn, arena: std.mem.Allocator) tools.Context {
         .mounts = &t.tool_state.mounts,
         .asker = hooks_glue.asker(t),
         .skills = t.skills,
+        .mcp = t.mcp,
     };
 }
 

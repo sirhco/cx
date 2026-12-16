@@ -108,6 +108,13 @@ pub fn withSkills(arena: std.mem.Allocator, base: []const u8, set: ?*const skill
     return if (section.len == 0) base else std.mem.concat(arena, u8, &.{ base, section });
 }
 
+/// `base` with the MCP section of the conversation's set (M3a R27). The set builds the section
+/// once, so it is the same in every request of the conversation (R13).
+pub fn withMcp(arena: std.mem.Allocator, base: []const u8, set: ?*const tools.McpSet) ![]const u8 {
+    const s = set orelse return base;
+    return if (s.section.len == 0) base else std.mem.concat(arena, u8, &.{ base, s.section });
+}
+
 fn writeEnv(w: *std.Io.Writer, root: []const u8, cwd: []const u8, now_ms: i64) !void {
     const secs: u64 = @intCast(@divFloor(@max(now_ms, 0), 1000));
     const year_day = (std.time.epoch.EpochSeconds{ .secs = secs }).getEpochDay().calculateYearDay();
@@ -759,4 +766,19 @@ test "M2c R28: the prompt gets the skills' index as data, and no body" {
     var none = skills.Set.empty(gpa);
     defer none.deinit();
     try std.testing.expectEqualStrings("BASE", try withSkills(a, "BASE", &none));
+}
+
+test "M3a R27: withMcp appends the set's section, and nothing without one" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try std.testing.expectEqualStrings("BASE", try withMcp(a, "BASE", null));
+    const empty = try tools.McpSet.create(std.testing.allocator, null, &.{}, &.{});
+    defer empty.destroy();
+    try std.testing.expectEqualStrings("BASE", try withMcp(a, "BASE", empty));
+    const set = try tools.McpSet.create(std.testing.allocator, null, &.{}, &.{.{ .name = "s", .instructions = "Hi.", .entries = &.{} }});
+    defer set.destroy();
+    const p = try withMcp(a, "BASE", set);
+    try std.testing.expect(std.mem.startsWith(u8, p, "BASE\n\n<mcp_servers>\n"));
+    try std.testing.expect(std.mem.endsWith(u8, p, "<mcp_server_instructions server=\"s\">\nHi.\n</mcp_server_instructions>\n</mcp_servers>"));
 }
