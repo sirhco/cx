@@ -368,6 +368,8 @@ test "M3a R18, R30: cancel notifications are given up after 1 s, and at most 8 w
     }
     // Every job has ended and the other 12 were dropped: no 9th can come now.
     try std.testing.expectEqual(@as(usize, before + http.max_later), std.mem.count(u8, try sv.p.log(), "\"method\":\"notifications/cancelled\""));
+    // Giving them up is cx's doing: the server stays usable.
+    try std.testing.expect(!k.c.isClosed());
 }
 
 test "M3a R15, R20: through the manager a remote server is ready with its bearer token, and a 404 of its session makes it unavailable" {
@@ -397,4 +399,101 @@ test "M3a R15, R20: through the manager a remote server is ready with its bearer
     try std.testing.expectEqual(manager.State.unavailable, v.state);
     try std.testing.expectEqualStrings("session ended", v.reason);
     try expectHas(try sv.p.log(), "\"authorization\":\"Bearer tok-manager-12345\"");
+}
+
+test "M3a R15: a reply that ends without the call's response fails the call at once; the server stays usable" {
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    for ([_][]const u8{ "sse", "json" }) |how| {
+        const sv = try Served.start(try std.fmt.allocPrint(arena.allocator(), "{{\"mode\":\"http\",\"port_file\":\"PORT\",\"log\":\"LOG\",\"unanswered_calls\":\"{s}\"}}", .{how}));
+        defer sv.deinit();
+        const k = try Link.open(sv.url, &.{}, null, &.{});
+        defer k.deinit();
+        var why: []const u8 = "";
+        _ = try k.c.connect(sv.a(), 3000, &why);
+        const t0 = Io.Timestamp.now(io, .awake).toMilliseconds();
+        const r = try k.c.call(sv.a(), "echo", "{}", null);
+        try std.testing.expect(Io.Timestamp.now(io, .awake).toMilliseconds() - t0 < 2000);
+        try std.testing.expect(r.failed);
+        try std.testing.expectEqualStrings("MCP error -32000: " ++ http.no_answer_text, r.text);
+        try std.testing.expect(!k.c.isClosed());
+        const ping = try k.c.request(sv.a(), "ping", null, .{ .deadline_ms = client.awakeMs(io) + 3000 });
+        try std.testing.expect(ping == .result);
+    }
+}
+
+test "M3a R18: Esc against a server slow to take the cancel notice leaves the server ready" {
+    const sv = try Served.start("{\"mode\":\"http\",\"port_file\":\"PORT\",\"log\":\"LOG\",\"hang_tool\":\"echo\",\"hang_notifications\":true}");
+    defer sv.deinit();
+    const k = try Link.open(sv.url, &.{}, null, &.{});
+    defer k.deinit();
+    var why: []const u8 = "";
+    _ = try k.c.connect(sv.a(), 3000, &why);
+    var cancel: std.atomic.Value(bool) = .init(false);
+    const Esc = struct {
+        fn later(flag: *std.atomic.Value(bool)) Io.Cancelable!void {
+            try io.sleep(.fromMilliseconds(200), .awake);
+            flag.store(true, .release);
+        }
+    };
+    var g: Io.Group = .init;
+    defer g.cancel(io);
+    try g.concurrent(io, Esc.later, .{&cancel});
+    try std.testing.expectError(error.Cancelled, k.c.call(sv.a(), "echo", "{}", &cancel));
+    _ = try sv.p.waitLog("\"method\":\"notifications/cancelled\"", 3000);
+    // The notice's POST is given up after 1 s, and the call's own POST ended with Esc.
+    const t0 = Io.Timestamp.now(io, .awake).toMilliseconds();
+    while (k.h.later_jobs.load(.acquire) != 0) {
+        if (Io.Timestamp.now(io, .awake).toMilliseconds() - t0 > 3000) return error.Timeout;
+        try io.sleep(.fromMilliseconds(20), .awake);
+    }
+    try waitNoRequests(k.h, 2000);
+    try std.testing.expect(!k.c.isClosed());
+    const ping = try k.c.request(sv.a(), "ping", null, .{ .deadline_ms = client.awakeMs(io) + 3000 });
+    try std.testing.expect(ping == .result);
+}
+
+const hung_request = "{\"jsonrpc\":\"2.0\",\"id\":77,\"method\":\"tools/call\",\"params\":{\"name\":\"echo\",\"arguments\":{}}}";
+
+test "M3a R17: shutdown stops waiting for a POST that no cancel reaches, and leaves it its memory" {
+    const sv = try Served.start("{\"mode\":\"http\",\"port_file\":\"PORT\",\"log\":\"LOG\",\"session_id\":\"sess-1\"}");
+    defer sv.deinit();
+    const k = try Link.open(sv.url, &.{}, "tok-123", &.{});
+    defer k.deinit();
+    var why: []const u8 = "";
+    _ = try k.c.connect(sv.a(), 3000, &why);
+    // As a host lookup does: no cancel reaches it for 3 s.
+    k.h.test_stall_ms = 3000;
+    const t = k.h.transport();
+    try t.send(t.ctx, hung_request);
+    try io.sleep(.fromMilliseconds(100), .awake);
+    const t0 = Io.Timestamp.now(io, .awake).toMilliseconds();
+    k.h.shutdown();
+    const took = Io.Timestamp.now(io, .awake).toMilliseconds() - t0;
+    try std.testing.expect(took < 2500);
+    try std.testing.expect(k.h.leaked);
+    // Its secrets are wiped at once, though its memory stays.
+    k.h.destroy();
+    try std.testing.expect(std.mem.allEqual(u8, k.h.auth.?, 0));
+    try std.testing.expect(std.mem.allEqual(u8, k.h.session.?, 0));
+    // The stuck POST came back, met the cancel, and sent nothing (no tools/call was logged).
+    k.h.reclaimForTest();
+    try std.testing.expect(std.mem.indexOf(u8, try sv.p.log(), "\"id\":77") == null);
+}
+
+test "M3a R17: shutdown ends a POST to a listener that never accepts, without leaking" {
+    var lb = try shared.net.Loopback.listen(io);
+    defer lb.deinit(io);
+    var url_buf: [64]u8 = undefined;
+    const url = try std.fmt.bufPrint(&url_buf, "http://127.0.0.1:{d}/mcp", .{lb.port()});
+    const k = try Link.open(url, &.{}, null, &.{});
+    defer k.deinit();
+    const t = k.h.transport();
+    try t.send(t.ctx, hung_request);
+    try io.sleep(.fromMilliseconds(200), .awake);
+    const t0 = Io.Timestamp.now(io, .awake).toMilliseconds();
+    k.h.shutdown();
+    try std.testing.expect(Io.Timestamp.now(io, .awake).toMilliseconds() - t0 < 1000);
+    try std.testing.expect(!k.h.leaked);
+    try std.testing.expect(!k.c.isClosed());
 }

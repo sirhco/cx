@@ -15,6 +15,7 @@
 //! and the start of every task of the group; it is held only for short steps, never across a
 //! wait, a POST or a call into the client.
 const std = @import("std");
+const builtin = @import("builtin");
 const Io = std.Io;
 const shared = @import("../shared/shared.zig");
 const config = @import("../config/config.zig");
@@ -29,6 +30,8 @@ const net = shared.net;
 pub const http_status_code: i64 = -32000;
 /// How long `shutdown` waits for the session's DELETE (R17).
 const delete_wait_ms = 1000;
+/// R17: how long `shutdown` waits for its tasks and the DELETE in all.
+const stop_wait_ms = delete_wait_ms + 500;
 /// R18: how long a cancel notification's POST may take, and how many may wait at once.
 const later_wait_ms = 1000;
 pub const max_later = 8;
@@ -36,6 +39,8 @@ pub const max_later = 8;
 /// it gave up on ends with the request's cancel notification.
 const max_requests = 2 * client.max_waiting;
 const poll_ms = 50;
+/// R15: what a request gets when the reply to its POST ends without its response.
+pub const no_answer_text = "the server ended its reply without an answer";
 /// The most of a reply's media type that a reason quotes.
 const max_shown_type = 64;
 
@@ -78,9 +83,15 @@ const Job = struct {
     done: Io.Event = .unset,
     /// The POST finished, or is to be given up.
     stop: Io.Event = .unset,
-    /// Given up by its request's cancel notification: what the POST then fails with is not the
-    /// server's doing, and nothing is reported.
+    /// Given up by cx (its request's cancel notification, a cancel notification's second, the
+    /// group's cancel): what the POST then fails with is not the server's doing, and nothing is
+    /// reported. std reports a read cut off by a cancel as `error.ReadFailed`, not `Canceled`, so
+    /// without this a POST that cx gave up would fail a server that works.
     aborted: std.atomic.Value(bool) = .init(false),
+    /// The POST ended by itself: set by `postTask` before `stop`.
+    posted: std.atomic.Value(bool) = .init(false),
+    /// R15: a reply to the request was delivered (only the job's own task touches it).
+    answered: bool = false,
 
     /// The job's task: the POST on a second task, which this one cancels once `stop` is set, the
     /// limit passed, or the group was cancelled.
@@ -97,6 +108,8 @@ const Job = struct {
         var inner = h.io.concurrent(postTask, .{j}) catch return h.post(j);
         // The POST task's own result: it ends here, cancelled or done.
         defer inner.cancel(h.io) catch {};
+        // Runs before that cancel: a POST that did not end by itself is given up by cx.
+        defer if (!j.posted.load(.acquire)) j.aborted.store(true, .release);
         if (j.limit_ms) |ms| {
             j.stop.waitTimeout(h.io, .{ .duration = .{ .raw = .fromMilliseconds(ms), .clock = .awake } }) catch |e| switch (e) {
                 error.Timeout => {},
@@ -107,7 +120,8 @@ const Job = struct {
 
     fn postTask(j: *Job) Io.Cancelable!void {
         defer j.stop.set(j.h.io);
-        return j.h.post(j);
+        try j.h.post(j);
+        j.posted.store(true, .release);
     }
 
     fn release(j: *Job) void {
@@ -118,7 +132,9 @@ const Job = struct {
     }
 };
 
-/// Where a POST's failures go: nowhere once its job was given up.
+/// Where a POST's failures go: nowhere once its job was given up. A POST that cx gave up ends
+/// with whatever error the cut-off read gives (std: `ReadFailed`), which says nothing about the
+/// server; reporting it would make a working server unavailable.
 const Post = struct {
     h: *Http,
     /// Null for the event stream.
@@ -156,6 +172,14 @@ pub const Http = struct {
     shut: std.atomic.Value(bool) = .init(false),
     /// R18: cancel notifications in flight, at most `max_later`.
     later_jobs: std.atomic.Value(u8) = .init(0),
+    /// R17: the task that ends the others (`shutdown`), and its end.
+    stopper: ?Io.Future(void) = null,
+    stopped: Io.Event = .unset,
+    /// `shutdown` stopped waiting for a stuck task: `destroy` frees nothing.
+    leaked: bool = false,
+    /// Tests: each POST first waits this long where no cancel reaches it, as a stuck host
+    /// lookup does.
+    test_stall_ms: u32 = 0,
 
     pub fn create(gpa: std.mem.Allocator, io: Io, net_client: *net.Client, c: *client.Client, opts: Options) error{OutOfMemory}!*Http {
         const h = try gpa.create(Http);
@@ -179,6 +203,14 @@ pub const Http = struct {
 
     /// R17: the POSTs, the cancel notifications and the event stream end; a streamable session
     /// gets a DELETE with its id, given up after 1 s. Idempotent; not cancellable.
+    ///
+    /// The ending runs on a task of its own (`stopTask`), and this waits for it at most
+    /// `stop_wait_ms`: a cancel cannot cut off a host lookup (std 0.17.1 calls the system's
+    /// blocking `getaddrinfo` on macOS and glibc), so a task stuck in one would hold a plain
+    /// `Group.cancel` for as long as the lookup takes. Past the wait the transport is `leaked`,
+    /// as `Stdio` does with a stuck writer: `destroy` then frees nothing, so the stuck task
+    /// finds its memory when it comes back. It then touches no client: its next step is a
+    /// cancellation point (`error.Canceled`), and `fail` does nothing once `shut` is set.
     pub fn shutdown(h: *Http) void {
         const was = h.io.swapCancelProtection(.blocked);
         defer _ = h.io.swapCancelProtection(was);
@@ -187,6 +219,24 @@ pub const Http = struct {
         h.closed.store(true, .release);
         h.mutex.unlock(h.io);
         h.endpoint_ready.set(h.io);
+        h.stopper = h.io.concurrent(stopTask, .{h}) catch {
+            // No task: the ending runs here, unbounded only by a stuck lookup (rare twice over).
+            stopTask(h);
+            return;
+        };
+        h.stopped.waitTimeout(h.io, .{ .duration = .{ .raw = .fromMilliseconds(stop_wait_ms), .clock = .awake } }) catch {};
+        if (!h.stopped.isSet()) {
+            h.leaked = true;
+            return;
+        }
+        // Done: only awaited.
+        h.stopper.?.await(h.io);
+        h.stopper = null;
+    }
+
+    /// The group's tasks end, then the DELETE, given up after `delete_wait_ms`.
+    fn stopTask(h: *Http) void {
+        defer h.stopped.set(h.io);
         h.tasks.cancel(h.io);
         // The snapshot holds the session id: its memory is wiped when it is freed.
         var wiping: shared.secret.Wiping = .init(h.gpa);
@@ -195,24 +245,49 @@ pub const Http = struct {
         const st = h.snapshot(arena.allocator()) catch return;
         if (st.legacy or st.session == null) return;
         var done: Io.Event = .unset;
-        // Never on this task: a server that does not answer would hold it.
+        // On a task of its own, so that a server that does not answer is given up.
         var task = h.io.concurrent(deleteSession, .{ h, arena.allocator(), st, &done }) catch return;
         done.waitTimeout(h.io, .{ .duration = .{ .raw = .fromMilliseconds(delete_wait_ms), .clock = .awake } }) catch {};
         // The DELETE task's own result.
         task.cancel(h.io) catch {};
     }
 
+    /// Frees the transport, unless `shutdown` had to leave it to a stuck task (`leaked`): then
+    /// its secrets are wiped in place and its memory is left to that task.
     pub fn destroy(h: *Http) void {
         h.shutdown();
+        if (h.leaked) {
+            h.wipeSecrets();
+            return;
+        }
         const gpa = h.gpa;
-        if (h.auth) |x| shared.secret.zeroAndFree(gpa, x);
-        for (h.user_headers) |x| std.crypto.secureZero(u8, @constCast(x.value));
-        if (h.session) |x| shared.secret.zeroAndFree(gpa, x);
+        h.wipeSecrets();
+        if (h.auth) |x| gpa.free(x);
+        if (h.session) |x| gpa.free(x);
         if (h.version) |x| gpa.free(x);
         if (h.endpoint) |x| gpa.free(x);
         h.requests.deinit(gpa);
         h.arena.deinit();
         gpa.destroy(h);
+    }
+
+    /// The bearer token, the header values and the session id, overwritten in place. Under
+    /// `mutex`: a leaked task may still read them (it sends nothing with them: see `shutdown`).
+    fn wipeSecrets(h: *Http) void {
+        h.mutex.lockUncancelable(h.io);
+        defer h.mutex.unlock(h.io);
+        if (h.auth) |x| std.crypto.secureZero(u8, x);
+        for (h.user_headers) |x| std.crypto.secureZero(u8, @constCast(x.value));
+        if (h.session) |x| std.crypto.secureZero(u8, x);
+    }
+
+    /// Tests: waits for a leaked transport's stuck task, so that `destroy` frees it.
+    pub fn reclaimForTest(h: *Http) void {
+        if (!builtin.is_test) @compileError("tests only");
+        h.stopped.waitUncancelable(h.io);
+        if (h.stopper) |*f| f.await(h.io);
+        h.stopper = null;
+        h.leaked = false;
     }
 
     fn send(ctx: *anyopaque, bytes: []const u8) client.Transport.Error!void {
@@ -334,6 +409,11 @@ pub const Http = struct {
     }
 
     fn post(h: *Http, j: *Job) Io.Cancelable!void {
+        if (builtin.is_test and h.test_stall_ms > 0) {
+            const was = h.io.swapCancelProtection(.blocked);
+            h.io.sleep(.fromMilliseconds(h.test_stall_ms), .awake) catch {};
+            _ = h.io.swapCancelProtection(was);
+        }
         // The snapshot and the headers hold the session id and the bearer token: wiped when freed.
         var wiping: shared.secret.Wiping = .init(h.gpa);
         var arena = std.heap.ArenaAllocator.init(wiping.allocator());
@@ -381,9 +461,15 @@ pub const Http = struct {
                 };
                 try h.take(a, p, body, initializing);
             },
-            .sse => try h.readEvents(a, p, s.reader(), initializing),
-            .other => p.fail(try std.fmt.allocPrint(a, "protocol error: a reply of Content-Type \"{s}\"", .{try shownType(a, s.content_type)})),
+            .sse => if (!try h.readEvents(a, p, s.reader(), initializing)) return,
+            .other => return p.fail(try std.fmt.allocPrint(a, "protocol error: a reply of Content-Type \"{s}\"", .{try shownType(a, s.content_type)})),
         }
+        // The whole reply was read: a request it did not answer would otherwise wait for its
+        // deadline (5 minutes for a call) with nothing said.
+        const j = p.j orelse return;
+        if (j.answered or j.aborted.load(.acquire) or h.closed.load(.acquire)) return;
+        const msg = try jsonrpc.errorResponse(a, req.?.id_json, http_status_code, no_answer_text);
+        if (h.client.deliver(msg)) h.client.flushOutbox();
     }
 
     /// R16: the event stream, its endpoint, then `initialize` again, to the endpoint.
@@ -420,14 +506,14 @@ pub const Http = struct {
         if (s.status >= 300 and s.status < 400) return p.fail("redirected to another address");
         if (s.status < 200 or s.status >= 300) return p.fail(try std.fmt.allocPrint(a, "the event stream answered with HTTP status {d}", .{s.status}));
         if (jsonrpc.replyKind(s.content_type) != .sse) return p.fail(try std.fmt.allocPrint(a, "protocol error: an event stream of Content-Type \"{s}\"", .{try shownType(a, s.content_type)}));
-        try h.readEvents(a, p, s.reader(), false);
+        _ = try h.readEvents(a, p, s.reader(), false);
         if (!h.closed.load(.acquire)) p.fail("the server closed its event stream");
     }
 
     /// The events of an SSE body (a reply) or of the event stream (`p.j` null). What one event
     /// needs is allocated in a scratch arena that is reset after it, so a long stream holds no
-    /// more than its largest event.
-    fn readEvents(h: *Http, a: std.mem.Allocator, p: Post, r: *std.Io.Reader, initializing: bool) error{ Canceled, OutOfMemory }!void {
+    /// more than its largest event. True: the body ended; false: it failed or cx closed.
+    fn readEvents(h: *Http, a: std.mem.Allocator, p: Post, r: *std.Io.Reader, initializing: bool) error{ Canceled, OutOfMemory }!bool {
         const stream_task = p.j == null;
         var wiping: shared.secret.Wiping = .init(h.gpa);
         var scratch = std.heap.ArenaAllocator.init(wiping.allocator());
@@ -435,15 +521,15 @@ pub const Http = struct {
         var parser: sse.Parser = .{};
         var buf: std.ArrayList(u8) = .empty;
         while (!h.closed.load(.acquire)) {
-            const got = sse.readLine(r, a, &buf) catch |e| return switch (e) {
-                error.OutOfMemory => error.OutOfMemory,
-                error.TooLarge => p.fail("protocol error: an event is larger than 4 MiB"),
-                error.ReadFailed => p.fail(if (stream_task) "the server's event stream broke" else "the connection to the server broke"),
+            const got = sse.readLine(r, a, &buf) catch |e| switch (e) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.TooLarge => return failed(p, "protocol error: an event is larger than 4 MiB"),
+                error.ReadFailed => return failed(p, if (stream_task) "the server's event stream broke" else "the connection to the server broke"),
             };
-            const mark = got orelse return;
-            const maybe = parser.line(a, &buf, mark) catch |e| return switch (e) {
-                error.OutOfMemory => error.OutOfMemory,
-                error.TooLarge => p.fail("protocol error: an event is larger than 4 MiB"),
+            const mark = got orelse return true;
+            const maybe = parser.line(a, &buf, mark) catch |e| switch (e) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.TooLarge => return failed(p, "protocol error: an event is larger than 4 MiB"),
             };
             const ev = maybe orelse continue;
             defer {
@@ -458,12 +544,16 @@ pub const Http = struct {
                 try h.take(scratch.allocator(), p, data, initializing);
             }
         }
+        return false;
     }
 
     /// One message from the server. The version of an `initialize` reply is kept before the
     /// client sees the reply, so `notifications/initialized` already carries it.
     fn take(h: *Http, a: std.mem.Allocator, p: Post, msg: []const u8, initializing: bool) error{OutOfMemory}!void {
         if (initializing) try h.keepVersion(a, msg);
+        if (p.j) |j| if (!j.answered) if (j.id) |id| {
+            j.answered = try answers(a, msg, id);
+        };
         if (!h.client.deliver(msg)) return p.fail("protocol error: the server sent something that is not a JSON-RPC message");
         h.client.flushOutbox();
     }
@@ -550,6 +640,9 @@ fn netError(p: Post, e: anyerror) error{Canceled}!void {
         var buf: [512]u8 = undefined;
         return p.fail(net.httpsProxyMessage(&buf, p.h.url));
     }
+    // The request went out and the answer broke off: the server was reached.
+    if (e == error.ReadFailed or e == error.EndOfStream or e == error.HttpConnectionClosing)
+        return p.fail("the connection to the server broke");
     var buf: [160]u8 = undefined;
     p.fail(std.fmt.bufPrint(&buf, "could not reach the server: {s}", .{@errorName(e)}) catch "could not reach the server");
 }
@@ -559,6 +652,22 @@ fn shownType(a: std.mem.Allocator, content_type: []const u8) error{OutOfMemory}!
     const media = std.mem.trim(u8, content_type[0 .. std.mem.indexOfScalar(u8, content_type, ';') orelse content_type.len], " \t");
     const cut = content.cut(media, max_shown_type);
     return shared.sanitize.line(a, cut) catch return error.OutOfMemory;
+}
+
+/// Whether `msg` is the response (a result or an error) to request `id`.
+fn answers(a: std.mem.Allocator, msg: []const u8, id: i64) error{OutOfMemory}!bool {
+    const m = jsonrpc.parse(a, msg) catch |e| return if (e == error.OutOfMemory) error.OutOfMemory else false;
+    return switch (m) {
+        .result => |r| r.id == id,
+        .failure => |f| f.id == id,
+        else => false,
+    };
+}
+
+/// `p.fail(reason)` for a function that says whether a body ended.
+fn failed(p: Post, reason: []const u8) bool {
+    p.fail(reason);
+    return false;
 }
 
 fn deleteSession(h: *Http, a: std.mem.Allocator, st: Snapshot, done: *Io.Event) Io.Cancelable!void {

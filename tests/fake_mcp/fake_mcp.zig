@@ -87,6 +87,9 @@ const Script = struct {
     /// http: a POSTed `notifications/cancelled` is logged and never answered (other
     /// notifications are, so that connecting still works).
     hang_notifications: bool = false,
+    /// http: a `tools/call` is answered without its response: `sse`, an SSE body with only a
+    /// notification; `json`, a JSON body holding a notification. "": answered.
+    unanswered_calls: []const u8 = "",
 };
 
 const Fake = struct {
@@ -455,6 +458,14 @@ fn answerHttp(f: *Fake, a: std.mem.Allocator, conn: Io.net.Stream) !void {
         if (f.s.hang_notifications and kind != null and std.mem.eql(u8, kind.?[0], "notifications/cancelled"))
             return io.sleep(.fromSeconds(3600), .awake) catch {};
         try respond(out, "202 Accepted", "", "");
+    } else if (f.s.unanswered_calls.len > 0 and std.mem.eql(u8, kind.?[0], "tools/call")) {
+        const note = "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\",\"params\":{}}";
+        if (std.mem.eql(u8, f.s.unanswered_calls, "sse")) {
+            try out.writeAll("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n");
+            try chunk(out, try std.fmt.allocPrint(a, "event: message\ndata: {s}\n\n", .{note}));
+            try out.writeAll("0\r\n\r\n");
+            try out.flush();
+        } else try respond(out, "200 OK", "Content-Type: application/json\r\n", note);
     } else if (replies.items.len == 0) {
         io.sleep(.fromSeconds(3600), .awake) catch {}; // a tool that never answers
         return;

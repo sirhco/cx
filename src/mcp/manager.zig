@@ -601,7 +601,7 @@ pub const Manager = struct {
     /// R17: every server at once. Every joined server's stdin is closed first, and every stdio
     /// shutdown waits only until one shared deadline 500 ms on (`stop_deadline`), so the whole
     /// is about 600 ms even when the retirements run one after another; a remote server's
-    /// DELETE adds at most 1 s (Task 15): about 1.1 s at most. Clears `wake` under the lock:
+    /// shutdown adds at most 1.5 s (its tasks and the DELETE; Task 15): about 1.6 s at most. Clears `wake` under the lock:
     /// no task pokes the UI after this. A second call does nothing.
     pub fn shutdown(m: *Manager) void {
         const was = m.io.swapCancelProtection(.blocked);
