@@ -237,10 +237,11 @@ pub const Stdio = struct {
         self.sink.closed(self.sink.ctx, reason);
     }
 
-    /// The server broke the protocol: it is ended at once.
+    /// The server broke the protocol: it is ended at once. The reason is reported before the
+    /// kill, so that the output task, which sees the output end, cannot report the exit first.
     fn fail(self: *Stdio, reason: []const u8) void {
-        self.cmd.signal(.KILL);
         self.report(reason);
+        self.cmd.signal(.KILL);
     }
 
     fn readOut(self: *Stdio) void {

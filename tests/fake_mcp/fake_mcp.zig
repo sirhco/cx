@@ -18,6 +18,12 @@ const Script = struct {
     tools: []const ToolDef = &.{.{ .name = "echo" }},
     /// Adds the tools `t1` … `tN` ("Tool number N.") after `tools`.
     tool_count: u32 = 0,
+    /// Bytes of padding in the schema of each generated tool (`"description"` of `x`s).
+    schema_pad: u32 = 0,
+    /// Never reads stdin: logs `{"event":"flood_started"}`, writes `flood_pings` ping requests
+    /// (ids "p-1" …), then sleeps `linger_ms` and exits.
+    never_read: bool = false,
+    flood_pings: u32 = 0,
     /// From the second start counted in `state`, these instead of `tools`.
     tools_later: ?[]const ToolDef = null,
     /// A file that counts the starts.
@@ -147,7 +153,9 @@ const Fake = struct {
                 try out.print(a, "{{\"name\":{f},\"description\":{f},\"inputSchema\":{s}}}", .{ std.json.fmt(t.name, .{}), std.json.fmt(t.description, .{}), schema });
             } else {
                 const n = i - f.tools.len + 1;
-                try out.print(a, "{{\"name\":\"t{d}\",\"description\":\"Tool number {d}.\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{}}}}}}", .{ n, n });
+                const pad = try a.alloc(u8, f.s.schema_pad);
+                @memset(pad, 'x');
+                try out.print(a, "{{\"name\":\"t{d}\",\"description\":\"Tool number {d}.\",\"inputSchema\":{{\"type\":\"object\",\"description\":\"{s}\",\"properties\":{{}}}}}}", .{ n, n, pad });
             }
         }
         try out.append(a, ']');
@@ -263,6 +271,16 @@ pub fn main(init: std.process.Init) !void {
 
 fn serveStdio(f: *Fake, gpa: std.mem.Allocator) !void {
     const io = f.io;
+    if (f.s.never_read) {
+        var arena = std.heap.ArenaAllocator.init(gpa);
+        defer arena.deinit();
+        const a = arena.allocator();
+        f.logLine("{\"event\":\"flood_started\"}");
+        for (0..f.s.flood_pings) |i|
+            writeAll(io, Io.File.stdout(), try std.fmt.allocPrint(a, "{{\"jsonrpc\":\"2.0\",\"id\":\"p-{d}\",\"method\":\"ping\"}}\n", .{i + 1}));
+        if (f.s.linger_ms > 0) try io.sleep(.fromMilliseconds(f.s.linger_ms), .awake);
+        return;
+    }
     const buf = try gpa.alloc(u8, 8 << 20);
     defer gpa.free(buf);
     var r = Io.File.stdin().readerStreaming(io, buf);

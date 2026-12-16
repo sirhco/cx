@@ -5,6 +5,7 @@ pub const names = @import("names.zig");
 pub const content = @import("content.zig");
 pub const jsonrpc = @import("jsonrpc.zig");
 pub const stdio = @import("stdio.zig");
+pub const client = @import("client.zig");
 
 test {
     std.testing.refAllDecls(@This());
@@ -13,4 +14,6 @@ test {
     _ = @import("jsonrpc.zig");
     _ = @import("stdio.zig");
     _ = @import("stdio_test.zig");
+    _ = @import("client.zig");
+    _ = @import("client_test.zig");
 }
