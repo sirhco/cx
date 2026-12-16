@@ -1,0 +1,419 @@
+//! Tests of `manager.zig` against the fake MCP server.
+const std = @import("std");
+const Io = std.Io;
+const config = @import("../config/config.zig");
+const manager = @import("manager.zig");
+const support = @import("stdio_test.zig");
+
+const io = std.testing.io;
+const gpa = std.testing.allocator;
+
+const Rig = struct {
+    p: support.Place,
+    env: std.process.Environ.Map,
+    m: manager.Manager = undefined,
+    home: []const u8 = "",
+
+    fn init() !*Rig {
+        const r = try gpa.create(Rig);
+        r.* = .{ .p = try support.Place.init(), .env = .init(gpa) };
+        try r.p.tmp.dir.createDirPath(io, "home");
+        r.home = try r.p.path("home");
+        return r;
+    }
+
+    fn a(r: *Rig) std.mem.Allocator {
+        return r.p.arena.allocator();
+    }
+
+    /// A user (or project) server that runs the fake server with `script`.
+    fn server(r: *Rig, name: []const u8, script: []const u8, project: bool) !config.McpServer {
+        const file = try std.fmt.allocPrint(r.a(), "{s}.json", .{name});
+        const cmd = try r.a().dupe([]const u8, &.{ try support.fakePath(r.a()), try r.p.script(file, script) });
+        return .{ .name = name, .kind = .{ .local = .{ .command = cmd } }, .timeout_ms = 5000, .source = "/test/config.jsonc", .project = project, .dir = if (project) r.p.base else null };
+    }
+
+    fn places(r: *Rig) manager.Places {
+        return .{ .home = r.home, .root = r.p.base, .user_path = "/usr/bin:/bin", .project_path = "/opt/cx/bin:/usr/bin" };
+    }
+
+    fn start(r: *Rig, user: []const config.McpServer, project: []const config.McpServer, trusted: bool) !void {
+        r.m = try manager.Manager.init(gpa, io, &r.env, null, user, project);
+        try r.m.start(r.places(), trusted);
+    }
+
+    fn view(r: *Rig, name: []const u8) !manager.View {
+        for (try r.m.views(r.a())) |v| if (std.mem.eql(u8, v.name, name)) return v;
+        return error.NoSuchServer;
+    }
+
+    fn waitState(r: *Rig, name: []const u8, want: manager.State, ms: i64) !manager.View {
+        const t0 = Io.Timestamp.now(io, .awake).toMilliseconds();
+        while (true) {
+            const v = try r.view(name);
+            if (v.state == want) return v;
+            if (Io.Timestamp.now(io, .awake).toMilliseconds() - t0 > ms) {
+                std.debug.print("{s} is {s} ({s}), not {s}\n", .{ name, v.state.text(), v.reason, want.text() });
+                return error.Timeout;
+            }
+            try io.sleep(.fromMilliseconds(10), .awake);
+        }
+    }
+
+    fn deinit(r: *Rig) void {
+        r.m.deinit();
+        r.env.deinit();
+        r.p.deinit();
+        gpa.destroy(r);
+    }
+};
+
+test "R8: a project server starts only once the project is trusted, and stops when it is not" {
+    const r = try Rig.init();
+    defer r.deinit();
+    const touched = try r.p.path("touched");
+    const proj = try r.server("p", try std.fmt.allocPrint(r.a(), "{{\"touch\":\"{s}\",\"linger_ms\":30000}}", .{touched}), true);
+    try r.start(&.{}, &.{proj}, false);
+    try std.testing.expectEqual(manager.State.not_trusted, (try r.view("p")).state);
+    try io.sleep(.fromMilliseconds(300), .awake);
+    try std.testing.expectError(error.FileNotFound, r.p.tmp.dir.statFile(io, "touched", .{}));
+    r.m.setProjectTrusted(true);
+    _ = try r.waitState("p", .ready, 5000);
+    _ = try r.p.tmp.dir.statFile(io, "touched", .{});
+    const t0 = Io.Timestamp.now(io, .awake).toMilliseconds();
+    r.m.setProjectTrusted(false);
+    // At once: the server's 500 ms of grace run on the manager's own task, not the caller's.
+    try std.testing.expect(Io.Timestamp.now(io, .awake).toMilliseconds() - t0 < 300);
+    try std.testing.expectEqual(manager.State.not_trusted, (try r.view("p")).state);
+    const res = try r.m.call(r.a(), "p", "echo", "{}", null);
+    try std.testing.expectEqualStrings("MCP server p is unavailable (not trusted); the user can reconnect it with /mcp", res.text);
+    try std.testing.expect(res.failed);
+}
+
+test "R10: every server connects on its own task: both initialize lines come before either reply" {
+    const r = try Rig.init();
+    defer r.deinit();
+    const s = "{\"log\":\"LOG\",\"start_delay_ms\":1000}";
+    try r.start(&.{ try r.server("a", s, false), try r.server("b", s, false) }, &.{}, false);
+    _ = try r.waitState("a", .ready, 10_000);
+    _ = try r.waitState("b", .ready, 10_000);
+    const log = try r.p.log();
+    const first = std.mem.indexOf(u8, log, "\"method\":\"initialize\"").?;
+    const second = std.mem.indexOfPos(u8, log, first + 1, "\"method\":\"initialize\"").?;
+    const replied = std.mem.indexOf(u8, log, "{\"event\":\"replied\",\"method\":\"initialize\"}").?;
+    try std.testing.expect(first < replied and second < replied);
+}
+
+test "R10: servers whose task cannot start connect one after another on the follow-up task, and start returns at once" {
+    const r = try Rig.init();
+    defer r.deinit();
+    const s = "{\"log\":\"LOG\",\"start_delay_ms\":500}";
+    const list = [_]config.McpServer{ try r.server("a", s, false), try r.server("b", s, false) };
+    r.m = try manager.Manager.init(gpa, io, &r.env, null, &list, &.{});
+    r.m.fail_task_starts = 2;
+    const t0 = Io.Timestamp.now(io, .awake).toMilliseconds();
+    try r.m.start(r.places(), false);
+    try std.testing.expect(Io.Timestamp.now(io, .awake).toMilliseconds() - t0 < 400);
+    _ = try r.waitState("b", .ready, 10_000);
+    _ = try r.waitState("a", .ready, 10_000);
+    const log = try r.p.log();
+    const replied = std.mem.indexOf(u8, log, "{\"event\":\"replied\",\"method\":\"initialize\"}").?;
+    const second = std.mem.indexOfPos(u8, log, std.mem.indexOf(u8, log, "\"method\":\"initialize\"").? + 1, "\"method\":\"initialize\"").?;
+    try std.testing.expect(replied < second);
+}
+
+test "R14: a user server runs in HOME with the user PATH, or in its cwd against the root; a project server in its folder with cx's PATH" {
+    const r = try Rig.init();
+    defer r.deinit();
+    try r.env.put("PATH", "/opt/cx/bin:/usr/bin");
+    const s = "{\"log\":\"LOG\"}";
+    var here = try r.server("here", s, false);
+    here.kind.local.cwd = ".";
+    var own = try r.server("own", s, false);
+    own.kind.local.env = &.{.{ .name = "PATH", .value = "/own/bin" }};
+    try r.start(&.{ try r.server("home", s, false), here, own }, &.{try r.server("proj", s, true)}, true);
+    for ([_][]const u8{ "home", "here", "own", "proj" }) |n| _ = try r.waitState(n, .ready, 5000);
+    const log = try r.p.log();
+    const want = [_][]const u8{
+        try std.fmt.allocPrint(r.a(), "\"cwd\":\"{s}\",\"path\":\"/usr/bin:/bin\"", .{r.home}),
+        try std.fmt.allocPrint(r.a(), "\"cwd\":\"{s}\",\"path\":\"/usr/bin:/bin\"", .{r.p.base}),
+        "\"path\":\"/own/bin\"",
+        try std.fmt.allocPrint(r.a(), "\"cwd\":\"{s}\",\"path\":\"/opt/cx/bin:/usr/bin\"", .{r.p.base}),
+    };
+    for (want) |w| {
+        errdefer std.debug.print("missing {s} in\n{s}\n", .{ w, log });
+        try std.testing.expect(std.mem.indexOf(u8, log, w) != null);
+    }
+    try std.testing.expectEqualStrings(r.home, (try r.view("home")).folder);
+    try std.testing.expectEqualStrings("PATH: cx's PATH without the project's folders", (try r.view("home")).path_note);
+    try std.testing.expectEqualStrings("PATH: as its env sets it", (try r.view("own")).path_note);
+    try std.testing.expectEqualStrings("PATH: cx's PATH", (try r.view("proj")).path_note);
+}
+
+test "R14, R29: no HOME and a command that is not found fail the server, each with one event line" {
+    const r = try Rig.init();
+    defer r.deinit();
+    var missing = try r.server("missing", "{}", false);
+    missing.kind.local.command = &.{ "no-such-mcp-server-xyz", "--flag" };
+    missing.kind.local.cwd = ".";
+    r.m = try manager.Manager.init(gpa, io, &r.env, null, &.{ try r.server("nohome", "{}", false), missing }, &.{});
+    var places = r.places();
+    places.home = null;
+    try r.m.start(places, false);
+    try std.testing.expectEqualStrings("HOME is not set; give the server a cwd", (try r.waitState("nohome", .failed, 5000)).reason);
+    try std.testing.expectEqualStrings("no-such-mcp-server-xyz was not found in the server's PATH", (try r.waitState("missing", .failed, 5000)).reason);
+    const events = try r.m.takeEvents(r.a());
+    try std.testing.expectEqual(@as(usize, 2), events.len);
+    for (events) |e| try std.testing.expect(std.mem.startsWith(u8, e, "MCP ") and std.mem.endsWith(u8, e, " (/mcp)"));
+    try std.testing.expect(std.mem.indexOf(u8, events[0], " failed: ") != null);
+    try std.testing.expectEqual(@as(usize, 0), (try r.m.takeEvents(r.a())).len);
+}
+
+test "R12: waitStarting returns once no server is starting; notReady names the rest; Esc ends the wait" {
+    const r = try Rig.init();
+    defer r.deinit();
+    var slow = try r.server("slow", "{\"mute\":true}", false);
+    slow.timeout_ms = 300;
+    try r.start(&.{ slow, try r.server("fine", "{}", false) }, &.{}, false);
+    const t0 = Io.Timestamp.now(io, .awake).toMilliseconds();
+    try r.m.waitStarting(null);
+    try std.testing.expect(Io.Timestamp.now(io, .awake).toMilliseconds() - t0 < 5000);
+    const names = try r.m.notReady(r.a());
+    try std.testing.expectEqual(@as(usize, 1), names.len);
+    try std.testing.expectEqualStrings("slow", names[0]);
+    try std.testing.expectEqualStrings("no answer within 300 ms", (try r.view("slow")).reason);
+
+    const q = try Rig.init();
+    defer q.deinit();
+    var stuck = try q.server("stuck", "{\"mute\":true}", false);
+    stuck.timeout_ms = 30_000;
+    try q.start(&.{stuck}, &.{}, false);
+    var cancel: std.atomic.Value(bool) = .init(false);
+    const Esc = struct {
+        fn later(flag: *std.atomic.Value(bool)) Io.Cancelable!void {
+            try io.sleep(.fromMilliseconds(100), .awake);
+            flag.store(true, .release);
+        }
+    };
+    var g: Io.Group = .init;
+    defer g.cancel(io);
+    try g.concurrent(io, Esc.later, .{&cancel});
+    try std.testing.expectError(error.Cancelled, q.m.waitStarting(&cancel));
+}
+
+test "R20, R29: a crash makes the server unavailable; Reconnect brings it back; a tool it no longer has is a failed result" {
+    const r = try Rig.init();
+    defer r.deinit();
+    const s = try std.fmt.allocPrint(r.a(), "{{\"crash_after_calls\":1,\"state\":\"{s}\",\"tools_later\":[{{\"name\":\"other\"}}]}}", .{try r.p.path("state")});
+    try r.start(&.{try r.server("fake", s, false)}, &.{}, false);
+    _ = try r.waitState("fake", .ready, 5000);
+    const ok = try r.m.call(r.a(), "fake", "echo", "{\"x\":1}", null);
+    try std.testing.expectEqualStrings("echo {\"x\":1}", ok.text);
+    try std.testing.expectEqualStrings("the server exited with code 3", (try r.waitState("fake", .unavailable, 5000)).reason);
+    const events = try r.m.takeEvents(r.a());
+    try std.testing.expectEqualStrings("MCP fake stopped: the server exited with code 3 (/mcp)", events[0]);
+    const down = try r.m.call(r.a(), "fake", "echo", "{}", null);
+    try std.testing.expectEqualStrings("MCP server fake is unavailable (unavailable: the server exited with code 3); the user can reconnect it with /mcp", down.text);
+    try std.testing.expect(down.failed);
+    try std.testing.expect(r.m.reconnect("fake"));
+    _ = try r.waitState("fake", .ready, 5000);
+    const gone = try r.m.call(r.a(), "fake", "echo", "{}", null);
+    try std.testing.expectEqualStrings("MCP server fake no longer has the tool echo", gone.text);
+    try std.testing.expect(gone.failed);
+    try std.testing.expect(!(try r.m.call(r.a(), "fake", "other", "{}", null)).failed);
+}
+
+const Provider = struct {
+    fn redact(_: *anyopaque, a: std.mem.Allocator, text: []const u8) error{OutOfMemory}![]const u8 {
+        return std.mem.replaceOwned(u8, a, text, "provkey-12345", "[REDACTED]");
+    }
+};
+
+test "R31: a user env value of 8 bytes or more, and provider secrets, are redacted from results, stderr and reasons; shorter values are not" {
+    const r = try Rig.init();
+    defer r.deinit();
+    var s = try r.server("fake", "{\"report_env\":[\"TOKEN\",\"SHORT\"],\"stderr_env\":[\"TOKEN\"]}", false);
+    s.kind.local.env = &.{ .{ .name = "TOKEN", .value = "supersecret-1" }, .{ .name = "SHORT", .value = "abc" } };
+    // A failure reason with the server's own secret and a provider secret in it.
+    var bad = try r.server("bad", "{}", false);
+    bad.kind.local.command = &.{"missing-secret-cmd/provkey-12345"};
+    bad.kind.local.cwd = ".";
+    bad.kind.local.env = &.{.{ .name = "K", .value = "missing-secret-cmd" }};
+    r.m = try manager.Manager.init(gpa, io, &r.env, null, &.{ s, bad }, &.{});
+    var dummy: u8 = 0;
+    r.m.redactor = .{ .ctx = &dummy, .f = Provider.redact };
+    try r.m.start(r.places(), false);
+    _ = try r.waitState("fake", .ready, 5000);
+    const failed = try r.waitState("bad", .failed, 5000);
+    try std.testing.expectEqualStrings("[REDACTED]/[REDACTED] was not found or cannot be run", failed.reason);
+    try std.testing.expectEqualStrings("MCP bad failed: [REDACTED]/[REDACTED] was not found or cannot be run (/mcp)", (try r.m.takeEvents(r.a()))[0]);
+    const res = try r.m.call(r.a(), "fake", "echo", "{\"k\":\"provkey-12345\"}", null);
+    try std.testing.expectEqualStrings("echo {\"k\":\"[REDACTED]\"} TOKEN=[REDACTED] SHORT=abc", res.text);
+    const t0 = Io.Timestamp.now(io, .awake).toMilliseconds();
+    while (true) {
+        const v = try r.view("fake");
+        if (std.mem.indexOf(u8, v.stderr, "TOKEN=") != null) {
+            try std.testing.expectEqualStrings(" TOKEN=[REDACTED]\n", v.stderr);
+            try std.testing.expectEqualStrings("…", v.env[0].value);
+            break;
+        }
+        if (Io.Timestamp.now(io, .awake).toMilliseconds() - t0 > 5000) return error.Timeout;
+        try io.sleep(.fromMilliseconds(10), .awake);
+    }
+}
+
+test "R17: shutdown ends every server at once, closing stdin first" {
+    const r = try Rig.init();
+    defer r.deinit();
+    const s = "{\"log\":\"LOG\",\"linger_ms\":30000}";
+    try r.start(&.{ try r.server("a", s, false), try r.server("b", s, false), try r.server("c", s, false) }, &.{}, false);
+    for ([_][]const u8{ "a", "b", "c" }) |n| _ = try r.waitState(n, .ready, 5000);
+    const t0 = Io.Timestamp.now(io, .awake).toMilliseconds();
+    r.m.shutdown();
+    // Three servers that never exit by themselves: 500 ms each at once, plus the kills.
+    try std.testing.expect(Io.Timestamp.now(io, .awake).toMilliseconds() - t0 < 3000);
+    const log = try r.p.log();
+    try std.testing.expectEqual(@as(usize, 3), std.mem.count(u8, log, "\"event\":\"stdin_closed\""));
+    var it = std.mem.splitScalar(u8, log, '\n');
+    var groups: usize = 0;
+    while (it.next()) |line| if (std.mem.indexOf(u8, line, "\"event\":\"start\",\"pid\":")) |at| {
+        const rest = line[at + "\"event\":\"start\",\"pid\":".len ..];
+        const pid = try std.fmt.parseInt(std.posix.pid_t, rest[0..std.mem.indexOfScalar(u8, rest, ',').?], 10);
+        try std.testing.expect(try support.groupGone(pid, 5000));
+        groups += 1;
+    };
+    try std.testing.expectEqual(@as(usize, 3), groups);
+}
+
+test "R17: shutdown ends by one deadline even when the retirements run one after another" {
+    const r = try Rig.init();
+    defer r.deinit();
+    const s = "{\"log\":\"LOG\",\"linger_ms\":30000}";
+    try r.start(&.{ try r.server("a", s, false), try r.server("b", s, false), try r.server("c", s, false), try r.server("d", s, false) }, &.{}, false);
+    for ([_][]const u8{ "a", "b", "c", "d" }) |n| _ = try r.waitState(n, .ready, 5000);
+    // No retire task starts: four servers retired in turn, 500 ms each without the deadline.
+    r.m.fail_task_starts = 4;
+    const t0 = Io.Timestamp.now(io, .awake).toMilliseconds();
+    r.m.shutdown();
+    try std.testing.expect(Io.Timestamp.now(io, .awake).toMilliseconds() - t0 < 1300);
+    try std.testing.expectEqual(@as(usize, 4), std.mem.count(u8, try r.p.log(), "\"event\":\"stdin_closed\""));
+}
+
+var pokes: std.atomic.Value(usize) = .init(0);
+fn countPoke(_: *anyopaque) void {
+    _ = pokes.fetchAdd(1, .monotonic);
+}
+
+test "R17: shutdown clears wake, so no task pokes the UI after it" {
+    const r = try Rig.init();
+    defer r.deinit();
+    var dummy: u8 = 0;
+    r.m = try manager.Manager.init(gpa, io, &r.env, null, &.{try r.server("crash", "{\"crash_after_calls\":1}", false)}, &.{});
+    r.m.wake = .{ .ctx = &dummy, .f = countPoke };
+    try r.m.start(r.places(), false);
+    _ = try r.waitState("crash", .ready, 5000);
+    r.m.shutdown();
+    try std.testing.expect(r.m.wake == null);
+}
+
+test "R8: Don't trust cancels the follow-up task that is connecting a project server" {
+    const r = try Rig.init();
+    defer r.deinit();
+    var p = try r.server("p", "{\"log\":\"LOG\",\"mute\":true}", true);
+    p.timeout_ms = 30_000;
+    r.m = try manager.Manager.init(gpa, io, &r.env, null, &.{}, &.{p});
+    r.m.fail_task_starts = 1;
+    try r.m.start(r.places(), true);
+    _ = try r.p.waitLog("\"method\":\"initialize\"", 5000);
+    r.m.setProjectTrusted(false);
+    // Without the cancel the follow-up task would wait 30 s for the server's answer, with the
+    // project's process running after Don't trust.
+    _ = try r.p.waitLog("\"event\":\"stdin_closed\"", 3000);
+    try std.testing.expectEqual(manager.State.not_trusted, (try r.view("p")).state);
+}
+
+test "phase 1: a remote server fails at once and never holds up the first turn" {
+    const r = try Rig.init();
+    defer r.deinit();
+    const remote: config.McpServer = .{ .name = "web", .kind = .{ .remote = .{ .url = "https://example.com/mcp" } }, .source = "/test/config.jsonc" };
+    try r.start(&.{remote}, &.{}, false);
+    try r.m.waitStarting(null);
+    try std.testing.expectEqualStrings("remote servers are not supported yet", (try r.view("web")).reason);
+    try std.testing.expectEqualStrings("MCP web failed: remote servers are not supported yet (/mcp)", (try r.m.takeEvents(r.a()))[0]);
+}
+
+/// A call on a task of its own, with its own arena (the rig's is the test's).
+const Pending = struct {
+    m: *manager.Manager,
+    server: []const u8,
+    arena: std.heap.ArenaAllocator = .init(gpa),
+    result: ?@import("content.zig").Result = null,
+
+    fn run(p: *Pending) (error{ OutOfMemory, Cancelled } || Io.Cancelable)!void {
+        p.result = try p.m.call(p.arena.allocator(), p.server, "hang", "{}", null);
+    }
+};
+
+/// Starts a call of a tool that never answers, waits until the server has it, runs `stop`, and
+/// checks that the call ended promptly as unavailable (not at its 5-minute deadline).
+fn callEndsWith(r: *Rig, name: []const u8, comptime stop: fn (*Rig) void) !void {
+    var p: Pending = .{ .m = &r.m, .server = name };
+    defer p.arena.deinit();
+    var f = try io.concurrent(Pending.run, .{&p});
+    defer _ = f.cancel(io) catch {};
+    _ = try r.p.waitLog("\"name\":\"hang\"", 5000);
+    stop(r);
+    const t0 = Io.Timestamp.now(io, .awake).toMilliseconds();
+    while (p.result == null) {
+        if (Io.Timestamp.now(io, .awake).toMilliseconds() - t0 > 5000) return error.Timeout;
+        try io.sleep(.fromMilliseconds(10), .awake);
+    }
+    try f.await(io);
+    const res = p.result.?;
+    errdefer std.debug.print("got: {s}\n", .{res.text});
+    try std.testing.expect(res.failed);
+    try std.testing.expect(std.mem.startsWith(u8, res.text, try std.fmt.allocPrint(r.a(), "MCP server {s} is unavailable", .{name})));
+}
+
+fn hangScript(r: *Rig, name: []const u8, project: bool) !config.McpServer {
+    return r.server(name, "{\"log\":\"LOG\",\"hang_tool\":\"hang\",\"tools\":[{\"name\":\"hang\"}],\"linger_ms\":30000}", project);
+}
+
+test "R17: a call waiting at shutdown is woken and ends as unavailable" {
+    const r = try Rig.init();
+    defer r.deinit();
+    try r.start(&.{try hangScript(r, "h", false)}, &.{}, false);
+    _ = try r.waitState("h", .ready, 5000);
+    try callEndsWith(r, "h", struct {
+        fn f(x: *Rig) void {
+            x.m.shutdown();
+        }
+    }.f);
+}
+
+test "R20: a call waiting at Reconnect is woken and ends as unavailable" {
+    const r = try Rig.init();
+    defer r.deinit();
+    try r.start(&.{try hangScript(r, "h", false)}, &.{}, false);
+    _ = try r.waitState("h", .ready, 5000);
+    try callEndsWith(r, "h", struct {
+        fn f(x: *Rig) void {
+            std.debug.assert(x.m.reconnect("h"));
+        }
+    }.f);
+}
+
+test "R8: a call waiting at Don't trust is woken and ends as unavailable" {
+    const r = try Rig.init();
+    defer r.deinit();
+    try r.start(&.{}, &.{try hangScript(r, "h", true)}, true);
+    _ = try r.waitState("h", .ready, 5000);
+    try callEndsWith(r, "h", struct {
+        fn f(x: *Rig) void {
+            x.m.setProjectTrusted(false);
+        }
+    }.f);
+    // After Don't trust a call never reaches the old connection.
+    const again = try r.m.call(r.a(), "h", "hang", "{}", null);
+    try std.testing.expectEqualStrings("MCP server h is unavailable (not trusted); the user can reconnect it with /mcp", again.text);
+}

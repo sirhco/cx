@@ -22,6 +22,9 @@ const stdio = @import("stdio.zig");
 
 pub const max_waiting = 64;
 pub const max_outbox = 64;
+/// R19, R30: an answer whose id is longer is dropped (an MCP id is a string or a number), so
+/// the outbox holds at most 64 short answers.
+pub const max_id_bytes = 1024;
 pub const max_tools = 1000;
 pub const max_pages = 100;
 pub const max_kept_bytes = 4 << 20;
@@ -166,6 +169,12 @@ pub const Client = struct {
         if (first) if (hook) |h| h.f(h.ctx, reason);
     }
 
+    fn isClosed(c: *Client) bool {
+        c.mutex.lockUncancelable(c.io);
+        defer c.mutex.unlock(c.io);
+        return c.reason_len != null;
+    }
+
     pub fn closedReason(c: *Client, a: std.mem.Allocator) error{OutOfMemory}!?[]const u8 {
         c.mutex.lockUncancelable(c.io);
         defer c.mutex.unlock(c.io);
@@ -181,6 +190,8 @@ pub const Client = struct {
         const msg = jsonrpc.parse(arena.allocator(), bytes) catch return false;
         switch (msg) {
             .request => |r| {
+                // Malformed for MCP (an id is a string or a number): dropped, not answered.
+                if (r.id_json.len > max_id_bytes) return true;
                 const answer = (if (std.mem.eql(u8, r.method, "ping"))
                     jsonrpc.response(c.gpa, r.id_json, "{}")
                 else
@@ -227,11 +238,16 @@ pub const Client = struct {
             c.mutex.unlock(c.io);
             const bytes = next orelse return;
             defer c.gpa.free(bytes);
-            t.?.send(t.?.ctx, bytes) catch |e| {
+            t.?.send(t.?.ctx, bytes) catch |e| switch (e) {
+                // This answer only: dropped, and the next one goes out.
+                error.TooLarge => continue,
+                error.Closed => return,
                 // The task's own cancel (`Stdio.shutdown` cancelling the output task): re-armed
                 // so that the reader that called this ends too, never swallowed.
-                if (e == error.Canceled) c.io.recancel();
-                return;
+                error.Canceled => {
+                    c.io.recancel();
+                    return;
+                },
             };
         }
     }
@@ -305,17 +321,19 @@ pub const Client = struct {
     /// test version jumps a minute per reading) bound a write that a server which stopped reading would hold for
     /// ever. A write cut off before it began leaves the server as it was; one cut off in the
     /// middle closes stdin and fails the server (`Stdio.send`). When no task can start, the
-    /// server fails: a write on this task would have no bound.
+    /// server fails: a write on this task would have no bound. A `close` meanwhile (the manager
+    /// retiring the server) ends the wait too, so that no request outlives the connection.
     fn sendWatched(c: *Client, t: Transport, msg: []const u8, cancel: ?*const std.atomic.Value(bool), limit_ms: u64) error{ Closed, TooLarge, Canceled, Cancelled, Timeout }!void {
-        const deadline_ms = awakeMs(c.io) + limit_ms;
+        const deadline_ms = awakeMs(c.io) +| limit_ms;
         var done: Io.Event = .unset;
         var result: Transport.Error!void = {};
         var task = c.io.concurrent(writeTask, .{ c.io, t, msg, &done, &result }) catch {
             c.close("cx could not start a task for the server");
             return error.Closed;
         };
-        const stop: ?error{ Canceled, Cancelled, Timeout } = while (!done.isSet()) {
+        const stop: ?error{ Canceled, Cancelled, Timeout, Closed } = while (!done.isSet()) {
             if (cancel) |flag| if (flag.load(.acquire)) break error.Cancelled;
+            if (c.isClosed()) break error.Closed;
             const now = awakeMs(c.io);
             if (now >= deadline_ms) break error.Timeout;
             const slice: i64 = @intCast(@min(poll_ms, deadline_ms - now));
@@ -674,4 +692,96 @@ test "R19: answers wait in the outbox until flushed; past 64 they are dropped; l
     c.attach(m.transport());
     try std.testing.expectEqual(@as(usize, max_outbox), m.sent.items.len);
     try std.testing.expectEqualStrings("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}", m.sent.items[0]);
+}
+
+test "R30: a request with no deadline to speak of does not overflow the write's deadline" {
+    var m: Memory = .{};
+    defer m.deinit();
+    var c: Client = .init(std.testing.allocator, std.testing.io, "s");
+    defer c.deinit();
+    var t = m.transport();
+    t.blocking = true;
+    try c.sendWatched(t, "{}", null, std.math.maxInt(u64));
+    try std.testing.expectEqual(@as(usize, 1), m.sent.items.len);
+}
+
+test "R19, R30: an answer whose id is over 1 KiB is not queued" {
+    var m: Memory = .{};
+    defer m.deinit();
+    var c: Client = .init(std.testing.allocator, std.testing.io, "s");
+    defer c.deinit();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const long = try a.alloc(u8, max_id_bytes + 1);
+    @memset(long, 'i');
+    try std.testing.expect(c.deliver(try std.fmt.allocPrint(a, "{{\"jsonrpc\":\"2.0\",\"id\":\"{s}\",\"method\":\"ping\"}}", .{long})));
+    const fits = long[0 .. max_id_bytes - 2];
+    try std.testing.expect(c.deliver(try std.fmt.allocPrint(a, "{{\"jsonrpc\":\"2.0\",\"id\":\"{s}\",\"method\":\"ping\"}}", .{fits})));
+    c.mutex.lockUncancelable(std.testing.io);
+    defer c.mutex.unlock(std.testing.io);
+    try std.testing.expectEqual(@as(usize, 1), c.outbox.items.len);
+}
+
+/// A transport that refuses messages holding "big" as too large and keeps the rest.
+const Picky = struct {
+    inner: Memory = .{},
+
+    fn send(ctx: *anyopaque, bytes: []const u8) Transport.Error!void {
+        const p: *Picky = @ptrCast(@alignCast(ctx));
+        if (std.mem.indexOf(u8, bytes, "big") != null) return error.TooLarge;
+        return Memory.send(&p.inner, bytes);
+    }
+};
+
+test "R19: an answer the transport refuses as too large is dropped; the rest still go out" {
+    var p: Picky = .{};
+    defer p.inner.deinit();
+    var c: Client = .init(std.testing.allocator, std.testing.io, "s");
+    defer c.deinit();
+    try std.testing.expect(c.deliver("{\"jsonrpc\":\"2.0\",\"id\":\"big\",\"method\":\"ping\"}"));
+    try std.testing.expect(c.deliver("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"ping\"}"));
+    c.attach(.{ .ctx = &p, .send = Picky.send });
+    try std.testing.expectEqual(@as(usize, 1), p.inner.sent.items.len);
+    try std.testing.expectEqualStrings("{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{}}", p.inner.sent.items[0]);
+    c.mutex.lockUncancelable(std.testing.io);
+    defer c.mutex.unlock(std.testing.io);
+    try std.testing.expectEqual(@as(usize, 0), c.outbox.items.len);
+}
+
+/// A blocking transport whose writes never end until cancelled: a server that stopped reading.
+const Stuck = struct {
+    fn send(_: *anyopaque, _: []const u8) Transport.Error!void {
+        var ev: Io.Event = .unset;
+        ev.wait(std.testing.io) catch return error.Canceled;
+        unreachable;
+    }
+};
+
+test "R17: closing the client ends a request whose write is stuck, without waiting for its deadline" {
+    const io = std.testing.io;
+    var c: Client = .init(std.testing.allocator, io, "s");
+    defer c.deinit();
+    var dummy: u8 = 0;
+    c.attach(.{ .ctx = &dummy, .send = Stuck.send, .blocking = true });
+    const Req = struct {
+        fn one(cl: *Client) RequestError!void {
+            var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+            defer arena.deinit();
+            _ = try cl.request(arena.allocator(), "slow", null, .{ .deadline_ms = std.math.maxInt(u64) });
+        }
+    };
+    var f = try io.concurrent(Req.one, .{&c});
+    while (true) {
+        c.mutex.lockUncancelable(io);
+        const n = c.waiting.items.len;
+        c.mutex.unlock(io);
+        if (n == 1) break;
+        try io.sleep(.fromMilliseconds(5), .awake);
+    }
+    const t0 = awakeMs(io);
+    c.close("bye");
+    try std.testing.expectError(error.Closed, f.await(io));
+    // Well inside any deadline: the request saw the close within a poll or two.
+    try std.testing.expect(awakeMs(io) - t0 < 2000);
 }

@@ -6,6 +6,9 @@ pub const content = @import("content.zig");
 pub const jsonrpc = @import("jsonrpc.zig");
 pub const stdio = @import("stdio.zig");
 pub const client = @import("client.zig");
+pub const manager = @import("manager.zig");
+pub const Manager = manager.Manager;
+pub const max_servers = manager.max_servers;
 
 test {
     std.testing.refAllDecls(@This());
@@ -16,4 +19,6 @@ test {
     _ = @import("stdio_test.zig");
     _ = @import("client.zig");
     _ = @import("client_test.zig");
+    _ = @import("manager.zig");
+    _ = @import("manager_test.zig");
 }
