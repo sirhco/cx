@@ -55,6 +55,7 @@ pub const Registry = struct {
             return fail(ctx, call, "invalid arguments: not valid JSON");
         if (args != .object) return fail(ctx, call, "invalid arguments: expected a JSON object");
         ctx.arg_error = "";
+        ctx.call_name = call.name;
         const was = ctx.io.swapCancelProtection(.unblocked);
         if (builtin.mode == .debug) faultForTest(ctx, call.name);
         const ran = tool.run(ctx, args);

@@ -13,6 +13,7 @@ pub const ReadTracker = @import("read_tracker.zig").ReadTracker;
 pub const ShellJobs = @import("shell_jobs.zig").ShellJobs;
 pub const FetchJobs = @import("fetch_jobs.zig").FetchJobs;
 pub const Mounts = @import("state_guard.zig").Mounts;
+pub const McpSet = @import("mcp_tools.zig").McpSet;
 
 /// Asks the interactive user a question. The asker owns the answer it returns, which is valid
 /// only until it is asked again: a tool copies it before it returns. An asker that returns an
@@ -56,6 +57,10 @@ pub const Context = struct {
     asker: ?Asker,
     /// The conversation's skills, for the `skill` tool (M2c R29); null outside of turns.
     skills: ?*const skills.Set = null,
+    /// The conversation's MCP tools (M3a R13); null: none.
+    mcp: ?*const McpSet = null,
+    /// The name the model called: one `run` serves every MCP tool. Set by `Registry.execute`.
+    call_name: []const u8 = "",
     /// The paths that a decision was made about, as they were then. A file tool fails when
     /// it opens something else under one of them.
     decided: []const Decided = &.{},

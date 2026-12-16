@@ -19,6 +19,11 @@ pub const web_tools = @import("web_tools.zig");
 pub const skill_tool = @import("skill_tool.zig");
 pub const html_md = @import("html_md.zig");
 pub const targets = @import("targets.zig");
+pub const mcp_tools = @import("mcp_tools.zig");
+pub const mcp_targets = @import("mcp_targets.zig");
+pub const McpSet = mcp_tools.McpSet;
+/// Background shell jobs at most; each holds one process group (M3a: `runtime` checks the table).
+pub const max_shell_jobs = @import("shell_jobs.zig").max_jobs;
 pub const Mounts = tool.Mounts;
 pub const projectFiles = @import("file_list.zig").projectFiles;
 
@@ -205,4 +210,7 @@ test {
     _ = @import("search/ignore.zig");
     _ = @import("search/walk.zig");
     _ = @import("search/search_fuzz.zig");
+    _ = @import("mcp_tools.zig");
+    _ = @import("mcp_targets.zig");
+    _ = @import("mcp_tools_test.zig");
 }

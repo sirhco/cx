@@ -12,6 +12,7 @@ const shell_tool = @import("shell_tool.zig");
 const state_guard = @import("state_guard.zig");
 const git_files = @import("git_files.zig");
 const command_reads = @import("command_reads.zig");
+const mcp_targets = @import("mcp_targets.zig");
 const chat = shared.chat;
 const command = permissions.command;
 const danger = permissions.danger;
@@ -54,6 +55,7 @@ pub fn places(arena: std.mem.Allocator, io: std.Io, env: *const std.process.Envi
 /// not take: `Facts.without` says which, and nothing else comes without one.
 /// Fails only with `error.OutOfMemory` and `error.Canceled`.
 pub fn collect(ctx: *Context, at: Places, t: tool.Tool, call: chat.ToolCall) error{ OutOfMemory, Canceled }!Facts {
+    if (try mcp_targets.collect(ctx, t, call)) |f| return f;
     const facts = collectAny(ctx, at, t, call) catch |e| {
         try state_guard.passOn(e);
         return switch (e) {
