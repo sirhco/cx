@@ -34,5 +34,7 @@
   {"name": "skill_frontmatter", "module": "cx", "test": "fuzz: skill_frontmatter", "iterations": 200000},
   {"name": "hook_config", "module": "cx", "test": "fuzz: hook_config", "iterations": 100000},
   {"name": "mcp_config", "module": "cx", "test": "fuzz: mcp_config", "iterations": 200000},
+  {"name": "mcp_messages", "module": "cx", "test": "fuzz: mcp_messages", "iterations": 300000},
+  {"name": "mcp_content", "module": "cx", "test": "fuzz: mcp_content", "iterations": 200000},
   {"name": "hook_output", "module": "cx", "test": "fuzz: hook_output", "iterations": 200000}
 ] }
