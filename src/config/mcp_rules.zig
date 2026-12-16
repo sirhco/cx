@@ -10,6 +10,10 @@ const builtin = @import("builtin");
 const keys = @import("keys.zig");
 
 pub const max_servers = 32;
+/// Entries in one list (the user's or the project's), disabled ones too.
+pub const max_entries = 128;
+/// Warnings about single project entries; past this one line gives the number not shown.
+pub const max_entry_warnings = 10;
 pub const max_name_bytes = 32;
 pub const default_timeout_ms: u32 = 10_000;
 pub const max_timeout_ms: u32 = 60_000;
@@ -43,7 +47,14 @@ pub const Server = struct {
 };
 
 /// One list (the user's or the project's) across its layers.
-pub const List = struct { items: std.ArrayList(Server) = .empty };
+pub const List = struct {
+    items: std.ArrayList(Server) = .empty,
+    /// The warning that the list is full was given.
+    said_surplus: bool = false,
+    /// Warnings about single entries given, and those past `max_entry_warnings` not given.
+    said: usize = 0,
+    unsaid: usize = 0,
+};
 
 /// For a config error: the key, and what is wrong.
 pub const Problem = struct { key: []const u8 = "mcp", text: []const u8 = "" };
@@ -108,17 +119,25 @@ pub fn takeUser(a: std.mem.Allocator, layer: *std.json.Value, source: []const u8
             problem.text = try std.fmt.allocPrint(a, "server \"{s}\": {s}", .{ try keys.shown(a, e.key_ptr.*), why });
             return error.Invalid;
         };
-        try put(a, list, s);
+        if (!try put(a, list, s)) {
+            problem.text = try std.fmt.allocPrint(a, "more than {d} MCP servers (\"{s}\" is one too many)", .{ max_entries, s.name });
+            return error.Invalid;
+        }
     }
 }
 
 /// The same for a project's layer, which has no errors, only warnings naming the file.
 pub fn takeProject(a: std.mem.Allocator, layer: *std.json.Value, source: []const u8, list: *List, warnings: *std.ArrayList([]const u8)) error{OutOfMemory}!void {
     const v = (layer.object.fetchOrderedRemove("mcp") orelse return).value;
-    if (v != .object) return warn(a, warnings, "{s}: mcp is not an object of server names; its servers do not start", .{source});
+    if (v != .object) return note(a, list, warnings, "{s}: mcp is not an object of server names; its servers do not start", .{source});
     var it = v.object.iterator();
     while (it.next()) |e| {
         const shown = try keys.shown(a, e.key_ptr.*);
+        if (list.items.items.len >= max_entries and find(list.items.items, e.key_ptr.*) == null) {
+            if (!list.said_surplus) try warn(a, warnings, "{s}: more than {d} MCP servers in the project; \"{s}\" and the rest are skipped", .{ source, max_entries, shown });
+            list.said_surplus = true;
+            continue;
+        }
         // Through the pointer: `ObjectMap` is a struct with its own count, and removing from a
         // copy would leave the layer's map with a stale one.
         const entry = e.value_ptr;
@@ -126,14 +145,15 @@ pub fn takeProject(a: std.mem.Allocator, layer: *std.json.Value, source: []const
             // R3: never credentials from a repository; the entry itself stays.
             const h = entry.object.fetchOrderedRemove("headers") != null;
             const b = entry.object.fetchOrderedRemove("bearer_env") != null;
-            if (h or b) try warn(a, warnings, "{s}: MCP server \"{s}\": headers and bearer_env are not taken from a project's config", .{ source, shown });
+            if (h or b) try note(a, list, warnings, "{s}: MCP server \"{s}\": headers and bearer_env are not taken from a project's config", .{ source, shown });
         }
         var why: []const u8 = "";
         const s = try parseEntry(a, e.key_ptr.*, entry.*, source, true, &why) orelse {
-            try warn(a, warnings, "{s}: MCP server \"{s}\" is skipped: {s}", .{ source, shown, why });
+            try note(a, list, warnings, "{s}: MCP server \"{s}\" is skipped: {s}", .{ source, shown, why });
             continue;
         };
-        try put(a, list, s);
+        // Room was checked above.
+        _ = try put(a, list, s);
     }
 }
 
@@ -160,12 +180,12 @@ pub fn finish(a: std.mem.Allocator, io: std.Io, root: []const u8, user: *List, p
         var s = s_;
         const shown = try keys.shown(a, s.name);
         if (find(user.items.items, s.name) != null) {
-            try warn(a, warnings, "{s}: MCP server \"{s}\" is skipped: the user's config has a server of that name", .{ s.source, shown });
+            try note(a, project, warnings, "{s}: MCP server \"{s}\" is skipped: the user's config has a server of that name", .{ s.source, shown });
             continue;
         }
         if (s.kind == .local) {
             s.dir = try projectDir(a, io, real_root, s.kind.local.cwd) orelse {
-                try warn(a, warnings, "{s}: MCP server \"{s}\" is skipped: its cwd is not a folder inside the project", .{ s.source, shown });
+                try note(a, project, warnings, "{s}: MCP server \"{s}\" is skipped: its cwd is not a folder inside the project", .{ s.source, shown });
                 continue;
             };
         }
@@ -180,6 +200,7 @@ pub fn finish(a: std.mem.Allocator, io: std.Io, root: []const u8, user: *List, p
         try kept.append(a, s);
     }
     project.items = kept;
+    if (project.unsaid > 0) try warn(a, warnings, "... and {d} more warnings about the project's MCP servers", .{project.unsaid});
 }
 
 fn find(list: []const Server, name: []const u8) ?usize {
@@ -187,9 +208,16 @@ fn find(list: []const Server, name: []const u8) ?usize {
     return null;
 }
 
-/// A later layer's entry replaces an earlier one of the same name whole, in its place.
-fn put(a: std.mem.Allocator, list: *List, s: Server) error{OutOfMemory}!void {
-    if (find(list.items.items, s.name)) |i| list.items.items[i] = s else try list.items.append(a, s);
+/// A later layer's entry replaces an earlier one of the same name whole, in its place. False
+/// when the name is new and the list already holds `max_entries`.
+fn put(a: std.mem.Allocator, list: *List, s: Server) error{OutOfMemory}!bool {
+    if (find(list.items.items, s.name)) |i| {
+        list.items.items[i] = s;
+        return true;
+    }
+    if (list.items.items.len >= max_entries) return false;
+    try list.items.append(a, s);
+    return true;
 }
 
 /// The real folder a project server runs in: `cwd` against the root (or the root), which must
@@ -211,11 +239,23 @@ fn projectDir(a: std.mem.Allocator, io: std.Io, real_root: []const u8, cwd: ?[]c
     };
     if (st.kind != .directory) return null;
     const rest = if (std.mem.startsWith(u8, real, real_root)) real[real_root.len..] else return null;
+    // A root of "/" holds every absolute path.
+    if (std.mem.endsWith(u8, real_root, "/")) return real;
     return if (rest.len == 0 or rest[0] == '/') real else null;
 }
 
 fn warn(a: std.mem.Allocator, warnings: *std.ArrayList([]const u8), comptime fmt: []const u8, args: anytype) error{OutOfMemory}!void {
     try warnings.append(a, try std.fmt.allocPrint(a, fmt, args));
+}
+
+/// A warning about one project entry: the first `max_entry_warnings` are given, the rest counted.
+fn note(a: std.mem.Allocator, list: *List, warnings: *std.ArrayList([]const u8), comptime fmt: []const u8, args: anytype) error{OutOfMemory}!void {
+    if (list.said >= max_entry_warnings) {
+        list.unsaid += 1;
+        return;
+    }
+    list.said += 1;
+    try warn(a, warnings, fmt, args);
 }
 
 /// One entry. Null with `why` set when it is invalid.
@@ -331,7 +371,11 @@ fn parseRemote(a: std.mem.Allocator, o: std.json.ObjectMap, why: *[]const u8) er
         }
         out.bearer_env = b.string;
     }
-    for (out.headers) |h| {
+    for (out.headers, 0..) |h, i| {
+        for (out.headers[0..i]) |earlier| if (std.ascii.eqlIgnoreCase(h.name, earlier.name)) {
+            why.* = try std.fmt.allocPrint(a, "headers: {s} is there twice", .{h.name});
+            return null;
+        };
         for (reserved_headers) |r| if (std.ascii.eqlIgnoreCase(h.name, r)) {
             why.* = try std.fmt.allocPrint(a, "cx sets the header {s} itself", .{h.name});
             return null;
@@ -528,6 +572,8 @@ test "R4: remote URLs: https, or http to a loopback name; no user info; no reser
         .{ "{\"type\":\"remote\",\"url\":\"https://h/m\",\"headers\":{\"content-type\":\"x\"}}", false },
         .{ "{\"type\":\"remote\",\"url\":\"https://h/m\",\"headers\":{\"Host\":\"x\"}}", false },
         .{ "{\"type\":\"remote\",\"url\":\"https://h/m\",\"headers\":{\"MCP-Protocol-Version\":\"x\"}}", false },
+        .{ "{\"type\":\"remote\",\"url\":\"https://h/m\",\"headers\":{\"X-A\":\"1\",\"x-a\":\"2\"}}", false },
+        .{ "{\"type\":\"remote\",\"url\":\"https://h/m\",\"headers\":{\"X-A\":\"1\",\"X-B\":\"2\"}}", true },
     }) |c| {
         errdefer std.debug.print("{s}\n", .{c[0]});
         const text = try std.mem.concat(testing.allocator, u8, &.{ "{\"mcp\":{\"s\":", c[0], "}}" });
@@ -633,6 +679,104 @@ test "R3: a project's headers and bearer_env are dropped with a warning; a user'
     try testing.expectEqual(@as(usize, 4), skipped);
 }
 
+/// `{"mcp":{"s0":<entry>,…}}` with `n` entries.
+fn manyText(n: usize, entry: []const u8) ![]u8 {
+    var text: std.ArrayList(u8) = .empty;
+    errdefer text.deinit(testing.allocator);
+    try text.appendSlice(testing.allocator, "{\"mcp\":{");
+    for (0..n) |i| try text.print(testing.allocator, "{s}\"s{d}\":{s}", .{ if (i > 0) "," else "", i, entry });
+    try text.appendSlice(testing.allocator, "}}");
+    return text.toOwnedSlice(testing.allocator);
+}
+
+test "R2: each list holds at most 128 entries, disabled ones too; a project's skip warnings are capped" {
+    const disabled = "{\"type\":\"local\",\"command\":[\"a\"],\"enabled\":false}";
+    {
+        const text = try manyText(max_entries + 1, disabled);
+        defer testing.allocator.free(text);
+        var r = try Repo.init(&.{.{ "home/config.jsonc", text }});
+        defer r.deinit();
+        try testing.expectError(error.ConfigInvalid, r.load());
+        const e = @import("load.zig").lastError();
+        try testing.expect(std.mem.indexOf(u8, e, "config.jsonc") != null);
+        try testing.expect(std.mem.indexOf(u8, e, "more than 128 MCP servers (\"s128\"") != null);
+    }
+    {
+        const text = try manyText(max_entries + 1, disabled);
+        defer testing.allocator.free(text);
+        var r = try Repo.init(&.{.{ "repo/cx.jsonc", text }});
+        defer r.deinit();
+        var l = try r.load();
+        defer l.deinit();
+        try testing.expectEqual(@as(usize, max_entries), l.project_mcp.len);
+        try testing.expectEqualStrings("s127", l.project_mcp[max_entries - 1].name);
+        try testing.expectEqual(@as(usize, 1), l.warnings.len);
+        try testing.expect(std.mem.indexOf(u8, l.warnings[0], "more than 128 MCP servers in the project; \"s128\"") != null);
+    }
+    {
+        const text = try manyText(30, "{\"type\":\"local\"}");
+        defer testing.allocator.free(text);
+        var r = try Repo.init(&.{.{ "repo/cx.jsonc", text }});
+        defer r.deinit();
+        var l = try r.load();
+        defer l.deinit();
+        try testing.expectEqual(@as(usize, 0), l.project_mcp.len);
+        try testing.expectEqual(@as(usize, max_entry_warnings + 1), l.warnings.len);
+        for (l.warnings[0..max_entry_warnings]) |w| try testing.expect(std.mem.indexOf(u8, w, "is skipped") != null);
+        try testing.expectEqualStrings("... and 20 more warnings about the project's MCP servers", l.warnings[max_entry_warnings]);
+    }
+}
+
+test "R3: a project cwd that names a regular file is skipped" {
+    var r = try Repo.init(&.{
+        .{ "repo/file", "x" },
+        .{ "repo/cx.jsonc", "{\"mcp\":{\"f\":{\"type\":\"local\",\"command\":[\"a\"],\"cwd\":\"file\"},\"d\":{\"type\":\"local\",\"command\":[\"a\"],\"cwd\":\"sub\"}}}" },
+    });
+    defer r.deinit();
+    var l = try r.load();
+    defer l.deinit();
+    try testing.expectEqual(@as(usize, 1), l.project_mcp.len);
+    try testing.expectEqualStrings("d", l.project_mcp[0].name);
+    try testing.expectEqual(@as(usize, 1), l.warnings.len);
+    try testing.expect(std.mem.indexOf(u8, l.warnings[0], "\"f\" is skipped: its cwd is not a folder") != null);
+}
+
+test "R3: with the root at / a project cwd anywhere is inside it" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const real = try tmp.dir.realPathFileAlloc(io, ".", a);
+    var user: List = .{};
+    var project: List = .{};
+    try project.items.append(a, .{ .name = "p", .kind = .{ .local = .{ .command = &.{"a"}, .cwd = real } }, .source = "p", .project = true });
+    try project.items.append(a, .{ .name = "q", .kind = .{ .local = .{ .command = &.{"a"} } }, .source = "p", .project = true });
+    var warnings: std.ArrayList([]const u8) = .empty;
+    var problem: Problem = .{};
+    try finish(a, io, "/", &user, &project, &warnings, &problem);
+    try testing.expectEqual(@as(usize, 0), warnings.items.len);
+    try testing.expectEqualStrings(real, project.items.items[0].dir.?);
+    try testing.expectEqualStrings("/", project.items.items[1].dir.?);
+}
+
+test "R33: the schema's McpEntry gives the same default and limits as these rules" {
+    // `types.zig` cannot import this file (the schema tool builds `src/config` alone), so the
+    // numbers are written twice; this keeps them equal.
+    const E = @import("types.zig").McpEntry;
+    try testing.expectEqual(default_timeout_ms, (E{ .type = .local }).timeout_ms);
+    const m = E.schema_more;
+    const p = std.fmt.comptimePrint;
+    try testing.expectEqualStrings(p("\"minItems\":1,\"maxItems\":{d}", .{max_command_items}), m.command);
+    try testing.expectEqualStrings(p("\"maxProperties\":{d}", .{max_env}), m.env);
+    try testing.expectEqualStrings(p("\"maxLength\":{d}", .{max_cwd_bytes}), m.cwd);
+    try testing.expectEqualStrings(p("\"maxLength\":{d}", .{max_url_bytes}), m.url);
+    try testing.expectEqualStrings(p("\"maxProperties\":{d}", .{max_headers}), m.headers);
+    try testing.expectEqualStrings(p("\"pattern\":\"^[A-Za-z_][A-Za-z0-9_]*$\",\"maxLength\":{d}", .{max_env_name_bytes}), m.bearer_env);
+    try testing.expectEqualStrings(p("\"minimum\":1,\"maximum\":{d}", .{max_timeout_ms}), m.timeout_ms);
+}
+
 test "fuzz: mcp_config" {
     try testing.fuzz({}, struct {
         fn one(_: void, smith: *testing.Smith) !void {
@@ -648,6 +792,7 @@ test "fuzz: mcp_config" {
             var warnings: std.ArrayList([]const u8) = .empty;
             try takeProject(a, &layer, "p", &list, &warnings);
             try testing.expect(layer.object.count() == 0);
+            try testing.expect(list.items.items.len <= max_entries);
             for (list.items.items) |s| {
                 try testing.expect(validName(s.name) and s.project);
                 try testing.expect(s.timeout_ms >= 1 and s.timeout_ms <= max_timeout_ms);
