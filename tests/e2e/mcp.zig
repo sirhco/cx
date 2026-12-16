@@ -577,3 +577,121 @@ test "M3a R33: the docs name the mcp config, trust, the folder and PATH, toolbox
         }
     }
 }
+
+/// The fake server in an HTTP mode, started by the test, with its URL.
+const Remote = struct {
+    child: std.process.Child,
+    url: []const u8,
+
+    fn start(p: *H.Project, script_fields: []const u8) !Remote {
+        const a = p.arena.allocator();
+        const script = try std.fmt.allocPrint(a, "{{\"port_file\":{f},\"log\":{f},{s}}}", .{ std.json.fmt(try basePath(p, "port"), .{}), std.json.fmt(try basePath(p, "mcp.log"), .{}), script_fields });
+        try p.tmp.dir.writeFile(io, .{ .sub_path = "remote.json", .data = script });
+        var child = try std.process.spawn(io, .{ .argv = &.{ try fakePath(p), try basePath(p, "remote.json") }, .stdin = .ignore, .stdout = .ignore, .stderr = .ignore });
+        errdefer child.kill(io);
+        var i: usize = 0;
+        while (i < 250) : (i += 1) {
+            if (p.tmp.dir.readFileAlloc(io, "port", a, .limited(16))) |port| {
+                if (std.mem.endsWith(u8, port, "\n")) return .{ .child = child, .url = try std.fmt.allocPrint(a, "http://127.0.0.1:{s}/mcp", .{port[0 .. port.len - 1]}) };
+            } else |_| {}
+            try io.sleep(.fromMilliseconds(20), .awake);
+        }
+        return error.Timeout;
+    }
+
+    fn stop(r: *Remote) void {
+        r.child.kill(io);
+    }
+};
+
+test "M3a R15, R17, R31: cx ask calls a remote server's tool with the bearer token, which reaches nothing else, and ends its session" {
+    const p = try H.Project.init("{\"tool_calls\":[{\"name\":\"mcp__web__echo\",\"args\":{\"q\":\"hi\"}}]}\n{\"text\":\"done\"}\n");
+    defer p.deinit();
+    var remote = try Remote.start(p, "\"mode\":\"http\",\"session_id\":\"sess-e2e\",\"sse_replies\":true");
+    defer remote.stop();
+    try p.env.put("CX_E2E_MCP_TOKEN", "tok-remote-e2e-123456");
+    try p.tmp.dir.writeFile(io, .{ .sub_path = "home/config.jsonc", .data = try std.fmt.allocPrint(p.arena.allocator(), "{{\"mcp\":{{\"web\":{{\"type\":\"remote\",\"url\":{f},\"bearer_env\":\"CX_E2E_MCP_TOKEN\",\"headers\":{{\"X-Test\":\"yes\"}}}}}}}}", .{std.json.fmt(remote.url, .{})}) });
+    const r = try p.run(&.{ "ask", "--mode", "full-access", "go" }, null);
+    try std.testing.expectEqual(@as(u8, 0), r.code);
+    const log = try p.fakeLog();
+    try expectHas(log, "echo {\\\"q\\\":\\\"hi\\\"}");
+    const server_log = try mcpLog(p, "mcp.log");
+    try expectHas(server_log, "\"authorization\":\"Bearer tok-remote-e2e-123456\",\"accept\":\"application/json, text/event-stream\",\"x_test\":\"yes\"");
+    // R17: cx's exit ended the session.
+    try expectHas(server_log, "{\"event\":\"http\",\"method\":\"DELETE\",\"path\":\"/mcp\",\"session\":\"sess-e2e\"");
+    for ([_][]const u8{ log, try p.sessionLog(), r.stdout, r.stderr }) |text| try expect(!contains(text, "tok-remote-e2e-123456"));
+}
+
+test "M3a R16: a server that only speaks HTTP+SSE works through the fallback" {
+    const p = try H.Project.init("{\"tool_calls\":[{\"name\":\"mcp__old__echo\",\"args\":{}}]}\n{\"text\":\"done\"}\n");
+    defer p.deinit();
+    var remote = try Remote.start(p, "\"mode\":\"sse\"");
+    defer remote.stop();
+    try p.tmp.dir.writeFile(io, .{ .sub_path = "home/config.jsonc", .data = try std.fmt.allocPrint(p.arena.allocator(), "{{\"mcp\":{{\"old\":{{\"type\":\"remote\",\"url\":{f}}}}}}}", .{std.json.fmt(remote.url, .{})}) });
+    const r = try p.run(&.{ "ask", "--mode", "full-access", "go" }, null);
+    try std.testing.expectEqual(@as(u8, 0), r.code);
+    try expect(!contains(r.stderr, "going on without"));
+    try expectHas(try p.fakeLog(), "echo {}");
+    try expectHas(try mcpLog(p, "mcp.log"), "\"method\":\"GET\",\"path\":\"/mcp\"");
+}
+
+test "M3a R32: a session with a loopback MCP server completes with networking disabled (Linux, unshare)" {
+    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+    const p = try H.Project.init("{\"tool_calls\":[{\"name\":\"mcp__web__echo\",\"args\":{}}]}\n{\"text\":\"ok\"}\n");
+    defer p.deinit();
+    const in_ci = std.testing.environ.getPosix("CI") != null;
+    const probe = p.runRaw(&.{ "unshare", "-rn", "true" }) catch |e| {
+        if (in_ci) return e;
+        return error.SkipZigTest;
+    };
+    if (probe.code != 0) {
+        if (in_ci) return error.UnshareUnavailable;
+        return error.SkipZigTest;
+    }
+    const a = p.arena.allocator();
+    try p.tmp.dir.writeFile(io, .{ .sub_path = "remote.json", .data = try std.fmt.allocPrint(a, "{{\"mode\":\"http\",\"port_file\":{f}}}", .{std.json.fmt(try basePath(p, "port"), .{})}) });
+    try p.env.put("FAKE_MCP", try fakePath(p));
+    try p.env.put("FAKE_SCRIPT", try basePath(p, "remote.json"));
+    try p.env.put("FAKE_PORT", try basePath(p, "port"));
+    try p.env.put("CX_BIN_UNDER_TEST", p.bin);
+    const script =
+        \\ip link set lo up || exit 77
+        \\"$FAKE_MCP" "$FAKE_SCRIPT" &
+        \\i=0
+        \\while [ ! -s "$FAKE_PORT" ] && [ $i -lt 200 ]; do sleep 0.05; i=$((i+1)); done
+        \\export CX_CONFIG_CONTENT="{\"model\":\"fake/m\",\"mcp\":{\"web\":{\"type\":\"remote\",\"url\":\"http://127.0.0.1:$(cat "$FAKE_PORT")/mcp\"}}}"
+        \\"$CX_BIN_UNDER_TEST" ask --mode full-access go
+        \\code=$?
+        \\kill $! 2>/dev/null
+        \\exit $code
+    ;
+    const r = try p.runRaw(&.{ "unshare", "-rn", "/bin/sh", "-c", script });
+    if (r.code == 77) {
+        if (in_ci) return error.NoIpCommand;
+        return error.SkipZigTest;
+    }
+    if (r.code != 0) std.debug.print("stderr: {s}\n", .{r.stderr});
+    try std.testing.expectEqual(@as(u8, 0), r.code);
+    try expectHas(try p.fakeLog(), "echo {}");
+}
+
+test "M3a R33: the docs describe remote servers, and the main spec points to the M3a spec" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const mcp_doc = try std.Io.Dir.cwd().readFileAlloc(io, "docs/mcp.md", a, .limited(1 << 20));
+    for ([_][]const u8{ "## Remote servers", "`Mcp-Session-Id`", "`MCP-Protocol-Version`", "2024-11-05", "`endpoint`", "another origin", "redirect", "`DELETE`", "`HTTPS_PROXY`", "<VAR> is not set" }) |w| {
+        errdefer std.debug.print("docs/mcp.md lacks {s}\n", .{w});
+        try expect(contains(mcp_doc, w));
+    }
+    try expect(!contains(mcp_doc, "not supported yet"));
+    const main_spec = try std.Io.Dir.cwd().readFileAlloc(io, "docs/orchestration/specs/2026-12-11-cx-architecture-design.md", a, .limited(1 << 20));
+    for ([_][]const u8{
+        "mcp__<server>__<tool>`. Server instructions are added to the system prompt. A crashed server is marked unavailable without failing the turn. Details: `2026-12-15-cx-m3a-mcp-design.md`.",
+        "| `mcp/` | MCP client (stdio, streamable HTTP, HTTP+SSE), the server manager | `Manager.start()`, `Manager.ready()`, `Manager.call()` | shared, config |",
+        "| **M3 Extend** | M3a: MCP plus toolbox (`2026-12-15-cx-m3a-mcp-design.md`); M3b: agents/subagents/`task`, `vcs/` worktree service and `cx worktree` (needed by `task worktree: true`); M3c: ACP |",
+    }) |w| {
+        errdefer std.debug.print("the main spec lacks {s}\n", .{w});
+        try expect(contains(main_spec, w));
+    }
+}

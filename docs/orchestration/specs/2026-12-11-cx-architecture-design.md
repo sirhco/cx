@@ -155,8 +155,8 @@ This is the umbrella architecture spec. Each milestone (M1–M4, see Design §11
 - R32. `cx acp` implements the Agent Client Protocol over stdio: initialize, new/load session, prompt with streamed session updates, cancel, and `request_permission` for approvals.
 
 **Extensibility (M3–M4)**
-- R33. MCP servers configured under `mcp` (stdio or streamable HTTP with SSE fallback; static headers or bearer auth) expose tools named `mcp__<server>__<tool>`. Server instructions are added to the system prompt. A crashed server is marked unavailable without failing the turn.
-- R34. When the total MCP tool count exceeds 40, MCP tools are replaced by a single `toolbox` tool that searches tools and loads their schemas on demand.
+- R33. MCP servers configured under `mcp` (stdio or streamable HTTP with SSE fallback; static headers or bearer auth) expose tools named `mcp__<server>__<tool>`. Server instructions are added to the system prompt. A crashed server is marked unavailable without failing the turn. Details: `2026-12-15-cx-m3a-mcp-design.md`.
+- R34. When the total MCP tool count exceeds 40, MCP tools are replaced by a single `toolbox` tool that searches tools and loads their schemas on demand. Details, where `toolbox` runs a tool through `call` and the tool list never changes: `2026-12-15-cx-m3a-mcp-design.md`.
 - R35. Built-in agents `build`, `plan` (read-only plus `todo`), `explore` (read-only, step cap 100), and the hidden `title` and `compaction` agents exist. Custom agents load from the config `agent` key and from `.cx/agents/*.md` frontmatter (model, prompt, tools, permission, steps).
 - R36. The `task` tool spawns a child session running a named agent. Its rules are the intersection of the parent's and the agent's, so it can never get a permission the parent lacks. Up to 4 children run in parallel. `worktree: true` runs the child in a fresh git worktree. `task_id` resumes a prior child.
 - R37. After `edit`, `write`, or `apply_patch` on a file whose language server (rust-analyzer, gopls, typescript-language-server, pyright, zls, clangd) is on PATH, cx waits up to 3 s for diagnostics and appends any errors to the tool result.
@@ -202,14 +202,14 @@ tests/
 | `auth/` | Credential store (0600 file, encrypted with a Keychain-held key on macOS), PKCE plus loopback server, flows: `google_cloud`, `google_plan`, `chatgpt`, `copilot`; token refresh with single-flight mutex | `AuthStore.token(provider) !Bearer` | shared, config |
 | `gateway/` | Provider table, protocol codecs (gemini, anthropic_messages, openai_chat, openai_responses), SSE (fx), deadlines (fx), retry planner (fx `recovery`), model table, `fake` provider | `Gateway.stream(req, sink) !void` emits `Event` | shared, auth |
 | `session/` | JSONL log, blobs, meta, index, lockfile, replay/repair | `SessionStore.open/append/replay` | shared |
-| `tools/` | `Tool` vtable plus built-ins, output capping and blob handles, read-tracking, the `skill` tool | `ToolRegistry.run(ctx, call) Result` | shared, session, permissions (via ctx), skills |
+| `tools/` | `Tool` vtable plus built-ins, output capping and blob handles, read-tracking, the `skill` tool, MCP tools and `toolbox` | `ToolRegistry.run(ctx, call) Result` | shared, session, permissions (via ctx), skills, mcp |
 | `permissions/` | Pure decision of rules, approvals and mode; danger rules; read-only commands | `decide(policy, targets) Verdict` (pure) | shared |
 | `hooks/` | Spawn hook commands, JSON I/O, timeouts, Claude Code's tool names, the trust file | `hooks.fire(ctx, a, event, payload, list, tool) Outcome`, `hooks.trust.lookup/store` | shared, config |
 | `skills/` | Discover and index SKILL.md, `/<name>` expansion | `skills.find(gpa, io, home, root) Set`, `skills.load(a, io, skill)`, `skills.index.section` | shared |
 | `compactor/` | Estimate and limit; pure plan of what to summarize and keep; the summary request through gateway; the record and the new history | `plan(arena, history, limit) Plan` (pure), `run.compact(ctx, arena, focus) Outcome` | shared, config, gateway, session |
 | `agent/` | Turn/step loop, prompt assembly (system prompt, AGENTS.md chain, skill index, MCP instructions), batch execution | `runTurn(rt, session, msg, sink) !TurnResult` | gateway, tools, permissions, hooks, session, compactor |
 | `subagent/` | Agent definitions, `task` tool, permission intersection, child sessions | `Subagents.spawn(parent, spec)` | agent, vcs |
-| `mcp/` | MCP client (stdio, streamable HTTP, SSE), tool adaptation, toolbox | `McpHub.tools()`, `McpHub.call()` | shared, config |
+| `mcp/` | MCP client (stdio, streamable HTTP, HTTP+SSE), the server manager | `Manager.start()`, `Manager.ready()`, `Manager.call()` | shared, config |
 | `lsp/` | Lazy LSP clients, incremental sync, diagnostics wait | `Lsp.diagnosticsAfterEdit(path, 3s)` | shared |
 | `vcs/` | git subprocess wrapper, worktrees | `Worktrees.create/remove/list` | shared |
 | `workflow/` | tdd/sdd/plan engines driving `agent.runTurn` | `Workflow.run(kind, spec, opts)` | agent, subagent, vcs |
@@ -355,7 +355,7 @@ MCP (R33–R34), hooks (R25), skills (R26), agents/subagents (R35–R36), LSP (R
 | **M1a Headless core** | build/Taskfile/CI/fuzz skeleton, shared, config, credential store, gateway (gemini, anthropic_messages, openai_chat protocols; fake provider; `google-cloud`, `anthropic`, custom OpenAI-compatible providers), agent loop, core tools, sessions, `cx ask`; M1 permission default (§6) | R1–R5, R6, R7, R10, R11 (google-cloud flow), R12–R21, R31, R40, R42; R9 for `anthropic` and custom |
 | **M1b Providers + UI** | openai_responses protocol; `google-plan`, `google`, `openai`, `chatgpt`, `copilot` providers and their auth flows; inline UI | R8, R9 (remaining providers), R11 (remaining flows), R28–R30 |
 | **M2 Control** | permissions and mode switching (`/mode`, shift-tab, `--mode`), hooks, skills, compaction, project-config trust gate | R22–R27, R41 |
-| **M3 Extend** | MCP plus toolbox, agents/subagents/`task`, ACP, `vcs/` worktree service and `cx worktree` (needed by `task worktree: true`) | R32–R36, R38 |
+| **M3 Extend** | M3a: MCP plus toolbox (`2026-12-15-cx-m3a-mcp-design.md`); M3b: agents/subagents/`task`, `vcs/` worktree service and `cx worktree` (needed by `task worktree: true`); M3c: ACP | R32–R36, R38 |
 | **M4 Power** | LSP diagnostics, workflows | R37, R39 |
 
 M1a and M1b are separate milestone specs and plans. M1a is fully usable headless before any UI work starts.

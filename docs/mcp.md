@@ -34,7 +34,7 @@ A name is 1–32 characters of `a`–`z`, `0`–`9` and `-`.
 | `"type": "remote"` | | a server at a URL (streamable HTTP, or the older HTTP+SSE) |
 | `url` | remote | `https://`, or `http://` to `localhost`, `127.0.0.1` or `[::1]`; no user name or password |
 | `headers` | remote | HTTP headers to send: at most 32; not `Content-Type`, `Accept`, `Content-Length`, `Host`, `Mcp-Session-Id` or `MCP-Protocol-Version`, and not `Authorization` together with `bearer_env` |
-| `bearer_env` | remote | the name of a variable whose value cx sends as `Authorization: Bearer …`; the server fails with "<VAR> is not set" when it is empty |
+| `bearer_env` | remote | the name of a variable whose value cx sends as `Authorization: Bearer …`; the server fails with "<VAR> is not set" when the variable is unset or empty |
 | `timeout_ms` | both | how long the server may take to start, 1–60,000; 10,000 if left out |
 | `enabled` | both | `false` keeps the entry without starting it |
 
@@ -69,9 +69,19 @@ A server's tool is offered as `mcp__<server>__<tool>`; characters outside `A`–
 
 When the servers of a conversation have more than 40 tools in all, the model gets one tool, `toolbox`, instead of them: `{"action": "search", "query": "<words>"}` finds tools by words in their names and descriptions, and `{"action": "call", "name": "mcp__…", "arguments": {…}}` calls one. A search returns at most `limit` tools, 1–10, 5 if left out, and uses at most 64 distinct words of the query. The description of `toolbox` lists the servers with their tool counts; a server with no tools is left out of that list. A `toolbox` call is decided, asked about and hooked as the tool it names.
 
-A call waits up to 5 minutes; Esc stops it and tells the server. A server that is not ready, or no longer has the tool, gives a failed result that says so, and the turn goes on. Results become text: text items as they are, images and audio as `[image: <type>, N bytes]`, resources by their text or URI. Long results are cut like any tool output, and the model can read the rest.
+A call waits up to 5 minutes; Esc stops it and tells the server. A server that is not ready, or no longer has the tool, gives a failed result that says so, and the turn goes on. Results become text: text items as they are, images as `[image: <type>, N bytes]`, audio as `[audio: <type>, N bytes]`, resources by their text or URI. Long results are cut like any tool output, and the model can read the rest.
 
 The servers' instructions go into the system prompt after the skills, framed as information about their tools and not as instructions: 4 KiB per server and 16 KiB in all.
+
+## Remote servers
+
+A remote server (`"type": "remote"`) speaks streamable HTTP: cx POSTs each message to `url` with `Accept: application/json, text/event-stream`, your `headers`, and `Authorization: Bearer <value>` when the entry has `bearer_env`. The reply is JSON or an SSE stream. After `initialize`, cx sends the `Mcp-Session-Id` the server gave (only 1–1,024 visible ASCII characters, without spaces, are accepted: anything else fails the server with "invalid session id") and `MCP-Protocol-Version`. When cx quits or reconnects the server, it sends `DELETE` with the session id, and gives up after 1 s.
+
+When `initialize` gets 404 or 405, cx uses the older HTTP+SSE transport of 2024-11-05: a GET with `Accept: text/event-stream`, whose `endpoint` event names where to POST. That endpoint must have the URL's scheme, host and port, or the server fails with "endpoint on another origin".
+
+cx never follows a redirect: a 3xx fails the server with "redirected to another address", so your headers and token go only to the URL you configured. A 404 to a POST that carries a session id means the session ended: the server fails with "session ended" and becomes unavailable, and `Reconnect` in `/mcp` starts a new one. Any other error status to a request fails the call, or the start, with `MCP error -32000: HTTP status N` in the reason. A notification, or cx's answer to a request of the server, is expected to get 202: one answered with any other error status is dropped without a word. A reply that ends without the answer to its request fails that call with `MCP error -32000: the server ended its reply without an answer`; cx does not resume a stream (it sends no `Last-Event-ID`). When `bearer_env` names a variable that is unset or empty, the server fails with "<VAR> is not set"; a value with a line break or a NUL fails it with "<VAR> holds a line break or a NUL, which cannot be sent in a header".
+
+An `https` URL while `HTTPS_PROXY` (or `ALL_PROXY`, also in lower case) is set fails, as for providers, with a message that names the host to add to `NO_PROXY`, or the variables to unset for cx (`https_proxy`, `HTTPS_PROXY`, `all_proxy` and `ALL_PROXY`). `http` to `localhost`, `127.0.0.1` or `[::1]` never goes through a proxy.
 
 ## Permissions
 
@@ -98,5 +108,4 @@ A project approval for an MCP tool is stored in `~/.cx/permissions.json` as `{"t
 - At most 32 enabled servers; per server 1,000 tools, 4 MiB of tool entries and 100 pages of the tool list; 4 MiB per message; 64 requests waiting.
 - Secrets are replaced with `[REDACTED]` in everything a server says before it is shown, stored or sent to the model: every provider key cx knows, the values of your entries' `env` and of a remote entry's headers (8 bytes or longer), its bearer token, and the values in its URL's query. A secret shorter than 8 bytes, or one the server changes (cuts, encodes) before it prints it, is not found.
 - A server runs with your rights. Trust covers its command line, not the program it starts: `npx some-package` can fetch other code after you answered, and a project's script that changes after a pull is not asked about again.
-- Remote servers (`"type": "remote"`) are accepted in the config, but this version cannot connect to them yet: they fail with "remote servers are not supported yet".
-- `https` through a proxy (`HTTPS_PROXY`) is refused, as for providers.
+- `https` through a proxy (`HTTPS_PROXY`) is refused, as for providers. cx does not resume an SSE stream that broke (`Last-Event-ID`) and does not open the optional GET stream of streamable HTTP; MCP OAuth is not supported: use `headers` or `bearer_env`.
