@@ -32,18 +32,22 @@ const max_secrets = 64;
 /// once; past `max_secrets`, the later ones are left out, so keys and tokens come before header
 /// values.
 pub fn known(gw: *Gateway, arena: std.mem.Allocator, model_refs: []const []const u8) error{ Canceled, OutOfMemory }![]const []const u8 {
+    // The store is read once for every provider: on macOS an encrypted one costs a `security`
+    // process per read.
+    var stored = try gw.creds.storedMap(arena);
+    const in = if (stored) |*m| m else null;
     // Each list stops at `Credentials.max_known_secrets`.
     var all: std.ArrayList([]const u8) = .empty;
     for (model_refs) |r| {
         const ref = models.splitRef(r) catch continue;
         const prov = providers.resolve(ref.provider, ref.model, gw.cfg.provider.map.get(ref.provider)) catch continue;
-        try gw.creds.knownSecrets(arena, prov.id, &all);
+        try gw.creds.knownSecretsIn(arena, prov.id, in, &all);
     }
     // Store keys too: custom providers with ChatGPT or Google Cloud sign-in use these entries.
     const builtin_ids = [_][]const u8{ "anthropic", "openai", "google", "copilot", "chatgpt", "google-cloud" };
-    for (builtin_ids) |id| try gw.creds.knownSecrets(arena, id, &all);
+    for (builtin_ids) |id| try gw.creds.knownSecretsIn(arena, id, in, &all);
     var it = gw.cfg.provider.map.iterator();
-    while (it.next()) |e| try gw.creds.knownSecrets(arena, e.key_ptr.*, &all);
+    while (it.next()) |e| try gw.creds.knownSecretsIn(arena, e.key_ptr.*, in, &all);
     var header_values: std.ArrayList([]const u8) = .empty;
     it = gw.cfg.provider.map.iterator();
     while (it.next()) |e| try gw.creds.knownHeaderValues(arena, e.key_ptr.*, &header_values);
@@ -135,4 +139,32 @@ test "R15: keys and tokens win the cap over extra-header values, and repeats tak
     try st.put("copilot", .{ .oauth = .{ .refresh_token = "copilot-refresh-fake-1", .access_token = "copilot-access-fake-1" } });
     const out = try redact(&h.gw, a, &.{"fake/m"}, "same-key-fake-123 copilot-access-fake-1 other-key-fake-456 header-value-0000");
     try std.testing.expectEqualStrings("[REDACTED] [REDACTED] [REDACTED] [REDACTED]", out);
+}
+
+test "M3a R31: known reads the store once, and lists what knownSecrets per provider lists" {
+    const kit = @import("stream_testkit.zig");
+    const store = @import("../auth/auth.zig").store;
+    const h = try kit.Harness.init("");
+    defer h.deinit();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try h.env.put("OPENAI_API_KEY", "sk-openai-env-fake-77");
+    try h.cfg.provider.map.put(std.testing.allocator, "local", .{ .baseURL = "http://127.0.0.1:1", .apiKey = "local-key-fake-77" });
+    var st = store.Store.init(std.testing.allocator, std.testing.io, &h.env, h.home);
+    try st.put("copilot", .{ .oauth = .{ .refresh_token = "copilot-refresh-fake-77", .access_token = "copilot-access-fake-77" } });
+    try st.put("anthropic", .{ .api_key = "sk-ant-stored-fake-77" });
+    try st.put("local", .{ .api_key = "local-stored-fake-77" });
+    const before = store.test_reads.load(.monotonic);
+    const got = try known(&h.gw, a, &.{"openai/gpt-5.4-mini"});
+    try std.testing.expectEqual(before + 1, store.test_reads.load(.monotonic));
+    // The same values in the same order as one store read per provider.
+    var want: std.ArrayList([]const u8) = .empty;
+    try h.gw.creds.knownSecrets(a, "openai", &want);
+    for ([_][]const u8{ "anthropic", "openai", "google", "copilot", "chatgpt", "google-cloud", "local" }) |id| try h.gw.creds.knownSecrets(a, id, &want);
+    var dedup: std.ArrayList([]const u8) = .empty;
+    for (want.items) |v| if (v.len >= stream.min_header_secret_len and !contains(dedup.items, v)) try dedup.append(a, v);
+    try std.testing.expectEqual(dedup.items.len, got.len);
+    for (dedup.items, got) |w, g| try std.testing.expectEqualStrings(w, g);
+    try std.testing.expect(contains(got, "sk-ant-stored-fake-77") and contains(got, "copilot-access-fake-77") and contains(got, "local-stored-fake-77"));
 }

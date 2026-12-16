@@ -34,6 +34,9 @@ const Permissions = std.Io.File.Permissions;
 const file_perm: Permissions = if (@hasDecl(Permissions, "fromMode")) .fromMode(0o600) else .default_file;
 const dir_perm: Permissions = if (@hasDecl(Permissions, "fromMode")) .fromMode(0o700) else .default_dir;
 
+/// Tests only: how many times a store was read (`readMap`), to show what reads it and what not.
+pub var test_reads: std.atomic.Value(usize) = .init(0);
+
 pub const Store = struct {
     gpa: std.mem.Allocator,
     io: std.Io,
@@ -65,7 +68,14 @@ pub const Store = struct {
         return keychain.loadOrCreateKey(gpa, self.io, self.env);
     }
 
+    /// Every entry, in `arena`, which should wipe. One read of the file (and on macOS, of the
+    /// Keychain key for an encrypted one).
+    pub fn readAll(self: *Store, arena: std.mem.Allocator) !Map {
+        return self.readMap(arena);
+    }
+
     fn readMap(self: *Store, arena: std.mem.Allocator) !Map {
+        if (builtin.is_test) _ = test_reads.fetchAdd(1, .monotonic);
         const path = try std.fs.path.join(arena, &.{ self.home, file_name });
         const raw = std.Io.Dir.cwd().readFileAlloc(self.io, path, arena, .limited(max_file_bytes)) catch |e| switch (e) {
             error.FileNotFound => return .{},

@@ -199,6 +199,20 @@ pub const Manager = struct {
         return s.cfg.enabled and (!s.cfg.project or m.project_trusted);
     }
 
+    /// Whether any server is enabled: one that may run, now or after a Trust answer.
+    pub fn hasEnabled(m: *const Manager) bool {
+        for (m.servers) |*s| if (s.cfg.enabled) return true;
+        return false;
+    }
+
+    /// Whether any server is enabled and allowed now (a project server: the project is trusted).
+    pub fn hasAllowed(m: *Manager) bool {
+        m.mutex.lockUncancelable(m.io);
+        defer m.mutex.unlock(m.io);
+        for (m.servers) |*s| if (m.allowed(s)) return true;
+        return false;
+    }
+
     /// R10: every enabled, allowed server starts connecting; returns at once.
     pub fn start(m: *Manager, places: Places, trusted_project: bool) error{OutOfMemory}!void {
         const a = m.arena.allocator();

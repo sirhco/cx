@@ -235,18 +235,48 @@ pub const Credentials = struct {
     /// cached in memory. No network. Store errors leave that part out. Stops at
     /// `max_known_secrets` values in `out`. Extra header values: `knownHeaderValues`.
     pub fn knownSecrets(self: *Credentials, arena: std.mem.Allocator, provider_id: []const u8, out: *std.ArrayList([]const u8)) error{ Canceled, OutOfMemory }!void {
+        return self.collectKnown(arena, provider_id, .read, out);
+    }
+
+    /// `knownSecrets` with the store's entries `storedMap` read once for many providers (M3a
+    /// R31): the same values in the same order, without reading the store again. `stored` null:
+    /// the store could not be read, and that part is left out, as `knownSecrets` does.
+    pub fn knownSecretsIn(self: *Credentials, arena: std.mem.Allocator, provider_id: []const u8, stored: ?*const store.Map, out: *std.ArrayList([]const u8)) error{ Canceled, OutOfMemory }!void {
+        return self.collectKnown(arena, provider_id, .{ .given = stored }, out);
+    }
+
+    /// The auth store's entries, in `arena` (which should wipe), for `knownSecretsIn`. Null when
+    /// the store cannot be read.
+    pub fn storedMap(self: *Credentials, arena: std.mem.Allocator) error{ Canceled, OutOfMemory }!?store.Map {
+        var st = store.Store.init(self.gpa, self.io, self.env, self.home);
+        return st.readAll(arena) catch |e| {
+            const any: anyerror = e;
+            if (any == error.Canceled) return error.Canceled;
+            if (any == error.OutOfMemory) return error.OutOfMemory;
+            return null;
+        };
+    }
+
+    const Stored = union(enum) { read, given: ?*const store.Map };
+
+    fn collectKnown(self: *Credentials, arena: std.mem.Allocator, provider_id: []const u8, stored: Stored, out: *std.ArrayList([]const u8)) error{ Canceled, OutOfMemory }!void {
         if (!validProviderId(provider_id)) return;
         var name_buf: [max_env_name_len]u8 = undefined;
         if (apiKeyEnvName(&name_buf, provider_id)) |name| {
             if (nonEmpty(self.env.get(name))) |k| try keep(arena, out, std.mem.trim(u8, k, " \t\r\n"));
         } else |_| {}
         if (self.cfg.provider.map.get(provider_id)) |p| if (nonEmpty(p.apiKey)) |k| try keep(arena, out, std.mem.trim(u8, k, " \t\r\n"));
-        var st = store.Store.init(self.gpa, self.io, self.env, self.home);
-        const entry = st.get(arena, provider_id) catch |e| {
-            const any: anyerror = e;
-            if (any == error.Canceled) return error.Canceled;
-            if (any == error.OutOfMemory) return error.OutOfMemory;
-            return;
+        const entry: ?store.Credential = switch (stored) {
+            .read => read: {
+                var st = store.Store.init(self.gpa, self.io, self.env, self.home);
+                break :read st.get(arena, provider_id) catch |e| {
+                    const any: anyerror = e;
+                    if (any == error.Canceled) return error.Canceled;
+                    if (any == error.OutOfMemory) return error.OutOfMemory;
+                    return;
+                };
+            },
+            .given => |m| if (m) |x| x.map.get(provider_id) else null,
         };
         if (entry) |c| switch (c) {
             .api_key => |k| try keep(arena, out, std.mem.trim(u8, k, " \t\r\n")),

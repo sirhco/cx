@@ -186,7 +186,9 @@ pub const Runtime = struct {
     /// once. Call it once, after the first paint, when the trust answer is known. A user server's
     /// `PATH` is cx's without the project's folders (and a linked worktree's main folder).
     pub fn startMcp(self: *Runtime) error{ OutOfMemory, Canceled }!void {
-        try self.refreshSecrets();
+        // Without a server nothing is redacted: no store read (on macOS, a `security` process).
+        // A project server counts before the Trust answer, which may start it later.
+        if (self.mcp.hasEnabled()) try self.refreshSecrets();
         var arena = std.heap.ArenaAllocator.init(self.gpa);
         defer arena.deinit();
         const a = arena.allocator();
@@ -202,11 +204,12 @@ pub const Runtime = struct {
     /// M3a R12, R13: before the first turn of `conv`, waits until no allowed server is starting
     /// (`error.Cancelled` when `cancel` is set meanwhile), then fixes its set. Returns the line
     /// that names the servers that are not ready, or null. Does nothing more once the set is
-    /// fixed; the secrets are collected again before every turn.
+    /// fixed; while a server may run, the secrets are collected again before every turn.
     pub fn prepareTools(self: *Runtime, a: std.mem.Allocator, conv: *Conversation) error{ OutOfMemory, Canceled, Cancelled }!?[]const u8 {
         // Every turn: a key stored since the last one (`cx auth login` in another terminal; cx
-        // has no sign-in inside a running session) is redacted from this turn on.
-        try self.refreshSecrets();
+        // has no sign-in inside a running session) is redacted from this turn on. Only while a
+        // server is allowed, which is when anything is redacted: else no store read at all.
+        if (self.mcp.hasAllowed()) try self.refreshSecrets();
         if (conv.mcp != null) return null;
         try self.mcp.waitStarting(&self.cancel);
         const snap = try self.mcp.snapshot(a);
@@ -517,7 +520,8 @@ test "M3a R31: a stored key is redacted from the list collected once; redacting 
 }
 
 test "M3a R31: a key stored while a conversation runs (cx auth login elsewhere) is redacted from its next turn" {
-    const r = try McpRig.init("{}");
+    // A server that fails at once: it is enabled and allowed, so secrets are collected.
+    const r = try McpRig.init("{\"mcp\":{\"gone\":{\"type\":\"local\",\"command\":[\"/nonexistent/cx-test-server\"]}}}");
     defer r.deinit();
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -531,4 +535,37 @@ test "M3a R31: a key stored while a conversation runs (cx auth login elsewhere) 
     // The second turn of the same conversation: its set is kept, its secrets are not.
     _ = try r.rt.prepareTools(arena.allocator(), r.conv);
     try std.testing.expectEqualStrings("t [REDACTED]", try red.f(red.ctx, arena.allocator(), "t copilot-access-fake-2"));
+}
+
+test "M3a R31: without MCP servers no turn reads the auth store" {
+    const r = try McpRig.init("{}");
+    defer r.deinit();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var st = auth.store.Store.init(std.testing.allocator, std.testing.io, &r.env, r.rt.gw.creds.home);
+    try st.put("copilot", .{ .oauth = .{ .refresh_token = "copilot-refresh-fake-3", .access_token = "copilot-access-fake-3" } });
+    const before = auth.store.test_reads.load(.monotonic);
+    try r.rt.startMcp();
+    _ = try r.rt.prepareTools(arena.allocator(), r.conv);
+    _ = try r.rt.prepareTools(arena.allocator(), r.conv);
+    try std.testing.expectEqual(before, auth.store.test_reads.load(.monotonic));
+    try std.testing.expect(r.conv.mcp != null);
+}
+
+test "M3a R31: with a server, each refresh reads the auth store once and hides a stored key" {
+    const r = try McpRig.init("{\"mcp\":{\"gone\":{\"type\":\"local\",\"command\":[\"/nonexistent/cx-test-server\"]}}}");
+    defer r.deinit();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var st = auth.store.Store.init(std.testing.allocator, std.testing.io, &r.env, r.rt.gw.creds.home);
+    try st.put("copilot", .{ .oauth = .{ .refresh_token = "copilot-refresh-fake-4", .access_token = "copilot-access-fake-4" } });
+    try st.put("openai", .{ .api_key = "sk-openai-stored-fake-4" });
+    var before = auth.store.test_reads.load(.monotonic);
+    try r.rt.startMcp();
+    try std.testing.expectEqual(before + 1, auth.store.test_reads.load(.monotonic));
+    before = auth.store.test_reads.load(.monotonic);
+    _ = try r.rt.prepareTools(arena.allocator(), r.conv);
+    try std.testing.expectEqual(before + 1, auth.store.test_reads.load(.monotonic));
+    const red = r.rt.mcp.redactor.?;
+    try std.testing.expectEqualStrings("[REDACTED] [REDACTED] [REDACTED] [REDACTED]", try red.f(red.ctx, arena.allocator(), "copilot-access-fake-4 copilot-refresh-fake-4 sk-openai-stored-fake-4 sk-ant-test-secret-1234567890"));
 }
