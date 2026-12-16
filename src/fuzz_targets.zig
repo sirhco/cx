@@ -13,6 +13,7 @@ test {
     _ = @import("config/mcp_rules.zig");
     _ = @import("mcp/jsonrpc.zig");
     _ = @import("mcp/content.zig");
+    _ = @import("mcp/sse.zig");
     _ = @import("permissions/permissions_fuzz.zig");
     _ = @import("permissions/store.zig");
     _ = @import("hooks/trust.zig");

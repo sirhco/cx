@@ -350,14 +350,17 @@ test "R8: Don't trust cancels the follow-up task that is connecting a project se
     try std.testing.expectEqual(manager.State.not_trusted, (try r.view("p")).state);
 }
 
-test "phase 1: a remote server fails at once and never holds up the first turn" {
+test "M3a R4: a remote server whose bearer_env is unset or holds a line break fails before anything is sent" {
     const r = try Rig.init();
     defer r.deinit();
-    const remote: config.McpServer = .{ .name = "web", .kind = .{ .remote = .{ .url = "https://example.com/mcp" } }, .source = "/test/config.jsonc" };
-    try r.start(&.{remote}, &.{}, false);
+    try r.env.put("CX_TEST_BAD_TOKEN", "abc\r\nX-Evil: 1");
+    const unset: config.McpServer = .{ .name = "a", .kind = .{ .remote = .{ .url = "http://127.0.0.1:1/mcp", .bearer_env = "CX_TEST_NO_TOKEN" } }, .source = "/test/config.jsonc" };
+    const bad: config.McpServer = .{ .name = "b", .kind = .{ .remote = .{ .url = "http://127.0.0.1:1/mcp", .bearer_env = "CX_TEST_BAD_TOKEN" } }, .source = "/test/config.jsonc" };
+    try r.start(&.{ unset, bad }, &.{}, false);
     try r.m.waitStarting(null);
-    try std.testing.expectEqualStrings("remote servers are not supported yet", (try r.view("web")).reason);
-    try std.testing.expectEqualStrings("MCP web failed: remote servers are not supported yet (/mcp)", (try r.m.takeEvents(r.a()))[0]);
+    try std.testing.expectEqualStrings("CX_TEST_NO_TOKEN is not set", (try r.view("a")).reason);
+    try std.testing.expectEqualStrings("CX_TEST_BAD_TOKEN holds a line break or a NUL, which cannot be sent in a header", (try r.view("b")).reason);
+    try std.testing.expectEqual(manager.State.failed, (try r.view("b")).state);
 }
 
 /// A call on a task of its own, with its own arena (the rig's is the test's).

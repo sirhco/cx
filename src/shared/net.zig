@@ -89,7 +89,10 @@ pub const Client = struct {
     }
 
     /// `open` with the Content-Type sent for `body` (ignored when there is none).
+    /// `error.InvalidHeader` when a header name or value holds a CR, LF or NUL, before anything
+    /// is sent: std checks only for CRLF, and only in a debug build (M3a R4).
     fn openTyped(self: *Client, method: std.http.Method, url: []const u8, headers: []const Header, body: ?[]const u8, content_type: []const u8) !Stream {
+        for (headers) |h| if (!headerSafe(h.name) or !headerSafe(h.value)) return error.InvalidHeader;
         const gpa = self.http.allocator;
         const uri = try std.Uri.parse(url);
         const client = try self.pick(uri);
@@ -149,6 +152,11 @@ pub const Client = struct {
 };
 
 pub const Fetched = struct { status: u16, body: []u8 };
+
+/// Whether `text` may be sent in a header: no CR, LF or NUL.
+pub fn headerSafe(text: []const u8) bool {
+    return std.mem.indexOfAny(u8, text, "\r\n\x00") == null;
+}
 
 /// What to tell the user about `error.HttpsProxyUnsupported` for a request to `url`. Says
 /// nothing of the proxy's address, which can hold a password. 512 bytes of `buf` are enough.

@@ -23,3 +23,4 @@ Each ported file starts with `// Ported from vercel-labs/fx <path> (Apache-2.0).
 | `src/ui/block_parse.zig` | `src/core/agent/presentation/block_parse.zig` (footnotes, definitions, setext headings and indented code dropped; one list parser; helpers from `text_util.zig` replaced) |
 | `src/ui/highlight.zig` | keyword lists from `src/core/agent/presentation/code_highlight_languages.zig` (some words added; the tokenizer is cx-only) |
 | `src/permissions/command_lex.zig` | `src/core/shell_command/command_lex.zig` |
+| `src/mcp/sse.zig` | `src/mcp/protocol/sse.zig` (adds the `event` field and the 4 MiB event cap; `readLine` and `endpointUrl` are cx-only) |

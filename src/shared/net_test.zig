@@ -225,3 +225,23 @@ test "M3a R15: open keeps the Content-Type and the Mcp-Session-Id, also after th
         try std.testing.expect(s.session_id == null);
     }
 }
+
+test "M3a R4: open refuses a header name or value with a CR, LF or NUL before anything is sent" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var env: std.process.Environ.Map = .init(gpa);
+    defer env.deinit();
+    var c = try Client.init(gpa, io, &env);
+    defer c.deinit();
+    // Port 1: nothing listens there, so only a refusal before connecting gives this error.
+    for ([_]net.Header{
+        .{ .name = "x-test", .value = "a\x00b" },
+        .{ .name = "x-test", .value = "a\rb" },
+        .{ .name = "x-test", .value = "a\nX-Evil: 1" },
+        .{ .name = "x-te\nst", .value = "v" },
+        .{ .name = "x-te\x00st", .value = "v" },
+    }) |h| {
+        try std.testing.expectError(error.InvalidHeader, c.open(.POST, "http://127.0.0.1:1/mcp", &.{h}, "{}"));
+        try std.testing.expectError(error.InvalidHeader, c.open(.DELETE, "http://127.0.0.1:1/mcp", &.{ .{ .name = "accept", .value = "*/*" }, h }, null));
+    }
+}

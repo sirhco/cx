@@ -11,6 +11,7 @@ const config = @import("../config/config.zig");
 const client = @import("client.zig");
 const content = @import("content.zig");
 const stdio = @import("stdio.zig");
+const http = @import("http.zig");
 
 pub const max_servers = config.mcp_rules.max_servers;
 pub const max_events = 64;
@@ -96,6 +97,7 @@ const Conn = struct {
     arena: std.heap.ArenaAllocator,
     client: client.Client,
     stdio: ?*stdio.Stdio = null,
+    http: ?*http.Http = null,
     catalog: ?client.Catalog = null,
     folder: []const u8 = "",
     path_note: []const u8 = "",
@@ -387,13 +389,25 @@ pub const Manager = struct {
         m.finish(conn, i, gen, catalog, "");
     }
 
-    /// R14 for local servers; phase 1 has no remote transport.
+    /// R14 for local servers; R4, R15 and R16 for remote ones.
     fn open(m: *Manager, conn: *Conn, why: *[]const u8) error{ Failed, OutOfMemory, Canceled }!client.Catalog {
         const s = &m.servers[conn.index];
         const a = conn.arena.allocator();
         const places = m.places.?;
         switch (s.cfg.kind) {
-            .remote => return give(why, "remote servers are not supported yet"),
+            .remote => |r| {
+                // R4: checked before the transport exists, so nothing is sent without it.
+                const bearer: ?[]const u8 = if (r.bearer_env) |name| blk: {
+                    const value = m.env.get(name) orelse "";
+                    if (value.len == 0) return give(why, try std.fmt.allocPrint(a, "{s} is not set", .{name}));
+                    if (!http.headerSafe(value)) return give(why, try std.fmt.allocPrint(a, "{s} holds a line break or a NUL, which cannot be sent in a header", .{name}));
+                    break :blk value;
+                } else null;
+                const net_client = m.net orelse return give(why, "cx has no HTTP client in this run");
+                conn.http = try http.Http.create(m.gpa, m.io, net_client, &conn.client, .{ .url = r.url, .headers = r.headers, .bearer = bearer, .timeout_ms = s.cfg.timeout_ms });
+                conn.client.attach(conn.http.?.transport());
+                return conn.client.connect(a, s.cfg.timeout_ms, why);
+            },
             .local => |l| {
                 const folder = if (s.cfg.project)
                     s.cfg.dir orelse places.root
@@ -433,7 +447,10 @@ pub const Manager = struct {
     fn finish(m: *Manager, conn: ?*Conn, i: usize, gen: u64, catalog: ?client.Catalog, reason: []const u8) void {
         const s = &m.servers[i];
         // A failed process ends now; its stderr stays for `/mcp`.
-        if (catalog == null) if (conn) |c| if (c.stdio) |p| p.shutdown();
+        if (catalog == null) if (conn) |c| {
+            if (c.stdio) |p| p.shutdown();
+            if (c.http) |h| h.shutdown();
+        };
         m.mutex.lockUncancelable(m.io);
         if (s.gen != gen or m.closing) {
             m.mutex.unlock(m.io);
@@ -545,6 +562,7 @@ pub const Manager = struct {
             m.io.sleep(.fromMilliseconds(10), .awake) catch {};
         }
         if (c.stdio) |p| p.destroy();
+        if (c.http) |h| h.destroy();
         c.client.deinit();
         c.arena.deinit();
         m.gpa.destroy(c);

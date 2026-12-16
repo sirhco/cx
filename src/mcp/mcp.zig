@@ -5,6 +5,8 @@ pub const names = @import("names.zig");
 pub const content = @import("content.zig");
 pub const jsonrpc = @import("jsonrpc.zig");
 pub const stdio = @import("stdio.zig");
+pub const sse = @import("sse.zig");
+pub const http = @import("http.zig");
 pub const client = @import("client.zig");
 pub const manager = @import("manager.zig");
 pub const Manager = manager.Manager;
@@ -21,4 +23,7 @@ test {
     _ = @import("client_test.zig");
     _ = @import("manager.zig");
     _ = @import("manager_test.zig");
+    _ = @import("sse.zig");
+    _ = @import("http.zig");
+    _ = @import("http_test.zig");
 }

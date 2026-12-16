@@ -14,7 +14,9 @@ const ToolDef = struct {
 };
 
 const Script = struct {
-    mode: enum { stdio } = .stdio,
+    /// `http`: streamable HTTP on 127.0.0.1; `sse`: the 2024-11-05 HTTP+SSE transport there
+    /// (a POST to any other path than `/messages…` gets 405, a GET opens the event stream).
+    mode: enum { stdio, http, sse } = .stdio,
     tools: []const ToolDef = &.{.{ .name = "echo" }},
     /// Adds the tools `t1` … `tN` ("Tool number N.") after `tools`.
     tool_count: u32 = 0,
@@ -66,6 +68,25 @@ const Script = struct {
     report_env: []const []const u8 = &.{},
     /// After stdin ends, waits this long before exiting.
     linger_ms: u32 = 0,
+    /// http, sse: the file the listening port is written to, with a LF.
+    port_file: []const u8 = "",
+    /// http: replies as SSE bodies instead of JSON bodies.
+    sse_replies: bool = false,
+    /// http: the `Mcp-Session-Id` of the reply to `initialize`; null: none.
+    session_id: ?[]const u8 = null,
+    /// http, sse: every POST is answered with this status and no body; 0: none.
+    status: u16 = 0,
+    /// http, sse: every POST is answered with a 302 to another port.
+    redirect: bool = false,
+    /// sse: the `endpoint` event's data.
+    endpoint: []const u8 = "/messages?session=1",
+    /// http: a POST with a session id after this many `tools/call`s gets 404; 0: never.
+    expire_session_after_calls: u32 = 0,
+    /// http: a DELETE is logged and never answered.
+    hang_delete: bool = false,
+    /// http: a POSTed `notifications/cancelled` is logged and never answered (other
+    /// notifications are, so that connecting still works).
+    hang_notifications: bool = false,
 };
 
 const Fake = struct {
@@ -77,6 +98,10 @@ const Fake = struct {
     log_fd: ?posix.fd_t = null,
     /// Set by `handle`: exit with this code once its replies are written.
     exit_code: ?u8 = null,
+    /// http, sse: one request is handled at a time.
+    mutex: Io.Mutex = .init,
+    /// sse: the open event stream.
+    stream: ?Io.net.Stream = null,
 
     fn logLine(f: *Fake, bytes: []const u8) void {
         const fd = f.log_fd orelse return;
@@ -266,6 +291,7 @@ pub fn main(init: std.process.Init) !void {
 
     switch (s.mode) {
         .stdio => try serveStdio(&f, init.gpa),
+        .http, .sse => try serveHttp(&f, init.gpa),
     }
 }
 
@@ -298,4 +324,171 @@ fn serveStdio(f: *Fake, gpa: std.mem.Allocator) !void {
     defer arena.deinit();
     f.logEvent(arena.allocator(), "stdin_closed", "");
     if (f.s.linger_ms > 0) try io.sleep(.fromMilliseconds(f.s.linger_ms), .awake);
+}
+
+// ------------------------------------------------------------------ http and sse modes
+
+const HttpRequest = struct {
+    method: []const u8,
+    path: []const u8,
+    headers: []const [2][]const u8,
+    body: []const u8,
+
+    fn header(r: HttpRequest, name: []const u8) ?[]const u8 {
+        for (r.headers) |h| if (std.ascii.eqlIgnoreCase(h[0], name)) return h[1];
+        return null;
+    }
+};
+
+fn serveHttp(f: *Fake, gpa: std.mem.Allocator) !void {
+    const io = f.io;
+    const addr = try Io.net.IpAddress.parse("127.0.0.1", 0);
+    var server = try addr.listen(io, .{ .reuse_address = true });
+    defer server.deinit(io);
+    var port_buf: [16]u8 = undefined;
+    const port_text = try std.fmt.bufPrint(&port_buf, "{d}\n", .{server.socket.address.getPort()});
+    if (f.s.port_file.len > 0) try Io.Dir.cwd().writeFile(io, .{ .sub_path = f.s.port_file, .data = port_text });
+    var group: Io.Group = .init;
+    defer group.cancel(io);
+    while (true) {
+        const conn = server.accept(io) catch |e| {
+            if (@as(anyerror, e) == error.Canceled) return;
+            continue;
+        };
+        group.concurrent(io, serveConn, .{ f, gpa, conn }) catch serveConn(f, gpa, conn);
+    }
+}
+
+fn serveConn(f: *Fake, gpa: std.mem.Allocator, conn: Io.net.Stream) void {
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    answerHttp(f, arena.allocator(), conn) catch {};
+    conn.close(f.io);
+}
+
+fn readRequest(a: std.mem.Allocator, r: *Io.Reader) !HttpRequest {
+    const first = (try r.takeDelimiter('\n')) orelse return error.EndOfStream;
+    var parts = std.mem.tokenizeScalar(u8, std.mem.trimEnd(u8, first, "\r"), ' ');
+    const method = try a.dupe(u8, parts.next() orelse return error.BadRequest);
+    const path = try a.dupe(u8, parts.next() orelse return error.BadRequest);
+    var headers: std.ArrayList([2][]const u8) = .empty;
+    var length: usize = 0;
+    while (try r.takeDelimiter('\n')) |raw| {
+        const h = std.mem.trimEnd(u8, raw, "\r");
+        if (h.len == 0) break;
+        const colon = std.mem.indexOfScalar(u8, h, ':') orelse return error.BadRequest;
+        const value = std.mem.trim(u8, h[colon + 1 ..], " \t");
+        try headers.append(a, .{ try a.dupe(u8, h[0..colon]), try a.dupe(u8, value) });
+        if (std.ascii.eqlIgnoreCase(h[0..colon], "content-length")) length = try std.fmt.parseInt(usize, value, 10);
+    }
+    return .{ .method = method, .path = path, .headers = headers.items, .body = try r.readAllocAll(a, length) };
+}
+
+/// The method of a JSON-RPC message and whether it has an id; null for a response.
+fn methodOf(a: std.mem.Allocator, body: []const u8) ?struct { []const u8, bool } {
+    const v = std.json.parseFromSliceLeaky(std.json.Value, a, body, .{}) catch return null;
+    if (v != .object) return null;
+    const m = v.object.get("method") orelse return null;
+    if (m != .string) return null;
+    return .{ m.string, v.object.get("id") != null };
+}
+
+fn logHttp(f: *Fake, a: std.mem.Allocator, req: HttpRequest) void {
+    f.logLine(std.json.Stringify.valueAlloc(a, .{
+        .event = "http",
+        .method = req.method,
+        .path = req.path,
+        .session = req.header("mcp-session-id"),
+        .version = req.header("mcp-protocol-version"),
+        .authorization = req.header("authorization"),
+        .accept = req.header("accept"),
+        .x_test = req.header("x-test"),
+    }, .{}) catch return);
+}
+
+fn respond(out: *Io.Writer, status: []const u8, extra: []const u8, body: []const u8) !void {
+    try out.print("HTTP/1.1 {s}\r\n{s}Content-Length: {d}\r\nConnection: close\r\n\r\n", .{ status, extra, body.len });
+    try out.writeAll(body);
+    try out.flush();
+}
+
+fn chunk(out: *Io.Writer, bytes: []const u8) !void {
+    try out.print("{x}\r\n", .{bytes.len});
+    try out.writeAll(bytes);
+    try out.writeAll("\r\n");
+    try out.flush();
+}
+
+fn answerHttp(f: *Fake, a: std.mem.Allocator, conn: Io.net.Stream) !void {
+    const io = f.io;
+    var rbuf: [64 * 1024]u8 = undefined;
+    var r = conn.reader(io, &rbuf);
+    const req = try readRequest(a, &r.interface);
+    logHttp(f, a, req);
+    var wbuf: [4096]u8 = undefined;
+    var w = conn.writer(io, &wbuf);
+    const out = &w.interface;
+    if (std.mem.eql(u8, req.method, "GET")) {
+        if (f.s.mode != .sse) return respond(out, "405 Method Not Allowed", "", "");
+        return holdStream(f, a, conn, out);
+    }
+    if (std.mem.eql(u8, req.method, "DELETE")) {
+        if (f.s.hang_delete) return io.sleep(.fromSeconds(3600), .awake) catch {};
+        return respond(out, "200 OK", "", "");
+    }
+    if (f.s.redirect) return respond(out, "302 Found", "Location: http://127.0.0.1:1/mcp\r\n", "");
+    if (f.s.status != 0) return respond(out, try std.fmt.allocPrint(a, "{d} Scripted", .{f.s.status}), "", "");
+    if (f.s.mode == .sse and !std.mem.startsWith(u8, req.path, "/messages")) return respond(out, "405 Method Not Allowed", "", "");
+    if (f.s.expire_session_after_calls > 0 and req.header("mcp-session-id") != null and f.calls >= f.s.expire_session_after_calls)
+        return respond(out, "404 Not Found", "", "");
+    var replies: std.ArrayList([]const u8) = .empty;
+    f.mutex.lockUncancelable(io);
+    f.handle(a, req.body, &replies) catch {};
+    const exit_code = f.exit_code;
+    f.mutex.unlock(io);
+    const kind = methodOf(a, req.body);
+    const is_request = if (kind) |k| k[1] else false;
+    if (f.s.mode == .sse) {
+        try respond(out, "202 Accepted", "", "");
+        for (replies.items) |m| pushEvent(f, a, "message", m);
+    } else if (!is_request) {
+        if (f.s.hang_notifications and kind != null and std.mem.eql(u8, kind.?[0], "notifications/cancelled"))
+            return io.sleep(.fromSeconds(3600), .awake) catch {};
+        try respond(out, "202 Accepted", "", "");
+    } else if (replies.items.len == 0) {
+        io.sleep(.fromSeconds(3600), .awake) catch {}; // a tool that never answers
+        return;
+    } else {
+        const initializing = std.mem.eql(u8, kind.?[0], "initialize");
+        const extra = if (f.s.session_id) |sid| (if (initializing) try std.fmt.allocPrint(a, "Mcp-Session-Id: {s}\r\n", .{sid}) else "") else "";
+        if (f.s.sse_replies) {
+            try out.print("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n{s}Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n", .{extra});
+            try chunk(out, ": priming\n\n");
+            for (replies.items) |m| try chunk(out, try std.fmt.allocPrint(a, "event: message\ndata: {s}\n\n", .{m}));
+            try out.writeAll("0\r\n\r\n");
+            try out.flush();
+        } else try respond(out, "200 OK", try std.mem.concat(a, u8, &.{ "Content-Type: application/json\r\n", extra }), replies.items[0]);
+    }
+    if (exit_code) |code| std.process.exit(code);
+}
+
+/// sse: the event stream; it names the endpoint, then carries the replies until the process ends.
+fn holdStream(f: *Fake, a: std.mem.Allocator, conn: Io.net.Stream, out: *Io.Writer) !void {
+    const io = f.io;
+    try out.writeAll("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n");
+    try out.flush();
+    f.mutex.lockUncancelable(io);
+    f.stream = conn;
+    f.mutex.unlock(io);
+    pushEvent(f, a, "endpoint", f.s.endpoint);
+    io.sleep(.fromSeconds(3600), .awake) catch {};
+}
+
+fn pushEvent(f: *Fake, a: std.mem.Allocator, name: []const u8, data: []const u8) void {
+    f.mutex.lockUncancelable(f.io);
+    defer f.mutex.unlock(f.io);
+    const s = f.stream orelse return;
+    var buf: [4096]u8 = undefined;
+    var w = s.writer(f.io, &buf);
+    chunk(&w.interface, std.fmt.allocPrint(a, "event: {s}\ndata: {s}\n\n", .{ name, data }) catch return) catch {};
 }

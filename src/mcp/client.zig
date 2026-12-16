@@ -169,7 +169,8 @@ pub const Client = struct {
         if (first) if (hook) |h| h.f(h.ctx, reason);
     }
 
-    fn isClosed(c: *Client) bool {
+    /// Whether `close` ran: the HTTP transport's waits end then too.
+    pub fn isClosed(c: *Client) bool {
         c.mutex.lockUncancelable(c.io);
         defer c.mutex.unlock(c.io);
         return c.reason_len != null;
