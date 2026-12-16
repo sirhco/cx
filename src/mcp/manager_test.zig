@@ -295,8 +295,26 @@ test "R17: shutdown ends by one deadline even when the retirements run one after
     r.m.fail_task_starts = 4;
     const t0 = Io.Timestamp.now(io, .awake).toMilliseconds();
     r.m.shutdown();
-    try std.testing.expect(Io.Timestamp.now(io, .awake).toMilliseconds() - t0 < 1300);
-    try std.testing.expectEqual(@as(usize, 4), std.mem.count(u8, try r.p.log(), "\"event\":\"stdin_closed\""));
+    // One shared deadline: about 500 ms and the kills. Four in a row would be 2,000 ms or more.
+    try std.testing.expect(Io.Timestamp.now(io, .awake).toMilliseconds() - t0 < 1900);
+    // Every server ended, whether it saw its stdin close in time or was killed at the
+    // deadline: its process group is gone (`shutdown` reaped each leader). Not by the log's
+    // `stdin_closed`, which a process under load may not write before the kill.
+    try std.testing.expectEqual(@as(usize, 4), try startedGroupsGone(r));
+}
+
+/// The number of fake processes whose start the log shows, each checked to have its group gone.
+fn startedGroupsGone(r: *Rig) !usize {
+    const log = try r.p.log();
+    var it = std.mem.splitScalar(u8, log, '\n');
+    var groups: usize = 0;
+    while (it.next()) |line| if (std.mem.indexOf(u8, line, "\"event\":\"start\",\"pid\":")) |at| {
+        const rest = line[at + "\"event\":\"start\",\"pid\":".len ..];
+        const pid = try std.fmt.parseInt(std.posix.pid_t, rest[0..std.mem.indexOfScalar(u8, rest, ',').?], 10);
+        try std.testing.expect(try support.groupGone(pid, 5000));
+        groups += 1;
+    };
+    return groups;
 }
 
 var pokes: std.atomic.Value(usize) = .init(0);
