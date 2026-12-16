@@ -193,6 +193,8 @@ pub const Ui = struct {
     files: ?std.heap.ArenaAllocator = null,
     /// The open conversation's skills (R28), found again on `/clear` and `/resume`.
     skills: skills_mod.Set,
+    /// Tests only: the next `findSkills` fails with this.
+    skills_fault: if (builtin.is_test) ?error{ OutOfMemory, Canceled } else void = if (builtin.is_test) null else {},
     /// The SessionStart source of the conversation that the next message creates (R16).
     fresh_source: hooks_mod.Source = .startup,
     /// The turn that runs was asked for by a `/<skill>` line (R30).
@@ -393,7 +395,7 @@ pub const Ui = struct {
         if (try ui.live.frame(f.finished, f.rows, f.cursor, ui.app.size)) |bytes| try ui.tty.write(bytes);
         if (f.finished.len > 0) ui.app.wroteFinished();
         // What was typed by now was typed before the user could see this frame.
-        if (!ui.tty.hasInput()) ui.app.frameSeen();
+        if (!ui.tty.hasInput()) ui.app.frameSeen(ui.now());
         if (!f.prompt) return;
         // Nor was it meant for the prompt, so read it before time goes on.
         const t = ui.now();
@@ -447,6 +449,10 @@ pub const Ui = struct {
     /// R28: the skills again, for the conversation that comes next. No turn runs.
     fn findSkills(ui: *Ui) !void {
         const rt = ui.rt.?;
+        if (builtin.is_test) if (ui.skills_fault) |e| {
+            ui.skills_fault = null;
+            return e;
+        };
         const fresh = try skills_mod.find(ui.o.gpa, ui.o.io, rt.home, rt.root);
         ui.skills.deinit();
         ui.skills = fresh;
@@ -601,9 +607,16 @@ pub const Ui = struct {
         // right after this call. So a session that `reloadSession` closed, or one after
         // `/resume`, never inherits an earlier `/clear`'s source.
         ui.fresh_source = .startup;
-        try ui.findSkills();
         if (next) |c| c.skills = &ui.skills;
+        // First: the footer must not read the closed conversation's ledger, whatever fails next.
         try ui.app.sessionClosed(jobs);
+        ui.findSkills() catch |e| {
+            if (e == error.Canceled) return e;
+            ui.skills.deinit();
+            ui.skills = .empty(ui.o.gpa);
+            try ui.app.setSkills(&.{});
+            try ui.app.noteFmt("skills could not be found ({t}): this session has none", .{e}, .{ .fg = .red });
+        };
     }
 
     /// R7, R9: from the next hook that fires, and stored for these hooks' fingerprint.

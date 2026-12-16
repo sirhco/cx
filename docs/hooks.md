@@ -21,7 +21,7 @@ Hooks are your own commands that cx runs at fixed points of a session: when a se
 
 Each event holds a list of groups. A group has an optional `matcher` and a list of `hooks`. Only `"type": "command"` runs; other types are skipped with one warning. `timeout` is in seconds, from 1 to 600; the default is 60.
 
-A mistake in your hooks is a config error, and cx does not start. A mistake in the project's hooks skips that hook with a warning that names the file: a project never stops cx from starting.
+A mistake in your hooks is a config error, and cx does not start. A mistake in the project's hooks skips the whole entry it is in: the group, or the event when its value is not a list (and all of the file's hooks when `hooks` is not an object). Each file gets one warning that names it, the number of entries skipped and the first mistake. A project never stops cx from starting.
 
 ### Matchers
 
@@ -52,18 +52,18 @@ Other fields keep cx's names. Tools that are not in the table (`apply_patch`, `q
 | `PostToolUse` | each call that ran, after its result was capped. Also `tool_response`: `{"content": <what the model gets>, "status": "ok" or "failed"}`. | a block or added context: text appended to the result |
 | `PreCompact` | before each compaction. `trigger`: `manual` for `/compact`, else `auto`; `custom_instructions`: the `/compact` text or `""`. | nothing: it never stops a compaction |
 | `Stop` | the model finished the turn (not after an error, Esc or a `continue: false`). `stop_hook_active` is true when the turn already went on because of Stop. | a block |
-| `Notification` | cx waits for you: a permission question or the `question` tool. `message` is `cx needs your permission to use <tool>` for a permission question, and the question's first line for the `question` tool. The hook is stopped once you answer. | nothing: cx asks without waiting for it |
+| `Notification` | cx waits for you in the interactive UI: a permission question or the `question` tool. `message` is `cx needs your permission to use <tool>` for a permission question, and the question's first line for the `question` tool. The hook is stopped once you answer. It never fires in `cx ask`, which never waits for you. | nothing: cx asks without waiting for it, and a Notification hook that fails shows nothing |
 
 `SubagentStop` is accepted and does not fire yet.
 
-Every payload has `session_id`, `transcript_path` (the session log), `cwd`, `hook_event_name` and `permission_mode` (cx's mode name). A payload is at most 1 MiB: the longest strings in `tool_input`, `tool_response` and `prompt` are cut first, with `…[cut N bytes]`.
+Every payload has `session_id`, `transcript_path` (the session log), `cwd`, `hook_event_name` and `permission_mode` (cx's mode name). A payload is at most 1 MiB: the longest strings in `tool_input`, `tool_response`, `prompt`, `custom_instructions` and `message` are cut, with `…[cut N bytes]`, until it fits; when cutting cannot make it fit, such a value is replaced by `"…[cut: too large]"`. Any other string field over 4 KiB (such as a very long `tool_use_id`) is cut to 4 KiB the same way.
 
 ## How a hook runs
 
 - `/bin/sh -c <command>` in the project root, in its own process group, with cx's environment plus `AI_AGENT=cx`, `CX_PROJECT_DIR` and `CLAUDE_PROJECT_DIR` (both the project root).
 - The payload, JSON, on stdin. cx reads at most 64 KiB of stdout and 64 KiB of stderr.
 - On timeout or Esc the process group is killed. Programs of the group still running 200 ms after the hook itself ended are killed too: to leave one running, start it in a new session (`setsid`, or `nohup … &`).
-- The hooks of one event run at the same time. The same command string runs once.
+- The hooks of one event run at the same time, at most 16 at once: more run in waves of 16. The same command string runs once. After Esc no more hooks start.
 - Hooks never run while a session is loaded, and a hook that fails never fails a turn or cx's start.
 - Hooks make no network calls of their own; your command does whatever it does.
 
@@ -71,7 +71,7 @@ Every payload has `session_id`, `transcript_path` (the session log), `cwd`, `hoo
 
 | Exit | Meaning |
 |---|---|
-| 0 | go on. Stdout that is a JSON object is read (below). Other stdout is added context for `SessionStart` and `UserPromptSubmit`, and ignored for the rest. Stdout over 64 KiB: its JSON is not read. |
+| 0 | go on. Stdout that is a JSON object is read (below). Other stdout is added context for `SessionStart` and `UserPromptSubmit`, and ignored for the rest. Stdout over 64 KiB makes the hook a failed hook (the warning below): none of its stdout is read, as JSON or as text. |
 | 2 | block. Stderr is the reason, or "blocked by hook" when it is empty. |
 | other, a signal, a timeout, or a start that failed | go on, with a warning `hook <Event> (<source>): <why>`: a dim line in the UI, and `cx: warning: hook <Event> (<source>): <why>` on stderr in `cx ask`. The warning is not written to the session log. |
 
@@ -95,7 +95,7 @@ Hook output is data, not authority: it never changes your config, mode, rules or
 
 A project's hooks are commands from the repository, so they run only once you trust them. Your own hooks always run.
 
-In the interactive UI, after it starts, cx asks "Trust this project's hooks?" when the project has hooks and no answer is stored for them. It lists each hook's event, matcher and command (the matcher on one line, the first two lines of each command, each cut at 200 bytes with "…", at most 10 hooks, then "+N more"). What you see is exactly what runs: control characters in a command, matcher or file name are written out (an escape shows as `\x1b`), and tabs and newlines inside a line show as spaces, so a terminal sequence cannot hide part of a command. `/hooks` shows them the same way. A message you typed meanwhile waits for the answer. "Trust" and "Don't trust" are stored in `~/.cx/trusted.json` with a fingerprint of the hooks: a changed event, matcher, command or timeout, or a changed order, makes cx ask again. Esc leaves the question without an answer: the hooks do not run, and cx asks at the next start. `/hooks` lists every hook (file, event, matcher, command, timeout) and whether it runs, and changes the answer; the change counts from the next hook that fires.
+In the interactive UI, after it starts, cx asks "Trust this project's hooks?" when the project has hooks and no answer is stored for them. It lists each hook's event, matcher and command (the matcher on one line, the first two lines of each command, each cut at 200 bytes with "…", at most 10 hooks, then "+N more"), and ends with "Full commands: /hooks": a cut command can hide what comes after the cut, such as a line padded with spaces, so read the full commands in `/hooks` before you trust them. `/hooks` shows every command whole, every line of it, wrapped on the screen. In both, control characters in a command, matcher or file name are written out (an escape shows as `\x1b`), and tabs inside a line show as spaces, so a terminal sequence cannot hide part of a command. "Don't trust" is the chosen answer when the question opens, and Enter answers only a moment after the question is shown and after your last keystroke, so a message you were typing when it opened cannot answer it; letters you type go to your message. A message you typed meanwhile waits for the answer. "Trust" and "Don't trust" are stored in `~/.cx/trusted.json` with a fingerprint of the hooks: a changed event, matcher, command or timeout, or a changed order, makes cx ask again. Trust covers the command strings only, not the files they run: a command such as `./scripts/hook.sh` keeps its fingerprint when the script's contents change (after a pull, say), and cx does not ask again. Trust a project's hooks only as far as you trust what its scripts may become. Esc leaves the question without an answer: the hooks do not run, and cx asks at the next start. `/hooks` lists every hook (file, event, matcher, command, timeout) and whether it runs, and changes the answer; the change counts from the next hook that fires.
 
 `cx ask` never asks. It runs the project's hooks when the stored answer is "Trust", or with `--trust-project`, which stores nothing. Otherwise it prints one warning line with the number of hooks it skipped, such as `cx: warning: 1 project hook skipped: this project's hooks are not trusted; answer the question in cx, or pass --trust-project`. When a `UserPromptSubmit` hook blocks the prompt, `cx ask` prints the reason and exits with code 2, without a request to the model.
 

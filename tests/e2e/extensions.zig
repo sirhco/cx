@@ -55,6 +55,11 @@ fn shellCall(comptime command: []const u8) []const u8 {
     return "{\"tool_calls\":[{\"name\":\"shell\",\"args\":{\"command\":\"" ++ command ++ "\"}}]}\n";
 }
 
+/// Until an Enter can answer the trust question (`prompt.guard_ms`, 300 ms, and slack).
+fn waitOutGuard() !void {
+    try std.testing.io.sleep(.fromMilliseconds(400), .awake);
+}
+
 const ran_hook =
     \\{"hooks":{"UserPromptSubmit":[{"hooks":[{"type":"command","command":"echo x >> ran.txt"}]}]}}
 ;
@@ -68,10 +73,14 @@ test "R7, R8, R9, R10: a project hook runs only once it is trusted; both answers
         defer t.deinit();
         try t.see("Trust this project's hooks?");
         try t.see("UserPromptSubmit *: echo x >> ran.txt");
-        // Enter takes only a row that a frame showed as the chosen one: the arrow, its frame, Enter.
+        // "Don't trust" is chosen at first, so a stray Enter cannot trust. Enter takes only a row
+        // that a frame showed as the chosen one, and only a while after the question came.
+        try t.see("❯ Don't trust");
+        try t.send("\x1b[A");
         try t.see("❯ Trust");
         try t.send("\x1b[B");
         try t.see("❯ Don't trust");
+        try waitOutGuard();
         try t.send("\r");
         try t.see("this project's hooks do not run");
         try t.send("go\r");
@@ -96,6 +105,7 @@ test "R7, R8, R9, R10: a project hook runs only once it is trusted; both answers
         try t.see("❯ Don't trust");
         try t.send("\x1b[A");
         try t.see("❯ Trust");
+        try waitOutGuard();
         try t.send("\r");
         try t.see("this project's hooks run");
         try t.send("third\r");

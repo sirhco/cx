@@ -57,7 +57,7 @@ pub const Harness = struct {
         const f = try h.app.frame(a, h.now);
         for (f.finished) |r| try line(a, &h.transcript, r);
         if (f.finished.len > 0) h.app.wroteFinished();
-        h.app.frameSeen();
+        h.app.frameSeen(h.now);
         if (f.prompt) _ = h.app.promptShown(h.now);
         var out: std.ArrayList(u8) = .empty;
         for (f.rows) |r| try line(a, &out, r);

@@ -191,6 +191,10 @@ pub const App = struct {
         of: union(enum) { models, sessions: []const []const u8, modes, full_access, approvals: []const permission_commands.Entry, trust },
         /// The user has seen the row that is chosen now.
         seen: bool = false,
+        /// The first frame that showed the list was on the terminal then.
+        seen_at: ?i64 = null,
+        /// An Enter came too early for the trust question then.
+        early_at: i64 = std.math.minInt(i64) / 2,
     };
     const LastCall = struct {
         arena: std.heap.ArenaAllocator,
@@ -263,7 +267,7 @@ pub const App = struct {
         // It takes back an answer that is not given yet, whatever has the prompt's place by now.
         if ((k.code == .esc or k.isCtrl('c')) and app.hasAnswer()) return app.stop(now);
         // A stuck turn says that Ctrl-C leaves, also while a list is open.
-        if (app.list != null and !(k.isCtrl('c') and app.saw_leave and app.stuck(now))) return app.listKey(k, now);
+        if (app.list != null and !(k.isCtrl('c') and app.saw_leave and app.stuck(now))) return app.listKey(k, t, now);
         if (try app.completeKey(k)) return;
         if (k.code == .tab and k.shift and !k.ctrl and !k.alt) {
             if (app.mode) |m| if (!app.complete.isOpen() and !app.tooSmall()) try app.setMode(m.next());
@@ -573,15 +577,29 @@ pub const App = struct {
         app.list = .{ .picker = p, .of = .{ .sessions = ids } };
     }
 
-    /// Enter and Tab take only a row that the user has seen as the chosen one.
-    fn listKey(app: *App, k: keys.Key, now: i64) !void {
+    /// Enter and Tab take only a row that the user has seen as the chosen one. The key was typed
+    /// at `t`.
+    fn listKey(app: *App, k: keys.Key, t: i64, now: i64) !void {
         const l = &app.list.?;
         if (k.isCtrl('c')) return app.dropList(now);
         if (k.code == .tab and !k.plain()) return; // Shift-Tab is for the mode
         if ((k.code == .enter or k.code == .tab) and !l.seen) return;
+        // R7: the trust question can open while a message is typed. As with a permission, an
+        // Enter answers only `guard_ms` after it was shown, after the last letter, and after an
+        // Enter that came too early.
+        if (l.of == .trust and (k.code == .enter or k.code == .tab)) {
+            const since = l.seen_at orelse return;
+            if (t - @max(since, app.text_at, l.early_at) < prompt_mod.guard_ms) {
+                l.early_at = now;
+                return;
+            }
+        }
         switch (try l.picker.key(k)) {
             .open => l.seen = false, // another row may be the chosen one now
-            .ignored => {},
+            // The question takes no letters: they are part of the draft, which comes back after.
+            .ignored => if (l.of == .trust and !k.ctrl and !k.alt and (prompt_mod.isPrintable(k) or k.code == .backspace)) {
+                try app.edited(try app.editor.key(k), now);
+            },
             .closed => try app.dropList(now),
             .chosen => |i| {
                 // Choosing a mode may open another list in its place.
@@ -634,7 +652,7 @@ pub const App = struct {
         var arena = std.heap.ArenaAllocator.init(app.gpa);
         defer arena.deinit();
         try app.note(try extension_commands.trustText(arena.allocator(), project), .{});
-        try app.openTrust(0);
+        try app.openTrust(1); // "Don't trust": a stray Enter must not trust
         app.trusting = true;
     }
 
@@ -1147,10 +1165,13 @@ pub const App = struct {
         _ = app.out.reset(.{ .retain_with_limit = 1 << 20 });
     }
 
-    /// The last frame is on the terminal, and no key is left that was typed before.
-    pub fn frameSeen(app: *App) void {
+    /// The last frame is on the terminal at `now`, and no key is left that was typed before.
+    pub fn frameSeen(app: *App, now: i64) void {
         app.saw_leave = app.says_leave;
-        if (app.list) |*l| l.seen = app.shows_list;
+        if (app.list) |*l| {
+            l.seen = app.shows_list;
+            if (l.seen and l.seen_at == null) l.seen_at = now;
+        }
         if (app.prompt == null and app.list == null) app.files_news = .none;
     }
 

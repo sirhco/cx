@@ -716,14 +716,14 @@ test "out of memory at any point of the lists of modes and approvals frees every
                 var left = text_;
                 while (d.next(&left)) |ev| try app.input(ev, 0);
                 _ = try app.frame(frames.allocator(), 0);
-                app.frameSeen();
+                app.frameSeen(0);
             }
             try std.testing.expectEqual(@as(usize, 3), app.actions.items.len);
             try app.showPermissions(two_approvals);
             try app.showPermissions(two_approvals);
             try app.input(.{ .key = .{ .code = .down } }, 0);
             _ = try app.frame(frames.allocator(), 0);
-            app.frameSeen();
+            app.frameSeen(0);
             try app.input(.{ .key = .{ .code = .enter } }, 0);
             try expect(app.actions.getLast() == .forget);
         }

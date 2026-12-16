@@ -34,9 +34,10 @@ pub const Selected = struct { hook: config.Hook, project: bool };
 
 /// R11: runs the hooks of `list` whose matcher fits `cx_tool` (tool events only), identical
 /// command strings once, all at once, and combines what they gave (R14). Never fails a turn:
-/// only `error.OutOfMemory` comes out. `payload_json` is at most `payload.max_bytes`.
+/// only `error.OutOfMemory` comes out. A `payload_json` over `payload.max_bytes` starts no hook:
+/// each is a failed hook. After Esc (`ctx.cancel`) no more hooks start; each that did not is
+/// a stopped one.
 pub fn fire(ctx: Ctx, a: std.mem.Allocator, event: config.HookEvent, payload_json: []const u8, list: []const Selected, cx_tool: ?[]const u8) error{OutOfMemory}!verdict.Outcome {
-    std.debug.assert(payload_json.len <= process.max_split_stdin_bytes);
     const chosen = try choose(a, event, list, cx_tool);
     if (chosen.len == 0) return .{};
 
@@ -55,8 +56,17 @@ pub fn fire(ctx: Ctx, a: std.mem.Allocator, event: config.HookEvent, payload_jso
         defer _ = ctx.io.swapCancelProtection(was);
         var start: usize = 0;
         while (start < jobs.len) : (start += max_parallel) {
+            const wave = jobs[start..@min(jobs.len, start + max_parallel)];
+            if (payload_json.len > process.max_split_stdin_bytes) {
+                for (wave) |*j| j.got = error.PayloadTooLarge;
+                continue;
+            }
+            if (if (ctx.cancel) |c| c.load(.acquire) else false) {
+                for (wave) |*j| j.got = error.Canceled;
+                continue;
+            }
             var group: std.Io.Group = .init;
-            for (jobs[start..@min(jobs.len, start + max_parallel)]) |*j| group.concurrent(ctx.io, Job.go, .{j}) catch Job.go(j);
+            for (wave) |*j| group.concurrent(ctx.io, Job.go, .{j}) catch Job.go(j);
             group.await(ctx.io) catch unreachable; // cancellation is blocked
         }
     }
@@ -402,4 +412,29 @@ test "R11: more hooks than run at once all run, in waves" {
     const o = try f.fireOn(.Stop, list.items, null);
     try std.testing.expectEqual(@as(usize, 0), o.warnings.len);
     for (0..max_parallel + 4) |i| try std.testing.expect(f.exists(try std.fmt.allocPrint(a, "done{d}", .{i})));
+}
+
+test "R11: after Esc no hook starts, also in a later wave" {
+    const f = try Fixture.init();
+    defer f.deinit();
+    const a = f.arena.allocator();
+    f.cancel.store(true, .release);
+    var list: std.ArrayList(Selected) = .empty;
+    for (0..max_parallel + 2) |i| try list.append(a, user(.Stop, "", try std.fmt.allocPrint(a, "touch done{d}", .{i})));
+    const o = try f.fireOn(.Stop, list.items, null);
+    for (0..max_parallel + 2) |i| try std.testing.expect(!f.exists(try std.fmt.allocPrint(a, "done{d}", .{i})));
+    try std.testing.expectEqual(verdict.Decision.none, o.decision);
+    for (o.warnings) |w| try std.testing.expect(std.mem.endsWith(u8, w, ": stopped"));
+}
+
+test "R11, R14: a payload over 1 MiB starts no hook; each is a failed hook with a warning" {
+    const f = try Fixture.init();
+    defer f.deinit();
+    const big = try f.arena.allocator().alloc(u8, process.max_split_stdin_bytes + 1);
+    @memset(big, 'a');
+    const o = try fire(f.ctx(), f.arena.allocator(), .PreToolUse, big, &.{user(.PreToolUse, "", "touch ran; exit 2")}, "shell");
+    try std.testing.expect(!f.exists("ran"));
+    try std.testing.expectEqual(verdict.Decision.none, o.decision);
+    try std.testing.expectEqual(@as(usize, 1), o.warnings.len);
+    try std.testing.expectEqualStrings("hook PreToolUse (" ++ user_source ++ "): could not start (PayloadTooLarge)", o.warnings[0]);
 }

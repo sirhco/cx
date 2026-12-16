@@ -31,12 +31,16 @@ pub fn eventOf(s: Specific) config.HookEvent {
 
 /// Room for the marker of a cut and its JSON quoting.
 const marker_room = 40;
+/// A field that is not cut by `build`'s rounds (an id, a path, a name) is cut to this first, so
+/// that the payload always fits: the provider's `tool_use_id` is outside bytes.
+pub const max_field_bytes = 4 << 10;
 /// Rounds of cutting before a value goes as a whole: each round measures the payload once.
 const max_rounds = 64;
 
 /// R13: the JSON payload, at most `max_bytes`; string values inside `tool_input`, `tool_response`,
 /// `prompt`, `custom_instructions` and `message` are cut, longest first, with "…[cut N bytes]",
-/// until it fits. The work is bounded: sizes are counted without building the text, and after
+/// until it fits; any other string field longer than `max_field_bytes` is cut to it first. The
+/// work is bounded: sizes are counted without building the text, and after
 /// `max_rounds` rounds (or with nothing left worth cutting) those values go as a whole.
 pub fn build(a: std.mem.Allocator, common: Common, specific: Specific) error{OutOfMemory}![]const u8 {
     var obj: std.json.ObjectMap = .empty;
@@ -72,6 +76,15 @@ pub fn build(a: std.mem.Allocator, common: Common, specific: Specific) error{Out
             try obj.put(a, "message", .{ .string = x.message });
             try cuttable.append(a, "message");
         },
+    }
+    // The rest is cut to a few KiB each, so the last resort below always fits.
+    next: for (obj.keys(), obj.values()) |key, *v| {
+        for (cuttable.items) |c| if (std.mem.eql(u8, c, key)) continue :next;
+        if (v.* == .string and v.string.len > max_field_bytes) {
+            const s = v.string;
+            const keep = utf8Floor(s, max_field_bytes);
+            v.* = .{ .string = try std.fmt.allocPrint(a, "{s}…[cut {d} bytes]", .{ s[0..keep], s.len - keep }) };
+        }
     }
     const whole: std.json.Value = .{ .object = obj };
     var size = measure(whole);
@@ -260,4 +273,29 @@ test "R13: compaction instructions and a notification's message are cut too" {
         const v = try std.json.parseFromSliceLeaky(std.json.Value, a, p, .{});
         try std.testing.expect(std.mem.endsWith(u8, v.object.get(c[1]).?.string, " bytes]"));
     }
+}
+
+test "R13: a provider's 2 MiB tool_use_id, or any other long field, is cut and the cap holds" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const big = try a.alloc(u8, 2 << 20);
+    @memset(big, 'i');
+    big[0] = 0x01; // six bytes in JSON
+    for ([_]Specific{
+        .{ .pre_tool_use = .{ .cx_name = "shell", .args_json = "{\"command\":\"ls\"}", .id = big } },
+        .{ .post_tool_use = .{ .tool = .{ .cx_name = "read", .args_json = "{\"path\":\"a\"}", .id = big }, .content = big, .ok = true } },
+        .{ .pre_compact = .{ .trigger = big, .custom_instructions = big } },
+        .{ .session_start = .{ .source = big } },
+    }) |s| {
+        const p = try build(a, .{ .session_id = big, .transcript_path = big, .cwd = big, .permission_mode = big }, s);
+        try std.testing.expect(p.len <= max_bytes);
+        const v = try std.json.parseFromSliceLeaky(std.json.Value, a, p, .{});
+        const id = v.object.get("session_id").?.string;
+        try std.testing.expect(id.len <= max_field_bytes + marker_room);
+        try std.testing.expect(std.mem.endsWith(u8, id, " bytes]"));
+    }
+    // A short field is whole.
+    const q = try build(a, common_test, .{ .pre_tool_use = .{ .cx_name = "shell", .args_json = "{}", .id = big[1 .. max_field_bytes + 1] } });
+    try std.testing.expect(std.mem.indexOf(u8, q, big[1 .. max_field_bytes + 1]) != null);
 }

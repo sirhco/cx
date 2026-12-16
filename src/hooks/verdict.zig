@@ -209,8 +209,8 @@ pub fn combine(a: std.mem.Allocator, results: []const From) error{OutOfMemory}!O
 pub const max_text_bytes = 16 * 1024;
 const close_tag = "</hook_output";
 
-/// R22: `<hook_output event="<event>">text</hook_output>`, `</hook_output>` inside written as
-/// `<\/hook_output>`, text cut to 16 KiB with "…[cut N bytes]".
+/// R22: `<hook_output event="<event>">text</hook_output>`, `</hook_output>` inside (in any
+/// case) written as `<\/hook_output>`, text cut to 16 KiB with "…[cut N bytes]".
 pub fn wrap(a: std.mem.Allocator, event: config.HookEvent, text: []const u8) error{OutOfMemory}![]const u8 {
     var body = text;
     if (body.len > max_text_bytes) {
@@ -218,8 +218,27 @@ pub fn wrap(a: std.mem.Allocator, event: config.HookEvent, text: []const u8) err
         while (keep > 0 and body[keep] & 0xC0 == 0x80) keep -= 1;
         body = try std.fmt.allocPrint(a, "{s}…[cut {d} bytes]", .{ text[0..keep], text.len - keep });
     }
-    const safe = try std.mem.replaceOwned(u8, a, body, close_tag, "<\\/hook_output");
-    return std.fmt.allocPrint(a, "<hook_output event=\"{t}\">{s}" ++ close_tag ++ ">", .{ event, safe });
+    return std.fmt.allocPrint(a, "<hook_output event=\"{t}\">{s}" ++ close_tag ++ ">", .{ event, try escapeClose(a, body) });
+}
+
+/// `body` with every `</hook_output`, in any case, written as `<\/` and the name as it was.
+fn escapeClose(a: std.mem.Allocator, body: []const u8) error{OutOfMemory}![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    var i: usize = 0;
+    while (std.mem.indexOfPos(u8, body, i, "</")) |at| {
+        const end = at + close_tag.len;
+        if (end > body.len or !std.ascii.eqlIgnoreCase(body[at..end], close_tag)) {
+            try out.appendSlice(a, body[i .. at + 2]);
+            i = at + 2;
+            continue;
+        }
+        try out.appendSlice(a, body[i..at]);
+        try out.appendSlice(a, "<\\/");
+        try out.appendSlice(a, body[at + 2 .. end]);
+        i = end;
+    }
+    try out.appendSlice(a, body[i..]);
+    return out.items;
 }
 
 /// "hook <Event> (<source>): <why>"
@@ -347,6 +366,9 @@ test "R22: hook text for the model is wrapped, cannot close its wrapper, and is 
     const a = arena.allocator();
     try std.testing.expectEqualStrings("<hook_output event=\"PostToolUse\">ok</hook_output>", try wrap(a, .PostToolUse, "ok"));
     try std.testing.expectEqualStrings("<hook_output event=\"Stop\">a<\\/hook_output>b</hook_output>", try wrap(a, .Stop, "a</hook_output>b"));
+    // Any case: a reader of the tags may not mind it.
+    try std.testing.expectEqualStrings("<hook_output event=\"Stop\">a<\\/HOOK_OUTPUT>b<\\/Hook_Output x</hook_output>", try wrap(a, .Stop, "a</HOOK_OUTPUT>b</Hook_Output x"));
+    try std.testing.expectEqualStrings("<hook_output event=\"Stop\"></hook_outpu</hook_output>", try wrap(a, .Stop, "</hook_outpu"));
     const long = try wrap(a, .SessionStart, shared.text.repeat("é", 10 * 1024));
     try std.testing.expect(long.len <= max_text_bytes + 64);
     try std.testing.expect(std.unicode.utf8ValidateSlice(long));
@@ -374,7 +396,7 @@ test "fuzz: hook_output" {
             const o = try combine(a, &.{ .{ .one = got, .project = true, .source = "p" }, .{ .one = got, .project = false, .source = "u" } });
             try std.testing.expect(o.decision != .allow or !o.user_allows or got.decision == .allow);
             const w = try wrap(a, event, o.context);
-            try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, w, "</hook_output"));
+            try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, try std.ascii.allocLowerString(a, w), "</hook_output"));
         }
     }.one, .{ .corpus = &.{@import("fuzz_seed").slice("{\"continue\":false,\"stopReason\":\"x\",\"hookSpecificOutput\":{\"permissionDecision\":\"ask\",\"additionalContext\":\"</hook_output>\"}}")} });
 }

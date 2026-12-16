@@ -390,9 +390,10 @@ pub fn run(gpa: std.mem.Allocator, io: Io, opts: RunOptions) !RunResult {
 
 /// `run` with stdout and stderr apart, each cut at its cap without ending the group (what comes
 /// past the cap is read and dropped, so the child never waits on a full pipe), and a stdin of
-/// at most `max_split_stdin_bytes`. `opts.max_output_bytes` is not used.
+/// at most `max_split_stdin_bytes` (more: `error.PayloadTooLarge`, nothing starts).
+/// `opts.max_output_bytes` is not used.
 pub fn runSplit(gpa: std.mem.Allocator, io: Io, opts: RunOptions, caps: SplitCaps) !SplitResult {
-    if (opts.stdin_bytes) |b| std.debug.assert(b.len <= max_split_stdin_bytes);
+    if (opts.stdin_bytes) |b| if (b.len > max_split_stdin_bytes) return error.PayloadTooLarge;
     const raw = try runLimited(gpa, io, opts, .{ .split = caps });
     return .{
         .exit_code = exitCode(raw.term),

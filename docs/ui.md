@@ -53,7 +53,7 @@ Costs are estimates from list prices that are part of cx. Models without a price
 
 ## Project hooks
 
-When the project's config has hooks that you have not answered for, cx asks "Trust this project's hooks?" right after it starts, and lists them, with control characters written out (`\x1b`) so that what you see is what runs. Messages you type meanwhile wait for the answer. Esc leaves the question open for next time: the hooks do not run. `/hooks` changes the answer later. Lines about hooks, such as `hook added context (N bytes)` or a hook's warning, are dim. See [Hooks](hooks.md).
+When the project's config has hooks that you have not answered for, cx asks "Trust this project's hooks?" right after it starts, and lists them, with control characters written out (`\x1b`) so that a terminal sequence cannot hide part of a command. The question shows the first two lines of each command, cut at 200 bytes; `/hooks` shows every command whole. "Don't trust" is chosen at first, and Enter answers only a moment after the question is shown and after your last keystroke. Messages you type meanwhile wait for the answer. Trust covers the commands, not the scripts they run: a changed script is not asked about again. Esc leaves the question open for next time: the hooks do not run. `/hooks` changes the answer later. Lines about hooks, such as `hook added context (N bytes)` or a hook's warning, are dim. See [Hooks](hooks.md).
 
 ## Compaction
 
