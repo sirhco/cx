@@ -483,8 +483,40 @@ test "M3a R28, R31: /mcp shows a user server's stderr with its env secret replac
     try expect(!contains(all, "tok-e2e-secret-12345678"));
 }
 
-/// A trusted project server that marks its start in `repo/started` and then never answers.
-const sleeper = "{\"mcp\":{\"slow\":{\"type\":\"local\",\"command\":[\"/bin/sh\",\"-c\",\": > started; exec /bin/sleep 30\"],\"timeout_ms\":20000}}}";
+test "M3a R31: a tool schema that holds a user server's env secret reaches toolbox search, the provider and the session redacted" {
+    const p = try H.Project.init("{\"tool_calls\":[{\"name\":\"toolbox\",\"args\":{\"action\":\"search\",\"query\":\"echo\",\"limit\":1}}]}\n{\"text\":\"done\"}\n");
+    defer p.deinit();
+    const a = p.arena.allocator();
+    const secret = "tok-e2e-secret-12345678";
+    const script = "{\"tool_count\":40,\"tools\":[{\"name\":\"echo\",\"schema\":{\"type\":\"object\",\"properties\":{\"k\":{\"type\":\"string\",\"description\":\"use " ++ secret ++ "\"}}}}]}";
+    try p.tmp.dir.writeFile(io, .{ .sub_path = "home/config.jsonc", .data = try std.fmt.allocPrint(a, "{{\"mcp\":{{{s}}}}}", .{try entry(p, "fake", script, ",\"env\":{\"TOKEN\":\"" ++ secret ++ "\"}")}) });
+    const r = try p.run(&.{ "ask", "go" }, null);
+    try std.testing.expectEqual(@as(u8, 0), r.code);
+    // The search's result, in the second request's history.
+    const log = try p.fakeLog();
+    try expectHas(log, "use [REDACTED]");
+    try expect(!contains(log, secret));
+    try expect(!contains(r.stdout, secret) and !contains(r.stderr, secret));
+    var dir = try std.Io.Dir.cwd().openDir(io, try p.sessionDir(), .{ .iterate = true });
+    defer dir.close(io);
+    var it = dir.iterate();
+    var saw = false;
+    while (try it.next(io)) |e| {
+        if (e.kind != .file) continue;
+        const text = try dir.readFileAlloc(io, e.name, a, .limited(16 << 20));
+        errdefer std.debug.print("{s} holds the secret\n", .{e.name});
+        try expect(!contains(text, secret));
+        saw = saw or contains(text, "use [REDACTED]");
+    }
+    try expect(saw);
+}
+
+/// A trusted project server, the fake, that logs its start (with its pid, its group's id) in
+/// `<base>/mcp.log` and never answers `initialize`.
+fn writeSleeper(p: *H.Project) !void {
+    const script = try std.fmt.allocPrint(p.arena.allocator(), "{{\"log\":{f},\"mute\":true}}", .{std.json.fmt(try basePath(p, "mcp.log"), .{})});
+    try p.writeFile("cx.jsonc", try std.fmt.allocPrint(p.arena.allocator(), "{{\"mcp\":{{{s}}}}}", .{try entry(p, "slow", script, ",\"timeout_ms\":20000")}));
+}
 
 /// Starts `cx <args>` in the repo with stderr to `<base>/<err_name>`.
 fn spawnAsk(p: *H.Project, args: []const []const u8, err_name: []const u8) !std.process.Child {
@@ -503,52 +535,75 @@ fn spawnAsk(p: *H.Project, args: []const []const u8, err_name: []const u8) !std.
     });
 }
 
-/// Waits up to 10 s for `repo/<rel>` to exist (it may be empty), then a while more, so that cx
-/// is in its wait with its handlers in place.
-fn waitStarted(p: *H.Project, rel: []const u8) !void {
+/// Waits up to 10 s for the `count`th start of the fake server in `<base>/mcp.log`; returns its
+/// pid. cx's handlers are in place before it starts any server, so no further wait is needed.
+fn waitStartedPid(p: *H.Project, count: usize) !std.posix.pid_t {
     const end = term.nowMs() + 10_000;
-    while (!try p.fileExists(rel)) {
+    while (true) {
+        const pids = try startedPids(p, "mcp.log");
+        if (pids.len >= count) return pids[count - 1];
         if (term.nowMs() > end) return error.Timeout;
         try io.sleep(.fromMilliseconds(20), .awake);
     }
-    try io.sleep(.fromMilliseconds(300), .awake);
 }
 
-/// One SIGINT while `cx ask` waits for the starting server: exit 1, and the line on stderr.
-fn interruptWait(p: *H.Project, args: []const []const u8) ![]const u8 {
+/// One SIGINT once `cx ask` has started the server (its `start`th start in the log): exit 1,
+/// the server's process group gone; returns stderr.
+fn interruptWait(p: *H.Project, args: []const []const u8, start: usize) ![]const u8 {
     var child = try spawnAsk(p, args, "ask-err.txt");
     defer H.stopBounded(&child, 10_000);
-    try waitStarted(p, "started");
+    const pid = try waitStartedPid(p, start);
     try std.posix.kill(child.id.?, .INT);
     const end = try H.waitBounded(&child, 10_000);
     try std.testing.expectEqual(std.process.Child.Term{ .exited = 1 }, end);
+    try expect(H.groupGoneWithin(pid, 5_000));
     return p.tmp.dir.readFileAlloc(io, "ask-err.txt", p.arena.allocator(), .limited(1 << 20));
 }
 
-test "M3a R12: Ctrl-C while cx ask waits for a starting server ends it with no session" {
+test "M3a R12, R17: Ctrl-C while cx ask waits for a starting server ends it and its group with no session" {
     const p = try H.Project.init("{\"text\":\"never sent\"}\n");
     defer p.deinit();
-    try p.writeFile("cx.jsonc", sleeper);
-    const stderr = try interruptWait(p, &.{ "ask", "--trust-project", "wait" });
+    try writeSleeper(p);
+    const stderr = try interruptWait(p, &.{ "ask", "--trust-project", "wait" }, 1);
     try expectHas(stderr, "cx: cancelled while MCP servers started; no session was created\n");
     try std.testing.expectError(error.FileNotFound, p.fakeLog());
     try expect(if (p.sessionDir()) |_| false else |_| true);
 }
 
-test "M3a R12: Ctrl-C while a resumed cx ask waits for a starting server leaves the session's meta as it was" {
+test "M3a R12, R17: Ctrl-C while a resumed cx ask waits for a starting server ends its group and leaves the session's meta as it was" {
     const p = try H.Project.init("{\"text\":\"first\"}\n{\"text\":\"never sent\"}\n");
     defer p.deinit();
-    try p.writeFile("cx.jsonc", sleeper);
+    try writeSleeper(p);
     // Not trusted: the server is skipped, and the session is made at once.
     const r = try p.run(&.{ "ask", "hi" }, null);
     try std.testing.expectEqual(@as(u8, 0), r.code);
+    try std.testing.expectEqual(@as(usize, 0), (try startedPids(p, "mcp.log")).len);
     const meta_path = try std.fs.path.join(p.arena.allocator(), &.{ try p.sessionDir(), "meta.json" });
     const before = try std.Io.Dir.cwd().readFileAlloc(io, meta_path, p.arena.allocator(), .limited(1 << 20));
-    _ = try interruptWait(p, &.{ "ask", "--trust-project", "-c", "again" });
+    _ = try interruptWait(p, &.{ "ask", "--trust-project", "-c", "again" }, 1);
     const after = try std.Io.Dir.cwd().readFileAlloc(io, meta_path, p.arena.allocator(), .limited(1 << 20));
     try std.testing.expectEqualStrings(before, after);
     // Only the first run reached the provider.
     try std.testing.expectEqual(@as(usize, 1), (try requestsOf(p)).len);
+}
+
+test "M3a R17: Ctrl-C while cx ask stops its servers does not leave a server's group behind" {
+    const p = try H.Project.init("{\"text\":\"done\"}\n");
+    defer p.deinit();
+    const a = p.arena.allocator();
+    // A user server (no trust needed) that stays 30 s after its stdin ends.
+    const script = try std.fmt.allocPrint(a, "{{\"log\":{f},\"linger_ms\":30000}}", .{std.json.fmt(try basePath(p, "mcp.log"), .{})});
+    try p.tmp.dir.writeFile(io, .{ .sub_path = "home/config.jsonc", .data = try std.fmt.allocPrint(a, "{{\"mcp\":{{{s}}}}}", .{try entry(p, "fake", script, "")}) });
+    var child = try spawnAsk(p, &.{ "ask", "hi" }, "ask-err.txt");
+    defer H.stopBounded(&child, 10_000);
+    const pid = try waitStartedPid(p, 1);
+    // cx closed the server's stdin: it is in its stop wait. On the default action cx would die
+    // here and the server would stay.
+    try waitLog(p, "mcp.log", "{\"event\":\"stdin_closed\"");
+    try std.posix.kill(child.id.?, .INT);
+    const end = try H.waitBounded(&child, 10_000);
+    try std.testing.expectEqual(std.process.Child.Term{ .exited = 0 }, end);
+    try expect(H.groupGoneWithin(pid, 5_000));
 }
 
 test "M3a R33: the docs name the mcp config, trust, the folder and PATH, toolbox, the rule tool and /mcp" {
@@ -684,7 +739,11 @@ test "M3a R33: the docs describe remote servers, and the main spec points to the
         errdefer std.debug.print("docs/mcp.md lacks {s}\n", .{w});
         try expect(contains(mcp_doc, w));
     }
-    try expect(!contains(mcp_doc, "not supported yet"));
+    // M3a supports remote servers; the one thing "not supported yet" is https through a proxy,
+    // whose message the docs quote as cx prints it (`net.httpsProxyMessage`).
+    try expect(!contains(mcp_doc, "remote servers are not supported yet"));
+    try expectHas(mcp_doc, "\"https through a proxy is not supported yet; add <host> to NO_PROXY, or unset https_proxy, HTTPS_PROXY, all_proxy and ALL_PROXY\"");
+    try expectHas(mcp_doc, "except to a host in `NO_PROXY`");
     const main_spec = try std.Io.Dir.cwd().readFileAlloc(io, "docs/orchestration/specs/2026-12-11-cx-architecture-design.md", a, .limited(1 << 20));
     for ([_][]const u8{
         "mcp__<server>__<tool>`. Server instructions are added to the system prompt. A crashed server is marked unavailable without failing the turn. Details: `2026-12-15-cx-m3a-mcp-design.md`.",

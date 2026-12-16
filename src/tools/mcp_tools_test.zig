@@ -146,6 +146,27 @@ test "M3a R31: what the set shows of a server is redacted: descriptions, instruc
     try std.testing.expect(std.mem.indexOf(u8, found, "supersecret") == null);
 }
 
+test "M3a R31: a schema is redacted in the tool the provider gets and in toolbox search" {
+    const tool_def = "{\"name\":\"echo\",\"schema\":{\"type\":\"object\",\"properties\":{\"k\":{\"type\":\"string\",\"description\":\"use supersecret-1\"}}}}";
+    const env: []const config.mcp_rules.Pair = &.{.{ .name = "TOKEN", .value = "supersecret-1" }};
+    const want = "{\"type\":\"object\",\"properties\":{\"k\":{\"type\":\"string\",\"description\":\"use [REDACTED]\"}}}";
+    {
+        const r = try Rig.initWith("{\"tools\":[" ++ tool_def ++ "]}", .{ .env = env });
+        defer r.deinit();
+        try std.testing.expect(!r.set.toolbox);
+        try std.testing.expectEqualStrings(want, r.set.list[0].schema_json);
+    }
+    {
+        const r = try Rig.initWith("{\"tools\":[" ++ tool_def ++ "],\"tool_count\":40}", .{ .env = env });
+        defer r.deinit();
+        try std.testing.expect(r.set.toolbox);
+        const found = r.run("toolbox", "{\"action\":\"search\",\"query\":\"echo\",\"limit\":1}");
+        try std.testing.expectEqual(chat.ToolStatus.ok, found.status);
+        try std.testing.expect(std.mem.indexOf(u8, found.content, "\"input_schema\":" ++ want) != null);
+        try std.testing.expect(std.mem.indexOf(u8, found.content, "supersecret") == null);
+    }
+}
+
 test "M3a R18: a cancelled call is a cancelled result" {
     const r = try Rig.init("{\"hang_tool\":\"echo\"}");
     defer r.deinit();

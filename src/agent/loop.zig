@@ -396,7 +396,8 @@ pub fn runBatch(t: *Turn, calls: []const chat.ToolCall, result: *TurnResult) ![]
             settle(t, call, slot, .denied, text);
             continue;
         }
-        try t.surface.onToolStart(call);
+        // M3a R25: a `toolbox` call's card names the tool it calls.
+        try t.surface.onToolStart(slot.hooked);
         slot.judged = judged;
         slot.ran = true;
         if (alone) {

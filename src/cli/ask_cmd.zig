@@ -211,12 +211,17 @@ pub fn execute(ctx: Ctx, a: AskArgs, out: *std.Io.Writer, err: *std.Io.Writer) !
         return 1;
     };
     defer rt.deinit();
+    // R17: from before the servers start until after they end, SIGINT/SIGTERM/SIGHUP only set
+    // `rt.cancel` (a second SIGINT or SIGTERM ends every command group and cx at once): on the
+    // default action cx would die with server groups alive and remote sessions open.
+    if (ctx.handle_sigint) installCancelSignals(&rt.cancel);
     // Before `rt.deinit` (defers run last first): the servers end here, and the caller learns
-    // whether one left a stuck task behind.
-    defer if (ctx.mcp_leaked) |flag| {
+    // whether one left a stuck task behind; the old handlers come back only after that.
+    defer {
         rt.mcp.shutdown();
-        flag.* = rt.mcp.leaked();
-    };
+        if (ctx.mcp_leaked) |flag| flag.* = rt.mcp.leaked();
+        if (ctx.handle_sigint) restoreCancelSignals();
+    }
     if (a.mode) |m| rt.permissions.setMode(m);
     // R10: nobody can be asked, so only a stored "yes" or the flag lets the project's hooks run.
     rt.hooks.setProjectRuns(ctx.io, a.trust_project or rt.trust_answer == true);
@@ -228,9 +233,11 @@ pub fn execute(ctx: Ctx, a: AskArgs, out: *std.Io.Writer, err: *std.Io.Writer) !
     // trust goes only through `startMcp` (`hooks.projectRuns`): never `setProjectTrusted` here.
     try rt.startMcp();
     printMcpEvents(rt, err);
+    if (rt.cancel.load(.acquire)) return cancelledStarting(err);
     // R28: once per run; the conversation borrows the set.
     var skill_set = try skills.find(gpa, ctx.io, rt.home, rt.root);
     defer skill_set.deinit();
+    if (rt.cancel.load(.acquire)) return cancelledStarting(err);
 
     const resumed = a.cont or a.resume_id != null;
     // Model precedence: --model, then (when resuming) the session's recorded model,
@@ -244,19 +251,15 @@ pub fn execute(ctx: Ctx, a: AskArgs, out: *std.Io.Writer, err: *std.Io.Writer) !
     // M3a R12: a new session waits for starting servers before it exists, so that SIGINT
     // meanwhile leaves no empty session behind. A resumed one waits in `prepareTools` below.
     if (!resumed) {
-        if (ctx.handle_sigint) installCancelSignals(&rt.cancel);
         const waited = rt.mcp.waitStarting(&rt.cancel);
-        if (ctx.handle_sigint) restoreCancelSignals();
         printMcpEvents(rt, err);
         waited catch |e| switch (e) {
             error.Canceled => return e,
-            error.Cancelled => {
-                err.writeAll("cx: cancelled while MCP servers started; no session was created\n") catch {};
-                err.flush() catch {};
-                return exitCode(.cancelled);
-            },
+            error.Cancelled => return cancelledStarting(err),
         };
     }
+    // The last look before a session opens; a signal after it ends the turn below as cancelled.
+    if (rt.cancel.load(.acquire)) return cancelledStarting(err);
     const conv = openConversation(rt, a, a.model orelse fallback_model orelse "", err) catch |e| switch (e) {
         error.Reported => return 1,
         else => |x| return x,
@@ -304,10 +307,9 @@ pub fn execute(ctx: Ctx, a: AskArgs, out: *std.Io.Writer, err: *std.Io.Writer) !
         .skills = &skill_set,
     };
 
-    if (ctx.handle_sigint) installCancelSignals(&rt.cancel);
     // M3a R12, R13: the first request waits for starting servers (a resumed session's wait; a
-    // new one's is over), SIGINT meanwhile cancels the turn; then the turn uses the set fixed
-    // here. Its errors become the outcome, so that the old handlers are put back below.
+    // new one's is over), SIGINT meanwhile (or since the session opened) cancels the turn; then
+    // the turn uses the set fixed here. Its errors become the outcome.
     var waited = std.heap.ArenaAllocator.init(gpa);
     defer waited.deinit();
     const prepared = rt.prepareTools(waited.allocator(), conv);
@@ -325,9 +327,9 @@ pub fn execute(ctx: Ctx, a: AskArgs, out: *std.Io.Writer, err: *std.Io.Writer) !
     // Cancelled while waiting: no request was sent, so the meta stays as it was.
     const waited_out = if (prepared) |_| false else |_| true;
     printMcpEvents(rt, err);
-    // Once the old handlers are back, a signal ends cx at once, and nothing else would end the jobs.
+    // The turn is over: its background jobs end now (once the old handlers are back, a signal
+    // would end cx at once).
     rt.tool_state.shells.killRunning(ctx.io);
-    defer if (ctx.handle_sigint) restoreCancelSignals();
 
     var status: []const u8 = "failed";
     var steps: u32 = 0;
@@ -340,7 +342,6 @@ pub fn execute(ctx: Ctx, a: AskArgs, out: *std.Io.Writer, err: *std.Io.Writer) !
         code = exitCode(r.status);
         blocked = r.status == .blocked;
     } else |e| {
-        // The handlers are back (the `defer` above runs on this return).
         if (e == error.OutOfMemory or e == error.Canceled) return e;
         // Most likely the output went away (a closed pipe) or the session disk failed.
         err.print("cx: the turn stopped: {t}\n", .{e}) catch {};
@@ -362,6 +363,13 @@ pub fn execute(ctx: Ctx, a: AskArgs, out: *std.Io.Writer, err: *std.Io.Writer) !
         .plain => |*p| p.turnEnd(status, id) catch {},
     }
     return code;
+}
+
+/// SIGINT before the conversation was opened: no session was made (a resumed one is untouched).
+fn cancelledStarting(err: *std.Io.Writer) u8 {
+    err.writeAll("cx: cancelled while MCP servers started; no session was created\n") catch {};
+    err.flush() catch {};
+    return exitCode(.cancelled);
 }
 
 fn nonEmpty(s: ?[]const u8) ?[]const u8 {

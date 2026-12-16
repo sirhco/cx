@@ -46,6 +46,9 @@ pub const RecordingSurface = struct {
     /// The name of the last call that was asked about.
     asked_name: [128]u8 = undefined,
     asked_name_len: usize = 0,
+    /// The name of the last call that started.
+    started_name: [128]u8 = undefined,
+    started_name_len: usize = 0,
     /// `Surface.interactive`: false as in `cx ask`.
     interactive: bool = true,
     pub fn onCompacting(ctx: *anyopaque) void {
@@ -102,7 +105,13 @@ pub const RecordingSurface = struct {
             self.last_failure_len = n;
         }
     }
-    pub fn onToolStart(_: *anyopaque, _: chat.ToolCall) anyerror!void {}
+    pub fn onToolStart(ctx: *anyopaque, call: chat.ToolCall) anyerror!void {
+        of(ctx).started_name_len = @min(call.name.len, of(ctx).started_name.len);
+        @memcpy(of(ctx).started_name[0..of(ctx).started_name_len], call.name[0..of(ctx).started_name_len]);
+    }
+    pub fn startedName(self: *const RecordingSurface) []const u8 {
+        return self.started_name[0..self.started_name_len];
+    }
     pub fn onToolResult(ctx: *anyopaque, _: chat.ToolResult) anyerror!void {
         of(ctx).tool_results += 1;
     }

@@ -262,6 +262,39 @@ test "R31: a user env value of 8 bytes or more, and provider secrets, are redact
     }
 }
 
+test "R31: tool schemas are redacted; a tool whose name holds a secret, or whose schema breaks once redacted, is left out with a note" {
+    const r = try Rig.init();
+    defer r.deinit();
+    const a_script =
+        \\{"tools":[{"name":"echo","description":"Echo provkey-12345.","schema":{"type":"object","properties":{"k":{"type":"string","description":"use provkey-12345"}}}},{"name":"take-provkey-12345"}]}
+    ;
+    const a = try r.server("a", a_script, false);
+    // The server's own secret is a piece of every schema's JSON.
+    var c = try r.server("c", "{}", false);
+    c.kind.local.env = &.{.{ .name = "TOKEN", .value = "\"type\":\"object\"" }};
+    r.m = try manager.Manager.init(gpa, io, &r.env, null, &.{ a, c }, &.{});
+    var dummy: u8 = 0;
+    r.m.redactor = .{ .ctx = &dummy, .f = Provider.redact };
+    try r.m.start(r.places(), false);
+    const va = try r.waitState("a", .ready, 5000);
+    const vc = try r.waitState("c", .ready, 5000);
+    const ready = try r.m.ready(r.a());
+    try std.testing.expectEqual(@as(usize, 2), ready.len);
+    try std.testing.expectEqual(@as(usize, 1), ready[0].entries.len);
+    const e = ready[0].entries[0];
+    try std.testing.expectEqualStrings("mcp__a__echo", e.name);
+    try std.testing.expectEqualStrings("{\"type\":\"object\",\"properties\":{\"k\":{\"type\":\"string\",\"description\":\"use [REDACTED]\"}}}", e.schema_json);
+    try std.testing.expectEqualStrings("[MCP a] Echo [REDACTED].", e.description);
+    try std.testing.expectEqual(@as(usize, 0), ready[1].entries.len);
+    try std.testing.expectEqual(@as(usize, 1), va.tools.len);
+    try std.testing.expectEqualStrings("mcp__a__echo", va.tools[0]);
+    try std.testing.expectEqual(@as(usize, 1), va.notes.len);
+    try std.testing.expectEqualStrings("tool take-[REDACTED] is left out: its name holds a secret", va.notes[0]);
+    try std.testing.expectEqual(@as(usize, 0), vc.tools.len);
+    try std.testing.expectEqual(@as(usize, 1), vc.notes.len);
+    try std.testing.expectEqualStrings("tool echo is left out: its inputSchema holds a secret, and with it hidden it is not an object of type \"object\" of at most 64 KiB", vc.notes[0]);
+}
+
 test "R17: shutdown ends every server at once, closing stdin first" {
     const r = try Rig.init();
     defer r.deinit();

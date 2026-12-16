@@ -50,6 +50,8 @@ test "M3a R24, R25, R26: a toolbox call is asked about and hooked as the tool it
     try std.testing.expectEqual(loop.TurnResult.Status.done, r.status);
     try std.testing.expectEqual(@as(u32, 1), h.surface_state.asks);
     try std.testing.expectEqualStrings("mcp__s__t1", h.surface_state.askedName());
+    // The card names the tool it calls, not `toolbox`.
+    try std.testing.expectEqualStrings("mcp__s__t1", h.surface_state.startedName());
     try std.testing.expect(h.surface_state.offered);
     const pre = try h.repoFile("pre.json");
     try expectHas(pre, "\"tool_name\":\"mcp__s__t1\"");
@@ -122,17 +124,61 @@ test "M3a R13, R27: every request of a conversation has the same tools and the s
     try expectHas(first.?.system_mcp, "<mcp_server_instructions server=\"a\">\nUse a.\n</mcp_server_instructions>");
 }
 
+/// `{"tool_calls":[{"name":<name>,"args":<prefix><65 levels><suffix>}]}` and a `done` line.
+fn deepScript(name: []const u8, prefix: []const u8, suffix: []const u8) !std.ArrayList(u8) {
+    var s: std.ArrayList(u8) = .empty;
+    errdefer s.deinit(gpa);
+    try s.print(gpa, "{{\"tool_calls\":[{{\"name\":\"{s}\",\"args\":{s}", .{ name, prefix });
+    for (0..65) |_| try s.appendSlice(gpa, "{\"a\":");
+    try s.appendSlice(gpa, "1");
+    for (0..65) |_| try s.append(gpa, '}');
+    try s.print(gpa, "{s}}}]}}\n{{\"text\":\"done\"}}\n", .{suffix});
+    return s;
+}
+
+test "M3a R25: arguments nested too deeply fail with the same message whether called directly or through toolbox; no server is reached" {
+    const too_deep = "arguments must be nested at most 64 levels deep";
+    // Direct: the server has 2 tools, so each is offered by its own name.
+    {
+        var script = try deepScript("mcp__s__t1", "", "");
+        defer script.deinit(gpa);
+        const h = try LoopHarness.init(script.items, 10, &.{});
+        defer h.deinit();
+        const a = h.history_arena.allocator();
+        const set = try tools.McpSet.create(gpa, null, &.{}, &.{try server(a, "s", 2, "")});
+        defer set.destroy();
+        h.mcp = set;
+        h.surface_state.decision = .allow;
+        _ = try loop.runTurn(h.turn(), "go");
+        const res = lastResult(h);
+        try std.testing.expectEqual(chat.ToolStatus.failed, res.status);
+        try std.testing.expectEqualStrings(too_deep, res.content);
+    }
+    // Through `toolbox` (41 tools): `realCall` cannot read it (too deep), so the decision has no
+    // target and says `.refused`, which the loop hands to the tool without a question.
+    {
+        var script = try deepScript("toolbox", "{\"action\":\"call\",\"name\":\"mcp__s__t1\",\"arguments\":", "}");
+        defer script.deinit(gpa);
+        const h = try LoopHarness.init(script.items, 10, &.{});
+        defer h.deinit();
+        const a = h.history_arena.allocator();
+        const set = try tools.McpSet.create(gpa, null, &.{}, &.{try server(a, "s", 41, "")});
+        defer set.destroy();
+        h.mcp = set;
+        h.surface_state.decision = .allow;
+        _ = try loop.runTurn(h.turn(), "go");
+        try std.testing.expectEqual(@as(u32, 0), h.surface_state.asks);
+        const res = lastResult(h);
+        try std.testing.expectEqualStrings("toolbox", res.name);
+        try std.testing.expectEqual(chat.ToolStatus.failed, res.status);
+        try std.testing.expectEqualStrings(too_deep, res.content);
+    }
+}
+
 test "M3a R25: a toolbox call that cx cannot read runs refused, without a question; it never reaches a server" {
-    // 65 levels: `realCall` refuses it (too deep), so the decision has no target and says
-    // `.refused`, which the loop hands to the tool (`ctx.refused`).
-    var args: std.ArrayList(u8) = .empty;
-    defer args.deinit(gpa);
-    try args.appendSlice(gpa, "{\"tool_calls\":[{\"name\":\"toolbox\",\"args\":{\"action\":\"call\",\"name\":\"mcp__s__t1\",\"arguments\":");
-    for (0..65) |_| try args.appendSlice(gpa, "{\"a\":");
-    try args.appendSlice(gpa, "1");
-    for (0..65) |_| try args.append(gpa, '}');
-    try args.appendSlice(gpa, "}}]}\n{\"text\":\"done\"}\n");
-    const h = try LoopHarness.init(args.items, 10, &.{});
+    // `arguments` is not an object: `realCall` cannot read it, so the decision has no target and
+    // says `.refused`; the tool itself then says what is wrong.
+    const h = try LoopHarness.init("{\"tool_calls\":[{\"name\":\"toolbox\",\"args\":{\"action\":\"call\",\"name\":\"mcp__s__t1\",\"arguments\":[]}}]}\n{\"text\":\"done\"}\n", 10, &.{});
     defer h.deinit();
     const a = h.history_arena.allocator();
     const set = try tools.McpSet.create(gpa, null, &.{}, &.{try server(a, "s", 41, "")});
@@ -143,8 +189,8 @@ test "M3a R25: a toolbox call that cx cannot read runs refused, without a questi
     try std.testing.expectEqual(@as(u32, 0), h.surface_state.asks);
     const res = lastResult(h);
     try std.testing.expectEqualStrings("toolbox", res.name);
-    try std.testing.expectEqual(chat.ToolStatus.denied, res.status);
-    try expectHas(res.content, "cx did not understand the arguments");
+    try std.testing.expectEqual(chat.ToolStatus.failed, res.status);
+    try std.testing.expectEqualStrings("arguments must be a JSON object", res.content);
 }
 
 test "M3a R25: past 40 tools an MCP tool called by its own name is unknown, and nobody is asked" {

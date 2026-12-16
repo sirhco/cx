@@ -123,8 +123,8 @@ test "M3a R28: a server's detail writes out what its config and stderr hold, and
         "\n  note: a tool with no name is left out" ++
         "\n  note: " ++ list_changed_text ++
         "\n  stderr (the last 16 KiB):\n    line one\n    last\\x07", try detailText(a, local));
-    const remote: runtime.McpView = .{ .name = "r", .project = false, .source = "/h/c.jsonc", .state = .failed, .reason = "remote servers are not supported yet", .local = false, .url = "https://x.example/mcp?k=[REDACTED]" };
-    try std.testing.expectEqualStrings("MCP r (user, /h/c.jsonc): failed: remote servers are not supported yet\n  url: https://x.example/mcp?k=[REDACTED]\n  tools: none", try detailText(a, remote));
+    const remote: runtime.McpView = .{ .name = "r", .project = false, .source = "/h/c.jsonc", .state = .failed, .reason = "https through a proxy is not supported yet; add x.example to NO_PROXY, or unset https_proxy, HTTPS_PROXY, all_proxy and ALL_PROXY", .local = false, .url = "https://x.example/mcp?k=[REDACTED]" };
+    try std.testing.expectEqualStrings("MCP r (user, /h/c.jsonc): failed: https through a proxy is not supported yet; add x.example to NO_PROXY, or unset https_proxy, HTTPS_PROXY, all_proxy and ALL_PROXY\n  url: https://x.example/mcp?k=[REDACTED]\n  tools: none", try detailText(a, remote));
     const project: runtime.McpView = .{ .name = "p", .project = true, .source = "/r/cx.jsonc", .state = .not_trusted, .reason = "", .local = true, .command = &.{"./srv"}, .cwd = "tools", .env = &.{.{ .name = "MODE", .value = "a\tb" }} };
     try std.testing.expectEqualStrings("MCP p (project, /r/cx.jsonc): not trusted\n  command: ./srv\n  cwd: tools\n  env: MODE=a b\n  tools: none", try detailText(a, project));
 }

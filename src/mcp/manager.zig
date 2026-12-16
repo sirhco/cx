@@ -722,14 +722,12 @@ pub const Manager = struct {
         for (m.servers) |*s| {
             if (s.state != .ready) continue;
             const cat = (s.conn orelse continue).catalog orelse continue;
-            const entries = try a.alloc(client.Entry, cat.entries.len);
-            for (cat.entries, entries) |e, *d| d.* = .{
-                .name = try a.dupe(u8, e.name),
-                .tool = try a.dupe(u8, e.tool),
-                .description = try m.redactIn(a, s, e.description),
-                .schema_json = try a.dupe(u8, e.schema_json),
+            var entries: std.ArrayList(client.Entry) = try .initCapacity(a, cat.entries.len);
+            for (cat.entries) |e| switch (try m.redactEntry(a, s, e)) {
+                .kept => |k| entries.appendAssumeCapacity(k),
+                .dropped => {},
             };
-            try out.append(a, .{ .name = try a.dupe(u8, s.cfg.name), .instructions = try m.redactIn(a, s, cat.instructions), .entries = entries });
+            try out.append(a, .{ .name = try a.dupe(u8, s.cfg.name), .instructions = try m.redactIn(a, s, cat.instructions), .entries = entries.items });
         }
         return out.items;
     }
@@ -796,13 +794,17 @@ pub const Manager = struct {
             v.path_note = c.path_note;
             v.list_changed = c.client.list_changed.load(.acquire);
             if (c.catalog) |cat| {
-                const tools = try a.alloc([]const u8, cat.entries.len);
-                for (cat.entries, tools) |e, *t| t.* = e.name;
-                v.tools = tools;
+                // The tools `ready` copies out, and a note for each it leaves out (R31).
+                var tools: std.ArrayList([]const u8) = try .initCapacity(a, cat.entries.len);
+                var notes: std.ArrayList([]const u8) = .empty;
                 // Notes name the server's tools: server text.
-                const notes = try a.alloc([]const u8, cat.notes.len);
-                for (cat.notes, notes) |n, *d| d.* = try m.redactIn(a, s, n);
-                v.notes = notes;
+                for (cat.notes) |n| try notes.append(a, try m.redactIn(a, s, n));
+                for (cat.entries) |e| switch (try m.redactEntry(a, s, e)) {
+                    .kept => |k| tools.appendAssumeCapacity(k.name),
+                    .dropped => |why| try notes.append(a, why),
+                };
+                v.tools = tools.items;
+                v.notes = notes.items;
             }
             if (c.stdio) |p| v.stderr = try m.redactIn(a, s, try p.stderrTail(a));
         }
@@ -847,6 +849,26 @@ pub const Manager = struct {
         return r.f(r.ctx, a, own);
     }
 
+    const Redacted = union(enum) {
+        kept: client.Entry,
+        /// The note for `/mcp`: plain words, the tool's name redacted.
+        dropped: []const u8,
+    };
+
+    /// R31: `e` as it may leave the manager, copied into `a`: its description and schema
+    /// redacted. A tool whose name would change is left out, and so is one whose schema is no
+    /// longer one JSON object of type "object" once redacted (R21).
+    fn redactEntry(m: *const Manager, a: std.mem.Allocator, s: *const Server, e: client.Entry) error{OutOfMemory}!Redacted {
+        const tool = try m.redactIn(a, s, e.tool);
+        const name = try m.redactIn(a, s, e.name);
+        if (!std.mem.eql(u8, tool, e.tool) or !std.mem.eql(u8, name, e.name))
+            return .{ .dropped = try std.fmt.allocPrint(a, "tool {s} is left out: its name holds a secret", .{content.cut(tool, 200)}) };
+        const redacted = try m.redactIn(a, s, e.schema_json);
+        const schema = if (std.mem.eql(u8, redacted, e.schema_json)) try a.dupe(u8, e.schema_json) else try reparsed(a, redacted) orelse
+            return .{ .dropped = try std.fmt.allocPrint(a, "tool {s} is left out: its inputSchema holds a secret, and with it hidden it is not an object of type \"object\" of at most 64 KiB", .{content.cut(tool, 200)}) };
+        return .{ .kept = .{ .name = name, .tool = tool, .description = try m.redactIn(a, s, e.description), .schema_json = schema } };
+    }
+
     /// Holds the mutex. Redacted, on one line, cut to 512 bytes.
     fn setReason(m: *Manager, s: *Server, raw: []const u8) void {
         var arena = std.heap.ArenaAllocator.init(m.gpa);
@@ -858,6 +880,14 @@ pub const Manager = struct {
         s.reason_len = kept.len;
     }
 };
+
+/// R21, R31: a schema that redaction changed, if it is still one JSON object of type "object"
+/// of at most 64 KiB; as `content.schemaJson` writes it.
+fn reparsed(a: std.mem.Allocator, text: []const u8) error{OutOfMemory}!?[]const u8 {
+    if (text.len > content.max_schema_bytes or content.nestedOver(text, content.max_depth)) return null;
+    const v = std.json.parseFromSliceLeaky(std.json.Value, a, text, .{}) catch |e| return if (e == error.OutOfMemory) error.OutOfMemory else null;
+    return content.schemaJson(a, v);
+}
 
 fn give(why: *[]const u8, text: []const u8) error{Failed} {
     why.* = text;

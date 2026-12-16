@@ -119,9 +119,11 @@ fn runMcp(ctx: *Context, args: std.json.Value) anyerror!Output {
 }
 
 fn callItem(set: *const McpSet, ctx: *Context, it: *const Item, args: std.json.Value) anyerror!Output {
-    try tool.checkRefused(ctx);
-    // Written back as JSON for the server: `std.json.Stringify` recurses once per level.
+    // Written back as JSON for the server: `std.json.Stringify` recurses once per level. Before
+    // `checkRefused`: a `toolbox` call this deep was refused (`realCall` cannot read it), and the
+    // model is to get the same reason as for a direct call.
     if (mcp.content.tooDeep(args)) return .{ .text = try std.fmt.allocPrint(ctx.arena, "arguments must be nested at most {d} levels deep", .{mcp.content.max_depth}), .status = .failed };
+    try tool.checkRefused(ctx);
     const m = set.manager orelse return .{ .text = try std.fmt.allocPrint(ctx.arena, "MCP server {s} is unavailable (not started); the user can reconnect it with /mcp", .{it.server}), .status = .failed };
     const args_json = try std.json.Stringify.valueAlloc(ctx.arena, args, .{});
     const r = try m.call(ctx.arena, it.server, it.entry.tool, args_json, ctx.cancel);
