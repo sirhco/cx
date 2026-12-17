@@ -153,7 +153,9 @@ test "M3b R21: a child of plan cannot write, even as general (main spec R36)" {
     const r = try p.run(&.{ "ask", "--agent", "plan", "--yes", "go" }, null);
     try std.testing.expectEqual(@as(u8, 0), r.code);
     try expect(!try p.fileExists("w.txt"));
+    // The parent and its one child: the child ran, and its write was refused.
     const all = try sessions(p);
+    try std.testing.expectEqual(@as(usize, 2), all.len);
     for (all) |s| if (s.parent.len > 0) try expect(contains(try logOf(p, s), "tool 'write' is not available to agent general"));
 }
 
