@@ -12,6 +12,8 @@ pub const validBlobHandle = store.validBlobHandle;
 pub const outputHandle = store.outputHandle;
 pub const Record = record.Record;
 pub const max_log_bytes = store.max_log_bytes;
+/// M3b R18, R35: the most ids a `task_id` refusal lists.
+pub const max_task_ids = 20;
 
 test {
     std.testing.refAllDecls(@This());
@@ -19,4 +21,5 @@ test {
     _ = @import("record.zig");
     _ = @import("replay.zig");
     _ = @import("compact_apply.zig");
+    _ = @import("store_children_test.zig");
 }

@@ -28,6 +28,8 @@ pub const Conversation = struct {
     recorded_model: []const u8 = "",
     /// The primary agent in the session's meta data (M3b R10); empty when unknown.
     recorded_agent: []const u8 = "",
+    /// For a child (M3b R17): the parent session's id; empty otherwise.
+    recorded_parent: []const u8 = "",
     /// What the estimate of context use starts from (compaction R1); empty after a load.
     gauge: chat.Gauge = .{},
     /// Whether SessionStart fired for this session, with which source, and its context that
@@ -69,7 +71,12 @@ pub const Conversation = struct {
             },
             .id => |x| {
                 id = x;
-                break :got wrap(store, root, store.open(root, x) catch |e| break :got e, true);
+                const c = wrap(store, root, store.open(root, x) catch |e| break :got e, true) catch |e| break :got e;
+                if (c.recorded_parent.len == 0) break :got c;
+                // M3b R17: a child is resumed through its parent's `task_id`.
+                diag.text = std.fmt.bufPrint(&diag.buf, "session {s} is a task of session {s}; resume that one", .{ printableId(x), printableId(c.recorded_parent) }) catch "this session is a task of another session; resume that one";
+                c.close();
+                return error.Reported;
             },
         };
         return got catch |e| diag.report(choice, id, e);
@@ -111,6 +118,7 @@ pub const Conversation = struct {
         if (meta) |m| {
             self.recorded_model = m.model;
             self.recorded_agent = m.agent;
+            self.recorded_parent = m.parent;
         }
     }
 
@@ -138,6 +146,7 @@ pub const Conversation = struct {
         try history.appendSlice(a, h.messages);
         const model = try a.dupe(u8, self.recorded_model);
         const recorded_agent = try a.dupe(u8, self.recorded_agent);
+        const recorded_parent = try a.dupe(u8, self.recorded_parent);
         // It lives in the arena that is replaced.
         const pending = try a.dupe(u8, self.hook_session.pending_context);
         const complete = prompts(history.items) == prompts(self.history.items);
@@ -146,6 +155,7 @@ pub const Conversation = struct {
         self.history = history;
         self.recorded_model = model;
         self.recorded_agent = recorded_agent;
+        self.recorded_parent = recorded_parent;
         self.hook_session.pending_context = pending;
         self.gauge.reset();
         // The log may still take nothing. Every later load makes the same repairs then.
@@ -541,4 +551,34 @@ test "M3b R10, R12: the agent in the meta is read back; setTitle cleans the titl
     try std.testing.expectEqualStrings("build", again.agent);
     try std.testing.expect(try r.reload());
     try std.testing.expectEqualStrings("plan", r.recorded_agent);
+}
+
+test "M3b R17: a child's id is refused and names its parent; newest opens the parent" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(home);
+    var store = session.Store.init(gpa, io, home);
+    const parent = try store.create("/p", "fake/m");
+    const pid = try gpa.dupe(u8, parent.id);
+    defer gpa.free(pid);
+    parent.close();
+    const child = try store.createChild("/p", "fake/m", pid, "explore", "Find x");
+    const cid = try gpa.dupe(u8, child.id);
+    defer gpa.free(cid);
+    child.close();
+
+    var diag: Diag = .{};
+    try std.testing.expectError(error.Reported, Conversation.start(&store, "/p", .{ .id = cid }, &diag));
+    const want = try std.fmt.allocPrint(gpa, "session {s} is a task of session {s}; resume that one", .{ cid, pid });
+    defer gpa.free(want);
+    try std.testing.expectEqualStrings(want, diag.text);
+    // The refused child is closed again: it can be opened.
+    const again = try store.open("/p", cid);
+    again.close();
+    const c = try Conversation.start(&store, "/p", .newest, &diag);
+    defer c.close();
+    try std.testing.expectEqualStrings(pid, c.sess.id);
 }

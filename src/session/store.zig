@@ -1,5 +1,6 @@
 //! On-disk session store. Layout under `<cx_home>/sessions/`:
-//!   index.jsonl                         one `{"id","project","created_ms"}` line per session
+//!   index.jsonl                         one `{"id","project","created_ms"}` line per session;
+//!                                       a child's (M3b R17) adds `"parent"` and `"agent"`
 //!   <projhash>/<id>/log.jsonl           one `record.Record` per line
 //!   <projhash>/<id>/meta.json           `Meta`, replaced atomically (tmp + rename)
 //!   <projhash>/<id>/lock                exclusive advisory lock held by the single writer
@@ -20,15 +21,20 @@ pub const max_blob_bytes: u64 = 1 << 30;
 /// Cap on bytes returned by one `readBlob`.
 const max_blob_read: usize = 1 << 30;
 
-/// `agent`: the primary agent of the last turn (M3b R10); empty in sessions of older versions.
-pub const Meta = struct { id: []const u8, project_root: []const u8, created_ms: i64, updated_ms: i64, title: []const u8 = "", model: []const u8 = "", agent: []const u8 = "" };
+/// `agent`: the primary agent of the last turn (M3b R10), or a child's agent; empty in sessions of
+/// older versions. `parent`: for a child (M3b R17), the session whose `task` call made it.
+pub const Meta = struct { id: []const u8, project_root: []const u8, created_ms: i64, updated_ms: i64, title: []const u8 = "", model: []const u8 = "", agent: []const u8 = "", parent: []const u8 = "" };
 
 /// One session in `Store.list`.
 pub const Summary = struct { id: []const u8, title: []const u8, updated_ms: i64 };
 /// Most `meta.json` files `Store.list` reads.
 pub const max_listed_metas = 1000;
 
-const IndexLine = struct { id: []const u8, project: []const u8, created_ms: i64 };
+/// `parent` and `agent` only on a child's line (M3b R17).
+const IndexLine = struct { id: []const u8, project: []const u8, created_ms: i64, parent: ?[]const u8 = null, agent: ?[]const u8 = null };
+
+/// What a child session records besides a session's usual fields.
+const ChildOf = struct { parent: []const u8, agent: []const u8, title: []const u8 };
 
 const Permissions = std.Io.File.Permissions;
 const file_perm: Permissions = if (@hasDecl(Permissions, "fromMode")) .fromMode(0o600) else .default_file;
@@ -105,6 +111,15 @@ pub const Store = struct {
     }
 
     pub fn create(self: *Store, project_root: []const u8, model: []const u8) !*Session {
+        return self.make(project_root, model, null);
+    }
+
+    /// M3b R17: a new session of the `task` call of `parent`, running `agent`, titled `title`.
+    pub fn createChild(self: *Store, project_root: []const u8, model: []const u8, parent: []const u8, agent: []const u8, title: []const u8) !*Session {
+        return self.make(project_root, model, .{ .parent = parent, .agent = agent, .title = title });
+    }
+
+    fn make(self: *Store, project_root: []const u8, model: []const u8, child: ?ChildOf) !*Session {
         var idbuf: [20]u8 = undefined;
         const id = shared.ids.newId(self.io, &idbuf);
         const dir_path = try self.sessionDir(self.gpa, project_root, id);
@@ -113,9 +128,92 @@ pub const Store = struct {
         const s = try Session.openAt(self.gpa, self.io, dir_path, id);
         errdefer s.close();
         const now = std.Io.Timestamp.now(self.io, .real).toMilliseconds();
-        try s.writeMeta(.{ .id = id, .project_root = project_root, .created_ms = now, .updated_ms = now, .model = model });
-        try self.appendIndex(.{ .id = id, .project = project_root, .created_ms = now });
+        var meta: Meta = .{ .id = id, .project_root = project_root, .created_ms = now, .updated_ms = now, .model = model };
+        var line: IndexLine = .{ .id = id, .project = project_root, .created_ms = now };
+        if (child) |c| {
+            meta.parent = c.parent;
+            meta.agent = c.agent;
+            meta.title = c.title;
+            line.parent = c.parent;
+            line.agent = c.agent;
+        }
+        try s.writeMeta(meta);
+        try self.appendIndex(line);
         return s;
+    }
+
+    /// M3b R18: the meta of the session `id` of the project, read directly; null when the id is
+    /// not valid, the session does not exist or its meta cannot be read. In `arena`.
+    pub fn childMeta(self: *Store, arena: std.mem.Allocator, project_root: []const u8, id: []const u8) !?Meta {
+        if (!validId(id)) return null;
+        const dir = try self.sessionDir(arena, project_root, id);
+        const path = try std.fs.path.join(arena, &.{ dir, "meta.json" });
+        const text = std.Io.Dir.cwd().readFileAlloc(self.io, path, arena, .limited(64 << 10)) catch |e| switch (e) {
+            error.OutOfMemory, error.Canceled => return e,
+            else => return null,
+        };
+        return std.json.parseFromSliceLeaky(Meta, arena, text, .{ .ignore_unknown_fields = true }) catch |e| switch (e) {
+            error.OutOfMemory => return e,
+            else => null,
+        };
+    }
+
+    /// M3b R18: the ids of the project's children of `parent` that run `agent`, by the index,
+    /// newest first, at most `max`. In `arena`.
+    pub fn children(self: *Store, arena: std.mem.Allocator, project_root: []const u8, parent: []const u8, agent: []const u8, max: usize) ![]const []const u8 {
+        const bytes = try self.readIndex() orelse return &.{};
+        defer self.gpa.free(bytes);
+        // Sorted newest first; never more than `max`.
+        var best: std.ArrayList([20]u8) = .empty;
+        defer best.deinit(self.gpa);
+        try best.ensureTotalCapacity(self.gpa, max + 1);
+        var lines = std.mem.splitScalar(u8, bytes, '\n');
+        while (lines.next()) |line| {
+            if (line.len == 0) continue;
+            const p = std.json.parseFromSlice(IndexLine, self.gpa, line, .{ .ignore_unknown_fields = true }) catch |e| switch (e) {
+                error.OutOfMemory => return e,
+                else => continue,
+            };
+            defer p.deinit();
+            const v = p.value;
+            if (!validId(v.id) or !std.mem.eql(u8, v.project, project_root)) continue;
+            if (!std.mem.eql(u8, v.parent orelse continue, parent) or !std.mem.eql(u8, v.agent orelse continue, agent)) continue;
+            var at = best.items.len;
+            while (at > 0 and std.mem.lessThan(u8, &best.items[at - 1], v.id)) at -= 1;
+            if (at == max) continue;
+            best.insertAssumeCapacity(at, v.id[0..20].*);
+            if (best.items.len > max) _ = best.pop();
+        }
+        const out = try arena.alloc([]const u8, best.items.len);
+        for (out, best.items) |*o, *id| o.* = try arena.dupe(u8, id);
+        return out;
+    }
+
+    /// The whole `index.jsonl`, at most `max_index_bytes`; null when there is none. Caller owns it.
+    fn readIndex(self: *Store) !?[]u8 {
+        const path = try std.fs.path.join(self.gpa, &.{ self.home, "sessions", "index.jsonl" });
+        defer self.gpa.free(path);
+        return std.Io.Dir.cwd().readFileAlloc(self.io, path, self.gpa, .limited(max_index_bytes)) catch |e| switch (e) {
+            error.FileNotFound => null,
+            else => e,
+        };
+    }
+
+    /// M3b R17: the ids of the project's children, by the index.
+    fn childIds(self: *Store, project_root: []const u8, out: *std.AutoHashMapUnmanaged([20]u8, void)) !void {
+        const bytes = try self.readIndex() orelse return;
+        defer self.gpa.free(bytes);
+        var lines = std.mem.splitScalar(u8, bytes, '\n');
+        while (lines.next()) |line| {
+            if (line.len == 0) continue;
+            const p = std.json.parseFromSlice(IndexLine, self.gpa, line, .{ .ignore_unknown_fields = true }) catch |e| switch (e) {
+                error.OutOfMemory => return e,
+                else => continue,
+            };
+            defer p.deinit();
+            if (p.value.parent == null or !validId(p.value.id) or !std.mem.eql(u8, p.value.project, project_root)) continue;
+            try out.put(self.gpa, p.value.id[0..20].*, {});
+        }
     }
 
     /// Opens an existing session for writing. `error.SessionInUse` if another writer
@@ -133,13 +231,8 @@ pub const Store = struct {
 
     /// Newest session id for `project_root` per `index.jsonl`, or null. Caller owns it.
     pub fn newest(self: *Store, gpa: std.mem.Allocator, project_root: []const u8) !?[]u8 {
-        const path = try std.fs.path.join(gpa, &.{ self.home, "sessions", "index.jsonl" });
-        defer gpa.free(path);
-        const bytes = std.Io.Dir.cwd().readFileAlloc(self.io, path, gpa, .limited(max_index_bytes)) catch |e| switch (e) {
-            error.FileNotFound => return null,
-            else => return e,
-        };
-        defer gpa.free(bytes);
+        const bytes = try self.readIndex() orelse return null;
+        defer self.gpa.free(bytes);
         var best: ?[]u8 = null;
         errdefer if (best) |b| gpa.free(b);
         var lines = std.mem.splitScalar(u8, bytes, '\n');
@@ -152,6 +245,8 @@ pub const Store = struct {
             defer p.deinit();
             if (!std.mem.eql(u8, p.value.project, project_root)) continue;
             if (!validId(p.value.id)) continue;
+            // M3b R17: `-c` never continues a child.
+            if (p.value.parent != null) continue;
             if (best == null or std.mem.lessThan(u8, best.?, p.value.id)) {
                 const dup = try gpa.dupe(u8, p.value.id);
                 if (best) |b| gpa.free(b);
@@ -172,12 +267,18 @@ pub const Store = struct {
         };
         defer dir.close(self.io);
 
+        // M3b R17: children go before the cap, so that they never push a parent out.
+        var children_ids: std.AutoHashMapUnmanaged([20]u8, void) = .empty;
+        defer children_ids.deinit(self.gpa);
+        try self.childIds(project_root, &children_ids);
+
         // Never more than twice the cap: when full, the older half goes.
         var ids: std.ArrayList([20]u8) = .empty;
         defer ids.deinit(self.gpa);
         var it = dir.iterate();
         while (try it.next(self.io)) |e| {
             if (!validId(e.name)) continue;
+            if (children_ids.contains(e.name[0..20].*)) continue;
             if (ids.items.len == 2 * self.max_listed_metas) keepNewest(&ids, self.max_listed_metas);
             try ids.append(self.gpa, e.name[0..20].*);
         }
@@ -203,6 +304,8 @@ pub const Store = struct {
                 error.OutOfMemory => return e,
                 else => continue,
             };
+            // A child whose index line is gone.
+            if (m.parent.len > 0) continue;
             // Equal times: the newer id, which came first, stays first.
             var at = best.items.len;
             while (at > 0 and best.items[at - 1].updated_ms < m.updated_ms) at -= 1;
@@ -236,7 +339,8 @@ pub const Store = struct {
         defer self.gpa.free(path);
         var out: std.Io.Writer.Allocating = .init(self.gpa);
         defer out.deinit();
-        try std.json.Stringify.value(line, .{}, &out.writer);
+        // A parent's line stays as it was before M3b.
+        try std.json.Stringify.value(line, .{ .emit_null_optional_fields = false }, &out.writer);
         try out.writer.writeByte('\n');
         // Blocking exclusive lock: concurrent cx processes append whole lines in turn.
         var f = try std.Io.Dir.cwd().createFile(self.io, path, .{ .truncate = false, .lock = .exclusive, .permissions = file_perm });
