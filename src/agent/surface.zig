@@ -4,9 +4,9 @@
 //! `subagent.Runner` wraps the turn's surface, so that the parent's reports and the children's
 //! forwarded ones (`onNoticeFn`, `onHookNoticeFn`, `onHookWarningFn`, `onCompactionUsageFn`,
 //! `onChildFn`) come one at a time under one lock. Children's `askPermissionFn` and asker calls
-//! come one at a time under another lock, and may overlap with those reports. Otherwise tool
-//! and permission callbacks run on the task that called `loop.runTurn`; `onEventFn` may run on
-//! the gateway's attempt task while `gw.run` streams.
+//! come one at a time in the order asked, by turns of their own, and may overlap with those
+//! reports. Otherwise tool and permission callbacks run on the task that called
+//! `loop.runTurn`; `onEventFn` may run on the gateway's attempt task while `gw.run` streams.
 const std = @import("std");
 const shared = @import("../shared/shared.zig");
 const gateway = @import("../gateway/gateway.zig");

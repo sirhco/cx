@@ -16,14 +16,64 @@ pub const Shared = struct {
     parent: agent.Surface,
     parent_session: *session.Session,
     /// Over the parent's questions: one child's question at a time, in the order asked (R23).
-    ask_mutex: std.Io.Mutex = .init,
+    ask_turns: AskTurns = .{},
     /// Over every other call a child makes on the parent's surface, which is not thread-safe.
-    /// Never held together with `ask_mutex`.
+    /// Never held together with a turn of `ask_turns`.
     notice_mutex: std.Io.Mutex = .init,
     /// Over appends to the parent's session (R27).
     log_mutex: std.Io.Mutex = .init,
     /// R23: a child's question had nobody to answer it.
     nobody: std.atomic.Value(bool) = .init(false),
+};
+
+/// R23: the parent's questions one at a time, in the order asked. A ticket counter under a
+/// mutex, as `TaskSlots`: `std.Io.Mutex` wakes any waiter and lets a newcomer go first.
+pub const AskTurns = struct {
+    mutex: std.Io.Mutex = .init,
+    cond: std.Io.Condition = .init,
+    // Under `mutex`:
+    next: u64 = 0,
+    /// The ticket that holds the turn, or the next one to get it.
+    serving: u64 = 0,
+    /// Bit i: ticket `serving + i` left while it waited (a cancel); `serving` moves past it.
+    gone: u64 = 0,
+
+    /// At most this many questions hold or wait for a turn; more wait for a ticket.
+    pub const max_waiting = 64;
+
+    /// Waits for this question's turn; `leave` ends it. `error.Canceled`: the task was
+    /// cancelled while it waited, and the question has no turn (later ones go on).
+    pub fn enter(a: *AskTurns, io: std.Io) error{Canceled}!void {
+        a.mutex.lockUncancelable(io);
+        defer a.mutex.unlock(io);
+        while (a.next - a.serving >= max_waiting) try a.cond.wait(io, &a.mutex);
+        const ticket = a.next;
+        a.next += 1;
+        a.cond.broadcast(io); // tests wait for tickets
+        while (a.serving != ticket) a.cond.wait(io, &a.mutex) catch |e| {
+            // Its turn may have come with the cancel: then it is passed on here.
+            a.gone |= @as(u64, 1) << @intCast(ticket - a.serving);
+            a.skipGone();
+            a.cond.broadcast(io);
+            return e;
+        };
+    }
+
+    pub fn leave(a: *AskTurns, io: std.Io) void {
+        a.mutex.lockUncancelable(io);
+        defer a.mutex.unlock(io);
+        a.serving += 1;
+        a.gone >>= 1;
+        a.skipGone();
+        a.cond.broadcast(io);
+    }
+
+    fn skipGone(a: *AskTurns) void {
+        while (a.gone & 1 != 0) {
+            a.serving += 1;
+            a.gone >>= 1;
+        }
+    }
 };
 
 /// The most bytes of a failure's message that a child keeps for its result.
@@ -120,8 +170,11 @@ pub const ChildSurface = struct {
         {
             c.shared.log_mutex.lockUncancelable(c.io);
             defer c.shared.log_mutex.unlock(c.io);
-            // A record that cannot be written is left out of `/cost` after a resume; the turn goes on.
-            c.shared.parent_session.append(.{ .usage = .of(record, model) }) catch {};
+            // A record that cannot be written is left out of `/cost` after a resume; the turn goes
+            // on. A cancel is not swallowed: it is requested again for the next cancel point.
+            c.shared.parent_session.append(.{ .usage = .of(record, model) }) catch |e| {
+                if (e == error.Canceled) c.io.recancel();
+            };
         }
         c.shared.notice_mutex.lockUncancelable(c.io);
         defer c.shared.notice_mutex.unlock(c.io);
@@ -133,8 +186,13 @@ pub const ChildSurface = struct {
         var with_label = q;
         with_label.label = c.label;
         const d = d: {
-            c.shared.ask_mutex.lockUncancelable(c.io);
-            defer c.shared.ask_mutex.unlock(c.io);
+            // A cancel while it waits for its turn denies, as the surface's contract asks of a
+            // cancelled wait; the cancel is requested again for the child's next cancel point.
+            c.shared.ask_turns.enter(c.io) catch {
+                c.io.recancel();
+                return .deny;
+            };
+            defer c.shared.ask_turns.leave(c.io);
             break :d c.shared.parent.askPermission(with_label);
         };
         if (d == .deny_noninteractive) c.shared.nobody.store(true, .release);
@@ -146,8 +204,8 @@ pub const ChildSurface = struct {
         const c = of(ctx);
         const text = try std.mem.concat(c.gpa, u8, &.{ c.label, question });
         defer c.gpa.free(text);
-        c.shared.ask_mutex.lockUncancelable(c.io);
-        defer c.shared.ask_mutex.unlock(c.io);
+        try c.shared.ask_turns.enter(c.io);
+        defer c.shared.ask_turns.leave(c.io);
         const got = try c.shared.parent.asker.?.ask(text, options);
         const own = try c.gpa.dupe(u8, got);
         c.gpa.free(c.answer);
@@ -397,20 +455,43 @@ test "M3b R23, R24: LockedSurface passes reports on under notice_mutex, question
     try T.expectEqualStrings("after the child", f.rec.notice());
 }
 
-test "M3b R23: two children ask one after the other, each with its own answer" {
+/// Waits until `n` questions have taken a ticket (10 s at most: only against a hang).
+fn waitTickets(a: *AskTurns, n: u64) void {
+    a.mutex.lockUncancelable(T.io);
+    defer a.mutex.unlock(T.io);
+    while (a.next < n) a.cond.waitTimeout(T.io, &a.mutex, .{ .duration = .{ .raw = .fromSeconds(10), .clock = .awake } }) catch return;
+}
+
+test "M3b R23: three children ask one at a time, in the order asked, each with its own answer" {
     const f = try Fixture.init();
     defer f.deinit();
     const Asker = struct {
         mutex: std.Io.Mutex = .init,
         inside: u32 = 0,
         most: u32 = 0,
+        /// The questions in the order they reached the parent.
+        seen: [3][64]u8 = undefined,
+        seen_len: [3]usize = .{ 0, 0, 0 },
+        n: usize = 0,
+        /// The first question is in; it answers once `release` is set.
+        first_in: std.Io.Event = .unset,
+        release: std.Io.Event = .unset,
         buf: [64]u8 = undefined,
         fn ask(ctx: *anyopaque, q: []const u8, _: []const []const u8) anyerror![]const u8 {
             const self: *@This() = @ptrCast(@alignCast(ctx));
             self.mutex.lockUncancelable(T.io);
             self.inside += 1;
             self.most = @max(self.most, self.inside);
+            const k = self.n;
+            self.n += 1;
+            const len = @min(q.len, 64);
+            @memcpy(self.seen[k][0..len], q[0..len]);
+            self.seen_len[k] = len;
             self.mutex.unlock(T.io);
+            if (k == 0) {
+                self.first_in.set(T.io);
+                try self.release.wait(T.io);
+            }
             // The answer lives here until the next question, as the UI's does.
             const n = @min(q.len, self.buf.len);
             @memcpy(self.buf[0..n], q[0..n]);
@@ -423,11 +504,10 @@ test "M3b R23: two children ask one after the other, each with its own answer" {
     var asker: Asker = .{};
     f.rec.asker = .{ .ctx = &asker, .askFn = Asker.ask };
     f.shared.parent = f.rec.get();
-    var a1 = f.child();
-    defer a1.deinit();
-    var a2 = f.child();
-    a2.label = "general · Fix y: ";
-    defer a2.deinit();
+    var cs: [3]ChildSurface = .{ f.child(), f.child(), f.child() };
+    cs[1].label = "general · Fix y: ";
+    cs[2].label = "plan · Plan z: ";
+    defer for (&cs) |*c| c.deinit();
     const One = struct {
         fn run(c: *ChildSurface, out: *[64]u8, len: *usize) void {
             const got = c.surface().asker.?.ask("Which?", &.{}) catch return;
@@ -435,13 +515,59 @@ test "M3b R23: two children ask one after the other, each with its own answer" {
             len.* = got.len;
         }
     };
-    var outs: [2][64]u8 = undefined;
-    var lens: [2]usize = .{ 0, 0 };
+    var outs: [3][64]u8 = undefined;
+    var lens: [3]usize = .{ 0, 0, 0 };
     var group: std.Io.Group = .init;
-    try group.concurrent(T.io, One.run, .{ &a1, &outs[0], &lens[0] });
-    try group.concurrent(T.io, One.run, .{ &a2, &outs[1], &lens[1] });
+    defer group.cancel(T.io);
+    // The first holds the turn while the other two ask, in this order.
+    try group.concurrent(T.io, One.run, .{ &cs[0], &outs[0], &lens[0] });
+    try asker.first_in.wait(T.io);
+    try group.concurrent(T.io, One.run, .{ &cs[1], &outs[1], &lens[1] });
+    waitTickets(&f.shared.ask_turns, 2);
+    try group.concurrent(T.io, One.run, .{ &cs[2], &outs[2], &lens[2] });
+    waitTickets(&f.shared.ask_turns, 3);
+    asker.release.set(T.io);
     try group.await(T.io);
     try T.expectEqual(@as(u32, 1), asker.most);
-    try T.expectEqualStrings("explore · Find x: Which?", outs[0][0..lens[0]]);
-    try T.expectEqualStrings("general · Fix y: Which?", outs[1][0..lens[1]]);
+    const want = [_][]const u8{ "explore · Find x: Which?", "general · Fix y: Which?", "plan · Plan z: Which?" };
+    try T.expectEqual(@as(usize, 3), asker.n);
+    for (want, 0..) |w, k| {
+        try T.expectEqualStrings(w, asker.seen[k][0..asker.seen_len[k]]);
+        try T.expectEqualStrings(w, outs[k][0..lens[k]]);
+    }
+}
+
+const Enter = struct {
+    fn one(a: *AskTurns) error{Canceled}!void {
+        try a.enter(T.io);
+        a.leave(T.io);
+    }
+};
+
+test "M3b R23: a question cancelled while it waits leaves its place, and the next one goes on" {
+    var a: AskTurns = .{};
+    try a.enter(T.io);
+    var f1 = try T.io.concurrent(Enter.one, .{&a});
+    waitTickets(&a, 2);
+    var f2 = try T.io.concurrent(Enter.one, .{&a});
+    waitTickets(&a, 3);
+    try T.expectError(error.Canceled, f1.cancel(T.io));
+    a.leave(T.io);
+    try f2.await(T.io);
+    try T.expectEqual(a.next, a.serving);
+    try T.expectEqual(@as(u64, 0), a.gone);
+}
+
+test "M3b R23: a cancel that comes with a question's turn passes the turn on" {
+    var a: AskTurns = .{};
+    try a.enter(T.io);
+    var f1 = try T.io.concurrent(Enter.one, .{&a});
+    waitTickets(&a, 2);
+    // The turn and the cancel race: either way nobody is left holding the turn.
+    a.leave(T.io);
+    f1.cancel(T.io) catch {};
+    try T.expectEqual(a.next, a.serving);
+    try T.expectEqual(@as(u64, 0), a.gone);
+    try a.enter(T.io);
+    a.leave(T.io);
 }
