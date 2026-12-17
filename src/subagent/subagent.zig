@@ -9,6 +9,8 @@ pub const Running = @import("running.zig").Running;
 pub const list_cmd = @import("list_cmd.zig");
 pub const title = @import("title.zig");
 pub const task_tool = @import("task_tool.zig");
+pub const Runner = @import("runner.zig").Runner;
+pub const RunnerOptions = @import("runner.zig").Options;
 pub const Agent = defs.Agent;
 pub const max_children = defs.max_children;
 pub const max_tasks_per_turn = defs.max_tasks_per_turn;
@@ -30,4 +32,6 @@ test {
     _ = @import("slots.zig");
     _ = @import("offer.zig");
     _ = @import("child_surface.zig");
+    _ = @import("runner.zig");
+    _ = @import("runner_test.zig");
 }

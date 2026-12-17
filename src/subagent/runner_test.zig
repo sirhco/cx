@@ -1,0 +1,410 @@
+//! The runner (M3b R15–R22, R25, R27, R34) through real parent and child turns on the fake
+//! provider: one script serves both, and a child's steps are chosen by `match` on its prompt.
+const std = @import("std");
+const shared = @import("../shared/shared.zig");
+const agent = @import("../agent/agent.zig");
+const tools = @import("../tools/tools.zig");
+const permissions = @import("../permissions/permissions.zig");
+const session = @import("../session/session.zig");
+const defs = @import("defs.zig");
+const discover = @import("discover.zig");
+const task_tool = @import("task_tool.zig");
+const Runner = @import("runner.zig").Runner;
+const LoopHarness = agent.test_loop.LoopHarness;
+const chat = shared.chat;
+
+const gpa = std.testing.allocator;
+
+const small: defs.Agent = .{ .name = "small", .description = "Small jobs", .model = "fake/small" };
+const no_edit: defs.Agent = .{ .name = "noedit", .description = "Changes nothing", .mode = .primary, .rules = &.{.{ .tool = .edit, .action = .deny }} };
+const agents = defs.builtins ++ [_]defs.Agent{ small, no_edit };
+
+const Rig = struct {
+    h: *LoopHarness,
+    set: discover.Set,
+    runner: Runner = undefined,
+
+    fn init(script: []const u8, max_steps: u32) !*Rig {
+        const r = try gpa.create(Rig);
+        errdefer gpa.destroy(r);
+        r.* = .{ .h = try LoopHarness.init(script, max_steps, &.{}), .set = .{ .arena = .init(gpa), .agents = &agents } };
+        const a = r.h.history_arena.allocator();
+        const list = try std.mem.concat(a, tools.Tool, &.{ tools.builtin(&.{}), &.{try task_tool.tool(a, &r.set)} });
+        r.h.registry = tools.Registry.init(list);
+        return r;
+    }
+
+    /// After the test has set the surface up: the runner reads it.
+    fn attach(r: *Rig, parent: []const u8) !*agent.Turn {
+        const t = r.h.turn();
+        try r.runner.init(gpa, t, .{ .store = &r.h.store, .agents = &r.set, .parent = r.set.get(parent).?, .max_steps = r.h.cfg.max_steps });
+        return t;
+    }
+
+    fn deinit(r: *Rig) void {
+        r.runner.deinit();
+        r.h.deinit();
+        r.set.deinit();
+        gpa.destroy(r);
+    }
+
+    /// The tool results of the parent's history, in order.
+    fn results(r: *Rig) ![]const []const u8 {
+        var out: std.ArrayList([]const u8) = .empty;
+        for (r.h.history.items) |m| if (m.tool_result) |res| try out.append(r.h.history_arena.allocator(), res.content);
+        return out.items;
+    }
+
+    /// The task id in a result.
+    fn idOf(result: []const u8) []const u8 {
+        const start = "task_id: ".len;
+        return result[start .. start + 20];
+    }
+
+    fn childLog(r: *Rig, id: []const u8) ![]u8 {
+        const s = try r.h.store.open(r.h.root, id);
+        defer s.close();
+        const bytes = try s.logBytes(gpa);
+        defer gpa.free(bytes);
+        return r.h.history_arena.allocator().dupe(u8, bytes);
+    }
+
+    /// The fake log's request lines whose last user message contains `needle`.
+    fn requests(r: *Rig, needle: []const u8) ![]const std.json.Value {
+        const a = r.h.history_arena.allocator();
+        var out: std.ArrayList(std.json.Value) = .empty;
+        var lines = std.mem.splitScalar(u8, try r.h.readFakeLog(), '\n');
+        while (lines.next()) |line| {
+            if (line.len == 0) continue;
+            const v = try std.json.parseFromSliceLeaky(std.json.Value, a, line, .{});
+            const last = v.object.get("last_user") orelse continue;
+            if (std.mem.indexOf(u8, last.string, needle) != null) try out.append(a, v);
+        }
+        return out.items;
+    }
+};
+
+inline fn taskCall(comptime description: []const u8, comptime prompt: []const u8, comptime name: []const u8) []const u8 {
+    return "{\"name\":\"task\",\"args\":{\"description\":\"" ++ description ++ "\",\"prompt\":\"" ++ prompt ++ "\",\"agent\":\"" ++ name ++ "\"}}";
+}
+
+fn has(hay: []const u8, needle: []const u8) bool {
+    return std.mem.indexOf(u8, hay, needle) != null;
+}
+
+test "M3b R16, R17, R19, R27: a child runs a turn of its own; the parent gets its result and its cost" {
+    const r = try Rig.init(
+        "{\"tool_calls\":[" ++ taskCall("Find a", "job-a: look", "small") ++ "]}\n" ++
+            "{\"match\":\"job-a\",\"text\":\"found a\",\"usage\":{\"input_tokens\":5,\"output_tokens\":2}}\n" ++
+            "{\"text\":\"all done\"}\n",
+        10,
+    );
+    defer r.deinit();
+    const res = try agent.runTurn(try r.attach("build"), "go");
+    try std.testing.expectEqual(agent.TurnResult.Status.done, res.status);
+    const got = try r.results();
+    try std.testing.expectEqual(@as(usize, 1), got.len);
+    const id = Rig.idOf(got[0]);
+    try std.testing.expectEqualStrings(try std.fmt.allocPrint(r.h.history_arena.allocator(), "task_id: {s}\nagent: small\nstatus: done\n\nfound a", .{id}), got[0]);
+    // R17: the child's session, its meta and its own log.
+    const meta = (try r.h.store.childMeta(r.h.history_arena.allocator(), r.h.root, id)).?;
+    try std.testing.expectEqualStrings(r.h.sess.id, meta.parent);
+    try std.testing.expectEqualStrings("small", meta.agent);
+    try std.testing.expectEqualStrings("Find a", meta.title);
+    const log = try r.childLog(id);
+    try std.testing.expect(has(log, "\"turn_start\":{\"model\":\"fake/small\"}") and has(log, "job-a: look") and has(log, "found a") and has(log, "\"turn_end\":{\"status\":\"done\"}"));
+    // R19: the child's request uses its model and offers no `task`. The fake log has the model
+    // without its provider.
+    const reqs = try r.requests("job-a");
+    try std.testing.expectEqual(@as(usize, 1), reqs.len);
+    try std.testing.expectEqualStrings("small", reqs[0].object.get("model").?.string);
+    for (reqs[0].object.get("tools").?.array.items) |n| try std.testing.expect(!std.mem.eql(u8, n.string, "task"));
+    // R27: the parent's session has the child's usage with the child's model; the surface counted it.
+    const parent_log = try r.h.sessionLog();
+    try std.testing.expect(has(parent_log, "\"input_tokens\":5") and has(parent_log, "\"model\":\"fake/small\""));
+    try std.testing.expect(r.h.surface_state.compaction_charges >= 1);
+    // The parent's history has none of the child's messages.
+    for (r.h.history.items) |m| if (m.tool_result == null) try std.testing.expect(!has(m.text, "found a"));
+}
+
+test "M3b R22: five children: results in call order, slots in ticket order" {
+    const r = try Rig.init(
+        "{\"tool_calls\":[" ++ taskCall("One", "job-1", "small") ++ "," ++ taskCall("Two", "job-2", "small") ++ "," ++ taskCall("Three", "job-3", "small") ++ "," ++ taskCall("Four", "job-4", "small") ++ "," ++ taskCall("Five", "job-5", "small") ++ "]}\n" ++
+            "{\"match\":\"job-5\",\"text\":\"r5\"}\n{\"match\":\"job-4\",\"text\":\"r4\"}\n{\"match\":\"job-3\",\"text\":\"r3\"}\n{\"match\":\"job-2\",\"text\":\"r2\"}\n{\"match\":\"job-1\",\"text\":\"r1\"}\n" ++
+            "{\"text\":\"all done\"}\n",
+        10,
+    );
+    defer r.deinit();
+    _ = try agent.runTurn(try r.attach("build"), "go");
+    const got = try r.results();
+    try std.testing.expectEqual(@as(usize, 5), got.len);
+    for (got, [_][]const u8{ "r1", "r2", "r3", "r4", "r5" }) |text, want| {
+        try std.testing.expect(std.mem.endsWith(u8, text, want));
+        try std.testing.expect(has(text, "\nstatus: done\n\n"));
+    }
+    try std.testing.expectEqualSlices(u32, &.{ 0, 1, 2, 3, 4 }, r.runner.slots.order[0..r.runner.slots.order_len]);
+    try std.testing.expectEqual(@as(u32, 0), r.runner.slots.running);
+}
+
+test "M3b R15, R34: refused calls are failed results and the turn goes on; the 33rd task is refused" {
+    var calls: std.ArrayList(u8) = .empty;
+    defer calls.deinit(gpa);
+    try calls.appendSlice(gpa, "{\"tool_calls\":[" ++ taskCall("Bad", "x", "plan") ++
+        ",{\"name\":\"task\",\"args\":{\"description\":\"Tree\",\"prompt\":\"x\",\"agent\":\"small\",\"worktree\":true}}");
+    // `match` is a substring test: `job-n01;` cannot match `job-n10;`.
+    for (0..33) |i| try calls.print(gpa, ",{{\"name\":\"task\",\"args\":{{\"description\":\"N{d:0>2}\",\"prompt\":\"job-n{d:0>2};\",\"agent\":\"small\"}}}}", .{ i, i });
+    try calls.appendSlice(gpa, "]}\n");
+    for (0..32) |i| try calls.print(gpa, "{{\"match\":\"job-n{d:0>2};\",\"text\":\"ok\"}}\n", .{i});
+    try calls.appendSlice(gpa, "{\"text\":\"all done\"}\n");
+    const r = try Rig.init(calls.items, 10);
+    defer r.deinit();
+    const res = try agent.runTurn(try r.attach("build"), "go");
+    try std.testing.expectEqual(agent.TurnResult.Status.done, res.status);
+    const got = try r.results();
+    try std.testing.expectEqual(@as(usize, 35), got.len);
+    try std.testing.expectEqualStrings("agent \"plan\" cannot run as a task; available: explore, general, small", got[0]);
+    try std.testing.expectEqualStrings(task_tool.worktree_text, got[1]);
+    for (got[2..34]) |text| try std.testing.expect(has(text, "status: done"));
+    try std.testing.expectEqualStrings(task_tool.too_many_text, got[34]);
+    try std.testing.expectEqual(@as(usize, 32), r.runner.slots.order_len);
+}
+
+test "M3b R18: task_id continues the agent's task; a wrong one lists the valid ids; the same id twice is still running" {
+    const turn_one = "{\"tool_calls\":[" ++ taskCall("First", "job-x one", "small") ++ "]}\n" ++
+        "{\"match\":\"job-x one\",\"text\":\"first answer\"}\n" ++
+        "{\"text\":\"turn one done\"}\n";
+    const r = try Rig.init(turn_one, 10);
+    defer r.deinit();
+    _ = try agent.runTurn(try r.attach("build"), "go");
+    const id = try r.h.history_arena.allocator().dupe(u8, Rig.idOf((try r.results())[0]));
+    r.runner.deinit();
+    // Turn two: the same task twice, a wrong agent and a made-up id.
+    const a = r.h.history_arena.allocator();
+    const script = try std.fmt.allocPrint(a, "{s}{{\"tool_calls\":[" ++
+        "{{\"name\":\"task\",\"args\":{{\"description\":\"Again\",\"prompt\":\"job-x two\",\"agent\":\"small\",\"task_id\":\"{s}\"}}}}," ++
+        "{{\"name\":\"task\",\"args\":{{\"description\":\"Again\",\"prompt\":\"job-x three\",\"agent\":\"small\",\"task_id\":\"{s}\"}}}}," ++
+        "{{\"name\":\"task\",\"args\":{{\"description\":\"Other\",\"prompt\":\"p\",\"agent\":\"general\",\"task_id\":\"{s}\"}}}}," ++
+        "{{\"name\":\"task\",\"args\":{{\"description\":\"Bad\",\"prompt\":\"p\",\"agent\":\"small\",\"task_id\":\"../../x\"}}}}" ++
+        "]}}\n{{\"match\":\"job-x two\",\"text\":\"second answer\"}}\n{{\"text\":\"turn two done\"}}\n", .{ turn_one, id, id, id });
+    try r.h.tmp.dir.writeFile(r.h.io, .{ .sub_path = "script.jsonl", .data = script });
+    // Only turn two's results from here on.
+    r.h.history.clearRetainingCapacity();
+    _ = try agent.runTurn(try r.attach("build"), "go on");
+    const got = try r.results();
+    try std.testing.expectEqual(@as(usize, 4), got.len);
+    try std.testing.expectEqualStrings(try std.fmt.allocPrint(a, "task_id: {s}\nagent: small\nstatus: done\n\nsecond answer", .{id}), got[0]);
+    try std.testing.expectEqualStrings(try std.fmt.allocPrint(a, "task {s} is still running", .{id}), got[1]);
+    try std.testing.expectEqualStrings(try std.fmt.allocPrint(a, "task_id {s} is not a task of agent general in this session; valid: none", .{id}), got[2]);
+    try std.testing.expectEqualStrings(try std.fmt.allocPrint(a, "task_id <invalid id> is not a task of agent small in this session; valid: {s}", .{id}), got[3]);
+    // The child's second turn saw its first: its request carries the earlier answer.
+    const reqs = try r.requests("job-x two");
+    try std.testing.expectEqual(@as(usize, 1), reqs.len);
+    const history = reqs[0].object.get("history").?.array.items;
+    var saw = false;
+    for (history) |m| saw = saw or std.mem.eql(u8, m.object.get("text").?.string, "first answer");
+    try std.testing.expect(saw);
+    const log = try r.childLog(id);
+    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, log, "\"turn_start\""));
+}
+
+test "M3b R20, R21: a child gets what both agents allow; its approval is the parent's" {
+    const r = try Rig.init(
+        "{\"tool_calls\":[" ++ taskCall("Make", "job-m", "general") ++ "]}\n" ++
+            "{\"match\":\"job-m\",\"tool_calls\":[{\"name\":\"write\",\"args\":{\"path\":\"w.txt\",\"content\":\"x\"}},{\"name\":\"shell\",\"args\":{\"command\":\"touch s.txt\"}}]}\n" ++
+            "{\"match\":\"job-m\",\"text\":\"tried\"}\n" ++
+            "{\"text\":\"all done\"}\n",
+        10,
+    );
+    defer r.deinit();
+    r.h.surface_state.decision = .allow_project;
+    _ = try agent.runTurn(try r.attach("noedit"), "go");
+    // `write`: closed by the parent's deny without a pattern (R21). `shell`: asked, with the label.
+    try std.testing.expectError(error.FileNotFound, r.h.repoFile("w.txt"));
+    _ = try r.h.repoFile("s.txt");
+    try std.testing.expectEqualStrings("general · Make: ", r.h.surface_state.label());
+    try std.testing.expectEqualStrings("shell", r.h.surface_state.askedName());
+    const id = Rig.idOf((try r.results())[0]);
+    try std.testing.expect(has(try r.childLog(id), "tool 'write' is not available to agent general"));
+    // R20: the approval is stored where the parent's would be.
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    try std.testing.expectEqual(@as(usize, 1), (try r.h.permissions.policy(arena.allocator())).project_approvals.len);
+}
+
+test "M3b R16, R19: the child's step cap gives step limit; its failure gives failed with the reason" {
+    const r = try Rig.init(
+        "{\"tool_calls\":[" ++ taskCall("Loop", "job-l", "small") ++ "," ++ taskCall("Fail", "job-f", "small") ++ "]}\n" ++
+            "{\"match\":\"job-l\",\"tool_calls\":[{\"name\":\"glob\",\"args\":{\"pattern\":\"*\"}}]}\n" ++
+            "{\"match\":\"job-l\",\"tool_calls\":[{\"name\":\"glob\",\"args\":{\"pattern\":\"*\"}}]}\n" ++
+            "{\"match\":\"job-f\",\"fail\":{\"status\":400,\"body\":\"bad request\"}}\n" ++
+            "{\"text\":\"all done\"}\n",
+        2,
+    );
+    defer r.deinit();
+    const res = try agent.runTurn(try r.attach("build"), "go");
+    try std.testing.expectEqual(agent.TurnResult.Status.done, res.status);
+    const got = try r.results();
+    try std.testing.expect(has(got[0], "\nstatus: step limit\n\n" ++ task_tool.no_final_text));
+    try std.testing.expect(has(got[1], "\nstatus: failed\nerror: ") and (has(got[1], "400") or has(got[1], "bad request")));
+    try std.testing.expect(std.mem.endsWith(u8, got[1], "\n\n" ++ task_tool.no_final_text));
+    try std.testing.expectEqual(chat.ToolStatus.failed, r.h.history.items[3].tool_result.?.status);
+}
+
+/// Set by the test that cancels on a question.
+var cancel_on_ask: ?*std.atomic.Value(bool) = null;
+
+fn askThenCancel(_: *anyopaque, _: agent.Ask) agent.Decision {
+    cancel_on_ask.?.store(true, .release);
+    return .deny;
+}
+
+test "M3b R25: a cancel stops the running child; a waiting one never starts and logs a cancelled turn" {
+    const r = try Rig.init(
+        "{\"tool_calls\":[" ++ taskCall("Ask", "job-c1", "general") ++ "," ++ taskCall("Wait", "job-c2", "general") ++ "]}\n" ++
+            "{\"match\":\"job-c1\",\"tool_calls\":[{\"name\":\"shell\",\"args\":{\"command\":\"touch c.txt\"}}]}\n" ++
+            "{\"match\":\"job-c1\",\"text\":\"never\"}\n" ++
+            "{\"match\":\"job-c2\",\"text\":\"never\"}\n" ++
+            "{\"text\":\"never\"}\n",
+        10,
+    );
+    defer r.deinit();
+    const t = try r.attach("build");
+    // One slot: the second child waits until the first has ended.
+    r.runner.slots.max = 1;
+    cancel_on_ask = &r.h.cancel;
+    defer cancel_on_ask = null;
+    r.runner.shared.parent.askPermissionFn = askThenCancel;
+    const res = try agent.runTurn(t, "go");
+    try std.testing.expectEqual(agent.TurnResult.Status.cancelled, res.status);
+    const got = try r.results();
+    try std.testing.expectEqual(@as(usize, 2), got.len);
+    for (got) |text| try std.testing.expect(has(text, "\nstatus: cancelled\n"));
+    try std.testing.expectEqualSlices(u32, &.{0}, r.runner.slots.order[0..r.runner.slots.order_len]);
+    try std.testing.expectEqual(@as(usize, 0), (try r.requests("job-c2")).len);
+    for (got) |text| {
+        const log = try r.childLog(Rig.idOf(text));
+        try std.testing.expect(std.mem.endsWith(u8, log, "{\"turn_end\":{\"status\":\"cancelled\"}}\n"));
+    }
+    try std.testing.expect(has(try r.childLog(Rig.idOf(got[1])), "job-c2"));
+}
+
+test "M3b R23: nobody to answer a child's question: the parent's turn is denied_noninteractive" {
+    const r = try Rig.init(
+        "{\"tool_calls\":[" ++ taskCall("Ask", "job-q", "general") ++ "]}\n" ++
+            "{\"match\":\"job-q\",\"tool_calls\":[{\"name\":\"shell\",\"args\":{\"command\":\"touch q.txt\"}}]}\n" ++
+            "{\"match\":\"job-q\",\"text\":\"could not\"}\n" ++
+            "{\"text\":\"parent done\"}\n",
+        10,
+    );
+    defer r.deinit();
+    r.h.surface_state.decision = .deny_noninteractive;
+    r.h.surface_state.interactive = false;
+    const res = try agent.runTurn(try r.attach("build"), "go");
+    try std.testing.expectEqual(agent.TurnResult.Status.denied_noninteractive, res.status);
+    try std.testing.expect(has((try r.results())[0], "\nstatus: done\n"));
+    try std.testing.expectError(error.FileNotFound, r.h.repoFile("q.txt"));
+}
+
+test "M3b R22: arguments the registry would refuse take no ticket; a prepared call that never ran gives its ticket back" {
+    const r = try Rig.init("{\"match\":\"job-b\",\"text\":\"b done\"}\n", 10);
+    defer r.deinit();
+    const t = try r.attach("build");
+    const s = t.spawner.?;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // Over the registry's cap: refused in `prepare`, before a ticket.
+    const big = try a.alloc(u8, tools.max_args_bytes + 1);
+    @memset(big, ' ');
+    try std.testing.expectEqualStrings("invalid arguments: larger than 8388608 bytes", (try s.prepare(a, .{ .id = "big", .name = "task", .args_json = big })).?);
+    try std.testing.expectEqual(@as(u32, 0), r.runner.slots.next_ticket);
+    // `a` gets ticket 0 and never runs (as when the registry refuses it); `b` gets ticket 1.
+    try std.testing.expectEqual(null, try s.prepare(a, .{ .id = "a", .name = "task", .args_json = "{\"description\":\"A\",\"prompt\":\"job-a\",\"agent\":\"small\"}" }));
+    try std.testing.expectEqual(null, try s.prepare(a, .{ .id = "b", .name = "task", .args_json = "{\"description\":\"B\",\"prompt\":\"job-b\",\"agent\":\"small\"}" }));
+    r.runner.slots.max = 1;
+    s.finished("a");
+    // Without `finished("a")`, `b` would wait for ticket 0 forever.
+    var ctx = agent.loop.context(t, a);
+    ctx.call_id = "b";
+    const out = try s.run(&ctx);
+    try std.testing.expect(std.mem.endsWith(u8, out.text, "\nstatus: done\n\nb done"));
+    s.finished("b"); // ran: nothing more happens
+    try std.testing.expectEqualSlices(u32, &.{1}, r.runner.slots.order[0..r.runner.slots.order_len]);
+}
+
+test "M3b R16: a 2 MiB final text is capped in the parent's result and stored in the parent's session" {
+    var script: std.ArrayList(u8) = .empty;
+    defer script.deinit(gpa);
+    try script.appendSlice(gpa, "{\"tool_calls\":[" ++ taskCall("Big", "job-big", "small") ++ "]}\n{\"match\":\"job-big\",\"text\":\"");
+    try script.appendNTimes(gpa, 'x', 2 << 20);
+    try script.appendSlice(gpa, "\"}\n{\"text\":\"all done\"}\n");
+    const r = try Rig.init(script.items, 10);
+    defer r.deinit();
+    _ = try agent.runTurn(try r.attach("build"), "go");
+    const got = (try r.results())[0];
+    try std.testing.expect(got.len < 64 * 1024);
+    try std.testing.expect(std.mem.startsWith(u8, got, "task_id: "));
+    const handle = tools.outputHandle(got).?;
+    try std.testing.expect((try r.h.sess.blobSize(handle)) > 2 << 20);
+}
+
+test "M3b R19: a child's todos and read files are its own" {
+    const r = try Rig.init(
+        "{\"tool_calls\":[" ++ taskCall("Note", "job-own", "general") ++ "]}\n" ++
+            "{\"match\":\"job-own\",\"tool_calls\":[{\"name\":\"todo\",\"args\":{\"todos\":[{\"content\":\"child item\",\"status\":\"pending\"}]}},{\"name\":\"read\",\"args\":{\"path\":\"a.txt\"}}]}\n" ++
+            "{\"match\":\"job-own\",\"text\":\"noted\"}\n" ++
+            "{\"text\":\"all done\"}\n",
+        10,
+    );
+    defer r.deinit();
+    try r.h.tmp.dir.writeFile(r.h.io, .{ .sub_path = "repo/a.txt", .data = "hello\n" });
+    _ = try agent.runTurn(try r.attach("build"), "go");
+    const log = try r.childLog(Rig.idOf((try r.results())[0]));
+    try std.testing.expect(has(log, "child item") and has(log, "hello"));
+    try std.testing.expectEqual(@as(usize, 0), r.h.tool_state.todos.items.items.len);
+    try std.testing.expectEqual(@as(u32, 0), r.h.tool_state.reads.map.count());
+}
+
+test "M3b R19: a child's background shell is stopped when the child ends" {
+    const r = try Rig.init(
+        "{\"tool_calls\":[" ++ taskCall("Bg", "job-bg", "general") ++ "]}\n" ++
+            "{\"match\":\"job-bg\",\"tool_calls\":[{\"name\":\"shell\",\"args\":{\"command\":\"echo $$ > bg.pid && exec sleep 30\",\"background\":true}}]}\n" ++
+            // Waits (10 s at most) until the job has written its pid: then it surely runs.
+            "{\"match\":\"job-bg\",\"tool_calls\":[{\"name\":\"shell\",\"args\":{\"command\":\"i=0; while [ ! -s bg.pid ] && [ $i -lt 1000 ]; do sleep 0.01; i=$((i+1)); done; cat bg.pid\"}}]}\n" ++
+            "{\"match\":\"job-bg\",\"text\":\"started\"}\n" ++
+            "{\"text\":\"all done\"}\n",
+        10,
+    );
+    defer r.deinit();
+    try r.h.env.put("PATH", "/usr/bin:/bin");
+    _ = try agent.runTurn(try r.attach("build"), "go");
+    const text = try r.h.repoFile("bg.pid");
+    const pid = try std.fmt.parseInt(std.posix.pid_t, std.mem.trim(u8, text, " \n"), 10);
+    // The child's `tools.State.deinit` killed the job's group: it is gone within 2 s.
+    // As the e2e harness's `groupGoneWithin`: signal 0 to the group until it is not found.
+    var gone = false;
+    for (0..200) |_| {
+        std.posix.kill(-pid, @fromBackingInt(@intCast(0))) catch |e| switch (e) {
+            error.ProcessNotFound => {
+                gone = true;
+                break;
+            },
+            else => {},
+        };
+        try std.testing.io.sleep(.fromMilliseconds(10), .awake);
+    }
+    try std.testing.expect(gone);
+    // The parent's own state never had the job.
+    try std.testing.expectEqual(@as(usize, 0), r.h.tool_state.shells.jobs.items.len);
+}
+
+test "M3b R14: a parent that may start nothing is not offered task" {
+    const r = try Rig.init("{\"text\":\"hi\"}\n", 10);
+    defer r.deinit();
+    const lone: defs.Agent = .{ .name = "lone", .mode = .primary, .tools = .{ .tasks = .{ .only = &.{"nobody"} } } };
+    const t = r.h.turn();
+    try r.runner.init(gpa, t, .{ .store = &r.h.store, .agents = &r.set, .parent = &lone, .max_steps = 10 });
+    _ = try agent.runTurn(t, "go");
+    const reqs = try r.requests("go");
+    for (reqs[0].object.get("tools").?.array.items) |n| try std.testing.expect(!std.mem.eql(u8, n.string, "task"));
+}
