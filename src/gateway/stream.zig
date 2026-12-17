@@ -89,7 +89,9 @@ pub const Gateway = struct {
     /// left behind as an orphan. Below the 500 ms a cancelled turn has to stop in (R15).
     abandon_grace_ms: u64 = 250,
     before_request: ?Hook = null,
+    /// Under `orphans_mutex`: several turns (M3b children) run requests at once.
     orphans: std.ArrayList(*Attempt) = .empty,
+    orphans_mutex: std.Io.Mutex = .init,
 
     pub fn init(gpa: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.Map, cfg: *const config.Config, net_client: *net.Client, creds: *auth.credentials.Credentials) Gateway {
         return .{ .gpa = gpa, .io = io, .env = env, .cfg = cfg, .net = net_client, .creds = creds };
@@ -105,6 +107,8 @@ pub const Gateway = struct {
     /// Whether `deinit` would have to wait.
     pub fn busy(self: *Gateway) bool {
         self.reapFinishedOrphans();
+        self.orphans_mutex.lockUncancelable(self.io);
+        defer self.orphans_mutex.unlock(self.io);
         return self.orphans.items.len > 0;
     }
 
@@ -183,10 +187,10 @@ pub const Gateway = struct {
                 .ok => .ok,
                 .cancelled => .cancelled,
                 .http => |h| blk: {
-                    const kind = recovery.classifyStatus(h.status, h.body);
+                    const kind = recovery.classifyStatus(h.status, h.body());
                     if (kind == .auth_expired) self.creds.invalidate(prov.id, "");
-                    const message = if (h.body.len > 0)
-                        std.fmt.bufPrint(msg_buf, "HTTP {d}: {s}", .{ h.status, h.body })
+                    const message = if (h.body().len > 0)
+                        std.fmt.bufPrint(msg_buf, "HTTP {d}: {s}", .{ h.status, h.body() })
                     else
                         std.fmt.bufPrint(msg_buf, "HTTP {d}", .{h.status});
                     break :blk .{ .failure = .{
@@ -281,11 +285,15 @@ pub const Gateway = struct {
             att.reapBlocking();
             return;
         }
+        self.orphans_mutex.lockUncancelable(self.io);
+        defer self.orphans_mutex.unlock(self.io);
         if (self.orphans.items.len >= max_orphans) self.orphans.orderedRemove(0).reapBlocking();
         self.orphans.append(self.gpa, att) catch att.reapBlocking();
     }
 
     fn reapFinishedOrphans(self: *Gateway) void {
+        self.orphans_mutex.lockUncancelable(self.io);
+        defer self.orphans_mutex.unlock(self.io);
         var i: usize = 0;
         while (i < self.orphans.items.len) {
             const att = self.orphans.items[i];

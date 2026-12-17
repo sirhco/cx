@@ -40,13 +40,29 @@ pub const Step = struct {
     /// The step starts once this file is there; relative to cx's working directory.
     wait_for: []const u8 = "",
     usage: ?shared.chat.Usage = null,
+    /// M3b: played by the first request whose last user message contains this, out of turn;
+    /// empty: played in file order by the requests that no match step takes.
+    match: []const u8 = "",
 };
-
-/// `http.body` lives in the `Script` until its next `play`.
-pub const Result = union(enum) { ok, cancelled, http: struct { status: u16, retry_after_ms: ?u64, body: []const u8 = "" } };
 
 /// The most bytes of a failing step's body that `play` keeps.
 const max_body_bytes = 256;
+/// Match steps must be among the script's first this many lines.
+pub const max_match_steps = 1024;
+
+/// A failing step's answer. It carries its own body: several turns can fail at once.
+pub const Http = struct {
+    status: u16,
+    retry_after_ms: ?u64,
+    buf: [max_body_bytes]u8 = undefined,
+    len: usize = 0,
+
+    pub fn body(h: *const Http) []const u8 {
+        return h.buf[0..h.len];
+    }
+};
+
+pub const Result = union(enum) { ok, cancelled, http: Http };
 
 /// Parses one script line. `a` should be an arena: the result borrows from it.
 pub fn parseStep(a: std.mem.Allocator, line: []const u8) !Step {
@@ -55,13 +71,17 @@ pub fn parseStep(a: std.mem.Allocator, line: []const u8) !Step {
 
 pub const Script = struct {
     next_in_memory: usize = 0,
+    /// The match steps played, without `CX_FAKE_STATE`.
+    played: std.bit_set.StaticBitSet(max_match_steps) = .empty,
     /// The next step of `CX_FAKE_TITLE_SCRIPT` (M3b R12).
     next_title: usize = 0,
-    body_buf: [max_body_bytes]u8 = undefined,
+    /// Over the choice of a step, the state and the log: children play at once (M3b R19).
+    mutex: std.Io.Mutex = .init,
 
-    /// Plays the next step of the script named by env `CX_FAKE_SCRIPT` into `sink`.
-    /// The step index lives in the file named by `CX_FAKE_STATE` when set, so it
-    /// persists across processes; otherwise it lives in `self`.
+    /// Plays a step of the script named by env `CX_FAKE_SCRIPT` into `sink`: the first unplayed
+    /// `match` step that the request's last user message names, else the next step without
+    /// `match`. The index and the played match steps live in the file named by `CX_FAKE_STATE`
+    /// when set, so they persist across processes; otherwise in `self`.
     pub fn play(self: *Script, gpa: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.Map, req: event.Request, sink: event.Sink, cancel: *const std.atomic.Value(bool)) !Result {
         var arena = std.heap.ArenaAllocator.init(gpa);
         defer arena.deinit();
@@ -69,20 +89,102 @@ pub const Script = struct {
         // M3b R12: a title request without a title script fails before it is logged.
         const is_title = req.purpose == .title;
         if (is_title and env.get("CX_FAKE_TITLE_SCRIPT") == null) return error.NoFakeScript;
-        if (env.get("CX_FAKE_LOG")) |p| try appendLog(a, io, p, req);
-        const script_path = env.get(if (is_title) "CX_FAKE_TITLE_SCRIPT" else "CX_FAKE_SCRIPT") orelse return error.NoFakeScript;
-        const text = try std.Io.Dir.cwd().readFileAlloc(io, script_path, a, .limited(max_script_bytes));
-        const idx = if (is_title) title: {
-            defer self.next_title += 1;
-            break :title self.next_title;
-        } else try self.takeIndex(a, io, env);
+        const script_path = env.get(if (is_title) "CX_FAKE_TITLE_SCRIPT" else "CX_FAKE_SCRIPT");
+        const text = if (script_path) |p| try std.Io.Dir.cwd().readFileAlloc(io, p, a, .limited(max_script_bytes)) else "";
+        const log_path = env.get("CX_FAKE_LOG");
+        const chosen: ?Chosen = chosen: {
+            self.mutex.lockUncancelable(io);
+            defer self.mutex.unlock(io);
+            const c: ?Chosen = if (script_path == null) null else if (is_title) title: {
+                defer self.next_title += 1;
+                break :title try lineAt(a, text, self.next_title);
+            } else try self.choose(a, io, env, text, lastUser(req));
+            if (log_path) |p| try appendLog(a, io, p, req, if (c) |x| x.index else null);
+            break :chosen c;
+        };
+        if (script_path == null) return error.NoFakeScript;
+        const c = chosen orelse return error.FakeScriptExhausted;
+        const ends = log_path != null and std.mem.eql(u8, env.get("CX_FAKE_LOG_ENDS") orelse "", "1");
+        defer if (ends) self.logEnd(io, log_path.?, c.index);
+        return playStep(a, io, sink, cancel, c);
+    }
+
+    const Chosen = struct { index: usize, step: Step };
+
+    /// The step that the next request without a match plays, as `CX_FAKE_STATE` or `self` say.
+    fn choose(self: *Script, a: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.Map, text: []const u8, last_user: []const u8) !?Chosen {
+        const state_path = env.get("CX_FAKE_STATE");
+        var next = self.next_in_memory;
+        var played = self.played;
+        if (state_path) |p| {
+            next = 0;
+            played = .empty;
+            const t = std.Io.Dir.cwd().readFileAlloc(io, p, a, .limited(16 << 10)) catch "";
+            var words = std.mem.tokenizeAny(u8, t, " \r\n");
+            if (words.next()) |w| next = std.fmt.parseInt(usize, w, 10) catch 0;
+            while (words.next()) |w| {
+                const i = std.fmt.parseInt(usize, w, 10) catch continue;
+                if (i < max_match_steps) played.set(i);
+            }
+        }
+        var lines: std.ArrayList(Line) = .empty;
+        var it = std.mem.splitScalar(u8, text, '\n');
+        while (it.next()) |l| {
+            const blank = std.mem.trim(u8, l, " \t\r").len == 0;
+            const step: ?Step = if (blank) null else parseStep(a, l) catch null;
+            try lines.append(a, .{ .text = l, .step = step, .blank = blank });
+        }
+        const picked: ?usize = picked: {
+            for (lines.items, 0..) |l, i| {
+                const s = l.step orelse continue;
+                if (s.match.len == 0) continue;
+                if (i >= max_match_steps) return error.FakeScriptTooLong;
+                if (played.isSet(i) or std.mem.indexOf(u8, last_user, s.match) == null) continue;
+                played.set(i);
+                break :picked i;
+            }
+            // The next line that is not a match step: a plain step, a blank line or one that
+            // does not parse.
+            var i = next;
+            while (i < lines.items.len) : (i += 1) {
+                const s = lines.items[i].step orelse break;
+                if (s.match.len == 0) break;
+            }
+            next = i + 1;
+            break :picked if (i < lines.items.len and !lines.items[i].blank) i else null;
+        };
+        if (state_path) |p| {
+            var out: std.ArrayList(u8) = .empty;
+            try out.print(a, "{d}", .{next});
+            var bits = played.iterator(.{});
+            while (bits.next()) |i| try out.print(a, " {d}", .{i});
+            try out.append(a, '\n');
+            try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = p, .data = out.items });
+        } else {
+            self.next_in_memory = next;
+            self.played = played;
+        }
+        const i = picked orelse return null;
+        // A line that does not parse fails as it always did.
+        const l = lines.items[i];
+        return .{ .index = i, .step = l.step orelse try parseStep(a, l.text) };
+    }
+
+    const Line = struct { text: []const u8, step: ?Step, blank: bool };
+
+    /// The step at `idx` of a script without `match` (the title script); null past its end.
+    fn lineAt(a: std.mem.Allocator, text: []const u8, idx: usize) !?Chosen {
         var lines = std.mem.splitScalar(u8, text, '\n');
         var i: usize = 0;
         const line = while (lines.next()) |l| : (i += 1) {
             if (i == idx) break l;
-        } else return error.FakeScriptExhausted;
-        if (std.mem.trim(u8, line, " \t\r").len == 0) return error.FakeScriptExhausted;
-        const step = try parseStep(a, line);
+        } else return null;
+        if (std.mem.trim(u8, line, " \t\r").len == 0) return null;
+        return .{ .index = idx, .step = try parseStep(a, line) };
+    }
+
+    fn playStep(a: std.mem.Allocator, io: std.Io, sink: event.Sink, cancel: *const std.atomic.Value(bool), c: Chosen) !Result {
+        const step = c.step;
         while (step.wait_for.len > 0) {
             if (cancel.load(.acquire)) return .cancelled;
             if (std.Io.Dir.cwd().access(io, step.wait_for, .{})) |_| break else |e| if (e != error.FileNotFound) return e;
@@ -98,14 +200,15 @@ pub const Script = struct {
         if (step.text.len > 0) try sink.emit(.{ .text_delta = step.text });
         // A failing step streams its text first: a stream that breaks partway.
         if (step.fail) |f| {
-            const n = @min(f.body.len, self.body_buf.len);
-            @memcpy(self.body_buf[0..n], f.body[0..n]);
-            return .{ .http = .{ .status = f.status, .retry_after_ms = f.retry_after_ms, .body = self.body_buf[0..n] } };
+            var h: Http = .{ .status = f.status, .retry_after_ms = f.retry_after_ms };
+            h.len = @min(f.body.len, h.buf.len);
+            @memcpy(h.buf[0..h.len], f.body[0..h.len]);
+            return .{ .http = h };
         }
-        for (step.tool_calls, 0..) |c, ci| {
-            const id = try std.fmt.allocPrint(a, "fake_{d}_{d}", .{ idx, ci });
-            try sink.emit(.{ .tool_call_start = .{ .index = @intCast(ci), .id = id, .name = c.name } });
-            const args = if (c.args) |v| try std.json.Stringify.valueAlloc(a, v, .{}) else "{}";
+        for (step.tool_calls, 0..) |call, ci| {
+            const id = try std.fmt.allocPrint(a, "fake_{d}_{d}", .{ c.index, ci });
+            try sink.emit(.{ .tool_call_start = .{ .index = @intCast(ci), .id = id, .name = call.name } });
+            const args = if (call.args) |v| try std.json.Stringify.valueAlloc(a, v, .{}) else "{}";
             try sink.emit(.{ .tool_call_delta = .{ .index = @intCast(ci), .args_fragment = args } });
             try sink.emit(.{ .tool_call_end = .{ .index = @intCast(ci) } });
         }
@@ -114,34 +217,37 @@ pub const Script = struct {
         return .ok;
     }
 
-    fn takeIndex(self: *Script, a: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.Map) !usize {
-        const state = env.get("CX_FAKE_STATE") orelse {
-            defer self.next_in_memory += 1;
-            return self.next_in_memory;
-        };
-        const cur = blk: {
-            const t = std.Io.Dir.cwd().readFileAlloc(io, state, a, .limited(64)) catch break :blk 0;
-            break :blk std.fmt.parseInt(usize, std.mem.trim(u8, t, " \r\n"), 10) catch 0;
-        };
-        const next = try std.fmt.allocPrint(a, "{d}\n", .{cur +| 1});
-        try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = state, .data = next });
-        return cur;
+    /// `{"end":<index>}` after a step was played (`CX_FAKE_LOG_ENDS=1`). A failed write is lost.
+    fn logEnd(self: *Script, io: std.Io, path: []const u8, index: usize) void {
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        var buf: [48]u8 = undefined;
+        const line = std.fmt.bufPrint(&buf, "{{\"end\":{d}}}\n", .{index}) catch return;
+        var f = std.Io.Dir.cwd().createFile(io, path, .{ .truncate = false }) catch return;
+        defer f.close(io);
+        const end = f.length(io) catch return;
+        f.writePositionalAll(io, line, end) catch {};
     }
 
-    fn appendLog(a: std.mem.Allocator, io: std.Io, path: []const u8, req: event.Request) !void {
+    fn lastUser(req: event.Request) []const u8 {
+        var last: []const u8 = "";
+        for (req.messages) |m| if (m.role == .user) {
+            last = m.text;
+        };
+        return last;
+    }
+
+    fn appendLog(a: std.mem.Allocator, io: std.Io, path: []const u8, req: event.Request, n: ?usize) !void {
         var names: std.ArrayList([]const u8) = .empty;
         for (req.tools) |t| try names.append(a, t.name);
-        var last_user: []const u8 = "";
-        for (req.messages) |m| if (m.role == .user) {
-            last_user = m.text;
-        };
+        const last_user = lastUser(req);
         const Brief = struct { role: []const u8, text: []const u8 };
         const history = try a.alloc(Brief, req.messages.len);
         for (req.messages, history) |m, *b| {
             const body = if (m.tool_result) |r| r.content else m.text;
-            var n = @min(body.len, max_logged_bytes);
-            while (n > 0 and n < body.len and body[n] & 0xC0 == 0x80) n -= 1;
-            b.* = .{ .role = @tagName(m.role), .text = body[0..n] };
+            var len = @min(body.len, max_logged_bytes);
+            while (len > 0 and len < body.len and body[len] & 0xC0 == 0x80) len -= 1;
+            b.* = .{ .role = @tagName(m.role), .text = body[0..len] };
         }
         // M3a: what the end-to-end tests compare between requests (R13, R22, R27).
         var hash = std.hash.Wyhash.init(0);
@@ -173,6 +279,8 @@ pub const Script = struct {
             .system_mcp = system_mcp,
             .purpose = @tagName(req.purpose),
             .system_tail = tailText(req.system, max_logged_tail_bytes),
+            // M3b: the step this request plays.
+            .n = n,
             // Last: end-to-end tests compare the history of two lines from here to the end.
             .history = history,
         }, .{});
@@ -309,4 +417,130 @@ test "M3b R12: a title request plays its own script, and without one fails unlog
     const log = try tmp.dir.readFileAlloc(io, "log", a, .limited(1 << 20));
     try std.testing.expect(std.mem.indexOf(u8, log, "\"purpose\":\"title\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, log, "\"purpose\":\"turn\"") != null);
+}
+
+/// A temp folder with a script, and an environment that names it.
+const TestScript = struct {
+    tmp: std.testing.TmpDir,
+    arena: std.heap.ArenaAllocator,
+    base: []const u8,
+    env: std.process.Environ.Map,
+
+    fn init(script: []const u8) !*TestScript {
+        const gpa = std.testing.allocator;
+        const io = std.testing.io;
+        const t = try gpa.create(TestScript);
+        t.* = .{ .tmp = std.testing.tmpDir(.{}), .arena = .init(gpa), .base = "", .env = .init(gpa) };
+        const a = t.arena.allocator();
+        try t.tmp.dir.writeFile(io, .{ .sub_path = "s.jsonl", .data = script });
+        t.base = try t.tmp.dir.realPathFileAlloc(io, ".", a);
+        try t.env.put("CX_FAKE_SCRIPT", try std.fs.path.join(a, &.{ t.base, "s.jsonl" }));
+        try t.env.put("CX_FAKE_LOG", try std.fs.path.join(a, &.{ t.base, "log" }));
+        return t;
+    }
+
+    fn deinit(t: *TestScript) void {
+        t.env.deinit();
+        t.arena.deinit();
+        t.tmp.cleanup();
+        std.testing.allocator.destroy(t);
+    }
+
+    /// Plays one step for a request whose last user message is `user`; its text, in the arena.
+    fn play(t: *TestScript, s: *Script, user: []const u8) ![]const u8 {
+        const gpa = std.testing.allocator;
+        const cancel = std.atomic.Value(bool).init(false);
+        const msgs = [_]shared.chat.Message{.{ .role = .user, .text = user }};
+        var acc = event.Accumulator.init(gpa);
+        defer acc.deinit();
+        _ = try s.play(gpa, std.testing.io, &t.env, .{ .model = "m", .system = "", .messages = &msgs, .tools = &.{} }, acc.sink(), &cancel);
+        return t.arena.allocator().dupe(u8, (try acc.message()).text);
+    }
+
+    fn log(t: *TestScript) ![]const u8 {
+        return t.tmp.dir.readFileAlloc(std.testing.io, "log", t.arena.allocator(), .limited(1 << 20));
+    }
+};
+
+test "M3b R22: a match step plays for the request that names it; the others play in file order" {
+    const t = try TestScript.init("{\"text\":\"p1\"}\n{\"match\":\"job-b\",\"text\":\"b1\"}\n{\"match\":\"job-a\",\"text\":\"a1\"}\n{\"text\":\"p2\"}\n{\"match\":\"job-a\",\"text\":\"a2\"}\n");
+    defer t.deinit();
+    var s: Script = .{};
+    try std.testing.expectEqualStrings("a1", try t.play(&s, "do job-a now"));
+    try std.testing.expectEqualStrings("p1", try t.play(&s, "go"));
+    try std.testing.expectEqualStrings("a2", try t.play(&s, "do job-a now"));
+    try std.testing.expectEqualStrings("p2", try t.play(&s, "go"));
+    try std.testing.expectEqualStrings("b1", try t.play(&s, "job-b"));
+    // No match step is left for job-a, and no plain step either.
+    try std.testing.expectError(error.FakeScriptExhausted, t.play(&s, "job-a"));
+}
+
+test "M3b R22: the state file keeps the next index and the played match steps" {
+    const t = try TestScript.init("{\"match\":\"x\",\"text\":\"x1\"}\n{\"text\":\"p1\"}\n{\"match\":\"x\",\"text\":\"x2\"}\n{\"text\":\"p2\"}\n");
+    defer t.deinit();
+    try t.env.put("CX_FAKE_STATE", try std.fs.path.join(t.arena.allocator(), &.{ t.base, "state" }));
+    var first: Script = .{};
+    try std.testing.expectEqualStrings("x1", try t.play(&first, "x"));
+    try std.testing.expectEqualStrings("p1", try t.play(&first, "go"));
+    const state = try t.tmp.dir.readFileAlloc(std.testing.io, "state", t.arena.allocator(), .limited(64));
+    try std.testing.expectEqualStrings("2 0\n", state);
+    // A new process goes on from the file.
+    var second: Script = .{};
+    try std.testing.expectEqualStrings("x2", try t.play(&second, "x"));
+    try std.testing.expectEqualStrings("p2", try t.play(&second, "go"));
+}
+
+test "M3b R22: log lines carry the step's n; end lines come only with CX_FAKE_LOG_ENDS" {
+    const t = try TestScript.init("{\"text\":\"one\"}\n{\"match\":\"m\",\"text\":\"two\"}\n{\"text\":\"three\"}\n");
+    defer t.deinit();
+    var s: Script = .{};
+    _ = try t.play(&s, "go");
+    try t.env.put("CX_FAKE_LOG_ENDS", "1");
+    _ = try t.play(&s, "m");
+    _ = try t.play(&s, "go");
+    const log = try t.log();
+    var lines = std.mem.tokenizeScalar(u8, log, '\n');
+    const N = struct { n: ?usize = null, end: ?usize = null };
+    const a = t.arena.allocator();
+    const want = [_]N{ .{ .n = 0 }, .{ .n = 1 }, .{ .end = 1 }, .{ .n = 2 }, .{ .end = 2 } };
+    for (want) |w| {
+        const got = try std.json.parseFromSliceLeaky(N, a, lines.next().?, .{ .ignore_unknown_fields = true });
+        try std.testing.expectEqual(w.n, got.n);
+        try std.testing.expectEqual(w.end, got.end);
+    }
+    try std.testing.expectEqual(null, lines.next());
+}
+
+test "M3b R19: turns that play at once each get a step of their own" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const t = try TestScript.init("{\"match\":\"c0\",\"text\":\"t0\"}\n{\"match\":\"c1\",\"text\":\"t1\"}\n{\"match\":\"c2\",\"text\":\"t2\"}\n{\"match\":\"c3\",\"text\":\"t3\"}\n{\"match\":\"c4\",\"text\":\"t4\",\"fail\":{\"status\":500,\"body\":\"four\"}}\n{\"match\":\"c5\",\"text\":\"t5\",\"fail\":{\"status\":500,\"body\":\"five\"}}\n");
+    defer t.deinit();
+    var s: Script = .{};
+    const One = struct {
+        fn run(ts: *TestScript, sc: *Script, i: usize, out: *[16]u8, body: *[16]u8) void {
+            var buf: [8]u8 = undefined;
+            const user = std.fmt.bufPrint(&buf, "c{d}", .{i}) catch unreachable;
+            const cancel = std.atomic.Value(bool).init(false);
+            const msgs = [_]shared.chat.Message{.{ .role = .user, .text = user }};
+            var acc = event.Accumulator.init(std.testing.allocator);
+            defer acc.deinit();
+            const r = sc.play(std.testing.allocator, std.testing.io, &ts.env, .{ .model = "m", .system = "", .messages = &msgs, .tools = &.{} }, acc.sink(), &cancel) catch return;
+            const text = (acc.message() catch return).text;
+            @memcpy(out[0..text.len], text);
+            if (r == .http) @memcpy(body[0..r.http.body().len], r.http.body());
+        }
+    };
+    var texts: [6][16]u8 = @splat(@splat(0));
+    var bodies: [6][16]u8 = @splat(@splat(0));
+    var group: std.Io.Group = .init;
+    for (0..6) |i| try group.concurrent(io, One.run, .{ t, &s, i, &texts[i], &bodies[i] });
+    try group.await(io);
+    for (0..6) |i| {
+        var want: [8]u8 = undefined;
+        try std.testing.expectEqualStrings(try std.fmt.bufPrint(&want, "t{d}", .{i}), std.mem.sliceTo(&texts[i], 0));
+    }
+    try std.testing.expectEqualStrings("four", std.mem.sliceTo(&bodies[4], 0));
+    try std.testing.expectEqualStrings("five", std.mem.sliceTo(&bodies[5], 0));
+    _ = gpa;
 }
