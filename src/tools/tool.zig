@@ -28,6 +28,39 @@ pub const Asker = struct {
     }
 };
 
+/// M3b R14–R16: how the `task` tool starts a child. Set on the turn of a primary agent only;
+/// children never have one. `subagent.Runner` implements it; `tools` and `agent` never import it.
+pub const Spawner = struct {
+    ctx: *anyopaque,
+    /// On the parent turn's task, in call order, before the call starts (after its question):
+    /// R15's and R18's checks, the turn's count, the child's session and its ticket. Null: it may
+    /// start; else the text of its failed result, in `arena`.
+    prepareFn: *const fn (ctx: *anyopaque, arena: std.mem.Allocator, call: chat.ToolCall) error{OutOfMemory}!?[]const u8,
+    /// Runs the child that `prepare` readied for `tctx.call_id`; the R16 result.
+    runFn: *const fn (ctx: *anyopaque, tctx: *Context) anyerror!Output,
+    /// R23: a child's question had nobody to answer it in this turn.
+    nobodyAnsweredFn: *const fn (ctx: *anyopaque) bool,
+    /// Called on the call's own task right after `Registry.execute` returned for a prepared
+    /// call. A call whose `run` never happened (the registry refused it first) gives back its
+    /// ticket here, so the calls after it do not wait for it forever (R22).
+    finishedFn: *const fn (ctx: *anyopaque, call_id: []const u8) void,
+    /// The agents a call may name (R15); empty: `task` is not offered (R14).
+    startable: []const []const u8 = &.{},
+
+    pub fn prepare(self: Spawner, arena: std.mem.Allocator, call: chat.ToolCall) error{OutOfMemory}!?[]const u8 {
+        return self.prepareFn(self.ctx, arena, call);
+    }
+    pub fn run(self: Spawner, tctx: *Context) anyerror!Output {
+        return self.runFn(self.ctx, tctx);
+    }
+    pub fn nobodyAnswered(self: Spawner) bool {
+        return self.nobodyAnsweredFn(self.ctx);
+    }
+    pub fn finished(self: Spawner, call_id: []const u8) void {
+        self.finishedFn(self.ctx, call_id);
+    }
+};
+
 /// The model's plan, replaced wholesale by each `todo` call. `items` and their strings
 /// live in `arena`. `todo` calls may run concurrently (the agent loop batches `.meta`
 /// tools), so every read or write of `items`/`arena` holds `mutex`.
@@ -64,6 +97,11 @@ pub const Context = struct {
     offered: ?*const Offered = null,
     /// The name the model called: one `run` serves every MCP tool. Set by `Registry.execute`.
     call_name: []const u8 = "",
+    /// The call's id (M3b R16: the `task` tool finds its prepared child by it). Set by
+    /// `Registry.execute`.
+    call_id: []const u8 = "",
+    /// The turn's `task` starter (M3b R14); null: `task` cannot run.
+    spawner: ?Spawner = null,
     /// The paths that a decision was made about, as they were then. A file tool fails when
     /// it opens something else under one of them.
     decided: []const Decided = &.{},

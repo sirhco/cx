@@ -56,6 +56,7 @@ pub const Registry = struct {
         if (args != .object) return fail(ctx, call, "invalid arguments: expected a JSON object");
         ctx.arg_error = "";
         ctx.call_name = call.name;
+        ctx.call_id = call.id;
         const was = ctx.io.swapCancelProtection(.unblocked);
         if (builtin.mode == .debug) faultForTest(ctx, call.name);
         const ran = tool.run(ctx, args);
@@ -395,4 +396,18 @@ test "R21: specs copies json_schema" {
     const r = Registry.init(&list);
     const specs = try r.specs(arena.allocator());
     try std.testing.expect(!specs[0].json_schema and specs[1].json_schema);
+}
+
+test "M3b R16: execute gives the tool the call's id" {
+    const Probe = struct {
+        fn run(ctx: *Context, _: std.json.Value) anyerror!tool_mod.Output {
+            return .{ .text = try ctx.arena.dupe(u8, ctx.call_id) };
+        }
+    };
+    const t = try TestEnv.init(1024);
+    defer t.deinit();
+    const list = [_]Tool{.{ .name = "probe", .description = "", .schema_json = "{}", .effect = .meta, .run = Probe.run }};
+    const reg = Registry.init(&list);
+    const r = reg.execute(&t.ctx, .{ .id = "call_7", .name = "probe", .args_json = "{}" });
+    try std.testing.expectEqualStrings("call_7", r.content);
 }

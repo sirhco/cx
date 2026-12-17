@@ -51,6 +51,16 @@ pub const RecordingSurface = struct {
     started_name_len: usize = 0,
     /// `Surface.interactive`: false as in `cx ask`.
     interactive: bool = true,
+    /// M3b R24: children's calls that ended; from several tasks.
+    children: std.atomic.Value(u32) = .init(0),
+    last_label: [128]u8 = undefined,
+    last_label_len: usize = 0,
+    pub fn onChild(ctx: *anyopaque, _: []const u8, _: chat.ToolCall, _: chat.ToolStatus) void {
+        _ = of(ctx).children.fetchAdd(1, .monotonic);
+    }
+    pub fn label(self: *const RecordingSurface) []const u8 {
+        return self.last_label[0..self.last_label_len];
+    }
     pub fn onCompacting(ctx: *anyopaque) void {
         of(ctx).compactings += 1;
     }
@@ -121,13 +131,15 @@ pub const RecordingSurface = struct {
         of(ctx).last_reason_len = @min(q.reason.len, of(ctx).last_reason.len);
         @memcpy(of(ctx).last_reason[0..of(ctx).last_reason_len], q.reason[0..of(ctx).last_reason_len]);
         of(ctx).offered = q.session != null or q.project != null;
+        of(ctx).last_label_len = @min(q.label.len, of(ctx).last_label.len);
+        @memcpy(of(ctx).last_label[0..of(ctx).last_label_len], q.label[0..of(ctx).last_label_len]);
         of(ctx).asked_name_len = @min(q.call.name.len, of(ctx).asked_name.len);
         @memcpy(of(ctx).asked_name[0..of(ctx).asked_name_len], q.call.name[0..of(ctx).asked_name_len]);
         if (of(ctx).ask_delay_ms > 0) std.testing.io.sleep(.fromMilliseconds(@intCast(of(ctx).ask_delay_ms)), .awake) catch {};
         return of(ctx).decision;
     }
     pub fn get(self: *RecordingSurface) surface.Surface {
-        return .{ .ctx = self, .onEventFn = onEvent, .onToolStartFn = onToolStart, .onToolResultFn = onToolResult, .askPermissionFn = ask, .asker = self.asker, .onCompactingFn = onCompacting, .onCompactedFn = onCompacted, .onCompactionUsageFn = onCompactionUsage, .onNoticeFn = onNotice, .onHookNoticeFn = onHookNotice, .interactive = self.interactive };
+        return .{ .ctx = self, .onEventFn = onEvent, .onToolStartFn = onToolStart, .onToolResultFn = onToolResult, .askPermissionFn = ask, .asker = self.asker, .onCompactingFn = onCompacting, .onCompactedFn = onCompacted, .onCompactionUsageFn = onCompactionUsage, .onNoticeFn = onNotice, .onHookNoticeFn = onHookNotice, .onChildFn = onChild, .interactive = self.interactive };
     }
     pub fn failure(self: *const RecordingSurface) []const u8 {
         return self.last_failure[0..self.last_failure_len];

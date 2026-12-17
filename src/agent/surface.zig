@@ -24,6 +24,8 @@ pub const Ask = struct {
     /// What would be allowed from now on in this session, and in this project. Null: not offered.
     session: ?[]const u8 = null,
     project: ?[]const u8 = null,
+    /// M3b R23: for a child's call, `<agent> · <description>: `, shown before the question.
+    label: []const u8 = "",
 };
 
 /// What a compaction did (M2b R21). Valid during the call.
@@ -67,8 +69,11 @@ pub const Surface = struct {
     /// Optional. A compaction ended with a new history.
     onCompactedFn: ?*const fn (*anyopaque, Compacted) void = null,
     /// Optional. A summary request's usage, logged with its model. It says nothing about how full
-    /// the context is (R18).
+    /// the context is (R18). Also a child's request (M3b R27), from the child's task.
     onCompactionUsageFn: ?*const fn (*anyopaque, model: []const u8, record: chat.Usage) void = null,
+    /// Optional. M3b R24: a call of the child of the `task` call `task_id` has its result.
+    /// Children run at once, so this must be thread-safe. Valid during the call.
+    onChildFn: ?*const fn (*anyopaque, task_id: []const u8, call: chat.ToolCall, status: chat.ToolStatus) void = null,
     /// False when `askPermission` does not show the preview: then none is worked out, and it
     /// gets null.
     wants_previews: bool = true,
@@ -115,6 +120,9 @@ pub const Surface = struct {
     pub fn onCompactionUsage(self: Surface, model: []const u8, record: chat.Usage) void {
         if (self.onCompactionUsageFn) |f| f(self.ctx, model, record);
     }
+    pub fn onChild(self: Surface, task_id: []const u8, call: chat.ToolCall, status: chat.ToolStatus) void {
+        if (self.onChildFn) |f| f(self.ctx, task_id, call, status);
+    }
 };
 
 test {
@@ -150,4 +158,36 @@ test "M2c R14: a hook warning goes to onHookWarningFn, else to onHookNoticeFn" {
     s.onHookNotice("hook added context (1 bytes)");
     try std.testing.expectEqual(@as(u32, 2), r.notes);
     try std.testing.expectEqual(@as(u32, 1), r.warnings);
+}
+
+test "M3b R23, R24: a child's finished call reaches onChildFn; the label is part of the question" {
+    const Rec = struct {
+        calls: u32 = 0,
+        last: chat.ToolStatus = .ok,
+        fn of(ctx: *anyopaque) *@This() {
+            return @ptrCast(@alignCast(ctx));
+        }
+        fn child(ctx: *anyopaque, task_id: []const u8, call: chat.ToolCall, status: chat.ToolStatus) void {
+            std.debug.assert(std.mem.eql(u8, task_id, "t1") and std.mem.eql(u8, call.name, "read"));
+            of(ctx).calls += 1;
+            of(ctx).last = status;
+        }
+        fn ask(_: *anyopaque, q: Ask) Decision {
+            return if (std.mem.eql(u8, q.label, "explore · Find x: ")) .allow else .deny;
+        }
+        fn ev(_: *anyopaque, _: gateway.Event) anyerror!void {}
+        fn start(_: *anyopaque, _: chat.ToolCall) anyerror!void {}
+        fn result(_: *anyopaque, _: chat.ToolResult) anyerror!void {}
+    };
+    var r: Rec = .{};
+    var s: Surface = .{ .ctx = &r, .onEventFn = Rec.ev, .onToolStartFn = Rec.start, .onToolResultFn = Rec.result, .askPermissionFn = Rec.ask, .asker = null };
+    const call: chat.ToolCall = .{ .id = "c", .name = "read", .args_json = "{}" };
+    s.onChild("t1", call, .ok);
+    try std.testing.expectEqual(@as(u32, 0), r.calls);
+    s.onChildFn = Rec.child;
+    s.onChild("t1", call, .denied);
+    try std.testing.expectEqual(@as(u32, 1), r.calls);
+    try std.testing.expectEqual(chat.ToolStatus.denied, r.last);
+    try std.testing.expectEqual(Decision.allow, s.askPermission(.{ .call = call, .label = "explore · Find x: " }));
+    try std.testing.expectEqual(Decision.deny, s.askPermission(.{ .call = call }));
 }

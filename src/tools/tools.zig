@@ -31,6 +31,9 @@ pub const projectFiles = @import("file_list.zig").projectFiles;
 
 pub const Context = tool.Context;
 pub const Asker = tool.Asker;
+pub const Spawner = tool.Spawner;
+/// The registry refuses larger arguments before `run` (the `task` tool checks first, M3b R22).
+pub const max_args_bytes = registry.max_args_bytes;
 pub const Output = tool.Output;
 pub const Tool = tool.Tool;
 pub const TodoList = tool.TodoList;

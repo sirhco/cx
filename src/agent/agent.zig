@@ -5,6 +5,8 @@ pub const loop = @import("loop.zig");
 pub const gate = @import("gate.zig");
 pub const prompt = @import("prompt.zig");
 pub const surface = @import("surface.zig");
+/// The loop's test harness, for the tests of `subagent` (M3b). Not used outside tests.
+pub const test_loop = @import("test_loop.zig");
 pub const compact = @import("compact.zig");
 pub const hooks_glue = @import("hooks_glue.zig");
 pub const compactNow = compact.compactNow;
