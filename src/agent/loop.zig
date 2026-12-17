@@ -43,6 +43,12 @@ pub const too_many_calls_text = "not run: more than 128 tool calls in one step; 
 /// After this many replies in a row that were cut off while calling tools, the turn fails.
 pub const max_cut_off_replies = 3;
 
+/// M3b R19, R26: what a child's turn knows of its parent.
+pub const Child = struct {
+    parent_session_id: []const u8,
+    agent: []const u8,
+};
+
 pub const Turn = struct {
     /// Must be thread-safe: concurrent read/meta tools and their per-call arenas
     /// allocate from it on several tasks at once (`std.process.Init.gpa` is).
@@ -87,6 +93,10 @@ pub const Turn = struct {
     agent_prompt: ?prompt.AgentPrompt = null,
     /// The step cap, `min(steps, max_steps)` (M3b R1); null: `cfg.max_steps`.
     max_steps: ?u32 = null,
+    /// Starts this turn's `task` calls (M3b R14); null: `task` is an ordinary tool, which fails.
+    spawner: ?tools.Spawner = null,
+    /// Set on a child's turn (M3b R19, R26).
+    child: ?Child = null,
 };
 
 pub const TurnResult = struct {
@@ -97,6 +107,8 @@ pub const TurnResult = struct {
     usage: chat.Usage,
     /// Compactions in this turn (R4).
     compactions: u32 = 0,
+    /// M3b R19: the last step still called tools (a child reports `step limit`).
+    capped: bool = false,
 };
 
 /// Runs one user turn. Writes `turn_start`, the messages, and `turn_end` to the session.
@@ -148,6 +160,10 @@ pub fn runTurnShown(t: *Turn, user_text: []const u8, shown: ?[]const u8) !TurnRe
         if (pollCancel(t)) break;
     }
     if (pollCancel(t) and result.status == .done) result.status = .cancelled;
+    // M3b R23: a child's question had nobody to answer it (a cancelled or failed turn stays so).
+    if (result.status == .done) if (t.spawner) |s| if (s.nobodyAnswered()) {
+        result.status = .denied_noninteractive;
+    };
     try t.session.append(.{ .turn_end = .{ .status = @tagName(result.status) } });
     try t.session.sync();
     return result;
@@ -266,7 +282,11 @@ fn runStep(t: *Turn, result: *TurnResult, base_prompt: []const u8, final: bool, 
 
     const results = if (cut_off) |why|
         try fixedResults(t, msg.tool_calls, .failed, try ha.print("not run: the reply was cut off before its end ({s}), so this call may be incomplete; call again, with less in one reply", .{why}))
-    else if (final) try fixedResults(t, msg.tool_calls, .denied, final_step_text) else try runBatch(t, msg.tool_calls, result);
+    else if (final) final: {
+        // M3b R19: the step cap came while the model still calls tools.
+        result.capped = true;
+        break :final try fixedResults(t, msg.tool_calls, .denied, final_step_text);
+    } else try runBatch(t, msg.tool_calls, result);
     // Persist the whole batch before reporting it, so a failing surface cannot leave
     // calls without results.
     for (results) |r| try persist(t, .{ .role = .tool, .tool_result = r });
@@ -286,19 +306,27 @@ fn runStep(t: *Turn, result: *TurnResult, base_prompt: []const u8, final: bool, 
     return if (final) .stop else .next;
 }
 
-/// The tools offered: `skill` only when the conversation has a skill (M2c R29), and only what
-/// the turn's agent offers (M3b R6).
+/// The tools offered: `skill` only when the conversation has a skill (M2c R29), `task` only when
+/// the turn can start an agent (M3b R14), and only what the turn's agent offers (M3b R6).
 fn toolSpecs(t: *const Turn, a: std.mem.Allocator) ![]const chat.ToolSpec {
     const all = try t.registry.specs(a);
     const with_skills = if (t.skills) |s| s.skills.len > 0 else false;
-    if (with_skills and t.offered == null) return all;
+    const with_task = offersTask(t);
+    if (with_skills and with_task and t.offered == null) return all;
     var out: std.ArrayList(chat.ToolSpec) = try .initCapacity(a, all.len);
     for (all) |s| {
         if (!with_skills and std.mem.eql(u8, s.name, "skill")) continue;
+        if (!with_task and std.mem.eql(u8, s.name, "task")) continue;
         if (!tools.offered.offers(t.offered, t.mcp, s.name)) continue;
         out.appendAssumeCapacity(s);
     }
     return out.items;
+}
+
+/// M3b R14: the turn has a spawner with an agent to start.
+fn offersTask(t: *const Turn) bool {
+    const s = t.spawner orelse return false;
+    return s.startable.len > 0;
 }
 
 /// M3b R6: the failed result's text for a call of a tool the turn's agent does not offer (for
@@ -381,6 +409,8 @@ pub fn runBatch(t: *Turn, calls: []const chat.ToolCall, result: *TurnResult) ![]
     // Every exit, error paths included, waits for running tools: they use the session
     // and the slot arenas. A no-op after a successful `await`.
     defer group.cancel(t.io);
+    // M3b R22: what runs in `group`. A group of tasks never runs alongside other calls.
+    var kind: enum { none, reads, tasks } = .none;
 
     for (calls, slots, 0..) |call, *slot, i| {
         if (i >= max_calls_per_step) {
@@ -397,8 +427,13 @@ pub fn runBatch(t: *Turn, calls: []const chat.ToolCall, result: *TurnResult) ![]
             continue;
         };
         const alone = !concurrentSafe(tool);
-        // Also before the question: what it shows may depend on those reads.
-        if (alone) drain(t, &group, slots[0..i]);
+        const is_task = t.spawner != null and std.mem.eql(u8, tool.name, "task");
+        // Also before the question: what it shows may depend on those reads. M3b R22: tasks wait
+        // for the reads before them, and every other call waits for the tasks before it.
+        if (alone or (is_task and kind == .reads) or (!is_task and kind == .tasks)) {
+            drain(t, &group, slots[0..i]);
+            kind = .none;
+        }
         // M3a R25: a `toolbox` call is hooked and asked about as the tool it names. The decision
         // takes the call and the listed tool as they are: `targets.collect` finds the named tool.
         slot.hooked = hookedCall(t, slot, call);
@@ -418,7 +453,10 @@ pub fn runBatch(t: *Turn, calls: []const chat.ToolCall, result: *TurnResult) ![]
             continue;
         }
         const judged = if (t.cancel.load(.acquire)) null else judge(t, tool, call, slot, pre);
-        if (judged != null and judged.?.verdict.decision == .ask and !t.yes) drain(t, &group, slots[0..i]);
+        if (judged != null and judged.?.verdict.decision == .ask and !t.yes) {
+            drain(t, &group, slots[0..i]);
+            kind = .none;
+        }
         const denied = if (t.cancel.load(.acquire)) null else if (judged) |*j| ask(t, slot.hooked, slot, j, result) else gate.out_of_memory_text;
         // First, because a cancelled permission prompt answers `deny`.
         if (t.cancel.load(.acquire)) {
@@ -429,6 +467,15 @@ pub fn runBatch(t: *Turn, calls: []const chat.ToolCall, result: *TurnResult) ![]
             settle(t, call, slot, .denied, text);
             continue;
         }
+        // M3b R15, R18, R22: on this task, in call order, once it may run: its checks, its child
+        // session and its ticket. A refused task never starts (R34: the turn goes on).
+        if (is_task) {
+            const refused = t.spawner.?.prepare(slot.arena.allocator(), call) catch @as(?[]const u8, gate.out_of_memory_text);
+            if (refused) |text| {
+                settle(t, call, slot, .failed, text);
+                continue;
+            }
+        }
         // M3a R25: a `toolbox` call's card names the tool it calls.
         try t.surface.onToolStart(slot.hooked);
         slot.judged = judged;
@@ -438,6 +485,7 @@ pub fn runBatch(t: *Turn, calls: []const chat.ToolCall, result: *TurnResult) ![]
             continue;
         }
         slot.in_group = true;
+        kind = if (is_task) .tasks else .reads;
         group.concurrent(t.io, runInGroup, .{ t, call, slot }) catch runInGroup(t, call, slot);
     }
     drain(t, &group, slots);
@@ -571,6 +619,8 @@ fn runOne(t: *Turn, call: chat.ToolCall, slot: *Slot) void {
     if (slot.judged) |*j| j.apply(&ctx);
     const start = nowMs(t.io);
     slot.result = t.registry.execute(&ctx, call);
+    // M3b R22: a prepared task that the registry refused before `run` gives back its ticket here.
+    if (t.spawner) |s| if (std.mem.eql(u8, call.name, "task")) s.finished(call.id);
     // `ctx` points into them, the result does not.
     slot.freeFacts();
     if (ctx.task_canceled) t.cancel.store(true, .release);
@@ -597,6 +647,7 @@ pub fn context(t: *Turn, arena: std.mem.Allocator) tools.Context {
         .skills = t.skills,
         .mcp = t.mcp,
         .offered = t.offered,
+        .spawner = t.spawner,
     };
 }
 
