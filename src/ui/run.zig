@@ -805,7 +805,7 @@ pub const Ui = struct {
             // R17: nothing was logged, so the session's title and time stay.
             if (res.status == .blocked) return .{ .status = .blocked };
         } else |_| ui.turn_broke = true;
-        try updateMeta(conv, surface, model, prompt);
+        try updateMeta(conv, surface, model, "", prompt);
         return .{ .status = (try r).status };
     }
 
@@ -894,8 +894,8 @@ pub const Ui = struct {
     }
 
     /// Without it the turn is still good, so a failure is only reported.
-    pub fn updateMeta(conv: *runtime.Conversation, surface: agent.Surface, model: []const u8, prompt: []const u8) !void {
-        conv.updateMeta(model, prompt) catch |e| {
+    pub fn updateMeta(conv: *runtime.Conversation, surface: agent.Surface, model: []const u8, agent_name: []const u8, prompt: []const u8) !void {
+        conv.updateMeta(model, agent_name, prompt) catch |e| {
             if (e == error.Canceled) return e;
             var buf: [160]u8 = undefined;
             const text = std.fmt.bufPrint(&buf, "could not update the session's title and time: {t}", .{e}) catch "could not update the session's title and time";

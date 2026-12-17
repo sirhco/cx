@@ -139,7 +139,7 @@ test "R13: a cancel while the session's title is written is passed on" {
     const Task = struct {
         var got: anyerror!void = {};
         fn run(u: *Ui) void {
-            got = Ui.updateMeta(u.conv.?, u.bridge.?.surface(), "fake/m", "go");
+            got = Ui.updateMeta(u.conv.?, u.bridge.?.surface(), "fake/m", "build", "go");
         }
     };
     try cancelled(Task.run, .{ui});

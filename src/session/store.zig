@@ -20,7 +20,8 @@ pub const max_blob_bytes: u64 = 1 << 30;
 /// Cap on bytes returned by one `readBlob`.
 const max_blob_read: usize = 1 << 30;
 
-pub const Meta = struct { id: []const u8, project_root: []const u8, created_ms: i64, updated_ms: i64, title: []const u8 = "", model: []const u8 = "" };
+/// `agent`: the primary agent of the last turn (M3b R10); empty in sessions of older versions.
+pub const Meta = struct { id: []const u8, project_root: []const u8, created_ms: i64, updated_ms: i64, title: []const u8 = "", model: []const u8 = "", agent: []const u8 = "" };
 
 /// One session in `Store.list`.
 pub const Summary = struct { id: []const u8, title: []const u8, updated_ms: i64 };

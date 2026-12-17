@@ -26,6 +26,8 @@ pub const Conversation = struct {
     ledger: Ledger,
     /// The model in the session's meta data; empty when unknown.
     recorded_model: []const u8 = "",
+    /// The primary agent in the session's meta data (M3b R10); empty when unknown.
+    recorded_agent: []const u8 = "",
     /// What the estimate of context use starts from (compaction R1); empty after a load.
     gauge: chat.Gauge = .{},
     /// Whether SessionStart fired for this session, with which source, and its context that
@@ -106,7 +108,10 @@ pub const Conversation = struct {
             error.Canceled, error.OutOfMemory => |x| return x,
             else => return,
         };
-        if (meta) |m| self.recorded_model = m.model;
+        if (meta) |m| {
+            self.recorded_model = m.model;
+            self.recorded_agent = m.agent;
+        }
     }
 
     fn replay(self: *Conversation) !void {
@@ -132,6 +137,7 @@ pub const Conversation = struct {
         var history: std.ArrayList(chat.Message) = .empty;
         try history.appendSlice(a, h.messages);
         const model = try a.dupe(u8, self.recorded_model);
+        const recorded_agent = try a.dupe(u8, self.recorded_agent);
         // It lives in the arena that is replaced.
         const pending = try a.dupe(u8, self.hook_session.pending_context);
         const complete = prompts(history.items) == prompts(self.history.items);
@@ -139,6 +145,7 @@ pub const Conversation = struct {
         self.arena = arena;
         self.history = history;
         self.recorded_model = model;
+        self.recorded_agent = recorded_agent;
         self.hook_session.pending_context = pending;
         self.gauge.reset();
         // The log may still take nothing. Every later load makes the same repairs then.
@@ -166,15 +173,30 @@ pub const Conversation = struct {
 
     /// Records the turn just run in the meta data: time, model, and the title if there is none.
     /// Writes nothing when the present meta data cannot be read.
-    pub fn updateMeta(self: *Conversation, model: []const u8, prompt: []const u8) !void {
+    /// `agent`: the turn's primary agent (M3b R10).
+    pub fn updateMeta(self: *Conversation, model: []const u8, agent: []const u8, prompt: []const u8) !void {
         var arena = std.heap.ArenaAllocator.init(self.gpa);
         defer arena.deinit();
         const now = std.Io.Timestamp.now(self.io, .real).toMilliseconds();
         var meta: session.Meta = try readMeta(arena.allocator(), self.io, self.sess) orelse .{ .id = self.sess.id, .project_root = self.root, .created_ms = now, .updated_ms = now };
         meta.updated_ms = now;
         meta.model = model;
+        meta.agent = agent;
         var buf: [title_chars * 4]u8 = undefined;
         if (meta.title.len == 0) meta.title = makeTitle(&buf, prompt);
+        try self.sess.writeMeta(meta);
+    }
+
+    /// M3b R12: the title agent's title, cleaned as the first message's is. Empty: nothing
+    /// changes. Without a meta yet, there is nothing to name.
+    pub fn setTitle(self: *Conversation, text: []const u8) !void {
+        var arena = std.heap.ArenaAllocator.init(self.gpa);
+        defer arena.deinit();
+        var meta = try readMeta(arena.allocator(), self.io, self.sess) orelse return;
+        var buf: [title_chars * 4]u8 = undefined;
+        const title = makeTitle(&buf, text);
+        if (title.len == 0) return;
+        meta.title = title;
         try self.sess.writeMeta(meta);
     }
 };
@@ -214,7 +236,7 @@ fn printableId(id: []const u8) []const u8 {
 }
 
 /// The session's `meta.json`, or null if it is missing or not valid. Lives in `ar`.
-fn readMeta(ar: std.mem.Allocator, io: std.Io, sess: *session.Session) !?session.Meta {
+pub fn readMeta(ar: std.mem.Allocator, io: std.Io, sess: *session.Session) !?session.Meta {
     const path = try std.fs.path.join(ar, &.{ sess.dir_path, "meta.json" });
     const text = std.Io.Dir.cwd().readFileAlloc(io, path, ar, .limited(1 << 20)) catch |e| switch (e) {
         error.FileNotFound => return null,
@@ -279,7 +301,7 @@ test "R2, R23: a reopened conversation has the history, the model and the same l
         .{ .usage = .{ .input_tokens = 10, .output_tokens = 5 } },
         .{ .message = .{ .role = .assistant, .tool_calls = &.{.{ .id = "c1", .name = "shell", .args_json = "{}" }} } },
     }) |r| try c.sess.append(r);
-    try c.updateMeta("fake/m", "hi there");
+    try c.updateMeta("fake/m", "build", "hi there");
     // `-c` names the session it found in use.
     try std.testing.expectError(error.Reported, Conversation.start(&store, "/p", .newest, &d));
     var want: [160]u8 = undefined;
@@ -340,7 +362,7 @@ test "a failed read of meta.json leaves it as it is" {
     const Task = struct {
         fn update(conv: *Conversation) anyerror!void {
             waitForCancel(conv.io);
-            return conv.updateMeta("m2", "second prompt");
+            return conv.updateMeta("m2", "build", "second prompt");
         }
         fn model(conv: *Conversation) anyerror!void {
             waitForCancel(conv.io);
@@ -358,7 +380,7 @@ test "a failed read of meta.json leaves it as it is" {
         if (want == error.Canceled) {
             var fut = try io.concurrent(Task.update, .{c});
             try std.testing.expectError(want, fut.cancel(io));
-        } else try std.testing.expectError(want, c.updateMeta("m2", "second prompt"));
+        } else try std.testing.expectError(want, c.updateMeta("m2", "build", "second prompt"));
         try std.testing.expect(std.mem.eql(u8, before, try std.Io.Dir.cwd().readFileAlloc(io, path, a, .unlimited)));
     }
 }
@@ -489,4 +511,34 @@ test "M2c R16: a conversation knows how its session was opened, and a reload kee
     again.hook_session.pending_context = try again.arena.allocator().dupe(u8, "<hook_output event=\"SessionStart\">x</hook_output>");
     try std.testing.expect(try again.reload());
     try std.testing.expectEqualStrings("<hook_output event=\"SessionStart\">x</hook_output>", again.hook_session.pending_context);
+}
+
+test "M3b R10, R12: the agent in the meta is read back; setTitle cleans the title agent's title" {
+    var t: TestHome = undefined;
+    try t.init();
+    defer t.deinit();
+    var d: Diag = .{};
+    const c = try Conversation.start(&t.store, "/p", .{ .new = "fake/m" }, &d);
+    try c.updateMeta("fake/m", "plan", "first prompt");
+    try c.setTitle("  A better title\nwith a break");
+    const id = try std.testing.allocator.dupe(u8, c.sess.id);
+    defer std.testing.allocator.free(id);
+    c.close();
+    const r = try Conversation.start(&t.store, "/p", .{ .id = id }, &d);
+    defer r.close();
+    try std.testing.expectEqualStrings("plan", r.recorded_agent);
+    try std.testing.expectEqualStrings("fake/m", r.recorded_model);
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const meta = (try readMeta(arena.allocator(), r.io, r.sess)).?;
+    try std.testing.expectEqualStrings("A better title with a break", meta.title);
+    try std.testing.expectEqualStrings("plan", meta.agent);
+    // An empty title changes nothing; a later turn keeps the title and writes its agent.
+    try r.setTitle(" \n");
+    try r.updateMeta("fake/m", "build", "second prompt");
+    const again = (try readMeta(arena.allocator(), r.io, r.sess)).?;
+    try std.testing.expectEqualStrings("A better title with a break", again.title);
+    try std.testing.expectEqualStrings("build", again.agent);
+    try std.testing.expect(try r.reload());
+    try std.testing.expectEqualStrings("plan", r.recorded_agent);
 }

@@ -15,6 +15,7 @@ const permissions = @import("../permissions/permissions.zig");
 const tools = @import("../tools/tools.zig");
 const hooks = @import("../hooks/hooks.zig");
 const mcp = @import("../mcp/mcp.zig");
+const subagent = @import("../subagent/subagent.zig");
 pub const conversation = @import("conversation.zig");
 pub const Conversation = conversation.Conversation;
 pub const Ledger = @import("ledger.zig").Ledger;
@@ -53,6 +54,8 @@ pub const Runtime = struct {
     cancel: std.atomic.Value(bool),
     /// The MCP servers of the config (M3a). `startMcp` starts them.
     mcp: mcp.Manager,
+    /// The agents (M3b R3): the built-ins until `findAgents` reads the rest.
+    agents: subagent.Set,
     /// M3a R31: the provider secrets for `redactProviders`, in wiped memory. `secrets_mutex` is a
     /// leaf lock: nothing is called while it is held but `shared.secret.redact`.
     secrets_wiping: shared.secret.Wiping,
@@ -150,6 +153,7 @@ pub const Runtime = struct {
             .trust_answer = trust_answer,
             .cancel = .init(false),
             .mcp = manager,
+            .agents = .builtinsOnly(gpa),
             .secrets_wiping = .init(gpa),
         };
         rt.creds = auth.Credentials.init(gpa, io, env, home, &rt.cfg, &rt.net);
@@ -232,6 +236,8 @@ pub const Runtime = struct {
         const gpa = self.gpa;
         // First: servers use env, net, the gateway (redaction) and the config's lists.
         self.mcp.deinit();
+        // It borrows the strings of `loaded`.
+        self.agents.deinit();
         if (self.secrets_arena) |*s| s.deinit();
         self.tool_state.deinit(self.io);
         self.permissions.deinit();
@@ -245,6 +251,14 @@ pub const Runtime = struct {
         gpa.free(self.root);
         gpa.free(self.cwd);
         gpa.destroy(self);
+    }
+
+    /// M3b R3–R5: the agents of the user and of this project. Reads files: after the first
+    /// paint. The old set goes only once the new one exists.
+    pub fn findAgents(self: *Runtime) error{ OutOfMemory, Canceled }!void {
+        const set = try subagent.find(self.gpa, self.io, self.home, self.root, self.loaded.user_agents, &self.cfg);
+        self.agents.deinit();
+        self.agents = set;
     }
 };
 
@@ -571,4 +585,35 @@ test "M3a R31: with a server, each refresh reads the auth store once and hides a
     try std.testing.expectEqual(before + 1, auth.store.test_reads.load(.monotonic));
     const red = r.rt.mcp.redactor.?;
     try std.testing.expectEqualStrings("[REDACTED] [REDACTED] [REDACTED] [REDACTED]", try red.f(red.ctx, arena.allocator(), "copilot-access-fake-4 copilot-refresh-fake-4 sk-openai-stored-fake-4 sk-ant-test-secret-1234567890"));
+}
+
+test "M3b R3: the runtime starts with the built-ins and finds the agents when asked" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "repo/.git");
+    try tmp.dir.createDirPath(io, "repo/.cx/agents");
+    try tmp.dir.createDirPath(io, "home");
+    try tmp.dir.writeFile(io, .{ .sub_path = "repo/.cx/agents/foo.md", .data = "---\ndescription: Foo\n---\n" });
+    const base = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(base);
+    const home = try std.fs.path.join(gpa, &.{ base, "home" });
+    defer gpa.free(home);
+    const repo = try std.fs.path.join(gpa, &.{ base, "repo" });
+    defer gpa.free(repo);
+    var env: std.process.Environ.Map = .init(gpa);
+    defer env.deinit();
+    try env.put("CX_HOME", home);
+    try env.put("CX_NO_KEYCHAIN", "1");
+    try env.put("CX_CONFIG_CONTENT", "{\"agent\":{\"rev\":{\"description\":\"Reviews\"}}}");
+    var warn_buf: [2048]u8 = undefined;
+    var warn: std.Io.Writer = .fixed(&warn_buf);
+    const rt = try Runtime.initWith(gpa, io, &env, repo, &warn);
+    defer rt.deinit();
+    try std.testing.expect(rt.agents.get("build") != null and rt.agents.get("foo") == null);
+    try rt.findAgents();
+    try std.testing.expect(rt.agents.get("foo") != null and rt.agents.get("rev") != null);
+    try rt.findAgents(); // again: the old set is freed
+    try std.testing.expectEqual(@as(usize, 8), rt.agents.agents.len);
 }
