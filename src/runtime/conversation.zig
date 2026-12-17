@@ -586,3 +586,39 @@ test "M3b R17: a child's id is refused and names its parent; newest opens the pa
     defer c.close();
     try std.testing.expectEqualStrings(pid, c.sess.id);
 }
+
+test "M3b R27: after a resume, a child's usage is in the ledger and leaves the context as it was" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(home);
+    var store = session.Store.init(gpa, io, home);
+    var d: Diag = .{};
+    const c = try Conversation.start(&store, "/p", .{ .new = "fake/m" }, &d);
+    const id = try gpa.dupe(u8, c.sess.id);
+    defer gpa.free(id);
+    const child = try store.createChild("/p", "anthropic/claude-haiku-5-5", id, "explore", "Find x");
+    child.close();
+    const child_usage: chat.Usage = .{ .input_tokens = 1000, .output_tokens = 70 };
+    // As the runner writes them: the parent's step, then the child's request with its model.
+    for ([_]session.Record{
+        .{ .turn_start = .{ .model = "fake/m" } },
+        .{ .usage = .{ .input_tokens = 10, .output_tokens = 5 } },
+        .{ .usage = .of(child_usage, "anthropic/claude-haiku-5-5") },
+    }) |r| try c.sess.append(r);
+    c.close();
+    const again = try Conversation.start(&store, "/p", .{ .id = id }, &d);
+    defer again.close();
+    try std.testing.expectEqualStrings(id, again.sess.id);
+    try std.testing.expectEqual(@as(usize, 2), again.ledger.rows.items.len);
+    const row = again.ledger.rows.items[1];
+    try std.testing.expectEqualStrings("anthropic/claude-haiku-5-5", row.model);
+    try std.testing.expectEqual(@as(u64, 1000), row.usage.input_tokens);
+    try std.testing.expect(row.cost > 0 and !row.unpriced);
+    try std.testing.expectEqual(row.cost, again.ledger.total().row.cost);
+    // The context is the parent's last step, not the child's request.
+    try std.testing.expectEqual(@as(?u64, 15), again.ledger.context_tokens);
+    try std.testing.expectEqual(null, again.gauge.reported);
+}

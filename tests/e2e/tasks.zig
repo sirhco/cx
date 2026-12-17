@@ -159,6 +159,19 @@ test "M3b R21: a child of plan cannot write, even as general (main spec R36)" {
     for (all) |s| if (s.parent.len > 0) try expect(contains(try logOf(p, s), "tool 'write' is not available to agent general"));
 }
 
+test "M3b R23: cx ask --yes exits 2 when a child's dangerous call is refused" {
+    const p = try H.Project.init(
+        "{\"tool_calls\":[" ++ task("Wipe", "job-y", "general") ++ "]}\n" ++
+            "{\"match\":\"job-y\",\"tool_calls\":[{\"name\":\"shell\",\"args\":{\"command\":\"rm -rf x; touch y.txt\"}}]}\n" ++
+            "{\"match\":\"job-y\",\"text\":\"could not\"}\n" ++
+            "{\"text\":\"done\"}\n",
+    );
+    defer p.deinit();
+    const r = try p.run(&.{ "ask", "--yes", "go" }, null);
+    try std.testing.expectEqual(@as(u8, 2), r.code);
+    try expect(!try p.fileExists("y.txt"));
+}
+
 test "M3b R26: a child fires SubagentStop with its agent and its parent's id" {
     const p = try H.Project.init(
         "{\"tool_calls\":[" ++ task("Look", "job-s", "explore") ++ "]}\n" ++

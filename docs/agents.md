@@ -132,7 +132,7 @@ error: <reason>          (only when failed)
 <the child's last message>
 ```
 
-A call that cannot start fails with a message, and the turn goes on: an unknown agent or one the parent may not start names the agents it may start, a wrong `task_id` lists the valid ones, and a 33rd task in one turn says to do the rest itself or in the next turn.
+A call that cannot start fails with a message, and the turn goes on: an unknown agent or one the parent may not start names the agents it may start, a wrong `task_id` lists the valid ones, a 33rd task in one turn says to do the rest itself or in the next turn, and a second call with the same call id in one reply does not run.
 
 ### Children
 

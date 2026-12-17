@@ -18,6 +18,8 @@ pub const worktree_text = "worktrees are not supported yet";
 pub const too_many_text = std.fmt.comptimePrint("not run: more than {d} tasks in this turn; do the rest yourself or in the next turn", .{defs.max_tasks_per_turn});
 pub const description_text = "description must be 1 to 100 bytes after trimming";
 pub const prompt_text = "prompt must not be blank or over 64 KiB";
+/// A call whose id an earlier task call of the turn has: ids name the prepared calls.
+pub const same_id_text = "not run: another task call in this turn has the same call id";
 const invalid_text = "invalid arguments: description, prompt and agent must be strings";
 const too_large_text = std.fmt.comptimePrint("invalid arguments: larger than {d} bytes", .{tools.max_args_bytes});
 const no_spawner_text = "task cannot start an agent in this turn";
@@ -26,8 +28,8 @@ const schema_json =
     \\{"type":"object","properties":{"description":{"type":"string","description":"What the task is about, in 3-5 words"},"prompt":{"type":"string","description":"The whole task for the agent. It sees nothing of this conversation, so say everything it needs."},"agent":{"type":"string","description":"The agent that runs the task: one of the names listed in this tool's description"},"task_id":{"type":"string","description":"The task_id of an earlier task of the same agent, to continue it with this prompt"},"worktree":{"type":"boolean","description":"Run the task in a new git worktree (default false)"}},"required":["description","prompt","agent"],"additionalProperties":false}
 ;
 
-const intro =
-    \\Starts an agent on a task of its own. The agent works in a session of its own, with its own tools, and sees nothing of this conversation but the prompt; it gives back one result. Several task calls in one reply run in parallel (at most 4 at once): start independent tasks together. Each call's result is:
+const intro = std.fmt.comptimePrint(
+    \\Starts an agent on a task of its own. The agent works in a session of its own, with its own tools, and sees nothing of this conversation but the prompt; it gives back one result. Several task calls in one reply run in parallel (at most {d} at once): start independent tasks together. Each call's result is:
     \\task_id: <id>
     \\agent: <name>
     \\status: done | cancelled | step limit | failed
@@ -36,7 +38,7 @@ const intro =
     \\<the agent's final message>
     \\Give task_id with the same agent to continue that task with a new prompt.
     \\Agents:
-;
+, .{defs.max_children});
 
 /// R14: the tool, its description fixed for the conversation: one line per agent of mode
 /// `subagent` or `all` that is not hidden, in the set's order. In `arena`.
@@ -316,4 +318,19 @@ test "fuzz: task_args" {
             }
         }
     }.one, .{ .corpus = &.{@import("fuzz_seed").slice("{\"description\":\"Find auth\",\"prompt\":\"Look for the login code.\",\"agent\":\"explore\",\"task_id\":\"0123456789abcdef0123\"}")} });
+}
+
+test "M3b R14: the intro's cap is max_children, and reads as before for 4" {
+    try std.testing.expectEqual(4, defs.max_children);
+    try std.testing.expectEqualStrings(
+        \\Starts an agent on a task of its own. The agent works in a session of its own, with its own tools, and sees nothing of this conversation but the prompt; it gives back one result. Several task calls in one reply run in parallel (at most 4 at once): start independent tasks together. Each call's result is:
+        \\task_id: <id>
+        \\agent: <name>
+        \\status: done | cancelled | step limit | failed
+        \\error: <reason> (only when failed)
+        \\
+        \\<the agent's final message>
+        \\Give task_id with the same agent to continue that task with a new prompt.
+        \\Agents:
+    , intro);
 }

@@ -409,6 +409,11 @@ pub fn runBatch(t: *Turn, calls: []const chat.ToolCall, result: *TurnResult) ![]
     // Every exit, error paths included, waits for running tools: they use the session
     // and the slot arenas. A no-op after a successful `await`.
     defer group.cancel(t.io);
+    // Runs first: an error return stops the calls still running as a cancel does, flag first,
+    // so a child waiting to ask records a cancel and not a denial (M3b R25).
+    errdefer for (slots) |s| {
+        if (s.in_group) t.cancel.store(true, .release);
+    };
     // M3b R22: what runs in `group`. A group of tasks never runs alongside other calls.
     var kind: enum { none, reads, tasks } = .none;
 

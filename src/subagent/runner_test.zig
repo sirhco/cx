@@ -288,6 +288,58 @@ test "M3b R25: a cancel stops the running child; a waiting one never starts and 
     try std.testing.expect(has(try r.childLog(Rig.idOf(got[1])), "job-c2"));
 }
 
+/// The test that fails the parent's second `onToolStart` while the first child asks.
+const FailStart = struct {
+    var asking: std.Io.Event = .unset;
+    var never: std.Io.Event = .unset;
+    var starts: u32 = 0;
+
+    fn start(_: *anyopaque, _: chat.ToolCall) anyerror!void {
+        starts += 1;
+        if (starts == 1) return;
+        try asking.wait(std.testing.io);
+        return error.TestStop;
+    }
+
+    /// Waits until its task is cancelled; then denies, as a cancelled prompt does.
+    fn ask(_: *anyopaque, _: agent.Ask) agent.Decision {
+        asking.set(std.testing.io);
+        never.wait(std.testing.io) catch std.testing.io.recancel();
+        return .deny;
+    }
+};
+
+test "M3b R25: a batch that fails while a child asks cancels the child, not denies its call" {
+    const r = try Rig.init(
+        "{\"tool_calls\":[" ++ taskCall("Ask", "job-e1", "general") ++ "," ++ taskCall("Two", "job-e2", "general") ++ "]}\n" ++
+            "{\"match\":\"job-e1\",\"tool_calls\":[{\"name\":\"shell\",\"args\":{\"command\":\"touch e.txt\"}}]}\n" ++
+            "{\"match\":\"job-e1\",\"text\":\"never\"}\n" ++
+            "{\"text\":\"never\"}\n",
+        10,
+    );
+    defer r.deinit();
+    FailStart.asking = .unset;
+    FailStart.starts = 0;
+    const t = try r.attach("build");
+    // The turn's own surface: the locked one would hold the lock that the child's reports need.
+    t.surface.onToolStartFn = FailStart.start;
+    r.runner.shared.parent.askPermissionFn = FailStart.ask;
+    try std.testing.expectError(error.TestStop, agent.runTurn(t, "go"));
+    try std.testing.expect(r.h.cancel.load(.acquire));
+    const a = r.h.history_arena.allocator();
+    const ids = try r.h.store.children(a, r.h.root, r.h.sess.id, "general", 8);
+    try std.testing.expectEqual(@as(usize, 2), ids.len);
+    var asked = false;
+    for (ids) |id| {
+        // The second call never ran: its session stays open until the runner ends.
+        const log = r.childLog(id) catch |e| if (e == error.SessionInUse) continue else return e;
+        try std.testing.expect(!has(log, agent.gate.denied_by_user_text));
+        asked = asked or has(log, agent.loop.cancelled_text);
+    }
+    try std.testing.expect(asked);
+    try std.testing.expectError(error.FileNotFound, r.h.repoFile("e.txt"));
+}
+
 test "M3b R23: nobody to answer a child's question: the parent's turn is denied_noninteractive" {
     const r = try Rig.init(
         "{\"tool_calls\":[" ++ taskCall("Ask", "job-q", "general") ++ "]}\n" ++
@@ -303,6 +355,23 @@ test "M3b R23: nobody to answer a child's question: the parent's turn is denied_
     try std.testing.expectEqual(agent.TurnResult.Status.denied_noninteractive, res.status);
     try std.testing.expect(has((try r.results())[0], "\nstatus: done\n"));
     try std.testing.expectError(error.FileNotFound, r.h.repoFile("q.txt"));
+}
+
+test "M3b R23: --yes refuses a child's dangerous call: the parent's turn is denied_noninteractive" {
+    const r = try Rig.init(
+        "{\"tool_calls\":[" ++ taskCall("Wipe", "job-y", "general") ++ "]}\n" ++
+            "{\"match\":\"job-y\",\"tool_calls\":[{\"name\":\"shell\",\"args\":{\"command\":\"rm -rf x; touch y.txt\"}}]}\n" ++
+            "{\"match\":\"job-y\",\"text\":\"could not\"}\n" ++
+            "{\"text\":\"parent done\"}\n",
+        10,
+    );
+    defer r.deinit();
+    r.h.yes = true;
+    r.h.surface_state.interactive = false;
+    const res = try agent.runTurn(try r.attach("build"), "go");
+    try std.testing.expectEqual(agent.TurnResult.Status.denied_noninteractive, res.status);
+    try std.testing.expect(has((try r.results())[0], "\nstatus: done\n"));
+    try std.testing.expectError(error.FileNotFound, r.h.repoFile("y.txt"));
 }
 
 test "M3b R22: arguments the registry would refuse take no ticket; a prepared call that never ran gives its ticket back" {
@@ -330,6 +399,25 @@ test "M3b R22: arguments the registry would refuse take no ticket; a prepared ca
     try std.testing.expect(std.mem.endsWith(u8, out.text, "\nstatus: done\n\nb done"));
     s.finished("b"); // ran: nothing more happens
     try std.testing.expectEqualSlices(u32, &.{1}, r.runner.slots.order[0..r.runner.slots.order_len]);
+}
+
+test "M3b R22: a second call with the same id is refused: no ticket, no session" {
+    const r = try Rig.init("{\"match\":\"job-d1\",\"text\":\"first ran\"}\n", 10);
+    defer r.deinit();
+    const t = try r.attach("build");
+    const s = t.spawner.?;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try std.testing.expectEqual(null, try s.prepare(a, .{ .id = "d", .name = "task", .args_json = "{\"description\":\"One\",\"prompt\":\"job-d1\",\"agent\":\"small\"}" }));
+    try std.testing.expectEqualStrings(task_tool.same_id_text, (try s.prepare(a, .{ .id = "d", .name = "task", .args_json = "{\"description\":\"Two\",\"prompt\":\"job-d2\",\"agent\":\"small\"}" })).?);
+    try std.testing.expectEqual(@as(u32, 1), r.runner.slots.next_ticket);
+    try std.testing.expectEqual(@as(usize, 1), (try r.h.store.children(a, r.h.root, r.h.sess.id, "small", 8)).len);
+    // The first call is the one that runs.
+    var ctx = agent.loop.context(t, a);
+    ctx.call_id = "d";
+    const out = try s.run(&ctx);
+    try std.testing.expect(std.mem.endsWith(u8, out.text, "\nstatus: done\n\nfirst ran"));
 }
 
 test "M3b R16: a 2 MiB final text is capped in the parent's result and stored in the parent's session" {

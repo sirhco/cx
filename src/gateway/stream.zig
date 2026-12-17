@@ -285,10 +285,17 @@ pub const Gateway = struct {
             att.reapBlocking();
             return;
         }
-        self.orphans_mutex.lockUncancelable(self.io);
-        defer self.orphans_mutex.unlock(self.io);
-        if (self.orphans.items.len >= max_orphans) self.orphans.orderedRemove(0).reapBlocking();
-        self.orphans.append(self.gpa, att) catch att.reapBlocking();
+        // The waits happen after the lock is let go: other turns' requests and `busy` take it.
+        var oldest: ?*Attempt = null;
+        const kept = kept: {
+            self.orphans_mutex.lockUncancelable(self.io);
+            defer self.orphans_mutex.unlock(self.io);
+            if (self.orphans.items.len >= max_orphans) oldest = self.orphans.orderedRemove(0);
+            self.orphans.append(self.gpa, att) catch break :kept false;
+            break :kept true;
+        };
+        if (oldest) |o| o.reapBlocking();
+        if (!kept) att.reapBlocking();
     }
 
     fn reapFinishedOrphans(self: *Gateway) void {

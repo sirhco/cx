@@ -113,6 +113,8 @@ pub const Runner = struct {
 
     fn prepare(ctx: *anyopaque, a: std.mem.Allocator, call: chat.ToolCall) error{OutOfMemory}!?[]const u8 {
         const r = of(ctx);
+        // `take` and `finished` find a prepared call by its id: a second one would cross them.
+        if (r.has(call.id)) return task_tool.same_id_text;
         const ok = switch (try task_tool.check(a, call.args_json, r.opts.agents, r.opts.parent)) {
             .refused => |why| return why,
             .ok => |o| o,
@@ -170,6 +172,14 @@ pub const Runner = struct {
         r.pending[r.pending_len].ticket = r.slots.take(r.io);
         r.pending_len += 1;
         return null;
+    }
+
+    /// Whether a call of this turn was prepared with `call_id`, run or not.
+    fn has(r: *Runner, call_id: []const u8) bool {
+        r.mutex.lockUncancelable(r.io);
+        defer r.mutex.unlock(r.io);
+        for (r.pending[0..r.pending_len]) |p| if (std.mem.eql(u8, p.call_id, call_id)) return true;
+        return false;
     }
 
     /// The prepared call `call_id`, now owned by the caller (who closes its session).
@@ -270,6 +280,9 @@ pub const Runner = struct {
         child.offered = &offered;
         child.agent_rules = &rules;
         const res = agent.runTurn(&child, p.prompt) catch |e| return r.failed(tctx, p, e);
+        // R23: a call nobody could approve (`--yes` refuses danger without asking) ends the
+        // parent's turn as the child's; the runner is the one place that sees every such end.
+        if (res.status == .denied_noninteractive) r.shared.nobody.store(true, .release);
         const final = finalText(history.items[start..]);
         const status: task_tool.Status = switch (res.status) {
             .cancelled => .cancelled,
