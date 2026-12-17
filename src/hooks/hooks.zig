@@ -57,10 +57,9 @@ pub const Hooks = struct {
         h.runs_project = on;
     }
 
-    /// The user's hooks of `event`, then the project's when they run. SubagentStop: none.
+    /// The user's hooks of `event`, then the project's when they run.
     pub fn select(h: *Hooks, io: std.Io, a: std.mem.Allocator, event: Event) error{OutOfMemory}![]const Selected {
         var out: std.ArrayList(Selected) = .empty;
-        if (event == .SubagentStop) return out.items;
         const with_project = h.projectRuns(io);
         for (h.user) |x| if (x.event == event) try out.append(a, .{ .hook = x, .project = false });
         if (with_project) {
@@ -94,7 +93,7 @@ test {
     _ = @import("trust.zig");
 }
 
-test "R8: the user's hooks always run, the project's only when they are trusted, and SubagentStop never" {
+test "R8: the user's hooks always run, the project's only when they are trusted; SubagentStop too (M3b R26)" {
     const user_list = [_]Hook{
         .{ .event = .Stop, .command = "u1", .source = "u" },
         .{ .event = .PreToolUse, .command = "u2", .source = "u" },
@@ -122,7 +121,10 @@ test "R8: the user's hooks always run, the project's only when they are trusted,
     try std.testing.expectEqualStrings("u1", after[0].hook.command);
     try std.testing.expectEqualStrings("p1", after[1].hook.command);
     try std.testing.expect(after[1].project);
-    try std.testing.expectEqual(@as(usize, 0), (try h.select(io, a, .SubagentStop)).len);
+    const sub = try h.select(io, a, .SubagentStop);
+    try std.testing.expectEqual(@as(usize, 2), sub.len);
+    try std.testing.expectEqualStrings("u3", sub[0].hook.command);
+    try std.testing.expectEqualStrings("p2", sub[1].hook.command);
     try std.testing.expectEqual(@as(usize, 0), (try h.select(io, a, .Notification)).len);
     // A changed answer counts from the next firing.
     h.setProjectRuns(io, false);

@@ -16,6 +16,8 @@ const table = [_]Mapped{
     .{ .cx = "web_search", .claude = "WebSearch" },
     .{ .cx = "todo", .claude = "TodoWrite" },
     .{ .cx = "skill", .claude = "Skill", .fields = &.{.{ "name", "skill" }} },
+    // M3b R26.
+    .{ .cx = "task", .claude = "Task", .fields = &.{.{ "agent", "subagent_type" }} },
 };
 
 fn find(cx_name: []const u8) ?Mapped {
@@ -111,4 +113,15 @@ test "R4: a matcher against both names of a tool" {
         errdefer std.debug.print("{s} {s}\n", .{ c[0], c[1] });
         try std.testing.expectEqual(c[2], try matches(a, c[0], c[1]));
     }
+}
+
+test "M3b R26: task is Task, with agent as subagent_type; both names match" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try std.testing.expectEqualStrings("Task", shownName("task"));
+    try std.testing.expectEqualStrings("{\"description\":\"d\",\"subagent_type\":\"explore\"}", try toolInput(a, "task", "{\"description\":\"d\",\"agent\":\"explore\"}"));
+    try std.testing.expect(try matches(a, "Task", "task"));
+    try std.testing.expect(try matches(a, "task", "task"));
+    try std.testing.expect(!try matches(a, "Bash", "task"));
 }

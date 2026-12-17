@@ -15,6 +15,8 @@ pub const Specific = union(enum) {
     pre_compact: struct { trigger: []const u8, custom_instructions: []const u8 },
     stop: struct { stop_hook_active: bool },
     notification: struct { message: []const u8 },
+    /// M3b R26: where Stop would fire for a child.
+    subagent_stop: struct { stop_hook_active: bool, parent_session_id: []const u8, agent: []const u8 },
 };
 
 pub fn eventOf(s: Specific) config.HookEvent {
@@ -26,6 +28,7 @@ pub fn eventOf(s: Specific) config.HookEvent {
         .pre_compact => .PreCompact,
         .stop => .Stop,
         .notification => .Notification,
+        .subagent_stop => .SubagentStop,
     };
 }
 
@@ -75,6 +78,11 @@ pub fn build(a: std.mem.Allocator, common: Common, specific: Specific) error{Out
         .notification => |x| {
             try obj.put(a, "message", .{ .string = x.message });
             try cuttable.append(a, "message");
+        },
+        .subagent_stop => |x| {
+            try obj.put(a, "stop_hook_active", .{ .bool = x.stop_hook_active });
+            try obj.put(a, "parent_session_id", .{ .string = x.parent_session_id });
+            try obj.put(a, "agent", .{ .string = x.agent });
         },
     }
     // The rest is cut to a few KiB each, so the last resort below always fits.
@@ -178,6 +186,8 @@ test "R13, R12: the fields every payload has, and those of each event" {
         .{ .{ .pre_compact = .{ .trigger = "manual", .custom_instructions = "keep the API" } }, "\"trigger\":\"manual\",\"custom_instructions\":\"keep the API\"}" },
         .{ .{ .stop = .{ .stop_hook_active = true } }, "\"hook_event_name\":\"Stop\",\"permission_mode\":\"auto\",\"stop_hook_active\":true}" },
         .{ .{ .notification = .{ .message = "May cx run shell?" } }, "\"hook_event_name\":\"Notification\",\"permission_mode\":\"auto\",\"message\":\"May cx run shell?\"}" },
+        .{ .{ .subagent_stop = .{ .stop_hook_active = false, .parent_session_id = "p1", .agent = "explore" } }, "\"hook_event_name\":\"SubagentStop\",\"permission_mode\":\"auto\",\"stop_hook_active\":false,\"parent_session_id\":\"p1\",\"agent\":\"explore\"}" },
+        .{ .{ .pre_tool_use = .{ .cx_name = "task", .args_json = "{\"description\":\"d\",\"prompt\":\"p\",\"agent\":\"explore\"}", .id = "c4" } }, "\"tool_name\":\"Task\",\"tool_input\":{\"description\":\"d\",\"prompt\":\"p\",\"subagent_type\":\"explore\"},\"tool_use_id\":\"c4\",\"cx_tool_name\":\"task\"}" },
     }) |c| {
         const p = try build(a, common_test, c[0]);
         errdefer std.debug.print("{s}\n", .{p});

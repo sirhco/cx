@@ -539,3 +539,59 @@ test "M2c R14: without memory for PostToolUse the hook counts as failed and the 
     try std.testing.expectEqualStrings("done", result.content);
     try expectHas(h.surface_state.hookLines(), "hook PostToolUse: out of memory");
 }
+
+test "M3b R26: a child fires SubagentStop with its fields, and no SessionStart, UserPromptSubmit or Stop" {
+    const h = try LoopHarness.init("{\"tool_calls\":[{\"name\":\"todo\",\"args\":{\"todos\":[]}}]}\n{\"text\":\"found\"}\n", 10, tools.builtin(&.{}));
+    defer h.deinit();
+    try h.addHook(.SubagentStop, "", "cat > sub.json\n", false);
+    try h.addHook(.PreToolUse, "", "cat > pre.json\n", false);
+    try h.addHook(.Stop, "", "touch stop\n", false);
+    try h.addHook(.UserPromptSubmit, "", "touch prompt\n", false);
+    try h.addHook(.SessionStart, "", "touch start\n", false);
+    const t = h.turn();
+    t.hook_session = null;
+    t.child = .{ .parent_session_id = "0123456789abcdef0123", .agent = "explore" };
+    const r = try runTurn(t, "find it");
+    try std.testing.expectEqual(loop.TurnResult.Status.done, r.status);
+    const sub = try h.repoFile("sub.json");
+    try expectHas(sub, "\"hook_event_name\":\"SubagentStop\"");
+    try expectHas(sub, "\"stop_hook_active\":false,\"parent_session_id\":\"0123456789abcdef0123\",\"agent\":\"explore\"");
+    const own = try std.fmt.allocPrint(h.history_arena.allocator(), "\"session_id\":\"{s}\"", .{h.sess.id});
+    try expectHas(sub, own);
+    try expectHas(try h.repoFile("pre.json"), own);
+    for ([_][]const u8{ "stop", "prompt", "start" }) |name| try std.testing.expectError(error.FileNotFound, h.repoFile(name));
+}
+
+test "M3b R26: a SubagentStop block sends the child back, at most 3 times" {
+    const h = try LoopHarness.init("{\"text\":\"a\"}\n{\"text\":\"b\"}\n{\"text\":\"c\"}\n{\"text\":\"d\"}\n", 10, &.{});
+    defer h.deinit();
+    try h.addHook(.SubagentStop, "", "cat >> subs.jsonl; echo >> subs.jsonl; echo 'look again' >&2; exit 2\n", false);
+    const t = h.turn();
+    t.hook_session = null;
+    t.child = .{ .parent_session_id = "0123456789abcdef0123", .agent = "general" };
+    const r = try runTurn(t, "go");
+    try std.testing.expectEqual(@as(u32, 4), r.steps);
+    const subs = try h.repoFile("subs.jsonl");
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, subs, "\"stop_hook_active\":false"));
+    try std.testing.expectEqual(@as(usize, 3), std.mem.count(u8, subs, "\"stop_hook_active\":true"));
+    var feedback: usize = 0;
+    for (h.history.items) |m| if (m.role == .user and m.shown != null and m.shown.?.len == 0) {
+        feedback += 1;
+        try std.testing.expect(std.mem.startsWith(u8, m.text, "<hook_output event=\"SubagentStop\">"));
+        try expectHas(m.text, "look again");
+    };
+    try std.testing.expectEqual(@as(usize, 3), feedback);
+    try expectHas(h.surface_state.hookLines(), "hook SubagentStop: the task continued 3 times after SubagentStop; this block is ignored");
+}
+
+test "M3b R26: continue false from SubagentStop ends the child" {
+    const h = try LoopHarness.init("{\"text\":\"a\"}\n{\"text\":\"b\"}\n", 10, &.{});
+    defer h.deinit();
+    try h.addHook(.SubagentStop, "", "printf '{\"continue\":false,\"stopReason\":\"enough\"}'\n", false);
+    const t = h.turn();
+    t.hook_session = null;
+    t.child = .{ .parent_session_id = "0123456789abcdef0123", .agent = "general" };
+    const r = try runTurn(t, "go");
+    try std.testing.expectEqual(@as(u32, 1), r.steps);
+    try expectHas(h.surface_state.hookLines(), "stopped by hook: enough");
+}

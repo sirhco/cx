@@ -122,7 +122,8 @@ pub fn added(t: *Turn, a: std.mem.Allocator, event: Event, context: []const u8) 
 /// reason is told). Its strings are in the history arena; `a` is scratch.
 pub fn userMessage(t: *Turn, a: std.mem.Allocator, typed: []const u8, shown: ?[]const u8) error{ Canceled, OutOfMemory }!?chat.Message {
     const ha = t.history_arena;
-    if (!active(t)) return .{ .role = .user, .text = try ha.dupe(u8, typed), .shown = if (shown) |s| try ha.dupe(u8, s) else null };
+    // M3b R26: a child fires neither SessionStart nor UserPromptSubmit.
+    if (!active(t) or t.child != null) return .{ .role = .user, .text = try ha.dupe(u8, typed), .shown = if (shown) |s| try ha.dupe(u8, s) else null };
     if (t.hook_session) |s| if (!s.started) {
         // Set first: a block of this message does not fire it again (R16).
         s.started = true;
@@ -162,24 +163,34 @@ pub fn userMessage(t: *Turn, a: std.mem.Allocator, typed: []const u8, shown: ?[]
 pub fn stopContinues(t: *Turn, a: std.mem.Allocator, final: bool) !bool {
     if (!active(t) or t.hook_turn.end or t.cancel.load(.acquire)) return false;
     const st = &t.hook_turn;
-    const out = try fireOrNote(t, a, .{ .stop = .{ .stop_hook_active = st.stop_continues > 0 } }, null);
+    const again = st.stop_continues > 0;
+    // M3b R26: a child fires SubagentStop where Stop would fire.
+    const event: Event = if (t.child != null) .SubagentStop else .Stop;
+    const specific: hooks.payload.Specific = if (t.child) |c|
+        .{ .subagent_stop = .{ .stop_hook_active = again, .parent_session_id = c.parent_session_id, .agent = c.agent } }
+    else
+        .{ .stop = .{ .stop_hook_active = again } };
+    const out = try fireOrNote(t, a, specific, null);
     if (out.stop) |r| {
         try stopTurn(t, a, r);
         return false;
     }
     if (out.decision != .block and out.decision != .deny) return false;
     if (st.stop_continues >= max_stop_continues) {
-        warnEvent(t, .Stop, std.fmt.comptimePrint("the turn continued {d} times after Stop; this block is ignored", .{max_stop_continues}));
+        warnEvent(t, event, if (t.child != null)
+            std.fmt.comptimePrint("the task continued {d} times after SubagentStop; this block is ignored", .{max_stop_continues})
+        else
+            std.fmt.comptimePrint("the turn continued {d} times after Stop; this block is ignored", .{max_stop_continues}));
         return false;
     }
     if (final) {
-        warnEvent(t, .Stop, "no step is left; this block is ignored");
+        warnEvent(t, event, "no step is left; this block is ignored");
         return false;
     }
     st.stop_continues += 1;
     const reason = try redacted(t, a, if (out.reason.len > 0) out.reason else "blocked by hook");
     const ha = t.history_arena;
-    try loop.persist(t, .{ .role = .user, .text = try ha.dupe(u8, try hooks.verdict.wrap(a, .Stop, reason)), .shown = "" });
+    try loop.persist(t, .{ .role = .user, .text = try ha.dupe(u8, try hooks.verdict.wrap(a, event, reason)), .shown = "" });
     try t.session.sync();
     return true;
 }

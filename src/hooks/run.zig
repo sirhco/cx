@@ -82,7 +82,6 @@ pub fn fire(ctx: Ctx, a: std.mem.Allocator, event: config.HookEvent, payload_jso
 /// The hooks of `event` that fit `cx_tool`, without a command that came before.
 fn choose(a: std.mem.Allocator, event: config.HookEvent, list: []const Selected, cx_tool: ?[]const u8) error{OutOfMemory}![]const Selected {
     var out: std.ArrayList(Selected) = .empty;
-    if (event == .SubagentStop) return out.items; // from M3, with subagents
     next: for (list) |s| {
         if (s.hook.event != event) continue;
         if (config.hook_rules.isToolEvent(event)) {
@@ -393,11 +392,11 @@ test "R4: a matcher names Claude Code's tool or cx's, whole; other events ignore
     try std.testing.expect(f.exists("prompt"));
 }
 
-test "R1: SubagentStop never fires, and nothing selected runs nothing" {
+test "M3b R26: SubagentStop fires, and nothing selected runs nothing" {
     const f = try Fixture.init();
     defer f.deinit();
     const o = try f.fireOn(.SubagentStop, &.{user(.SubagentStop, "", "touch sub")}, null);
-    try std.testing.expect(!f.exists("sub"));
+    try std.testing.expect(f.exists("sub"));
     try std.testing.expectEqual(verdict.Decision.none, o.decision);
     const none = try f.fireOn(.Stop, &.{}, null);
     try std.testing.expectEqual(@as(usize, 0), none.warnings.len);
