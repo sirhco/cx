@@ -7,6 +7,7 @@ const shared = @import("../shared/shared.zig");
 const mcp = @import("../mcp/mcp.zig");
 const tool = @import("tool.zig");
 const registry_mod = @import("registry.zig");
+const offered_mod = @import("offered.zig");
 const chat = shared.chat;
 const Tool = tool.Tool;
 const Context = tool.Context;
@@ -142,7 +143,7 @@ fn runToolbox(ctx: *Context, args: std.json.Value) anyerror!Output {
     const set = ctx.mcp orelse return tool.invalid(ctx, "this conversation has no MCP tools", .{});
     const a = try tool.decodeArgs(ToolboxArgs, ctx, args);
     if (std.mem.eql(u8, a.action, "search")) {
-        const text = search(set, ctx.arena, a.query orelse "", a.limit) catch |e| return switch (e) {
+        const text = search(set, ctx.arena, a.query orelse "", a.limit, ctx.offered) catch |e| return switch (e) {
             error.OutOfMemory => error.OutOfMemory,
             error.EmptyQuery => tool.invalid(ctx, "query must have at least one word", .{}),
             error.BadLimit => tool.invalid(ctx, "limit must be 1 to 10", .{}),
@@ -151,6 +152,8 @@ fn runToolbox(ctx: *Context, args: std.json.Value) anyerror!Output {
     }
     if (!std.mem.eql(u8, a.action, "call")) return tool.invalid(ctx, "action must be search or call", .{});
     const name = a.name orelse return tool.invalid(ctx, "call needs the name of a tool", .{});
+    // M3b R6: as a direct call of a tool the agent does not allow.
+    if (ctx.offered) |o| if (!o.allows(name)) return .{ .text = try offered_mod.notAvailable(ctx.arena, name, o.agent), .status = .failed };
     const it = set.item(name) orelse return .{
         .text = try std.fmt.allocPrint(ctx.arena, "{s} is not a tool of this conversation's MCP servers; search for it first with {{\"action\":\"search\",\"query\":\"…\"}}", .{name}),
         .status = .failed,
@@ -193,8 +196,9 @@ pub fn isSearch(a: std.mem.Allocator, args_json: []const u8) error{OutOfMemory}!
 }
 
 /// R22: the tools whose offered name or description holds a word of `query` (any case), most
-/// words first, then in set order, as a JSON array.
-pub fn search(set: *const McpSet, a: std.mem.Allocator, query: []const u8, limit: ?i64) error{ OutOfMemory, EmptyQuery, BadLimit }![]const u8 {
+/// words first, then in set order, as a JSON array. `allowed`: only the tools the turn's agent
+/// allows (M3b R6); null: all.
+pub fn search(set: *const McpSet, a: std.mem.Allocator, query: []const u8, limit: ?i64, allowed: ?*const offered_mod.Offered) error{ OutOfMemory, EmptyQuery, BadLimit }![]const u8 {
     const n: usize = if (limit) |l| (if (l < 1 or l > 10) return error.BadLimit else @intCast(l)) else default_limit;
     var words: std.ArrayList([]const u8) = .empty;
     var it = std.mem.tokenizeAny(u8, query, &std.ascii.whitespace);
@@ -208,6 +212,7 @@ pub fn search(set: *const McpSet, a: std.mem.Allocator, query: []const u8, limit
     const Hit = struct { index: usize, score: usize };
     var hits: std.ArrayList(Hit) = .empty;
     for (set.items, 0..) |x, i| {
+        if (allowed) |o| if (!o.allows(x.entry.name)) continue;
         var score: usize = 0;
         for (words.items) |w| {
             if (containsIgnoreCase(x.entry.name, w) or containsIgnoreCase(x.entry.description, w)) score += 1;
@@ -346,17 +351,17 @@ test "M3a R22: search finds words in names and descriptions, most words first, t
     };
     const set = try McpSet.create(std.testing.allocator, null, &.{}, &.{.{ .name = "gh", .instructions = "", .entries = &gh }});
     defer set.destroy();
-    const both = try search(set, a, "ISSUE  pull pull", null);
+    const both = try search(set, a, "ISSUE  pull pull", null, null);
     const first = std.mem.indexOf(u8, both, "mcp__gh__get_issue").?;
     const second = std.mem.indexOf(u8, both, "mcp__gh__list_issues").?;
     const third = std.mem.indexOf(u8, both, "mcp__gh__create_pull_request").?;
     try std.testing.expect(first < second and second < third);
-    const one = try search(set, a, "issue", 1);
+    const one = try search(set, a, "issue", 1, null);
     try std.testing.expectEqualStrings("[{\"server\":\"gh\",\"name\":\"mcp__gh__list_issues\",\"description\":\"[MCP gh] Lists the issues of a repository.\",\"input_schema\":{\"type\":\"object\"}}]", one);
-    try std.testing.expectEqualStrings("[]", try search(set, a, "nothing", null));
-    try std.testing.expectError(error.EmptyQuery, search(set, a, " \t\n", null));
-    try std.testing.expectError(error.BadLimit, search(set, a, "x", 0));
-    try std.testing.expectError(error.BadLimit, search(set, a, "x", 11));
+    try std.testing.expectEqualStrings("[]", try search(set, a, "nothing", null, null));
+    try std.testing.expectError(error.EmptyQuery, search(set, a, " \t\n", null, null));
+    try std.testing.expectError(error.BadLimit, search(set, a, "x", 0, null));
+    try std.testing.expectError(error.BadLimit, search(set, a, "x", 11, null));
 }
 
 test "M3a R25: a toolbox call stands for the tool it names, with its arguments" {
@@ -406,4 +411,57 @@ test "M3a R27: the section frames each server's instructions, escapes closing ta
     try std.testing.expectEqual(@as(usize, 3), std.mem.count(u8, big, "<mcp_server_instructions "));
     try std.testing.expectEqual(@as(usize, 3), std.mem.count(u8, big, "\n[truncated]\n</mcp_server_instructions>"));
     try std.testing.expect(std.mem.indexOf(u8, big, "\n(2 more servers sent instructions that are left out: this section is at most 16 KiB)\n</mcp_servers>") != null);
+}
+
+fn testOffered(prefix: *const []const u8) offered_mod.Offered {
+    return .{ .agent = "x", .ctx = @ptrCast(prefix), .allowsFn = struct {
+        fn f(ctx: *const anyopaque, name: []const u8) bool {
+            const p: *const []const u8 = @ptrCast(@alignCast(ctx));
+            return std.mem.startsWith(u8, name, p.*);
+        }
+    }.f };
+}
+
+test "M3b R6: toolbox lists and offers only what the agent allows" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const many = try McpSet.create(std.testing.allocator, null, &test_builtins, &.{ try testServer(a, "a", 25, ""), try testServer(a, "b", 16, "") });
+    defer many.destroy();
+    try std.testing.expect(many.toolbox);
+    const only_a: []const u8 = "mcp__a__";
+    const none: []const u8 = "mcp__z__";
+    const o = testOffered(&only_a);
+    const z = testOffered(&none);
+    const found = try search(many, a, "Tool", 10, &o);
+    try std.testing.expect(std.mem.indexOf(u8, found, "mcp__a__t1") != null and std.mem.indexOf(u8, found, "mcp__b__") == null);
+    try std.testing.expect(std.mem.indexOf(u8, try search(many, a, "Tool", 10, null), "mcp__a__t1") != null);
+    try std.testing.expect(offered_mod.offers(&o, many, toolbox_name));
+    try std.testing.expect(!offered_mod.offers(&z, many, toolbox_name));
+    try std.testing.expect(offered_mod.offers(null, many, toolbox_name));
+    try std.testing.expect(!offered_mod.offers(&o, null, toolbox_name));
+    try std.testing.expect(!offered_mod.offers(&o, many, "read") and offered_mod.offers(&o, many, "mcp__a__t2"));
+    try std.testing.expectEqualStrings("tool 'mcp__b__t1' is not available to agent x", try offered_mod.notAvailable(a, "mcp__b__t1", "x"));
+    const long: [100]u8 = @splat('n');
+    try std.testing.expect((try offered_mod.notAvailable(a, "\x1b" ++ &long, "x")).len < 110);
+}
+
+test "M3b R6: an agent that allows the name toolbox but no MCP tool is not offered toolbox" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const many = try McpSet.create(std.testing.allocator, null, &test_builtins, &.{ try testServer(a, "a", 25, ""), try testServer(a, "b", 16, "") });
+    defer many.destroy();
+    // As a glob `t*` would: matches the name `toolbox`, no `mcp__` tool.
+    const t_star: []const u8 = "t";
+    const o = testOffered(&t_star);
+    try std.testing.expect(o.allows(toolbox_name));
+    try std.testing.expect(!offered_mod.offers(&o, many, toolbox_name));
+    try std.testing.expectEqualStrings("[]", try search(many, a, "Tool", 10, &o));
+    // A set without a toolbox: never offered, even when the agent allows every MCP tool.
+    const few = try McpSet.create(std.testing.allocator, null, &test_builtins, &.{try testServer(a, "a", 2, "")});
+    defer few.destroy();
+    const all: []const u8 = "";
+    const every = testOffered(&all);
+    try std.testing.expect(!few.toolbox and !offered_mod.offers(&every, few, toolbox_name));
 }

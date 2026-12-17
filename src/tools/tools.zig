@@ -22,6 +22,8 @@ pub const targets = @import("targets.zig");
 pub const mcp_tools = @import("mcp_tools.zig");
 pub const mcp_targets = @import("mcp_targets.zig");
 pub const McpSet = mcp_tools.McpSet;
+pub const offered = @import("offered.zig");
+pub const Offered = offered.Offered;
 /// Background shell jobs at most; each holds one process group (M3a: `runtime` checks the table).
 pub const max_shell_jobs = @import("shell_jobs.zig").max_jobs;
 pub const Mounts = tool.Mounts;
@@ -188,6 +190,7 @@ test {
     std.testing.refAllDecls(@This());
     _ = @import("tool.zig");
     _ = @import("registry.zig");
+    _ = @import("offered.zig");
     _ = @import("meta_tools.zig");
     _ = @import("read_tracker.zig");
     _ = @import("edit_apply.zig");

@@ -121,6 +121,29 @@ test "M3a R22, R25: past 40 tools, toolbox searches and calls; a name not in the
     try std.testing.expectEqual(@as(usize, 2), try r.calls());
 }
 
+test "M3b R6: under an agent, toolbox search lists and call runs only the tools it allows" {
+    const r = try Rig.init("{\"tools\":[{\"name\":\"echo\"},{\"name\":\"fail\"}],\"tool_count\":40,\"log\":\"{log}\"}");
+    defer r.deinit();
+    try std.testing.expect(r.set.toolbox);
+    const only: []const u8 = "mcp__f__echo";
+    const o: tool.Offered = .{ .agent = "reviewer", .ctx = @ptrCast(&only), .allowsFn = struct {
+        fn f(ctx: *const anyopaque, name: []const u8) bool {
+            const p: *const []const u8 = @ptrCast(@alignCast(ctx));
+            return std.mem.eql(u8, name, p.*);
+        }
+    }.f };
+    r.t.ctx.offered = &o;
+    const found = r.run("toolbox", "{\"action\":\"search\",\"query\":\"tool echoes\",\"limit\":10}");
+    try std.testing.expectEqual(chat.ToolStatus.ok, found.status);
+    try std.testing.expect(std.mem.indexOf(u8, found.content, "mcp__f__echo") != null and std.mem.indexOf(u8, found.content, "mcp__f__t") == null);
+    const refused = r.run("toolbox", "{\"action\":\"call\",\"name\":\"mcp__f__t7\",\"arguments\":{}}");
+    try std.testing.expectEqual(chat.ToolStatus.failed, refused.status);
+    try std.testing.expectEqualStrings("tool 'mcp__f__t7' is not available to agent reviewer", refused.content);
+    try std.testing.expectEqual(@as(usize, 0), try r.calls());
+    try std.testing.expectEqualStrings("echo {}", r.run("toolbox", "{\"action\":\"call\",\"name\":\"mcp__f__echo\"}").content);
+    try std.testing.expectEqual(@as(usize, 1), try r.calls());
+}
+
 test "M3a R23: a call to a server that is no longer trusted fails without reaching it" {
     const r = try Rig.initWith("{\"log\":\"{log}\"}", .{ .project = true });
     defer r.deinit();
@@ -142,7 +165,7 @@ test "M3a R31: what the set shows of a server is redacted: descriptions, instruc
     try std.testing.expectEqualStrings("[MCP f] Key [REDACTED].", r.set.list[0].description);
     try std.testing.expect(std.mem.indexOf(u8, r.set.section, "\nUse [REDACTED].\n") != null);
     try std.testing.expectEqualStrings("echo {} TOKEN=[REDACTED]", r.run("mcp__f__echo", "{}").content);
-    const found = try mcp_tools.search(r.set, r.t.ctx.arena, "key", null);
+    const found = try mcp_tools.search(r.set, r.t.ctx.arena, "key", null, null);
     try std.testing.expect(std.mem.indexOf(u8, found, "supersecret") == null);
 }
 
