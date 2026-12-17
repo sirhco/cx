@@ -90,8 +90,8 @@ test "R29: the schema has the modes, what a rule needs, and its limits" {
         try std.testing.expect(std.mem.indexOf(u8, s, part) != null);
     }
     // One for a permission rule; two for each of the 8 events of `hooks` (a group, a command);
-    // one for an `mcp` entry.
-    try std.testing.expectEqual(@as(usize, 1 + 2 * 8 + 1), std.mem.count(u8, s, "\"required\""));
+    // one for an `mcp` entry; one for an agent's rule.
+    try std.testing.expectEqual(@as(usize, 1 + 2 * 8 + 1 + 1), std.mem.count(u8, s, "\"required\""));
 }
 
 test "R19: the schema has the compaction keys with their ranges" {
@@ -142,6 +142,25 @@ test "M3a R1, R33: the schema has the mcp entry with its type and limits" {
         "\"bearer_env\":{\"type\":\"string\",\"pattern\":\"^[A-Za-z_][A-Za-z0-9_]*$\",\"maxLength\":256}",
         "\"headers\":{\"type\":\"object\",\"additionalProperties\":{\"type\":\"string\"},\"maxProperties\":32}",
         "\"required\":[\"type\"]",
+    }) |part| {
+        errdefer std.debug.print("{s}\n", .{part});
+        try std.testing.expect(std.mem.indexOf(u8, s, part) != null);
+    }
+}
+
+test "M3b R1, R37: the schema has agent, default_agent and an agent's fields with their limits" {
+    const s = try generate(std.testing.allocator);
+    defer std.testing.allocator.free(s);
+    for ([_][]const u8{
+        "\"default_agent\":{\"type\":\"string\"}",
+        "\"maxProperties\":200,\"propertyNames\":{\"pattern\":\"^[a-z0-9][a-z0-9-]{0,31}$\"}",
+        "\"mode\":{\"enum\":[\"primary\",\"subagent\",\"all\"]}",
+        "\"steps\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":10000}",
+        "\"tools\":{\"type\":\"array\",\"items\":{\"type\":\"string\"},\"maxItems\":256}",
+        "\"action\":{\"enum\":[\"ask\",\"deny\"]}",
+        "\"prompt\":{\"type\":\"string\",\"maxLength\":65536}",
+        "\"description\":{\"type\":\"string\",\"maxLength\":1024}",
+        "\"disable\":{\"type\":\"boolean\"}",
     }) |part| {
         errdefer std.debug.print("{s}\n", .{part});
         try std.testing.expect(std.mem.indexOf(u8, s, part) != null);

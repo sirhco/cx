@@ -71,11 +71,52 @@ pub const Config = struct {
     hooks: Hooks = .{},
     /// For the schema only (M3a R1). Always empty after loading: the servers are in `Loaded`.
     mcp: std.json.ArrayHashMap(McpEntry) = .{},
+    /// For the schema only (M3b R1, R3). Always empty after loading: the entries are in
+    /// `Loaded.user_agents`; a project's are dropped.
+    agent: std.json.ArrayHashMap(AgentEntry) = .{},
+    /// The primary agent of a new session (M3b R9). Only from the user's layers.
+    default_agent: ?[]const u8 = null,
 
     /// What the types do not say, for the schema.
     pub const schema_more = struct {
         pub const permission_mode = "\"enum\":[\"" ++ modes[0] ++ "\",\"" ++ modes[1] ++ "\",\"" ++ modes[2] ++ "\",\"" ++ modes[3] ++ "\"]";
         pub const permissions = std.fmt.comptimePrint("\"maxItems\":{d}", .{max_rules});
+        pub const agent = "\"maxProperties\":200,\"propertyNames\":{\"pattern\":\"^[a-z0-9][a-z0-9-]{0,31}$\"}";
+    };
+};
+
+/// One agent of the user's config (M3b R1), for the schema only: `config/agent_rules.zig`
+/// reads the entries, and every field there is optional.
+pub const AgentEntry = struct {
+    description: []const u8 = "",
+    mode: enum { primary, subagent, all } = .subagent,
+    /// `provider/model`, or `inherit`.
+    model: []const u8 = "",
+    prompt: []const u8 = "",
+    tools: []const []const u8 = &.{},
+    permissions: []const AgentRule = &.{},
+    steps: u32 = 10_000,
+    hidden: bool = false,
+    /// Only for `title` (R12).
+    disable: bool = false,
+
+    pub const schema_more = struct {
+        pub const description = "\"maxLength\":1024";
+        pub const prompt = "\"maxLength\":65536";
+        pub const tools = "\"maxItems\":256";
+        pub const permissions = "\"maxItems\":500";
+        pub const steps = "\"minimum\":1,\"maximum\":10000";
+    };
+};
+
+/// An agent's rule: as a top-level one, but only `ask` and `deny` (M3b R1).
+pub const AgentRule = struct {
+    tool: enum { read, edit, shell, web, mcp, @"*" },
+    pattern: ?[]const u8 = null,
+    action: enum { ask, deny },
+
+    pub const schema_more = struct {
+        pub const pattern = std.fmt.comptimePrint("\"maxLength\":{d}", .{max_pattern_bytes});
     };
 };
 

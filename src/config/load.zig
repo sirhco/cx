@@ -5,6 +5,7 @@ const keys = @import("keys.zig");
 const permission_rules = @import("permission_rules.zig");
 const hook_rules = @import("hook_rules.zig");
 const mcp_rules = @import("mcp_rules.zig");
+const agent_rules = @import("agent_rules.zig");
 const permissions = @import("../permissions/permissions.zig");
 const shared = @import("../shared/shared.zig");
 
@@ -31,6 +32,8 @@ pub const Loaded = struct {
     /// skip, with each local server's folder resolved.
     user_mcp: []const mcp_rules.Server,
     project_mcp: []const mcp_rules.Server,
+    /// `agent` of the user's layers (M3b R3); a project's is dropped with a warning.
+    user_agents: agent_rules.UserAgents = .{},
     warnings: []const []const u8,
     pub fn deinit(self: *Loaded) void {
         self.arena.deinit();
@@ -96,6 +99,7 @@ pub fn load(gpa: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.
         .project_hooks = rules.project_hooks.items.items,
         .user_mcp = rules.user_mcp.items.items,
         .project_mcp = rules.project_mcp.items.items,
+        .user_agents = .{ .entries = rules.user_agents.entries.items, .bad = rules.user_agents.bad.items, .left_out = rules.user_agents.left_out },
         .warnings = warnings.items,
     };
 }
@@ -114,6 +118,7 @@ const Rules = struct {
     project_hooks: hook_rules.List = .{},
     user_mcp: mcp_rules.List = .{},
     project_mcp: mcp_rules.List = .{},
+    user_agents: agent_rules.List = .{},
 };
 
 /// The path of a regular file without links in it, or null when there is none to open.
@@ -179,6 +184,7 @@ fn mergeText(a: std.mem.Allocator, merged: *std.json.Value, path: []const u8, te
             try permission_rules.takeProject(a, &v, path, &rules.project, warnings);
             try hook_rules.takeProject(a, &v, path, &rules.project_hooks, warnings);
             try mcp_rules.takeProject(a, &v, path, &rules.project_mcp, warnings);
+            try agent_rules.takeProject(a, &v, path, warnings);
         },
         .user => {
             var problem: permission_rules.Problem = .{};
@@ -202,6 +208,7 @@ fn mergeText(a: std.mem.Allocator, merged: *std.json.Value, path: []const u8, te
                 setError("{s}:{d}:{d} {s}: {s}", .{ path, pos.line, pos.col, mcp_problem.key, mcp_problem.text });
                 return error.ConfigInvalid;
             };
+            try agent_rules.takeUser(a, &v, path, &rules.user_agents);
         },
     }
     try validateTypes(a, path, json, v);

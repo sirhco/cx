@@ -134,6 +134,9 @@ fn toolOf(v: std.json.Value) ?permissions.RuleTool {
     return null;
 }
 
+/// One rule in the top-level format; agents' rules use it too (M3b R1).
+pub const parseRule = parse;
+
 fn parse(a: std.mem.Allocator, v: std.json.Value, source: []const u8, why: *[]const u8) error{OutOfMemory}!?Rule {
     if (v != .object) {
         why.* = "expected object";
