@@ -11,6 +11,7 @@ pub const title = @import("title.zig");
 pub const task_tool = @import("task_tool.zig");
 pub const Runner = @import("runner.zig").Runner;
 pub const RunnerOptions = @import("runner.zig").Options;
+pub const child_surface = @import("child_surface.zig");
 pub const Agent = defs.Agent;
 pub const max_children = defs.max_children;
 pub const max_tasks_per_turn = defs.max_tasks_per_turn;

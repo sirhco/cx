@@ -12,6 +12,7 @@ const gateway = @import("../gateway/gateway.zig");
 const permissions = @import("../permissions/permissions.zig");
 const tools = @import("../tools/tools.zig");
 const cards = @import("cards.zig");
+const task_cards = @import("task_cards.zig");
 const chat = shared.chat;
 
 pub const max_items = 1024;
@@ -57,7 +58,10 @@ pub const What = union(enum) {
     compacted: struct { before: u64, after: u64, model: []const u8, fallback: ?[]const u8 },
     /// Waits for `answer` with this `seq`.
     /// `reason`, `session` and `project` as in `agent.Ask`.
-    permission: struct { seq: u64, call: chat.ToolCall, preview: ?tools.Preview, reason: []const u8 = "", session: ?[]const u8 = null, project: ?[]const u8 = null },
+    /// `label`: a child's (M3b R23); "" for the parent's own calls.
+    permission: struct { seq: u64, call: chat.ToolCall, preview: ?tools.Preview, reason: []const u8 = "", session: ?[]const u8 = null, project: ?[]const u8 = null, label: []const u8 = "" },
+    /// A child's finished call, as a line of its task's card (M3b R24).
+    child: struct { task_id: []const u8, line: []const u8 },
     question: struct { seq: u64, text: []const u8, options: []const []const u8 },
 };
 
@@ -151,6 +155,7 @@ pub const Bridge = struct {
             .onCompactingFn = onCompacting,
             .onCompactedFn = onCompacted,
             .onCompactionUsageFn = onCompactionUsage,
+            .onChildFn = onChild,
             .asker = .{ .ctx = b, .askFn = askQuestion },
         };
     }
@@ -308,13 +313,28 @@ pub const Bridge = struct {
         b.push(&item) catch item.deinit();
     }
 
+    /// M3b R24: may run on several children's tasks at once. Out of memory, the line is missing.
+    fn onChild(ctx: *anyopaque, task_id: []const u8, call: chat.ToolCall, status: chat.ToolStatus) void {
+        const b = of(ctx);
+        var item = b.new();
+        b.childItem(&item, task_id, call, status) catch item.deinit();
+    }
+
+    fn childItem(b: *Bridge, item: *Item, task_id: []const u8, call: chat.ToolCall, status: chat.ToolStatus) !void {
+        const a = item.arena.allocator();
+        item.what = .{ .child = .{ .task_id = try a.dupe(u8, task_id), .line = try task_cards.childLine(a, call.name, try mainArg(b, a, call), status) } };
+        try b.push(item);
+    }
+
     fn askPermission(ctx: *anyopaque, q: agent.Ask) agent.Decision {
         const b = of(ctx);
         // A cancel is reported once, and any wait uses it up, even an allocator's lock. Only
         // `wait` lets it through; one that comes later stays for the turn.
         const was = b.io.swapCancelProtection(.blocked);
         defer _ = b.io.swapCancelProtection(was);
-        b.forgetAllowed();
+        // M3b R23: a child's call may run beside others; `allowed` is for the parent's alone.
+        const own = q.label.len == 0;
+        if (own) b.forgetAllowed();
         const a = b.permission(q) catch |e| {
             // Without memory for the question nobody can allow the call.
             if (e == error.Canceled) b.cancel.store(true, .release);
@@ -326,7 +346,7 @@ pub const Bridge = struct {
             .allow_project => .allow_project,
             .deny, .text => return .deny,
         };
-        if (q.preview) |p| b.rememberAllowed(q.call.id, p) catch {};
+        if (own) if (q.preview) |p| b.rememberAllowed(q.call.id, p) catch {};
         return decision;
     }
 
@@ -343,6 +363,7 @@ pub const Bridge = struct {
             .seq = b.request(.permission),
             .call = .{ .id = try a.dupe(u8, q.call.id), .name = try a.dupe(u8, q.call.name), .args_json = try a.dupe(u8, q.call.args_json) },
             .reason = try a.dupe(u8, q.reason),
+            .label = try a.dupe(u8, q.label),
             .session = if (q.session) |t| try a.dupe(u8, t) else null,
             .project = if (q.project) |t| try a.dupe(u8, t) else null,
             .preview = if (q.preview) |p| copy: {
@@ -995,4 +1016,45 @@ test "R16: each of two questions in one reply keeps its own answer" {
     try std.testing.expectEqual(answers.len, n);
     const sent = try tmp.dir.readFileAlloc(io, "fake.log", a, .limited(1 << 20));
     for (answers) |text| try std.testing.expect(std.mem.indexOf(u8, sent, text) != null);
+}
+
+test "M3b R24: a child's finished call is a line for its task" {
+    const h = try Harness.init();
+    defer h.deinit();
+    const s = h.b.surface();
+    s.onChild("call_1", .{ .id = "x", .name = "read", .args_json = "{\"path\":\"a.zig\"}" }, .ok);
+    try h.until(1);
+    const c = h.got.items[0].what.child;
+    try std.testing.expectEqualStrings("call_1", c.task_id);
+    try std.testing.expectEqualStrings("✓ read  a.zig", c.line);
+}
+
+test "M3b R23: two children ask one after the other, each with its label, and leave allowed alone" {
+    const subagent = @import("../subagent/subagent.zig");
+    const ChildSurface = subagent.child_surface.ChildSurface;
+    const h = try Harness.init();
+    defer h.deinit();
+    const io = std.testing.io;
+    var shared_: subagent.child_surface.Shared = .{ .parent = h.b.surface(), .parent_session = undefined };
+    var one: ChildSurface = .{ .gpa = std.testing.allocator, .io = io, .shared = &shared_, .task_id = "c1", .label = "explore · One: ", .model = "fake/m" };
+    defer one.deinit();
+    var two: ChildSurface = .{ .gpa = std.testing.allocator, .io = io, .shared = &shared_, .task_id = "c2", .label = "general · Two: ", .model = "fake/m" };
+    defer two.deinit();
+    const call: chat.ToolCall = .{ .id = "1", .name = "shell", .args_json = "{}" };
+    var a1 = try io.concurrent(agent.Surface.askPermission, .{ one.surface(), agent.Ask{ .call = call } });
+    var a2 = try io.concurrent(agent.Surface.askPermission, .{ two.surface(), agent.Ask{ .call = call } });
+    try h.until(1);
+    // The other one waits for the lock: no second question until the first is answered.
+    try std.testing.expectEqual(@as(usize, 1), h.got.items.len);
+    const first = h.got.items[0].what.permission;
+    try std.testing.expect(try h.b.answer(first.seq, .allow));
+    try h.until(2);
+    const second = h.got.items[1].what.permission;
+    try std.testing.expect(!std.mem.eql(u8, first.label, second.label));
+    try std.testing.expect(try h.b.answer(second.seq, .deny));
+    const d1 = a1.await(io);
+    const d2 = a2.await(io);
+    // Whichever asked first got `allow`.
+    try std.testing.expect((d1 == .allow) != (d2 == .allow));
+    try std.testing.expect(h.b.allowed == null);
 }

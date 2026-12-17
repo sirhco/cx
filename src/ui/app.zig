@@ -13,6 +13,7 @@ const bridge = @import("bridge.zig");
 const extension_commands = @import("extension_commands.zig");
 const mcp_commands = @import("mcp_commands.zig");
 const cards = @import("cards.zig");
+const task_cards = @import("task_cards.zig");
 const commands = @import("commands.zig");
 const editor_mod = @import("editor.zig");
 const footer = @import("footer.zig");
@@ -131,6 +132,8 @@ pub const App = struct {
 
     // What runs.
     tools: std.ArrayList(Running) = .empty,
+    /// The finished calls of the tasks that run (M3b R24).
+    task_lines: task_cards.Store = .{},
     doing: enum { waiting, thinking, writing, compacting } = .waiting,
     since: i64 = 0,
     /// Why and how the model request is tried again; owned.
@@ -1013,9 +1016,12 @@ pub const App = struct {
                     break;
                 };
                 if (app.tools.items.len == 0) app.working(.waiting, now);
-                try app.add(.card, try cards.card(app.out.allocator(), t.card, app.width()));
+                const is_task = std.mem.eql(u8, t.card.name, "task");
+                try app.add(.card, if (is_task) try task_cards.card(app.out.allocator(), &app.task_lines, t.id, t.card, app.width()) else try cards.card(app.out.allocator(), t.card, app.width()));
+                if (is_task) app.task_lines.drop(app.gpa, t.id);
                 try app.rememberCall(t);
             },
+            .child => |c| try app.task_lines.add(app.gpa, c.task_id, c.line),
             .usage => |u| if (app.ledger) |l| try l.add(u.model orelse app.model.?, u.record, u.context_tokens),
             .compacting => app.working(.compacting, now),
             .compacted => |c| {
@@ -1070,6 +1076,7 @@ pub const App = struct {
             app.gpa.free(t.label);
         }
         app.tools.clearRetainingCapacity();
+        app.task_lines.deinit(app.gpa);
     }
 
     /// Tokens in thousands, rounded.
@@ -1161,8 +1168,13 @@ pub const App = struct {
             reply = try app.md.open(arena, w);
             if (reply.len > 0 and app.last != .none and app.last != .reply) reply = try std.mem.concat(arena, Row, &.{ &.{blank}, reply });
         }
-        const tools = try arena.alloc(Row, app.tools.items.len);
-        for (tools, app.tools.items) |*r, t| r.* = try progress(arena, t.label, t.since, now, w);
+        var live: std.ArrayList(Row) = .empty;
+        for (app.tools.items) |t| {
+            try live.append(arena, try progress(arena, t.label, t.since, now, w));
+            // M3b R24: a running task's last finished call, under its row.
+            if (app.task_lines.last(t.id)) |line| try live.append(arena, try task_cards.liveRow(arena, line, w));
+        }
+        const tools = live.items;
         const composer = try app.editor.view(arena, w, max_composer_rows);
         const notice = app.noticeText(now);
         const open = app.prompt != null or app.list != null;

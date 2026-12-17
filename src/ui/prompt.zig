@@ -53,7 +53,7 @@ pub const Prompt = struct {
     arena: std.heap.ArenaAllocator,
     seq: u64,
     ask: union(enum) {
-        permission: struct { call: shared.chat.ToolCall, preview: ?tools.Preview, reason: []const u8, session: ?[]const u8, project: ?[]const u8 },
+        permission: struct { call: shared.chat.ToolCall, preview: ?tools.Preview, reason: []const u8, session: ?[]const u8, project: ?[]const u8, label: []const u8 = "" },
         question: struct { text: []const u8, options: []const []const u8 },
     },
     /// Of a permission: the question, or what `a` or `p` would remember.
@@ -90,7 +90,7 @@ pub const Prompt = struct {
                 else => unreachable,
             },
             .ask = switch (item.what) {
-                .permission => |p| .{ .permission = .{ .call = p.call, .preview = p.preview, .reason = p.reason, .session = p.session, .project = p.project } },
+                .permission => |p| .{ .permission = .{ .call = p.call, .preview = p.preview, .reason = p.reason, .session = p.session, .project = p.project, .label = p.label } },
                 .question => |q| .{ .question = .{ .text = q.text, .options = q.options } },
                 else => unreachable,
             },
@@ -233,13 +233,15 @@ pub const Prompt = struct {
                     }));
                     return .{ .rows = rows.items, .top = rows.items.len };
                 }
-                // In full, and written out: it can be the model's text. So can the effect, which
-                // `cards` has written out already.
-                try rows.appendSlice(arena, try wrap_mod.wrap(arena, &.{
+                // In full, and written out: it can be the model's text, as can the effect (`cards`
+                // wrote it out). M3b R23: a child's label first; cx made it from cleaned text.
+                const label_span: Span = .{ .text = try shared.sanitize.strip(arena, x.label), .style = .{ .fg = .yellow } };
+                const label: []const Span = if (x.label.len == 0) &.{} else (&label_span)[0..1];
+                try rows.appendSlice(arena, try wrap_mod.wrap(arena, try std.mem.concat(arena, Span, &.{ label, &.{
                     .{ .text = "Allow ", .style = .{ .fg = .yellow } },
                     .{ .text = try written.name(arena, x.call.name), .style = .{ .fg = .yellow, .bold = true } },
                     .{ .text = "?", .style = .{ .fg = .yellow } },
-                }, .{ .width = width, .rest = &.{.{ .text = "  " }}, .mode = .exact }));
+                } }), .{ .width = width, .rest = &.{.{ .text = "  " }}, .mode = .exact }));
                 if (x.reason.len > 0) try rows.appendSlice(arena, try wrap_mod.wrap(arena, &.{.{ .text = try written.text(arena, x.reason), .style = .{ .fg = .red } }}, .{ .width = width }));
                 const effect = try cards.effect(arena, x.call, x.preview, width);
                 const top = rows.items.len + cards.noteRows(effect);
@@ -1217,4 +1219,12 @@ test "R14, R20: what is remembered can be read in one way only, and /permissions
         for ([_][]const u8{ "\u{202e}", "\u{200b}" }) |bad| try std.testing.expect(std.mem.indexOf(u8, item.label, bad) == null);
         try std.testing.expect(!(try seen_.getOrPut(a, item.label)).found_existing);
     }
+}
+
+test "M3b R23: a child's permission question starts with its label" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var p = made(.{ .permission = .{ .seq = 3, .call = .{ .id = "1", .name = "shell", .args_json = "{\"command\":\"ls\"}" }, .preview = null, .label = "explore · Find auth code: " } });
+    defer p.deinit();
+    try std.testing.expect(std.mem.startsWith(u8, try lines(arena.allocator(), try p.body(arena.allocator(), 60)), "explore · Find auth code: Allow shell?\n"));
 }

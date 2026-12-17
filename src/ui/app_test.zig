@@ -634,3 +634,21 @@ test "M2c R22: a typed //x shows as /x, live and resumed, and Up gives //x back"
         try std.testing.expectEqualStrings("//x", h.app.editor.text.items);
     }
 }
+
+test "M3b R24: a running task shows its last call; its card lists the calls and ends with the status" {
+    var h = Harness.init();
+    defer h.deinit();
+    try h.app.loaded("fake/m", h.now);
+    try h.typed("go\r");
+    try h.sent("go");
+    try h.event(.{ .tool_start = .{ .id = "t1", .name = "task", .arg = "Find auth · explore" } });
+    try h.event(.{ .child = .{ .task_id = "t1", .line = "✓ read  a.zig" } });
+    try h.event(.{ .child = .{ .task_id = "t1", .line = "✓ grep  login" } });
+    h.now += 2000;
+    try h.has("• task  Find auth · explore  2 s\n    ✓ grep  login\n");
+    try h.event(.{ .tool_end = .{ .id = "t1", .handle = null, .card = .{ .name = "task", .arg = "Find auth · explore", .status = .ok, .elapsed_ms = 2000, .content = "task_id: 0123456789abcdef0123\nagent: explore\nstatus: done\n\nFound it." } } });
+    try h.app.turnEnded(.{ .status = .done }, h.now);
+    _ = try h.screen();
+    try std.testing.expect(std.mem.indexOf(u8, h.transcript.items, "✓ task  Find auth · explore  (2.0 s)\n  ✓ read  a.zig\n  ✓ grep  login\n  done · 2 tool calls · 2.0 s\n") != null);
+    try std.testing.expectEqual(null, h.app.task_lines.last("t1"));
+}

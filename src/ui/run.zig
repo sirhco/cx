@@ -790,6 +790,10 @@ pub const Ui = struct {
         var running: subagent.Running = undefined;
         running.init(who);
         running.apply(&turn, rt.cfg.max_steps);
+        // M3b R14–R27: the turn's `task` calls; Esc and Ctrl-C set `rt.cancel`, the children's too.
+        var runner: subagent.Runner = undefined;
+        try runner.init(ui.o.gpa, &turn, .{ .store = &rt.store, .agents = &rt.agents, .parent = who, .max_steps = rt.cfg.max_steps });
+        defer runner.deinit();
         const r = agent.runTurnShown(&turn, text, if (ui.turn_skill) prompt else null);
         if (r) |res| {
             // R17: nothing was logged, so the session's title and time stay.

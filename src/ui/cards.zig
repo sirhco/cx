@@ -150,6 +150,7 @@ fn decode(comptime T: type, arena: std.mem.Allocator, json: []const u8) ?T {
 /// What says what a call is about, on one line; empty when there is nothing. Does not point into
 /// `call`.
 pub fn mainArg(arena: std.mem.Allocator, call: chat.ToolCall) ![]const u8 {
+    if (std.mem.eql(u8, call.name, "task")) return @import("task_cards.zig").mainArg(arena, call.args_json);
     const args = try parse(arena, call.name, call.args_json) orelse return "";
     const text = args.main orelse return "";
     if (args.is_path) return cardName(arena, text);

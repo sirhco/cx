@@ -22,6 +22,7 @@ test {
     _ = @import("written.zig");
     _ = @import("diff.zig");
     _ = @import("cards.zig");
+    _ = @import("task_cards.zig");
     _ = @import("bridge.zig");
     _ = @import("footer.zig");
     _ = @import("view.zig");
