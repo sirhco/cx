@@ -13,7 +13,7 @@ An agent is a way of working: which tools the model is offered, which rules hold
 | `title` | internal, hidden | none | none | names a new session in the UI |
 | `compaction` | internal, hidden | none | none | writes compaction summaries; cannot be changed |
 
-Subagents run through the `task` tool, which comes in a later version; for now they are listed only.
+Subagents run through the `task` tool: see [Tasks](#tasks).
 
 ## Choosing the agent
 
@@ -108,6 +108,53 @@ One line per agent: name, mode, where it comes from, and the first 60 characters
 The model is offered only the agent's tools. A call of another tool fails with `tool 'write' is not available to agent plan`, without hooks or a question. With many MCP tools behind `toolbox`, `toolbox` is offered when the agent allows one of them, and it finds and calls only those.
 
 An agent's rules hold on top of yours and the project's, in every mode: the stricter answer wins. They can deny or ask, never allow, and an approval you gave does not get past them. An agent's "ask" asks even in `full-access`; without a terminal, `cx ask --yes` runs it. See [Permissions](permissions.md#rules-of-an-agent).
+
+## Tasks
+
+A primary agent that may start a subagent is offered the `task` tool. Its description lists the agents it can start (mode `subagent` or `all`, not hidden), fixed when the conversation's first turn starts. A call has:
+
+| Argument | What it is |
+|---|---|
+| `description` | 1 to 100 bytes after trimming; the child session's title and the card's |
+| `prompt` | the whole task, up to 64 KiB; the child sees nothing else of the conversation |
+| `agent` | the agent that runs it; the parent agent's `tools` decide which it may start (`task(explore)`) |
+| `task_id` | optional: an earlier task of the same agent in this session, to go on with it |
+| `worktree` | `true` is refused for now: `worktrees are not supported yet` |
+
+The model gets one result per call:
+
+```
+task_id: <id>
+agent: explore
+status: done | cancelled | step limit | failed
+error: <reason>          (only when failed)
+
+<the child's last message>
+```
+
+A call that cannot start (an unknown agent, one the parent may not start, a wrong `task_id`, a 33rd task in one turn) fails with a message that names what is allowed, and the turn goes on.
+
+### Children
+
+Each task is a session of its own, under the parent's project, with `parent` and `agent` in its meta data. `/resume`, `cx -r` and `cx ask -r` refuse it (`session <id> is a task of session <parent>; resume that one`), and `-c` never picks it. A child has its own history, todos, read files, background shells (stopped when it ends) and step limit (its agent's `steps`, at most `max_steps`); on its last step it gets no tools, and if it still calls one its status is `step limit`. It shares the parent's permissions, hooks, MCP servers, skills and providers, and runs on its agent's `model` or else the parent's. Its requests are in its own session, and its cost is added to the parent's session too, so `/cost` counts it, also after a resume.
+
+### Permissions of a child
+
+A child is offered only the tools both agents allow, never `task`, and nothing that a rule without a pattern of either agent denies. Each call is judged with the parent's mode, your rules, the project's, your approvals, and the rules of both agents; the stricter answer wins. A child's question reaches you with its label first: `explore · Find auth code: Allow shell?`. Questions of several children come one at a time, in the order they asked. An approval you give a child for the session or the project also counts for the parent and for every other child: that is by design, and worth knowing before you approve broadly from a child. In `cx ask`, a child's question has nobody to answer it: the call is denied and `cx ask` exits 2; `--yes` approves for children as for the parent.
+
+### Running together
+
+The `task` calls that follow one another in a model step run together, at most 4 at once; the rest wait and start in the order the model wrote them. Their results come back in that order too. Other calls of the step run before or after the tasks, never at the same time: a call between two tasks waits for the first, and the second waits for it. Esc, Ctrl-C and SIGINT stop every child: running ones end `cancelled`, waiting ones never start, and each child's log ends with a cancelled turn.
+
+### Limits
+
+4 children at once, 32 tasks per turn, a 64 KiB prompt, a 100-byte description, 20 earlier ids listed in a `task_id` error, and 20 child lines per card in the UI.
+
+### What to keep in mind
+
+- An approval given in a child counts for the parent (see above).
+- A project agent's description is in the `task` tool's description, and its prompt steers the child, even though cx frames it as data; its `model` may choose a costlier configured model. `cx agent list` shows where each agent comes from and its model.
+- The model writes each child's prompt. A child knows only that prompt, not your conversation.
 
 ## The title agent
 

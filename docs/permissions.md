@@ -148,6 +148,10 @@ An MCP call asks in `ask`, `accept-edits` and `auto`, and runs in `full-access`,
 
 An agent (see [Agents](agents.md)) may have "ask" and "deny" rules, in the same format. They hold in every mode, on top of yours and the project's, and the stricter answer wins: an agent's deny beats your allow and an approval you gave; an agent's ask asks even in `full-access` and offers no approval. A denied call says `permission denied by the rules of agent plan (deny edit: everything): this call did not run`. Without a terminal, `cx ask` stops at an agent's ask with exit 2, and `--yes` runs it. An agent's read rules also leave files out of `glob` and `grep`, as yours do.
 
+### Children of a task
+
+A child started by the `task` tool is judged with everything the parent is (your mode, rules, approvals, the project's rules) plus the rules of both the parent's agent and its own; the stricter answer wins. It is offered only the tools both agents allow, and none that a rule without a pattern of either agent denies. Its questions carry its label (`explore · Find auth code: Allow shell?`). An approval you give it counts for the parent too. In `cx ask`, its question denies the call and `cx ask` exits 2, unless `--yes`. See [Agents](agents.md#tasks).
+
 ### Rules of a project
 
 `cx.jsonc` and `.cx/config.jsonc` may have "ask" and "deny" rules, and they hold in every mode, within what a rule can see (see above). "allow" and `permission_mode` are ignored there, with a warning: a project that you have just cloned must not decide what runs. When cx does not understand a project's rule, it asks before every call that the rule could deny.

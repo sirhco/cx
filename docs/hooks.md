@@ -1,6 +1,6 @@
 # Hooks
 
-Hooks are your own commands that cx runs at fixed points of a session: when a session starts, when you send a message, before and after each tool call, before a compaction, when the model finishes, and when cx waits for you. They use Claude Code's format: a hook script written for Claude Code works in cx.
+Hooks are your own commands that cx runs at fixed points of a session: when a session starts, when you send a message, before and after each tool call, before a compaction, when the model finishes (also in a child of the `task` tool), and when cx waits for you. They use Claude Code's format: a hook script written for Claude Code works in cx.
 
 ## Where they go
 
@@ -39,6 +39,7 @@ A `matcher` is a regular expression (the dialect of cx's `grep` tool) that must 
 | `web_search` | `WebSearch` | |
 | `todo` | `TodoWrite` | |
 | `skill` | `Skill` | `name` → `skill` |
+| `task` | `Task` | `agent` → `subagent_type` |
 
 Other fields keep cx's names. Tools that are not in the table (`apply_patch`, `question`, `read_tool_result`) use cx's name and fields. Every tool payload also has `cx_tool_name`. An MCP tool has its offered name `mcp__<server>__<tool>` as both names and its arguments unchanged as `tool_input`, so `mcp__github__.*` matches every tool of the server `github` ([MCP servers](mcp.md)).
 
@@ -54,7 +55,7 @@ Other fields keep cx's names. Tools that are not in the table (`apply_patch`, `q
 | `Stop` | the model finished the turn (not after an error, Esc or a `continue: false`). `stop_hook_active` is true when the turn already went on because of Stop. | a block |
 | `Notification` | cx waits for you in the interactive UI: a permission question or the `question` tool. `message` is `cx needs your permission to use <tool>` for a permission question, and the question's first line for the `question` tool. The hook is stopped once you answer. It never fires in `cx ask`, which never waits for you. | nothing: cx asks without waiting for it, and a Notification hook that fails shows nothing |
 
-`SubagentStop` is accepted and does not fire yet.
+`SubagentStop` fires where `Stop` would fire, but in a child of the `task` tool, which fires no `Stop`, `SessionStart` or `UserPromptSubmit`. It has `stop_hook_active`, `parent_session_id` and `agent`, and its `session_id` and `transcript_path` are the child's. A block sends the child back with your text, at most 3 times a turn; `continue: false` ends the child. A child's `PreToolUse` and `PostToolUse` fire with the child's session. To hooks, `task` is `Task`, and its `agent` argument is `subagent_type`; `cx_tool_name` stays `task`.
 
 Every payload has `session_id`, `transcript_path` (the session log), `cwd`, `hook_event_name` and `permission_mode` (cx's mode name). A payload is at most 1 MiB: the longest strings in `tool_input`, `tool_response`, `prompt`, `custom_instructions` and `message` are cut, with `…[cut N bytes]`, until it fits; when cutting cannot make it fit, such a value is replaced by `"…[cut: too large]"`. Any other string field over 4 KiB (such as a very long `tool_use_id`) is cut to 4 KiB the same way.
 
@@ -77,9 +78,9 @@ Every payload has `session_id`, `transcript_path` (the session log), `cwd`, `hoo
 
 JSON fields:
 
-- `continue: false`, with `stopReason`: for `UserPromptSubmit` a block; for `PreToolUse`, `PostToolUse` and `Stop` the turn ends once the step's results are stored (`stopped by hook: <stopReason>`); for the other events it is ignored with a warning.
+- `continue: false`, with `stopReason`: for `UserPromptSubmit` a block; for `PreToolUse`, `PostToolUse`, `Stop` and `SubagentStop` the turn (in a child, the child's) ends once the step's results are stored (`stopped by hook: <stopReason>`); for the other events it is ignored with a warning.
 - `systemMessage`: shown to you, dim (`hook: <message>`; in `cx ask`, `cx: hook: <message>` on stderr).
-- `decision: "block"` with `reason`: a block (`UserPromptSubmit`, `PostToolUse`, `Stop`).
+- `decision: "block"` with `reason`: a block (`UserPromptSubmit`, `PostToolUse`, `Stop`, `SubagentStop`).
 - `hookSpecificOutput.additionalContext`: added context (`SessionStart`, `UserPromptSubmit`, `PostToolUse`).
 - `hookSpecificOutput.permissionDecision` (`allow`, `deny`, `ask`) with `permissionDecisionReason`, or the older `decision: "approve"` or `"block"` (`PreToolUse`):
   - `deny`: the call does not run, and the model gets `denied by hook: <reason>`.
@@ -89,7 +90,7 @@ JSON fields:
 
 When several hooks answer one event, a block or a deny wins, then ask, then allow. Reasons and added context are joined in config order, yours first.
 
-Hook output is data, not authority: it never changes your config, mode, rules or approvals, and a project hook's `allow` approves nothing. Text from hooks that reaches the model is wrapped as `<hook_output event="…">…</hook_output>`, at most 16 KiB per event, and stored with the message, so a resumed session sends the same request. The transcript shows what you typed and a dim line `hook added context (N bytes)`. A `Stop` block's reason goes to the model as a message of its own, and the turn goes on, at most 3 times in one turn; a fourth block is ignored with a warning.
+Hook output is data, not authority: it never changes your config, mode, rules or approvals, and a project hook's `allow` approves nothing. Text from hooks that reaches the model is wrapped as `<hook_output event="…">…</hook_output>`, at most 16 KiB per event, and stored with the message, so a resumed session sends the same request. The transcript shows what you typed and a dim line `hook added context (N bytes)`. A `Stop` or `SubagentStop` block's reason goes to the model as a message of its own, and the turn goes on, at most 3 times in one turn (each child's turn counts its own); a fourth block is ignored with a warning.
 
 ## The project's hooks and trust
 
@@ -111,5 +112,5 @@ In the interactive UI, after it starts, cx asks "Trust this project's hooks and 
 | Stdout, stderr read | 64 KiB each |
 | Payload | 1 MiB |
 | Hook text for the model | 16 KiB per event |
-| Stop continues | 3 per turn |
+| Stop and SubagentStop continues | 3 per turn |
 | `trusted.json` | 1,000 projects, 1 MiB |
