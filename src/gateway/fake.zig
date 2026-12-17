@@ -55,6 +55,8 @@ pub fn parseStep(a: std.mem.Allocator, line: []const u8) !Step {
 
 pub const Script = struct {
     next_in_memory: usize = 0,
+    /// The next step of `CX_FAKE_TITLE_SCRIPT` (M3b R12).
+    next_title: usize = 0,
     body_buf: [max_body_bytes]u8 = undefined,
 
     /// Plays the next step of the script named by env `CX_FAKE_SCRIPT` into `sink`.
@@ -64,10 +66,16 @@ pub const Script = struct {
         var arena = std.heap.ArenaAllocator.init(gpa);
         defer arena.deinit();
         const a = arena.allocator();
+        // M3b R12: a title request without a title script fails before it is logged.
+        const is_title = req.purpose == .title;
+        if (is_title and env.get("CX_FAKE_TITLE_SCRIPT") == null) return error.NoFakeScript;
         if (env.get("CX_FAKE_LOG")) |p| try appendLog(a, io, p, req);
-        const script_path = env.get("CX_FAKE_SCRIPT") orelse return error.NoFakeScript;
+        const script_path = env.get(if (is_title) "CX_FAKE_TITLE_SCRIPT" else "CX_FAKE_SCRIPT") orelse return error.NoFakeScript;
         const text = try std.Io.Dir.cwd().readFileAlloc(io, script_path, a, .limited(max_script_bytes));
-        const idx = try self.takeIndex(a, io, env);
+        const idx = if (is_title) title: {
+            defer self.next_title += 1;
+            break :title self.next_title;
+        } else try self.takeIndex(a, io, env);
         var lines = std.mem.splitScalar(u8, text, '\n');
         var i: usize = 0;
         const line = while (lines.next()) |l| : (i += 1) {
@@ -163,6 +171,7 @@ pub const Script = struct {
             .system_hash = std.hash.Wyhash.hash(0, req.system),
             .descriptions = descriptions,
             .system_mcp = system_mcp,
+            .purpose = @tagName(req.purpose),
             .system_tail = tailText(req.system, max_logged_tail_bytes),
             // Last: end-to-end tests compare the history of two lines from here to the end.
             .history = history,
@@ -266,4 +275,38 @@ test "fuzz: fake_step" {
         "{\"tool_calls\":[{\"name\":\"read\",\"args\":{\"path\":\"a\"}}],\"finish\":\"tool_calls\"}",
         "{\"fail\":{\"status\":429,\"retry_after_ms\":10},\"sleep_ms\":5,\"usage\":{\"input_tokens\":1}}",
     }) ++ @import("fuzz_corpus").fake_step.*) });
+}
+
+test "M3b R12: a title request plays its own script, and without one fails unlogged" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "s.jsonl", .data = "{\"text\":\"one\"}\n{\"text\":\"two\"}\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "t.jsonl", .data = "{\"text\":\"Title\"}\n" });
+    const base = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(base);
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var env: std.process.Environ.Map = .init(gpa);
+    defer env.deinit();
+    try env.put("CX_FAKE_SCRIPT", try std.fs.path.join(a, &.{ base, "s.jsonl" }));
+    try env.put("CX_FAKE_LOG", try std.fs.path.join(a, &.{ base, "log" }));
+    const cancel = std.atomic.Value(bool).init(false);
+    const turn: event.Request = .{ .model = "m", .system = "", .messages = &.{}, .tools = &.{} };
+    var title = turn;
+    title.purpose = .title;
+    var s: Script = .{};
+    var acc = event.Accumulator.init(gpa);
+    defer acc.deinit();
+    try std.testing.expectError(error.NoFakeScript, s.play(gpa, io, &env, title, acc.sink(), &cancel));
+    try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "log", .{}));
+    try env.put("CX_FAKE_TITLE_SCRIPT", try std.fs.path.join(a, &.{ base, "t.jsonl" }));
+    _ = try s.play(gpa, io, &env, title, acc.sink(), &cancel);
+    _ = try s.play(gpa, io, &env, turn, acc.sink(), &cancel);
+    try std.testing.expectEqualStrings("Titleone", acc.text.items);
+    const log = try tmp.dir.readFileAlloc(io, "log", a, .limited(1 << 20));
+    try std.testing.expect(std.mem.indexOf(u8, log, "\"purpose\":\"title\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, log, "\"purpose\":\"turn\"") != null);
 }

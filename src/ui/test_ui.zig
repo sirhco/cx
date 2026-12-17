@@ -117,6 +117,10 @@ pub const TestUi = struct {
         mode: @FieldType(run.Options, "mode") = null,
         agent: ?[]const u8 = null,
         model: ?[]const u8 = null,
+        /// Written to `title.jsonl` and named by `CX_FAKE_TITLE_SCRIPT` (M3b R12).
+        title_script: ?[]const u8 = null,
+        /// `CX_FAKE_LOG` is `fake.log` in the temp folder.
+        log: bool = false,
     };
 
     /// The same, with `extra`.
@@ -145,6 +149,11 @@ pub const TestUi = struct {
             .{ "CX_FAKE_SCRIPT", try std.fs.path.join(a, &.{ base, "script.jsonl" }) },
             .{ "CX_CONFIG_CONTENT", config },
         }) |v| try t.env.put(v[0], v[1]);
+        if (extra.title_script) |s| {
+            try t.tmp.dir.writeFile(io, .{ .sub_path = "title.jsonl", .data = s });
+            try t.env.put("CX_FAKE_TITLE_SCRIPT", try std.fs.path.join(a, &.{ base, "title.jsonl" }));
+        }
+        if (extra.log) try t.env.put("CX_FAKE_LOG", try std.fs.path.join(a, &.{ base, "fake.log" }));
         t.pty = try Pty.open(80, 24);
         errdefer t.pty.close();
         try t.ui.init(.{ .gpa = gpa, .io = io, .env = &t.env, .in = t.pty.slave, .out = t.pty.slave, .cwd = try std.fs.path.join(a, &.{ base, "repo" }), .walk = null, .mode = extra.mode, .agent = extra.agent, .model = extra.model });

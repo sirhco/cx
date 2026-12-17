@@ -39,4 +39,5 @@ test {
     _ = @import("extension_test.zig");
     _ = @import("agent_commands.zig");
     _ = @import("agent_test.zig");
+    _ = @import("title_test.zig");
 }

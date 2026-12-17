@@ -612,3 +612,17 @@ test "M3b R1, R5: an agent's model stands in for a missing one; skipped files ar
     const w = try h.ask_(&.{ "--model", "fake/m", "hi" }, null);
     try std.testing.expectEqualStrings("fake/m", (try h.meta(Harness.sessionId(w))).model);
 }
+
+test "M3b R12: cx ask sends no title request" {
+    const h = try Harness.init(text_script);
+    defer h.deinit();
+    try h.tmp.dir.writeFile(h.io, .{ .sub_path = "title.jsonl", .data = "{\"text\":\"Named\"}\n" });
+    try h.env.put("CX_FAKE_TITLE_SCRIPT", try std.fs.path.join(h.arena.allocator(), &.{ h.base, "title.jsonl" }));
+    try h.env.put("CX_FAKE_LOG", try std.fs.path.join(h.arena.allocator(), &.{ h.base, "fake.log" }));
+    const o = try h.ask_(&.{ "--model", "fake/m", "say", "hi" }, null);
+    try std.testing.expectEqual(@as(u8, 0), o.code);
+    try std.testing.expectEqualStrings("say hi", (try h.meta(Harness.sessionId(o))).title);
+    const log = try h.tmp.dir.readFileAlloc(h.io, "fake.log", h.arena.allocator(), .limited(1 << 20));
+    try std.testing.expect(std.mem.indexOf(u8, log, "\"purpose\":\"title\"") == null);
+    try std.testing.expect(std.mem.indexOf(u8, log, "\"purpose\":\"turn\"") != null);
+}

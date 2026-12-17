@@ -194,6 +194,8 @@ pub const Ui = struct {
     turn: ?std.Io.Future(void) = null,
     /// The agent of the turn that runs (M3b R9); `startTurn` sets it.
     turn_agent: ?*const subagent.Agent = null,
+    /// How long the title request may take (M3b R12); tests shorten it.
+    title_timeout_ms: u64 = subagent.title.timeout_ms,
     /// The turn failed with an error: see `reloadSession`. Its task sets it.
     turn_broke: bool = false,
     /// When the turn that runs was first cancelled.
@@ -821,6 +823,8 @@ pub const Ui = struct {
         defer arena.deinit();
         // R30: the skill's body with the text after its name; the log and the UI show the line.
         const text: []const u8 = if (!ui.turn_skill) prompt else (try ui.expandSkill(arena.allocator(), surface, prompt)) orelse return .{ .status = .failed };
+        // M3b R12: a session this turn creates gets a title from the title agent.
+        const created = ui.conv == null;
         if (ui.conv == null) {
             // M3a R12: before the session exists, so that Esc leaves none behind.
             rt.mcp.waitStarting(&rt.cancel) catch |e| switch (e) {
@@ -859,7 +863,30 @@ pub const Ui = struct {
             if (res.status == .blocked) return .{ .status = .blocked };
         } else |_| ui.turn_broke = true;
         try updateMeta(conv, surface, model, who.name, prompt);
-        return .{ .status = (try r).status };
+        const status = (try r).status;
+        if (created and status == .done) try ui.writeTitle(conv, surface, model, prompt);
+        return .{ .status = status };
+    }
+
+    /// M3b R12: before the turn is reported ended; silent when it fails.
+    fn writeTitle(ui: *Ui, conv: *runtime.Conversation, surface: agent.Surface, model: []const u8, first: []const u8) error{Canceled}!void {
+        const rt = ui.rt.?;
+        const x = rt.agents.get("title") orelse return;
+        if (x.disabled) return;
+        var arena = std.heap.ArenaAllocator.init(ui.o.gpa);
+        defer arena.deinit();
+        const t = try subagent.title.write(.{
+            .gpa = ui.o.gpa,
+            .io = ui.o.io,
+            .cfg = &rt.cfg,
+            .gw = &rt.gw,
+            .session = conv.sess,
+            .cancel = &rt.cancel,
+            .model_ref = model,
+            .surface = surface,
+            .timeout_ms = ui.title_timeout_ms,
+        }, arena.allocator(), first, subagent.title.lastReply(conv.history.items)) orelse return;
+        conv.setTitle(t) catch |e| if (e == error.Canceled) return error.Canceled;
     }
 
     /// `/<name> [text]` with the skill's body, read fresh (R30); null when it cannot be read,

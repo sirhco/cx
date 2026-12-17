@@ -41,6 +41,9 @@ pub const Request = struct {
     messages: []const chat.Message,
     tools: []const chat.ToolSpec,
     max_output_tokens: u32 = 16384,
+    /// What the request is for (M3b R12). Providers ignore it; the fake provider plays a
+    /// title request from its own script.
+    purpose: enum { turn, title } = .turn,
 };
 
 /// Collects a stream into one assistant message. Copies every slice it sees
