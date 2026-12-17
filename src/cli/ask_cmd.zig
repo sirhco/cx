@@ -13,10 +13,11 @@ const config = @import("../config/config.zig");
 const gateway = @import("../gateway/gateway.zig");
 const permissions = @import("../permissions/permissions.zig");
 const skills = @import("../skills/skills.zig");
+const subagent = @import("../subagent/subagent.zig");
 const sinks = @import("sinks.zig");
 const chat = shared.chat;
 
-pub const usage_text = "usage: cx ask [--json] [--model <p/m>] [--mode <mode>] [--yes] [--trust-project] [-c | -r <id>] <prompt>";
+pub const usage_text = "usage: cx ask [--json] [--model <p/m>] [--mode <mode>] [--agent <name>] [--yes] [--trust-project] [-c | -r <id>] <prompt>";
 /// M3a R9: on stderr, once, when the project's hooks and servers do not run; a part whose count
 /// is 0 is left out. The longest line, with two 20-digit counts, is under 200 bytes, so the
 /// writes into 256 bytes cannot fail.
@@ -42,6 +43,8 @@ pub const AskArgs = struct {
     resume_id: ?[]const u8 = null,
     model: ?[]const u8 = null,
     mode: ?permissions.Mode = null,
+    /// M3b R9: the primary agent of this turn.
+    agent: ?[]const u8 = null,
     /// R10: the project's hooks run this time, whatever is stored; nothing is stored.
     trust_project: bool = false,
     /// Positional words joined with single spaces. Points into a static buffer that
@@ -86,6 +89,10 @@ pub fn parseAskArgs(args: []const []const u8) ParseError!AskArgs {
                 i += 1;
                 if (i == args.len) return error.MissingValue;
                 a.mode = permissions.Mode.parse(args[i]) orelse return error.UnknownMode;
+            } else if (eql(arg, "--agent")) {
+                i += 1;
+                if (i == args.len) return error.MissingValue;
+                a.agent = args[i];
             } else return error.UnknownFlag;
             continue;
         }
@@ -183,7 +190,7 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer
 
 fn usageError(err: *std.Io.Writer, e: ParseError) !u8 {
     switch (e) {
-        error.MissingValue => try err.writeAll("cx: --model, --mode and --resume need a value\n"),
+        error.MissingValue => try err.writeAll("cx: --model, --mode, --agent and --resume need a value\n"),
         error.UnknownFlag => try err.writeAll("cx: unknown flag\n"),
         error.UnknownMode => try err.writeAll("cx: --mode must be ask, accept-edits, auto or full-access\n"),
         error.PromptTooLong => try err.print("cx: prompt longer than {d} bytes; pipe long input on stdin\n", .{max_prompt_words_bytes}),
@@ -237,13 +244,23 @@ pub fn execute(ctx: Ctx, a: AskArgs, out: *std.Io.Writer, err: *std.Io.Writer) !
     // R28: once per run; the conversation borrows the set.
     var skill_set = try skills.find(gpa, ctx.io, rt.home, rt.root);
     defer skill_set.deinit();
+    // M3b R3–R5, R9: the agents; what was skipped, once; a refused --agent before a session.
+    try rt.findAgents();
+    var agent_arena = std.heap.ArenaAllocator.init(gpa);
+    defer agent_arena.deinit();
+    for (try rt.agents.startLines(agent_arena.allocator())) |l| sinks.warning(err, l) catch {};
+    if (a.agent) |g| if (rt.agents.primary(g) == null) {
+        try fail(gpa, err, try subagent.discover.refusedCliText(agent_arena.allocator(), g));
+        return 1;
+    };
     if (rt.cancel.load(.acquire)) return cancelledStarting(err);
 
     const resumed = a.cont or a.resume_id != null;
-    // Model precedence: --model, then (when resuming) the session's recorded model,
-    // then config, then CX_MODEL. A new session needs one before it is created.
+    // Model precedence: --model, then (when resuming) the session's recorded model, then the
+    // agent's, then config, then CX_MODEL. A new session needs one before it is created.
     const fallback_model = rt.cfg.model orelse nonEmpty(ctx.env.get("CX_MODEL"));
-    if (!resumed and a.model == null and fallback_model == null) {
+    const first_agent = subagent.choose(&rt.agents, a.agent, "", rt.cfg.default_agent).agent;
+    if (!resumed and a.model == null and first_agent.model == null and fallback_model == null) {
         try fail(gpa, err, no_model_text);
         return 1;
     }
@@ -260,7 +277,7 @@ pub fn execute(ctx: Ctx, a: AskArgs, out: *std.Io.Writer, err: *std.Io.Writer) !
     }
     // The last look before a session opens; a signal after it ends the turn below as cancelled.
     if (rt.cancel.load(.acquire)) return cancelledStarting(err);
-    const conv = openConversation(rt, a, a.model orelse fallback_model orelse "", err) catch |e| switch (e) {
+    const conv = openConversation(rt, a, a.model orelse first_agent.model orelse fallback_model orelse "", err) catch |e| switch (e) {
         error.Reported => return 1,
         else => |x| return x,
     };
@@ -268,7 +285,9 @@ pub fn execute(ctx: Ctx, a: AskArgs, out: *std.Io.Writer, err: *std.Io.Writer) !
     defer if (conv_open) conv.close();
     conv.skills = &skill_set;
 
-    const model = a.model orelse (if (resumed) nonEmpty(conv.recorded_model) else null) orelse fallback_model orelse {
+    const chosen = subagent.choose(&rt.agents, a.agent, conv.recorded_agent, rt.cfg.default_agent);
+    if (chosen.fell_back) |n| sinks.warning(err, try subagent.discover.fellBackText(agent_arena.allocator(), n)) catch {};
+    const model = a.model orelse (if (resumed) nonEmpty(conv.recorded_model) else null) orelse chosen.agent.model orelse fallback_model orelse {
         try fail(gpa, err, no_model_text);
         return 1;
     };
@@ -306,6 +325,10 @@ pub fn execute(ctx: Ctx, a: AskArgs, out: *std.Io.Writer, err: *std.Io.Writer) !
         .hook_session = &conv.hook_session,
         .skills = &skill_set,
     };
+    // M3b R1, R6–R8: next to `turn`, which points into it.
+    var running: subagent.Running = undefined;
+    running.init(chosen.agent);
+    running.apply(&turn, rt.cfg.max_steps);
 
     // M3a R12, R13: the first request waits for starting servers (a resumed session's wait; a
     // new one's is over), SIGINT meanwhile (or since the session opened) cancels the turn; then
@@ -348,7 +371,7 @@ pub fn execute(ctx: Ctx, a: AskArgs, out: *std.Io.Writer, err: *std.Io.Writer) !
         err.flush() catch {};
     }
 
-    if (!blocked and !waited_out) conv.updateMeta(model, "", prompt) catch |e| {
+    if (!blocked and !waited_out) conv.updateMeta(model, chosen.agent.name, prompt) catch |e| {
         err.print("cx: warning: could not update the session meta: {t}\n", .{e}) catch {};
     };
     var id_buf: [20]u8 = undefined;
@@ -603,8 +626,14 @@ test "an error is one line without controls of the terminal" {
     try std.testing.expectEqualStrings("cx: abc d e\n", w.buffered());
 }
 
+test "M3b R9: parseAskArgs takes --agent" {
+    try std.testing.expectEqual(null, (try parseAskArgs(&.{"x"})).agent);
+    try std.testing.expectEqualStrings("plan", (try parseAskArgs(&.{ "--agent", "plan", "x" })).agent.?);
+    try std.testing.expectError(error.MissingValue, parseAskArgs(&.{ "x", "--agent" }));
+}
+
 test "R3, R29: the usage line names every option that the help names" {
-    for ([_][]const u8{ "--json", "--model <p/m>", "--mode <mode>", "--yes", "--trust-project", "-c", "-r <id>", "<prompt>" }) |o| {
+    for ([_][]const u8{ "--json", "--model <p/m>", "--mode <mode>", "--agent <name>", "--yes", "--trust-project", "-c", "-r <id>", "<prompt>" }) |o| {
         try std.testing.expect(std.mem.indexOf(u8, usage_text, o) != null);
         if (o[0] == '-') try std.testing.expect(std.mem.indexOf(u8, @import("help.zig").text, o) != null);
     }

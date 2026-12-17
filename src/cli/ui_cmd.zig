@@ -34,7 +34,7 @@ pub fn parse(first: []const u8, rest: []const []const u8) ParseError!Args {
 
 pub fn errorText(e: ParseError) []const u8 {
     return switch (e) {
-        error.MissingValue => "--model, --mode and --resume need a value",
+        error.MissingValue => "--model, --mode, --agent and --resume need a value",
         error.UnknownOption => "unknown option. Run cx --help.",
         error.UnknownMode => "--mode must be ask, accept-edits, auto or full-access",
         error.ConflictingOptions => "use --continue or --resume, not both",

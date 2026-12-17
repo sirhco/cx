@@ -549,3 +549,66 @@ test "M3a R8, R9: an untrusted project's server does not start and is named in t
     try std.testing.expect(h.exists("repo/started"));
     try std.testing.expect(!h.exists("home/trusted.json"));
 }
+
+test "M3b R6, R9, R10: --agent plan refuses a write; the meta keeps plan and -c takes it back" {
+    const h = try Harness.init(write_script);
+    defer h.deinit();
+    const o = try h.ask_(&.{ "--agent", "plan", "--model", "fake/m", "--yes", "write it" }, null);
+    try std.testing.expectEqual(@as(u8, 0), o.code);
+    try std.testing.expect(!h.exists("repo/x.txt"));
+    const id = Harness.sessionId(o);
+    try std.testing.expectEqualStrings("plan", (try h.meta(id)).agent);
+    const log = try h.sessionLog(id);
+    try std.testing.expect(std.mem.indexOf(u8, log, "tool 'write' is not available to agent plan") != null);
+    // -c: the recorded agent, so the write is refused again.
+    const c = try h.ask_(&.{ "-c", "--yes", "again" }, null);
+    try std.testing.expectEqual(@as(u8, 0), c.code);
+    try std.testing.expect(!h.exists("repo/x.txt"));
+    try std.testing.expectEqualStrings("plan", (try h.meta(id)).agent);
+    // --agent wins over the recorded one.
+    const b = try h.ask_(&.{ "-c", "--agent", "build", "--yes", "again" }, null);
+    try std.testing.expectEqual(@as(u8, 0), b.code);
+    try std.testing.expect(h.exists("repo/x.txt"));
+    try std.testing.expectEqualStrings("build", (try h.meta(id)).agent);
+}
+
+test "M3b R9: an --agent that cannot be the primary one exits 1 before a session exists" {
+    const h = try Harness.init(text_script);
+    defer h.deinit();
+    for ([_][]const u8{ "explore", "title", "nope" }) |name| {
+        const o = try h.ask_(&.{ "--agent", name, "--model", "fake/m", "hi" }, null);
+        try std.testing.expectEqual(@as(u8, 1), o.code);
+        const want = try std.fmt.allocPrint(h.arena.allocator(), "cx: no primary agent named \"{s}\" (cx agent list shows them)\n", .{name});
+        try std.testing.expectEqualStrings(want, o.err);
+        try std.testing.expectEqualStrings("", o.out);
+    }
+    const c = try h.ask_(&.{ "-c", "--model", "fake/m", "hi" }, null);
+    try std.testing.expectEqualStrings("cx: " ++ runtime.conversation.no_session_text ++ "\n", c.err);
+}
+
+test "M3b R9: a default_agent that cannot be used falls back to build and says so" {
+    const h = try Harness.init(text_script);
+    defer h.deinit();
+    try h.env.put("CX_CONFIG_CONTENT", "{\"default_agent\":\"general\"}");
+    const o = try h.ask_(&.{ "--model", "fake/m", "hi" }, null);
+    try std.testing.expectEqual(@as(u8, 0), o.code);
+    try std.testing.expect(std.mem.indexOf(u8, o.err, "cx: warning: agent \"general\" is not available; using build\n") != null);
+    try std.testing.expectEqualStrings("build", (try h.meta(Harness.sessionId(o))).agent);
+}
+
+test "M3b R1, R5: an agent's model stands in for a missing one; skipped files are warnings" {
+    const h = try Harness.init(text_script);
+    defer h.deinit();
+    try h.env.put("CX_CONFIG_CONTENT", "{\"default_agent\":\"rev\",\"agent\":{\"rev\":{\"description\":\"Reviews\",\"mode\":\"primary\",\"model\":\"fake/other\"}}}");
+    try h.tmp.dir.createDirPath(h.io, "home/agents");
+    try h.tmp.dir.writeFile(h.io, .{ .sub_path = "home/agents/bad.md", .data = "---\ndescription: Bad\nmode: boss\n---\n" });
+    const o = try h.ask_(&.{"hi"}, null);
+    try std.testing.expectEqual(@as(u8, 0), o.code);
+    const m = try h.meta(Harness.sessionId(o));
+    try std.testing.expectEqualStrings("rev", m.agent);
+    try std.testing.expectEqualStrings("fake/other", m.model);
+    try std.testing.expect(std.mem.indexOf(u8, o.err, "cx: warning: agent bad in ~/.cx/agents/bad.md skipped: ") != null);
+    // --model wins over the agent's.
+    const w = try h.ask_(&.{ "--model", "fake/m", "hi" }, null);
+    try std.testing.expectEqualStrings("fake/m", (try h.meta(Harness.sessionId(w))).model);
+}

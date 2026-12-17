@@ -23,6 +23,7 @@ pub const text =
     \\  --model <p/m>     provider/model, e.g. anthropic/claude-sonnet-5-5
     \\  --mode <mode>     What runs without asking: ask, accept-edits, auto or
     \\                    full-access
+    \\  --agent <name>    The primary agent: build, plan or your own
     \\  --yes             Run what would ask, but nothing dangerous and no named
     \\                    secret file, and nothing a deny rule may cover
     \\  -c, --continue    Continue the newest session in this project
