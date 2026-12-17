@@ -88,7 +88,7 @@ test "M3b R6, R8, R10, R12: cx ask --agent plan: only plan's tools, its prompt, 
     try expect(contains(try p.sessionLog(), "tool 'write' is not available to agent plan"));
     try expect(contains(try meta(p), "\"agent\": \"plan\""));
     const log = try p.fakeLog();
-    try expect(contains(log, "\"tools\":[\"read\",\"glob\",\"grep\",\"web_fetch\",\"todo\",\"question\",\"read_tool_result\"]"));
+    try expect(contains(log, "\"tools\":[\"read\",\"glob\",\"grep\",\"web_fetch\",\"todo\",\"question\",\"read_tool_result\",\"task\"]"));
     try expect(contains(log, "\\n\\nAgent instructions (plan):\\nYou are in plan mode."));
     try expect(!contains(log, "\"purpose\":\"title\""));
     // -c takes plan back from the meta.

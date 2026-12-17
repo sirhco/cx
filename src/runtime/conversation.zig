@@ -42,6 +42,8 @@ pub const Conversation = struct {
     /// The MCP set its first turn fixed (M3a R13); owned. Null until then: `/clear`, `/resume`
     /// and `cx -c` open a conversation that fixes a new one.
     mcp: ?*tools.McpSet = null,
+    /// The tool list of `mcp` and the `task` tool's description (M3b R14): freed after `mcp`.
+    tools_arena: std.heap.ArenaAllocator,
 
     /// Which session to open. `new` takes the model to record.
     pub const Choice = union(enum) { new: []const u8, newest, id: []const u8 };
@@ -93,8 +95,9 @@ pub const Conversation = struct {
         errdefer sess.close();
         const self = try store.gpa.create(Conversation);
         errdefer store.gpa.destroy(self);
-        self.* = .{ .gpa = store.gpa, .io = store.io, .root = root, .sess = sess, .arena = .init(store.gpa), .ledger = .init(store.gpa), .hook_session = .{ .source = if (resumed) .@"resume" else .startup } };
+        self.* = .{ .gpa = store.gpa, .io = store.io, .root = root, .sess = sess, .arena = .init(store.gpa), .tools_arena = .init(store.gpa), .ledger = .init(store.gpa), .hook_session = .{ .source = if (resumed) .@"resume" else .startup } };
         errdefer self.arena.deinit();
+        errdefer self.tools_arena.deinit();
         errdefer self.ledger.deinit();
         if (resumed) try self.readModel();
         return self;
@@ -106,6 +109,7 @@ pub const Conversation = struct {
         self.ledger.deinit();
         self.arena.deinit();
         if (self.mcp) |s| s.destroy();
+        self.tools_arena.deinit();
         self.gpa.destroy(self);
     }
 

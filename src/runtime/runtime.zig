@@ -221,7 +221,11 @@ pub const Runtime = struct {
         if (conv.mcp != null) return null;
         try self.mcp.waitStarting(&self.cancel);
         const snap = try self.mcp.snapshot(a);
-        conv.mcp = try tools.McpSet.create(self.gpa, &self.mcp, self.registry.list, snap.ready);
+        // M3b R14: the `task` tool joins here, its description fixed for the conversation.
+        const ta = conv.tools_arena.allocator();
+        const task = try subagent.task_tool.tool(ta, &self.agents);
+        const list = try std.mem.concat(ta, tools.Tool, &.{ self.registry.list, &.{task} });
+        conv.mcp = try tools.McpSet.create(self.gpa, &self.mcp, list, snap.ready);
         if (snap.missing.len == 0) return null;
         return try std.fmt.allocPrint(a, "MCP: going on without {s} (/mcp)", .{try std.mem.join(a, ", ", snap.missing)});
     }
@@ -617,4 +621,17 @@ test "M3b R3: the runtime starts with the built-ins and finds the agents when as
     try std.testing.expect(rt.agents.get("foo") != null and rt.agents.get("rev") != null);
     try rt.findAgents(); // again: the old set is freed
     try std.testing.expectEqual(@as(usize, 8), rt.agents.agents.len);
+}
+
+test "M3b R14: the conversation's set has the task tool, its description lists the agents, and it outlives the set" {
+    const r = try McpRig.init("{\"model\":\"fake/m\"}");
+    defer r.deinit();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    try std.testing.expectEqual(@as(?[]const u8, null), try r.rt.prepareTools(arena.allocator(), r.conv));
+    const t = r.conv.mcp.?.registry.find("task").?;
+    try std.testing.expect(std.mem.indexOf(u8, t.description, "\n- explore: ") != null);
+    try std.testing.expect(std.mem.indexOf(u8, t.description, "\n- general: ") != null);
+    try std.testing.expect(r.conv.mcp.?.registry.find("read") != null);
+    // `r.deinit` closes the conversation: the testing allocator finds a leak or a double free.
 }

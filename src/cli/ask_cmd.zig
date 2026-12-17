@@ -329,6 +329,10 @@ pub fn execute(ctx: Ctx, a: AskArgs, out: *std.Io.Writer, err: *std.Io.Writer) !
     var running: subagent.Running = undefined;
     running.init(chosen.agent);
     running.apply(&turn, rt.cfg.max_steps);
+    // M3b R14–R27: the turn's `task` calls; next to `turn`, which points into it.
+    var runner: subagent.Runner = undefined;
+    try runner.init(gpa, &turn, .{ .store = &rt.store, .agents = &rt.agents, .parent = chosen.agent, .max_steps = rt.cfg.max_steps });
+    defer runner.deinit();
 
     // M3a R12, R13: the first request waits for starting servers (a resumed session's wait; a
     // new one's is over), SIGINT meanwhile (or since the session opened) cancels the turn; then

@@ -626,3 +626,88 @@ test "M3b R12: cx ask sends no title request" {
     try std.testing.expect(std.mem.indexOf(u8, log, "\"purpose\":\"title\"") == null);
     try std.testing.expect(std.mem.indexOf(u8, log, "\"purpose\":\"turn\"") != null);
 }
+
+const child_shell_script =
+    "{\"tool_calls\":[{\"name\":\"task\",\"args\":{\"description\":\"Touch it\",\"prompt\":\"job-t: touch t.txt\",\"agent\":\"general\"}}]}\n" ++
+    "{\"match\":\"job-t\",\"tool_calls\":[{\"name\":\"shell\",\"args\":{\"command\":\"touch t.txt\"}}]}\n" ++
+    "{\"match\":\"job-t\",\"text\":\"child text that cx ask never prints\"}\n" ++
+    "{\"text\":\"parent done\"}\n";
+
+/// The child's id from the parent's log (R16's `task_id:` line in the tool result).
+fn childId(h: *Harness, parent: []const u8) ![]const u8 {
+    const log = try h.sessionLog(parent);
+    const tag = "task_id: ";
+    const at = std.mem.indexOf(u8, log, tag).?;
+    return h.arena.allocator().dupe(u8, log[at + tag.len ..][0..20]);
+}
+
+test "M3b R23, R24: cx ask: a child's question with nobody to answer exits 2; nothing of the child is printed" {
+    const h = try Harness.init(child_shell_script);
+    defer h.deinit();
+    const o = try h.ask_(&.{ "--model", "fake/m", "go" }, null);
+    try std.testing.expectEqual(@as(u8, 2), o.code);
+    try std.testing.expect(!h.exists("repo/t.txt"));
+    try std.testing.expect(std.mem.indexOf(u8, o.out, "parent done") != null);
+    try std.testing.expect(std.mem.indexOf(u8, o.out, "child text") == null);
+    try std.testing.expect(std.mem.indexOf(u8, o.err, "child text") == null);
+}
+
+test "M3b R19: cx ask --yes approves a child's call" {
+    const h = try Harness.init(child_shell_script);
+    defer h.deinit();
+    const o = try h.ask_(&.{ "--model", "fake/m", "--yes", "go" }, null);
+    try std.testing.expectEqual(@as(u8, 0), o.code);
+    try std.testing.expect(h.exists("repo/t.txt"));
+}
+
+test "M3b R17: cx ask -r refuses a child; -c takes the parent" {
+    const h = try Harness.init(child_shell_script);
+    defer h.deinit();
+    const o = try h.ask_(&.{ "--model", "fake/m", "--yes", "go" }, null);
+    try std.testing.expectEqual(@as(u8, 0), o.code);
+    const parent = Harness.sessionId(o);
+    const child = try childId(h, parent);
+    try std.testing.expectEqualStrings(parent, (try h.meta(child)).parent);
+    const r = try h.ask_(&.{ "-r", child, "again" }, null);
+    try std.testing.expectEqual(@as(u8, 1), r.code);
+    const want = try std.fmt.allocPrint(h.arena.allocator(), "session {s} is a task of session {s}; resume that one", .{ child, parent });
+    try std.testing.expect(std.mem.indexOf(u8, r.err, want) != null);
+    // Each `ask.execute` starts the fake script from its first line: give `-c` a script of its own.
+    try h.setScript("{\"text\":\"second turn\"}\n");
+    const c = try h.ask_(&.{ "-c", "again" }, null);
+    try std.testing.expectEqual(@as(u8, 0), c.code);
+    try std.testing.expectEqualStrings(parent, Harness.sessionId(c));
+}
+
+test "M3b R23, R26: cx ask: the parent's lines and its children's warnings come out whole, each child's with its label" {
+    const h = try Harness.init(
+        "{\"tool_calls\":[" ++
+            "{\"name\":\"task\",\"args\":{\"description\":\"One\",\"prompt\":\"job-1;\",\"agent\":\"explore\"}}," ++
+            "{\"name\":\"task\",\"args\":{\"description\":\"Two\",\"prompt\":\"job-2;\",\"agent\":\"explore\"}}," ++
+            "{\"name\":\"task\",\"args\":{\"description\":\"Three\",\"prompt\":\"job-3;\",\"agent\":\"explore\"}}]}\n" ++
+            "{\"match\":\"job-1;\",\"text\":\"r1\"}\n{\"match\":\"job-2;\",\"text\":\"r2\"}\n{\"match\":\"job-3;\",\"text\":\"r3\"}\n" ++
+            "{\"text\":\"parent done\"}\n",
+    );
+    defer h.deinit();
+    // Each child's SubagentStop fails: three warnings from three tasks, at about the same time.
+    // The parent's PreToolUse on each `task` call adds a line while earlier children run, and
+    // `• task …` goes to the same writer.
+    try h.env.put("CX_CONFIG_CONTENT",
+        \\{"hooks":{"SubagentStop":[{"hooks":[{"type":"command","command":"exit 3"}]}],"PreToolUse":[{"matcher":"Task","hooks":[{"type":"command","command":"echo '{\"systemMessage\":\"parent says hi\"}'"}]}]}}
+    );
+    const o = try h.ask_(&.{ "--model", "fake/m", "go" }, null);
+    try std.testing.expectEqual(@as(u8, 0), o.code);
+    for ([_][]const u8{ "One", "Two", "Three" }) |d| {
+        const line = try std.fmt.allocPrint(h.arena.allocator(), "cx: warning: explore · {s}: hook SubagentStop (CX_CONFIG_CONTENT): exit code 3\n", .{d});
+        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, o.err, line));
+    }
+    try std.testing.expectEqual(@as(usize, 3), std.mem.count(u8, o.err, "cx: hook: parent says hi\n"));
+    // Every line is whole: it starts as one of the plain sink's lines does.
+    var lines = std.mem.splitScalar(u8, o.err, '\n');
+    while (lines.next()) |l| {
+        if (l.len == 0) continue;
+        const whole = std.mem.startsWith(u8, l, "cx: ") or std.mem.startsWith(u8, l, "• ") or std.mem.startsWith(u8, l, "session: ") or std.mem.startsWith(u8, l, "retrying ");
+        if (!whole) std.debug.print("torn line: {s}\n", .{l});
+        try std.testing.expect(whole);
+    }
+}
