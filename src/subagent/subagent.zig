@@ -4,11 +4,17 @@
 const std = @import("std");
 pub const defs = @import("defs.zig");
 pub const frontmatter = @import("frontmatter.zig");
+pub const discover = @import("discover.zig");
 pub const Agent = defs.Agent;
 pub const Mode = defs.Mode;
+pub const Set = discover.Set;
+pub const Chosen = discover.Chosen;
+pub const find = discover.find;
+pub const choose = discover.choose;
 
 test {
     std.testing.refAllDecls(@This());
     _ = @import("defs.zig");
     _ = @import("frontmatter.zig");
+    _ = @import("discover.zig");
 }
