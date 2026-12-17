@@ -12,6 +12,9 @@ pub const max_prompt_bytes = 64 * 1024;
 pub const max_tools = 256;
 pub const max_rules = config.agent_rules.max_rules;
 pub const max_steps = 10_000;
+/// R22, R35: children that run at once, and `task` calls that may start in one turn.
+pub const max_children = 4;
+pub const max_tasks_per_turn = 32;
 
 pub const bad_name = "name must be 1 to 32 of a-z, 0-9 and -, not starting with -";
 pub const no_description = "a new agent needs a description";

@@ -109,8 +109,11 @@ pub fn childEnv(gpa: std.mem.Allocator, env: *const std.process.Environ.Map) !st
 }
 
 /// Most commands at once; with more, `Command.spawn` fails. Room for the shell's foreground
-/// command and background jobs, a wave of hooks and 32 MCP servers (`runtime` asserts it).
-pub const max_groups = 96;
+/// command and background jobs and a wave of hooks, of the parent turn and 4 children (M3b R35),
+/// and 32 MCP servers (`runtime` asserts it).
+pub const max_groups = 256;
+/// The places of `groups` that `Command.spawn` uses. Tests lower it to fill the table quickly.
+pub var table_limit: usize = max_groups;
 
 /// The groups of the commands that run, by their leader's process id. An id is here only while
 /// its leader runs or is a zombie, so that it cannot belong to another process by now.
@@ -142,7 +145,7 @@ pub const Command = struct {
     /// `options.pgid` must be 0.
     pub fn spawn(io: Io, options: std.process.SpawnOptions) !Command {
         std.debug.assert(options.pgid.? == 0);
-        const group = for (&groups) |*g| {
+        const group = for (groups[0..@min(table_limit, max_groups)]) |*g| {
             if (g.cmpxchgStrong(free, reserved, .seq_cst, .monotonic) == null) break g;
         } else return error.TooManyCommands;
         errdefer group.store(free, .seq_cst);
@@ -1164,13 +1167,17 @@ test "SIGKILL to a group that forks all the time leaves none of its processes be
 
 test "a full table refuses a command, and a reaped one leaves it without its group being hit" {
     const io = std.testing.io;
-    var cmds: [max_groups]Command = undefined;
+    // M3b R35: the real table is too large to fill in a test.
+    const limit = 8;
+    table_limit = limit;
+    defer table_limit = max_groups;
+    var cmds: [limit]Command = undefined;
     var n: usize = 0;
     defer for (cmds[0..n]) |*c| {
         c.signal(.KILL);
         c.reap(io);
     };
-    while (n < max_groups) : (n += 1) cmds[n] = try Command.spawn(io, .{ .argv = &.{ "/bin/sleep", "30" }, .pgid = 0 });
+    while (n < limit) : (n += 1) cmds[n] = try Command.spawn(io, .{ .argv = &.{ "/bin/sleep", "30" }, .pgid = 0 });
     const more: std.process.SpawnOptions = .{ .argv = &.{ "/bin/sh", "-c", "exit 7" }, .pgid = 0 };
     try std.testing.expectError(error.TooManyCommands, Command.spawn(io, more));
     n -= 1;
@@ -1191,4 +1198,9 @@ test "a full table refuses a command, and a reaped one leaves it without its gro
     next.signal(.TERM);
     try std.testing.expectEqual(Child.Term{ .signal = .TERM }, next.waitExit());
     next.reap(io);
+}
+
+test "M3b R35: the table holds the parent's and 4 children's commands" {
+    try std.testing.expectEqual(@as(usize, 256), max_groups);
+    try std.testing.expectEqual(max_groups, table_limit);
 }

@@ -64,9 +64,10 @@ pub const Runtime = struct {
     secrets_list: []const []const u8 = &.{},
 
     comptime {
-        // Background shell jobs (two groups each), the foreground command, the hooks that run at
-        // once, and one group per MCP server.
-        std.debug.assert(shared.process.max_groups >= 2 * tools.max_shell_jobs + 1 + hooks.max_parallel + mcp.max_servers);
+        // For the parent turn and each child that runs at once (M3b R35): background shell jobs
+        // (two groups each), the foreground command, a wave of hooks and one more; then the hooks
+        // of the conversation, and one group per MCP server.
+        std.debug.assert(shared.process.max_groups >= (1 + subagent.max_children) * (2 * tools.max_shell_jobs + 1 + hooks.max_parallel + 1) + hooks.max_parallel + mcp.max_servers);
     }
 
     /// Builds the runtime for the process cwd, printing config warnings to stderr.
