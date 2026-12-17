@@ -5,6 +5,7 @@ pub const auth_cmd = @import("auth_cmd.zig");
 pub const ask_cmd = @import("ask_cmd.zig");
 pub const sinks = @import("sinks.zig");
 pub const ui_cmd = @import("ui_cmd.zig");
+pub const agent_cmd = @import("agent_cmd.zig");
 
 /// Most arguments any subcommand but `ask` takes; more is a usage error.
 const max_args = 64;
@@ -42,10 +43,11 @@ pub fn run(init: std.process.Init) !u8 {
     var buf: [256]u8 = undefined;
     var w = std.Io.File.stderr().writerStreaming(io, &buf);
     const is_auth = std.mem.eql(u8, first, "auth");
-    if (is_auth or std.mem.eql(u8, first, "ask")) {
+    const is_agent = std.mem.eql(u8, first, "agent");
+    if (is_auth or is_agent or std.mem.eql(u8, first, "ask")) {
         // `ask` prompt words are capped by bytes (`parseAskArgs`); this count cap is set
         // so that the byte cap always binds first.
-        const cap: usize = if (is_auth) max_args else max_ask_args;
+        const cap: usize = if (is_auth or is_agent) max_args else max_ask_args;
         const rest = collectArgs(init.gpa, &it, cap) catch |e| {
             try w.interface.writeAll(if (e == error.TooManyArgs) "cx: too many arguments\n" else "cx: out of memory\n");
             try w.interface.flush();
@@ -54,7 +56,7 @@ pub fn run(init: std.process.Init) !u8 {
         defer init.gpa.free(rest);
         var out_buf: [4096]u8 = undefined;
         var out = std.Io.File.stdout().writerStreaming(io, &out_buf);
-        const cmd = if (is_auth) &auth_cmd.run else &ask_cmd.run;
+        const cmd = if (is_auth) &auth_cmd.run else if (is_agent) &agent_cmd.run else &ask_cmd.run;
         const code = cmd(init, rest, &out.interface, &w.interface) catch |e| blk: {
             w.interface.print("cx: {t}\n", .{e}) catch {};
             break :blk 1;
@@ -131,4 +133,5 @@ test {
     _ = @import("ask_cmd.zig");
     _ = @import("sinks.zig");
     _ = @import("ui_cmd.zig");
+    _ = @import("agent_cmd.zig");
 }

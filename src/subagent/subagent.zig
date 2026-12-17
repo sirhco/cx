@@ -6,6 +6,7 @@ pub const defs = @import("defs.zig");
 pub const frontmatter = @import("frontmatter.zig");
 pub const discover = @import("discover.zig");
 pub const Running = @import("running.zig").Running;
+pub const list_cmd = @import("list_cmd.zig");
 pub const Agent = defs.Agent;
 pub const Mode = defs.Mode;
 pub const Set = discover.Set;
@@ -19,4 +20,5 @@ test {
     _ = @import("frontmatter.zig");
     _ = @import("discover.zig");
     _ = @import("running.zig");
+    _ = @import("list_cmd.zig");
 }
