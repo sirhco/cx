@@ -5,6 +5,7 @@ const std = @import("std");
 pub const defs = @import("defs.zig");
 pub const frontmatter = @import("frontmatter.zig");
 pub const discover = @import("discover.zig");
+pub const Running = @import("running.zig").Running;
 pub const Agent = defs.Agent;
 pub const Mode = defs.Mode;
 pub const Set = discover.Set;
@@ -17,4 +18,5 @@ test {
     _ = @import("defs.zig");
     _ = @import("frontmatter.zig");
     _ = @import("discover.zig");
+    _ = @import("running.zig");
 }

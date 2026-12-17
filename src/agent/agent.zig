@@ -29,6 +29,7 @@ test {
     _ = @import("hooks_glue.zig");
     _ = @import("loop_hooks_test.zig");
     _ = @import("loop_mcp_test.zig");
+    _ = @import("loop_agent_test.zig");
     _ = @import("prompt.zig");
     _ = @import("surface.zig");
 }

@@ -11,6 +11,16 @@ const max_logged_bytes = 200;
 /// The same for each tool's description, and for the system prompt from its MCP section on.
 const max_logged_description_bytes = 1000;
 const max_logged_mcp_bytes = 4000;
+/// The end of the system prompt that `CX_FAKE_LOG` records (M3b R8: the agent's prompt).
+const max_logged_tail_bytes = 2000;
+
+/// The last `max` bytes of `s`, from the start of a character.
+fn tailText(s: []const u8, max: usize) []const u8 {
+    if (s.len <= max) return s;
+    var at = s.len - max;
+    while (at < s.len and s[at] & 0xC0 == 0x80) at += 1;
+    return s[at..];
+}
 
 /// `s` cut to at most `max` bytes at a character boundary.
 fn cutText(s: []const u8, max: usize) []const u8 {
@@ -153,6 +163,7 @@ pub const Script = struct {
             .system_hash = std.hash.Wyhash.hash(0, req.system),
             .descriptions = descriptions,
             .system_mcp = system_mcp,
+            .system_tail = tailText(req.system, max_logged_tail_bytes),
             // Last: end-to-end tests compare the history of two lines from here to the end.
             .history = history,
         }, .{});

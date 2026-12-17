@@ -79,6 +79,14 @@ pub const Turn = struct {
     hook_session: ?*hooks.Session = null,
     /// What hooks did in this turn.
     hook_turn: hooks_glue.TurnState = .{},
+    /// What the turn's agent offers (M3b R6); null: every tool.
+    offered: ?*const tools.Offered = null,
+    /// The turn's agent's rules (M3b R7).
+    agent_rules: []const permissions.decide.AgentRules = &.{},
+    /// The turn's agent's prompt (M3b R8); null: none.
+    agent_prompt: ?prompt.AgentPrompt = null,
+    /// The step cap, `min(steps, max_steps)` (M3b R1); null: `cfg.max_steps`.
+    max_steps: ?u32 = null,
 };
 
 pub const TurnResult = struct {
@@ -126,16 +134,17 @@ pub fn runTurnShown(t: *Turn, user_text: []const u8, shown: ?[]const u8) !TurnRe
     try t.session.append(.{ .message = user });
 
     var left_out: prompt.LeftOut = .{};
-    const built = try prompt.build(ta, t.io, t.env, t.cfg, &.{ .user_rules = t.permissions.user_rules, .project_rules = t.permissions.project_rules, .places = t.permissions.places }, &t.tool_state.mounts, t.root, t.cwd, std.Io.Timestamp.now(t.io, .real).toMilliseconds(), &left_out);
+    const built = try prompt.build(ta, t.io, t.env, t.cfg, &.{ .user_rules = t.permissions.user_rules, .project_rules = t.permissions.project_rules, .agent_rules = t.agent_rules, .places = t.permissions.places }, &t.tool_state.mounts, t.root, t.cwd, std.Io.Timestamp.now(t.io, .real).toMilliseconds(), &left_out);
     // R28: the conversation's skills, every turn.
-    // M3a R27: the servers' instructions after the skills.
-    const base_prompt = try prompt.withMcp(ta, try prompt.withSkills(ta, built, t.skills), t.mcp);
+    // M3a R27: the servers' instructions after the skills. M3b R8: the agent's prompt last.
+    const base_prompt = try prompt.withAgent(ta, try prompt.withMcp(ta, try prompt.withSkills(ta, built, t.skills), t.mcp), t.agent_prompt);
     if (try left_out.text(ta, t.root)) |text| if (t.tool_state.isNew(text)) t.surface.onNotice(text);
     var cut_off_replies: u32 = 0;
     var step: u32 = 1;
-    while (step <= t.cfg.max_steps) : (step += 1) {
+    const cap = t.max_steps orelse t.cfg.max_steps;
+    while (step <= cap) : (step += 1) {
         result.steps = step;
-        if (try runStep(t, &result, base_prompt, step == t.cfg.max_steps, &cut_off_replies) == .stop) break;
+        if (try runStep(t, &result, base_prompt, step == cap, &cut_off_replies) == .stop) break;
         if (pollCancel(t)) break;
     }
     if (pollCancel(t) and result.status == .done) result.status = .cancelled;
@@ -277,13 +286,32 @@ fn runStep(t: *Turn, result: *TurnResult, base_prompt: []const u8, final: bool, 
     return if (final) .stop else .next;
 }
 
-/// The tools offered: `skill` only when the conversation has a skill (M2c R29).
+/// The tools offered: `skill` only when the conversation has a skill (M2c R29), and only what
+/// the turn's agent offers (M3b R6).
 fn toolSpecs(t: *const Turn, a: std.mem.Allocator) ![]const chat.ToolSpec {
     const all = try t.registry.specs(a);
-    if (if (t.skills) |s| s.skills.len > 0 else false) return all;
+    const with_skills = if (t.skills) |s| s.skills.len > 0 else false;
+    if (with_skills and t.offered == null) return all;
     var out: std.ArrayList(chat.ToolSpec) = try .initCapacity(a, all.len);
-    for (all) |s| if (!std.mem.eql(u8, s.name, "skill")) out.appendAssumeCapacity(s);
+    for (all) |s| {
+        if (!with_skills and std.mem.eql(u8, s.name, "skill")) continue;
+        if (!tools.offered.offers(t.offered, t.mcp, s.name)) continue;
+        out.appendAssumeCapacity(s);
+    }
     return out.items;
+}
+
+/// M3b R6: the failed result's text for a call of a tool the turn's agent does not offer (for
+/// a `toolbox` call, also of the tool it names); null when it is offered.
+fn notOffered(t: *Turn, slot: *Slot, call: chat.ToolCall) ?[]const u8 {
+    const o = t.offered orelse return null;
+    const name = if (!tools.offered.offers(o, t.mcp, call.name))
+        call.name
+    else if (!std.mem.eql(u8, slot.hooked.name, call.name) and !o.allows(slot.hooked.name))
+        slot.hooked.name
+    else
+        return null;
+    return tools.offered.notAvailable(slot.arena.allocator(), name, o.agent) catch gate.out_of_memory_text;
 }
 
 /// Records what a step used, its retried attempts included.
@@ -374,6 +402,11 @@ pub fn runBatch(t: *Turn, calls: []const chat.ToolCall, result: *TurnResult) ![]
         // M3a R25: a `toolbox` call is hooked and asked about as the tool it names. The decision
         // takes the call and the listed tool as they are: `targets.collect` finds the named tool.
         slot.hooked = hookedCall(t, slot, call);
+        // M3b R6: before hooks and the decision.
+        if (notOffered(t, slot, call)) |text| {
+            settle(t, call, slot, .failed, text);
+            continue;
+        }
         // M2c R18: before the decision, which takes what the hooks say.
         const pre = if (t.cancel.load(.acquire)) hooks_glue.Pre{} else hooks_glue.preToolUse(t, slot.arena.allocator(), slot.hooked);
         if (t.cancel.load(.acquire)) {
@@ -477,6 +510,7 @@ fn judge(t: *Turn, tool: tools.Tool, call: chat.ToolCall, slot: *Slot, pre: hook
         .skill_roots = if (t.skills) |s| s.dirs else &.{},
         .hook_allows = pre.user_allows,
         .hook_asks = pre.ask_source,
+        .agent_rules = t.agent_rules,
     }) catch |e| {
         if (e == error.Canceled) keepCanceled(t);
         return null;
@@ -525,7 +559,8 @@ fn ask(t: *Turn, call: chat.ToolCall, slot: *Slot, j: *const gate.Judged, result
         .denied => |text| return slot.arena.allocator().dupe(u8, text) catch gate.out_of_memory_text,
         .nobody => |text| {
             result.status = .denied_noninteractive;
-            return text;
+            // An agent's text (M3b R7) lives in `arena`, which ends here.
+            return slot.arena.allocator().dupe(u8, text) catch gate.out_of_memory_text;
         },
     }
 }
@@ -561,6 +596,7 @@ pub fn context(t: *Turn, arena: std.mem.Allocator) tools.Context {
         .asker = hooks_glue.asker(t),
         .skills = t.skills,
         .mcp = t.mcp,
+        .offered = t.offered,
     };
 }
 
