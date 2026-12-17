@@ -62,43 +62,80 @@ pub fn body(text: []const u8) []const u8 {
     return std.mem.trimStart(u8, rest, "\r\n");
 }
 
+/// One key of the top level: the value on its line, trimmed, and the lines that belong to it.
+pub const Field = struct {
+    key: []const u8,
+    head: []const u8,
+    more: []const u8,
+
+    /// The value as a scalar (plain, quoted, or a `>`/`|` block). Null: a quote not closed on
+    /// its line.
+    pub fn value(f: Field, a: std.mem.Allocator) error{OutOfMemory}!?[]const u8 {
+        return scalar(a, f.head, f.more);
+    }
+};
+
+/// The keys of a block in order. A key starts at the first column. The lines that belong to
+/// it are the indented and the blank ones, and with `dash_items` (agent files, M3b R4), `- `
+/// lines at the first column below a key whose value is empty, as YAML's block lists allow.
+pub const Fields = struct {
+    lines: []const u8,
+    at: usize = 0,
+    dash_items: bool = false,
+
+    pub fn next(f: *Fields) ?Field {
+        while (f.at < f.lines.len) {
+            const l = firstLine(f.lines[f.at..]);
+            f.at += l.next;
+            const line = trimCr(l.line);
+            if (line.len == 0 or line[0] == ' ' or line[0] == '\t' or line[0] == '#') continue;
+            const colon = std.mem.indexOfScalar(u8, line, ':') orelse continue;
+            const head = std.mem.trim(u8, line[colon + 1 ..], " \t");
+            const start = f.at;
+            while (f.at < f.lines.len) {
+                const n = firstLine(f.lines[f.at..]);
+                const nl = trimCr(n.line);
+                const item = f.dash_items and head.len == 0 and nl.len > 0 and nl[0] == '-';
+                if (nl.len > 0 and nl[0] != ' ' and nl[0] != '\t' and !item) break;
+                f.at += n.next;
+            }
+            return .{ .key = std.mem.trimEnd(u8, line[0..colon], " \t"), .head = head, .more = f.lines[start..f.at] };
+        }
+        return null;
+    }
+};
+
+/// A block's fields and the body after it (leading blank lines removed).
+pub const Opened = union(enum) { none, unclosed, some: struct { fields: Fields, body: []const u8 } };
+
+pub fn open(text: []const u8) Opened {
+    return switch (block(text)) {
+        .none => .none,
+        .unclosed => .unclosed,
+        .some => |b| .{ .some = .{ .fields = .{ .lines = b.lines }, .body = std.mem.trimStart(u8, b.body, "\r\n") } },
+    };
+}
+
 pub fn parse(a: std.mem.Allocator, text: []const u8) error{OutOfMemory}!Parsed {
-    const b = switch (block(text)) {
+    var s = switch (open(text)) {
         .none => return .{ .bad = no_block },
         .unclosed => return .{ .bad = unclosed_block },
         .some => |x| x,
     };
     var name: ?[]const u8 = null;
     var description: ?[]const u8 = null;
-    var at: usize = 0;
-    while (at < b.lines.len) {
-        const l = firstLine(b.lines[at..]);
-        at += l.next;
-        const line = trimCr(l.line);
-        // A key of the top level starts at the first column; anything else belongs to another.
-        if (line.len == 0 or line[0] == ' ' or line[0] == '\t' or line[0] == '#') continue;
-        const colon = std.mem.indexOfScalar(u8, line, ':') orelse continue;
-        const key = std.mem.trimEnd(u8, line[0..colon], " \t");
-        const want = std.mem.eql(u8, key, "name") or std.mem.eql(u8, key, "description");
-        if (!want) continue;
-        // The lines that belong to the value: those that are indented, and blank ones.
-        var more_end = at;
-        while (more_end < b.lines.len) {
-            const next = firstLine(b.lines[more_end..]);
-            const nl = trimCr(next.line);
-            if (nl.len > 0 and nl[0] != ' ' and nl[0] != '\t') break;
-            more_end += next.next;
-        }
-        const value = try scalar(a, std.mem.trim(u8, line[colon + 1 ..], " \t"), b.lines[at..more_end]) orelse return .{ .bad = unclosed_quote };
-        at = more_end;
-        if (std.mem.eql(u8, key, "name")) name = value else description = value;
+    while (s.fields.next()) |f| {
+        const is_name = std.mem.eql(u8, f.key, "name");
+        if (!is_name and !std.mem.eql(u8, f.key, "description")) continue;
+        const v = try f.value(a) orelse return .{ .bad = unclosed_quote };
+        if (is_name) name = v else description = v;
     }
     const n = name orelse return .{ .bad = no_name };
     if (!validName(n)) return .{ .bad = bad_name };
     const d = description orelse return .{ .bad = no_description };
     const chars = std.unicode.utf8CountCodepoints(d) catch return .{ .bad = bad_description };
     if (chars == 0 or chars > max_description_chars) return .{ .bad = bad_description };
-    return .{ .ok = .{ .name = n, .description = d, .body = std.mem.trimStart(u8, b.body, "\r\n") } };
+    return .{ .ok = .{ .name = n, .description = d, .body = s.body } };
 }
 
 pub fn validName(n: []const u8) bool {
@@ -268,4 +305,34 @@ test "fuzz: skill_frontmatter" {
             }
         }
     }.one, .{ .corpus = &.{@import("fuzz_seed").slice("---\nname: pdf\ndescription: >\n  Fill PDF\n  forms\nother: 'x'\n---\nBody\n")} });
+}
+
+test "M3b R4: Fields gives every top-level key with the lines that belong to it" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const text = "---\nname: x\n# note\ntools:\n- read\n- Bash\ndescription: >\n  two\n  lines\ncolor: red\n---\n\n\nBody.\n";
+    var s = switch (open(text)) {
+        .some => |s| s,
+        else => return error.NoBlock,
+    };
+    try std.testing.expectEqualStrings("Body.\n", s.body);
+    s.fields.dash_items = true;
+    const keys = [_][]const u8{ "name", "tools", "description", "color" };
+    for (keys) |k| {
+        const f = s.fields.next().?;
+        try std.testing.expectEqualStrings(k, f.key);
+        if (std.mem.eql(u8, k, "tools")) {
+            try std.testing.expectEqualStrings("", f.head);
+            try std.testing.expectEqualStrings("- read\n- Bash\n", f.more);
+        }
+        if (std.mem.eql(u8, k, "description")) try std.testing.expectEqualStrings("two lines", (try f.value(a)).?);
+    }
+    try std.testing.expectEqual(null, s.fields.next());
+    // Without `dash_items` (skills), a `- ` line at the first column is no part of a key.
+    var plain = open(text).some.fields;
+    _ = plain.next();
+    try std.testing.expectEqualStrings("", plain.next().?.more);
+    try std.testing.expect(open("no block") == .none);
+    try std.testing.expect(open("---\nname: x\n") == .unclosed);
 }

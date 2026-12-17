@@ -37,5 +37,6 @@
   {"name": "mcp_messages", "module": "cx", "test": "fuzz: mcp_messages", "iterations": 300000},
   {"name": "mcp_content", "module": "cx", "test": "fuzz: mcp_content", "iterations": 200000},
   {"name": "mcp_sse", "module": "cx", "test": "fuzz: mcp_sse", "iterations": 300000},
-  {"name": "hook_output", "module": "cx", "test": "fuzz: hook_output", "iterations": 200000}
+  {"name": "hook_output", "module": "cx", "test": "fuzz: hook_output", "iterations": 200000},
+  {"name": "agent_frontmatter", "module": "cx", "test": "fuzz: agent_frontmatter", "iterations": 200000}
 ] }
