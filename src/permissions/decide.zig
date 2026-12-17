@@ -15,15 +15,26 @@ pub const Policy = struct {
     places: patterns.Places,
     /// A user's hook allowed this call (M2c R18): a one-time approval of it.
     hook_allows: bool = false,
+    /// The rules of the agents the call runs under (M3b R7). They only narrow.
+    agent_rules: []const AgentRules = &.{},
 
     /// Whether a rule needs to know what a command reads.
     pub fn asksAboutReading(p: Policy) bool {
         for ([_][]const types.Rule{ p.user_rules, p.project_rules }) |rules| for (rules) |r| {
             if (patterns.aboutReading(r)) return true;
         };
+        for (p.agent_rules) |ar| for (ar.rules) |r| {
+            if (patterns.aboutReading(r)) return true;
+        };
         return false;
     }
 };
+
+/// An agent's `permissions` (M3b R1): `ask` and `deny` only.
+pub const AgentRules = struct { agent: []const u8, rules: []const types.Rule };
+
+/// The agent rule that decided, and whose it is.
+pub const AgentRule = struct { agent: []const u8, rule: types.Rule };
 
 /// Among asks, the first of these that applies to a target is reported.
 pub const Why = union(enum) {
@@ -42,6 +53,8 @@ pub const Why = union(enum) {
     hook: []const u8,
     /// A read in the folder of a skill (M2c R32).
     skill,
+    /// An agent's rule denies or asks (M3b R7). Its ask takes no approval.
+    agent_rule: AgentRule,
 };
 
 pub const Verdict = struct {
@@ -54,11 +67,34 @@ pub const Verdict = struct {
 pub fn decide(p: Policy, targets: []const Target) Verdict {
     var out: Verdict = .{ .decision = .allow, .why = .mode };
     for (targets, 0..) |t, i| {
-        var v = one(p, t);
+        var v = worse(one(p, t), byAgents(p, t));
         v.target = i;
         if (i == 0 or rank(v) > rank(out)) out = v;
     }
     return out;
+}
+
+/// M3b R7: the worse of the two. Between asks of the same rank the agent's is told (its
+/// question offers no approval); a deny of the conversation's rules is told before an agent's.
+fn worse(base: Verdict, agent: ?Verdict) Verdict {
+    const x = agent orelse return base;
+    if (rank(x) > rank(base)) return x;
+    if (base.decision == .ask and x.decision == .ask and rank(x) == rank(base)) return x;
+    return base;
+}
+
+/// The agents' verdict: a deny that matches denies; a deny that may match, or an ask that
+/// matches or may, asks; else none. Approvals, allow rules and the mode play no part.
+fn byAgents(p: Policy, t: Target) ?Verdict {
+    var ask: ?Verdict = null;
+    for (p.agent_rules) |ar| for (ar.rules) |r| {
+        const m = patterns.rule(r, t, p.places);
+        if (m == .no) continue;
+        const v: Verdict = .{ .decision = if (m == .yes and r.action == .deny) .deny else .ask, .why = .{ .agent_rule = .{ .agent = ar.agent, .rule = r } } };
+        if (v.decision == .deny) return v;
+        ask = ask orelse v;
+    };
+    return ask;
 }
 
 fn rank(v: Verdict) u8 {
@@ -133,7 +169,14 @@ pub fn leavesOut(p: Policy, path: Target.Path, contents: bool) bool {
     for ([_][]const types.Rule{ p.user_rules, p.project_rules }) |rules| for (rules) |r| {
         if (r.action == .deny and !r.unclear and patterns.rule(r, t, p.places) != .no) return true;
     };
+    // M3b R7: an agent's deny leaves the file out; its ask, what is in it.
+    for (p.agent_rules) |ar| for (ar.rules) |r| {
+        if (r.action == .deny and patterns.rule(r, t, p.places) != .no) return true;
+    };
     if (!contents) return false;
+    for (p.agent_rules) |ar| for (ar.rules) |r| {
+        if (r.action == .ask and patterns.rule(r, t, p.places) == .yes) return true;
+    };
     if (last(p.project_rules, t, p.places) != null) return true;
     return if (last(p.user_rules, t, p.places)) |r| r.action == .ask else false;
 }
@@ -258,4 +301,67 @@ test "M2c R32: a skill folder that is the project's root or holds it lets nothin
     try std.testing.expectEqualDeep(Verdict{ .decision = .ask, .why = .outside }, decide(.{ .mode = .ask, .places = at }, &.{outside}));
     try std.testing.expectEqualDeep(Verdict{ .decision = .ask, .why = .{ .project_rule = ask_reads } }, decide(.{ .mode = .ask, .project_rules = &.{ask_reads}, .places = at }, &.{in_root}));
     try std.testing.expectEqualDeep(Verdict{ .decision = .allow, .why = .skill }, decide(.{ .mode = .ask, .project_rules = &.{ask_reads}, .places = at }, &.{in_skill}));
+}
+
+test "M3b R7: an agent's rules: the worse verdict, its ties, and nothing lets an agent ask through" {
+    const at: patterns.Places = .{ .root = "/p", .real_root = "/p", .home = null };
+    const edit: Target = .{ .subject = .{ .edit = .{ .given = "/p/a", .real = "/p/a", .inside = true } }, .text = "a" };
+    const risky: Target = .{ .subject = .{ .edit = .{ .given = "/p/.env", .real = "/p/.env", .inside = true } }, .text = ".env", .danger = "secret file" };
+    const unknown: Target = .{ .subject = .other, .text = "shell", .danger = "cx cannot tell what it touches" };
+    const allow_edits: types.Rule = .{ .tool = .edit, .action = .allow };
+    const ask_edits: types.Rule = .{ .tool = .edit, .action = .ask };
+    const deny_edits: types.Rule = .{ .tool = .edit, .action = .deny };
+    const deny_shell: types.Rule = .{ .tool = .shell, .action = .deny };
+    const deny_reads: types.Rule = .{ .tool = .read, .action = .deny };
+    const agent_deny = [_]AgentRules{.{ .agent = "plan", .rules = &.{deny_edits} }};
+    const agent_ask = [_]AgentRules{.{ .agent = "rev", .rules = &.{ask_edits} }};
+    const agent_shell = [_]AgentRules{.{ .agent = "plan", .rules = &.{deny_shell} }};
+    const agent_reads = [_]AgentRules{.{ .agent = "plan", .rules = &.{deny_reads} }};
+    const denied: Verdict = .{ .decision = .deny, .why = .{ .agent_rule = .{ .agent = "plan", .rule = deny_edits } } };
+    const asked: Verdict = .{ .decision = .ask, .why = .{ .agent_rule = .{ .agent = "rev", .rule = ask_edits } } };
+    const C = struct { Policy, Target, Verdict };
+    for ([_]C{
+        // A deny beats a user's allow, a session approval, a hook's allow and full-access.
+        .{ .{ .mode = .ask, .user_rules = &.{allow_edits}, .agent_rules = &agent_deny, .places = at }, edit, denied },
+        .{ .{ .mode = .ask, .session_approvals = &.{.edits}, .agent_rules = &agent_deny, .places = at }, edit, denied },
+        .{ .{ .mode = .full_access, .hook_allows = true, .agent_rules = &agent_deny, .places = at }, edit, denied },
+        // An ask holds in full-access, against approvals and allow rules.
+        .{ .{ .mode = .full_access, .agent_rules = &agent_ask, .places = at }, edit, asked },
+        .{ .{ .mode = .ask, .user_rules = &.{allow_edits}, .session_approvals = &.{.edits}, .agent_rules = &agent_ask, .places = at }, edit, asked },
+        // Ties: between asks the agent's is told; danger keeps its reason; a deny of the
+        // conversation's rules is told before the agent's.
+        .{ .{ .mode = .ask, .user_rules = &.{ask_edits}, .agent_rules = &agent_ask, .places = at }, edit, asked },
+        .{ .{ .mode = .ask, .agent_rules = &agent_ask, .places = at }, edit, asked },
+        .{ .{ .mode = .ask, .agent_rules = &agent_ask, .places = at }, risky, .{ .decision = .ask, .why = .{ .danger = "secret file" } } },
+        .{ .{ .mode = .ask, .user_rules = &.{deny_edits}, .agent_rules = &agent_deny, .places = at }, edit, .{ .decision = .deny, .why = .{ .user_rule = deny_edits } } },
+        // A deny that may match asks.
+        .{ .{ .mode = .full_access, .agent_rules = &agent_shell, .places = at }, unknown, .{ .decision = .ask, .why = .{ .agent_rule = .{ .agent = "plan", .rule = deny_shell } } } },
+        // A rule about something else changes nothing.
+        .{ .{ .mode = .ask, .agent_rules = &agent_reads, .places = at }, edit, .{ .decision = .ask, .why = .mode } },
+        .{ .{ .mode = .full_access, .agent_rules = &agent_reads, .places = at }, edit, .{ .decision = .allow, .why = .mode } },
+    }) |c| {
+        errdefer std.debug.print("{s} {t}\n", .{ c[1].text, c[0].mode });
+        try std.testing.expectEqualDeep(c[2], decide(c[0], &.{c[1]}));
+    }
+    // No approval is offered for an agent's ask.
+    const p: Policy = .{ .mode = .ask, .agent_rules = &agent_ask, .places = at };
+    const offers = try @import("suggest.zig").offers(std.testing.allocator, p, &.{edit}, decide(p, &.{edit}));
+    try std.testing.expect(offers.session == null and offers.project == null);
+}
+
+test "M3b R7: an agent's rules where only rules are read" {
+    const at: patterns.Places = .{ .root = "/p", .real_root = "/p", .home = null };
+    const secret: Target.Path = .{ .given = "/p/secrets/k", .real = "/p/secrets/k", .inside = true };
+    const doc: Target.Path = .{ .given = "/p/docs/a.md", .real = "/p/docs/a.md", .inside = true };
+    const other: Target.Path = .{ .given = "/p/src/a.zig", .real = "/p/src/a.zig", .inside = true };
+    const rules = [_]AgentRules{.{ .agent = "x", .rules = &.{
+        .{ .tool = .read, .pattern = "secrets/**", .action = .deny },
+        .{ .tool = .read, .pattern = "docs/**", .action = .ask },
+    } }};
+    const p: Policy = .{ .agent_rules = &rules, .places = at };
+    try std.testing.expect(leavesOut(p, secret, false) and leavesOut(p, secret, true));
+    try std.testing.expect(!leavesOut(p, doc, false) and leavesOut(p, doc, true));
+    try std.testing.expect(!leavesOut(p, other, true));
+    try std.testing.expect(p.asksAboutReading());
+    try std.testing.expect(!(Policy{ .places = at }).asksAboutReading());
 }

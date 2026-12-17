@@ -50,6 +50,8 @@ pub const Extra = struct {
     hook_allows: bool = false,
     /// A hook asks; its config file.
     hook_asks: ?[]const u8 = null,
+    /// The turn's agent's rules (M3b R7).
+    agent_rules: []const permissions.decide.AgentRules = &.{},
 };
 
 /// `ctx.arena` holds the result. Notices a cancel of the task, so call it with that unblocked.
@@ -70,6 +72,7 @@ fn policyWith(state: *permissions.State, arena: std.mem.Allocator, extra: Extra)
     var p = try state.policy(arena);
     p.places.skill_roots = extra.skill_roots;
     p.hook_allows = extra.hook_allows;
+    p.agent_rules = extra.agent_rules;
     return p;
 }
 
@@ -98,6 +101,7 @@ pub fn settle(arena: std.mem.Allocator, state: *permissions.State, s: surface.Su
         .allow => return .run,
         .deny => return .{ .denied = switch (v.why) {
             .project_rule => |r| try projectRuleText(arena, r),
+            .agent_rule => |x| try agentRuleText(arena, x),
             else => denied_by_user_rule_text,
         } },
         .ask => {},
@@ -125,6 +129,7 @@ pub fn settle(arena: std.mem.Allocator, state: *permissions.State, s: surface.Su
             .unverified => denied_unverified_text,
             .user_rule, .project_rule => denied_rule_asks_text,
             .hook => denied_hook_asks_text,
+            .agent_rule => |x| try agentAsksText(arena, x.agent),
             else => denied_noninteractive_text,
         } },
         .allow_session => .session,
@@ -150,8 +155,21 @@ fn reasonText(arena: std.mem.Allocator, v: Verdict) std.mem.Allocator.Error![]co
         .outside => "outside the project",
         .guarded => "settings of git or cx",
         .hook => |source| try std.fmt.allocPrint(arena, "a hook asks ({s})", .{try shared.sanitize.line(arena, source)}),
+        .agent_rule => |x| try std.fmt.allocPrint(arena, "agent {s} asks", .{x.agent}),
         .approval, .mode, .skill => "",
     };
+}
+
+/// M3b R7: a call an agent's rule denies.
+fn agentRuleText(arena: std.mem.Allocator, x: permissions.decide.AgentRule) std.mem.Allocator.Error![]const u8 {
+    const shown = try shared.sanitize.visible(arena, x.rule.pattern orelse "everything");
+    const tool = if (x.rule.tool == .any) "*" else @tagName(x.rule.tool);
+    return std.fmt.allocPrint(arena, "permission denied by the rules of agent {s} (deny {s}: {s}): this call did not run", .{ x.agent, tool, tools.sanitized(arena, shown, max_shown_pattern) });
+}
+
+/// M3b R7: an agent's ask, and nobody could be asked.
+fn agentAsksText(arena: std.mem.Allocator, agent: []const u8) std.mem.Allocator.Error![]const u8 {
+    return std.fmt.allocPrint(arena, "permission required: the rules of agent {s} ask before this call; rerun with --yes to approve it (denied by policy: no one could approve this call, so it did not run)", .{agent});
 }
 
 fn projectRuleText(arena: std.mem.Allocator, r: permissions.Rule) std.mem.Allocator.Error![]const u8 {
@@ -871,4 +889,17 @@ test "M2c R18, R32: a hook that asks asks over approvals and the mode, offers no
         try std.testing.expect(try settle(arena.allocator(), &h.permissions, s, true, &j, call, null, &cancel) == .run);
         try std.testing.expectEqual(@as(usize, 2), q.n);
     }
+}
+
+test "M3b R7: what an agent's rules say" {
+    var s = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer s.deinit();
+    const a = s.allocator();
+    const deny_all: permissions.Rule = .{ .tool = .edit, .action = .deny };
+    const deny_one: permissions.Rule = .{ .tool = .shell, .pattern = "git push *", .action = .deny };
+    try std.testing.expectEqualStrings("permission denied by the rules of agent plan (deny edit: everything): this call did not run", try agentRuleText(a, .{ .agent = "plan", .rule = deny_all }));
+    try std.testing.expectEqualStrings("permission denied by the rules of agent rev (deny shell: git push *): this call did not run", try agentRuleText(a, .{ .agent = "rev", .rule = deny_one }));
+    const asked: Verdict = .{ .decision = .ask, .why = .{ .agent_rule = .{ .agent = "plan", .rule = deny_all } } };
+    try std.testing.expectEqualStrings("agent plan asks", try reasonText(a, asked));
+    try std.testing.expectEqualStrings("permission required: the rules of agent plan ask before this call; rerun with --yes to approve it (denied by policy: no one could approve this call, so it did not run)", try agentAsksText(a, "plan"));
 }
