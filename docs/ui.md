@@ -49,7 +49,7 @@ To send a message that starts with `/`, type `//`.
 
 In the lists, type to filter, and choose with the arrow keys and Enter or Tab. Enter and Tab choose only a row that you have seen: when you press them before the list is on the screen, nothing is chosen. Esc closes the list. A paste goes into your draft, not into the list.
 
-`/model`, `/compact`, `/clear` and `/resume` do not work while a turn runs. `/clear`, and choosing a session with `/resume`, stop background jobs and end the approvals of the session. The mode stays. Files that the model has read count as not read, so it must read them again before it can change them. Text that you typed and did not send is kept: in the composer, or with the Up key.
+`/model`, `/agent`, `/compact`, `/clear` and `/resume` do not work while a turn runs. `/clear`, and choosing a session with `/resume`, stop background jobs and end the approvals of the session. The mode stays. Files that the model has read count as not read, so it must read them again before it can change them. Text that you typed and did not send is kept: in the composer, or with the Up key.
 
 Costs are estimates from list prices that are part of cx. Models without a price, and subscriptions, show tokens only.
 

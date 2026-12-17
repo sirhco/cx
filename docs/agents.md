@@ -1,6 +1,6 @@
 # Agents
 
-An agent is a way of working: which tools the model is offered, which rules hold on top of yours, what it is told, and how many steps a turn may take. Every turn runs under one primary agent. The footer shows it next to the model: `fake/m · plan · ask`.
+An agent is a way of working: which tools the model is offered, which rules hold on top of yours, what it is told, and how many steps a turn may take. Every turn runs under one primary agent. The footer shows it next to the model: `anthropic/claude-sonnet-5-5 · plan · ask`.
 
 ## The built-in agents
 
@@ -18,7 +18,7 @@ Subagents run through the `task` tool, which comes in a later version; for now t
 ## Choosing the agent
 
 - `cx --agent plan` and `cx ask --agent plan` choose it for the session.
-- `/agent` in the UI lists the primary agents; `/agent plan` chooses one. It waits until no turn runs.
+- `/agent` in the UI lists the primary agents; `/agent plan` chooses one. Not while a turn runs: cx says so and keeps the line in the composer.
 - Without a choice: the agent of the session you continue (`-c`, `-r`, `/resume`), then `default_agent` from your config, then `build`.
 - An agent that cannot be the primary one (a subagent, `title`, `compaction`, or a name nobody defined) is refused: `cx ask` exits 1 before a session starts; the UI says so in red and keeps the agent it had, or, for `cx --agent`, starts with the next one in this order. A `default_agent` or a session's agent that is gone falls back to `build` with a line that says so.
 - An agent with a `model` brings it along when you choose it, unless you started cx with `--model`. The order for the first model is `--model`, the session's model, the agent's, `model` in config, then `CX_MODEL`.
@@ -76,9 +76,9 @@ Names are 1 to 32 characters of `a-z`, `0-9` and `-`, not starting with `-`.
 
 ### Which definition wins
 
-Later wins, field by field: the built-ins, then your config's `agent`, then `~/.cx/agents`, then the project's `.cx/agents`, then `.claude/agents`. `tools` and `permissions` replace the whole list; a non-empty body replaces the prompt. A project may add agents but never replace one: a project file named `plan` is skipped with a note. A project config's `agent` and `default_agent` are ignored with a warning. Project agents need no trust answer: they can only narrow what runs, and their prompts are framed as data from the repository.
+Your own definitions override, field by field, and later wins: the built-ins, then your config's `agent`, then `~/.cx/agents`. `tools` and `permissions` replace the whole list; a non-empty body replaces the prompt. The project's files, `.cx/agents` and then `.claude/agents`, only add agents with new names and never replace one: a project file named `plan`, or a `.claude/agents` file with a name `.cx/agents` already has, is skipped with a note. A project config's `agent` and `default_agent` are ignored with a warning. Project agents need no trust answer: they can only narrow what runs, and their prompts are framed as data from the repository.
 
-`title` takes only `disable`; `compaction` takes nothing. Anything else set for them is ignored with a note.
+In your config, `title` takes only `disable`, and `compaction` takes nothing; anything else set for them is ignored with a note. `disable` is not a front matter key, so an agent file cannot turn the title agent off.
 
 At most 200 agent files and 200 config entries are read; a file over 64 KiB is skipped. A project file that links outside the project is skipped.
 
@@ -88,10 +88,16 @@ A definition cx cannot use is skipped with one line, such as `agent bad in ~/.cx
 
 ## `cx agent list`
 
+With `{"agent": {"plan": {"steps": 20}}}` in `~/.cx/config.jsonc`, and `foo.md` and `plan.md` in the project's `.cx/agents`:
+
 ```text
-build  primary   built-in                                 Builds and changes things with every tool (the default)
-plan   primary   ~/.cx/config.jsonc (overrides built-in)  Plans the work: reads and searches, changes no file
-foo    subagent  .cx/agents/foo.md                        Finds foo
+build       primary          built-in                                 Builds and changes things with every tool (the default)
+plan        primary          ~/.cx/config.jsonc (overrides built-in)  Plans the work: reads and searches, changes no file
+explore     subagent         built-in                                 Searches the codebase fast and reports paths and line number
+general     subagent         built-in                                 Researches and makes changes in several steps on its own
+title       internal hidden  built-in                                 Writes a session's title after its first turn
+compaction  internal hidden  built-in                                 Summarizes a conversation when it is compacted
+foo         subagent         .cx/agents/foo.md                        Finds foo
 skipped .cx/agents/plan.md: agent plan: a project agent cannot replace one that exists
 ```
 
