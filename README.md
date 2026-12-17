@@ -83,6 +83,8 @@ Hooks run your own commands at points of a session, in Claude Code's format: [do
 
 MCP servers give the model more tools, from programs you configure under `mcp`: [docs/mcp.md](docs/mcp.md). A project's servers start only after you trust the project, as its hooks do; `/mcp` shows them.
 
+Agents choose the tools, rules, prompt and step limit of a turn: `build` (the default), `plan` (reads and plans, changes nothing), and your own from the config's `agent` key or `.cx/agents/<name>.md`. `cx --agent plan`, `cx ask --agent plan` and `/agent` choose one; `cx agent list` lists them: [docs/agents.md](docs/agents.md).
+
 ## Privacy
 
 cx has no telemetry, analytics, crash reporting, or update checks. It connects only to the model providers you configure (and their sign-in endpoints), to configured MCP servers, and to URLs a `web_fetch` tool call asks for.

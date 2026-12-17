@@ -144,6 +144,10 @@ Without a `pattern`, a rule covers everything of its tool. A file may have 500 r
 
 An MCP call asks in `ask`, `accept-edits` and `auto`, and runs in `full-access`, as a command that cx knows nothing about does. `{ "tool": "mcp", "pattern": "mcp__github__*", "action": "allow" }` allows every tool of the server `github` (and no tool of `githubx`); without a pattern a rule covers every MCP tool. A rule of tool `*` covers MCP calls only without a pattern, or with the pattern `*` as "ask" or "deny": `{ "tool": "*", "pattern": "*", "action": "allow" }` does not allow them. `a` and `p` in the prompt allow that one tool; a project approval is stored in `~/.cx/permissions.json` as `{"tool": "<name>"}`, and `/permissions` lists and removes it. A cx older than this one reads a file with such an entry as broken. A `toolbox` call is decided as the tool it names; a `toolbox` search runs without a question. See [MCP servers](mcp.md).
 
+### Rules of an agent
+
+An agent (see [Agents](agents.md)) may have "ask" and "deny" rules, in the same format. They hold in every mode, on top of yours and the project's, and the stricter answer wins: an agent's deny beats your allow and an approval you gave; an agent's ask asks even in `full-access` and offers no approval. A denied call says `permission denied by the rules of agent plan (deny edit: everything): this call did not run`. Without a terminal, `cx ask` stops at an agent's ask with exit 2, and `--yes` runs it. An agent's read rules also leave files out of `glob` and `grep`, as yours do.
+
 ### Rules of a project
 
 `cx.jsonc` and `.cx/config.jsonc` may have "ask" and "deny" rules, and they hold in every mode, within what a rule can see (see above). "allow" and `permission_mode` are ignored there, with a warning: a project that you have just cloned must not decide what runs. When cx does not understand a project's rule, it asks before every call that the rule could deny.

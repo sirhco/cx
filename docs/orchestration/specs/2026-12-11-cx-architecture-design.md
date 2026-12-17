@@ -157,7 +157,7 @@ This is the umbrella architecture spec. Each milestone (M1–M4, see Design §11
 **Extensibility (M3–M4)**
 - R33. MCP servers configured under `mcp` (stdio or streamable HTTP with SSE fallback; static headers or bearer auth) expose tools named `mcp__<server>__<tool>`. Server instructions are added to the system prompt. A crashed server is marked unavailable without failing the turn. Details: `2026-12-15-cx-m3a-mcp-design.md`.
 - R34. When the total MCP tool count exceeds 40, MCP tools are replaced by a single `toolbox` tool that searches tools and loads their schemas on demand. Details, where `toolbox` runs a tool through `call` and the tool list never changes: `2026-12-15-cx-m3a-mcp-design.md`.
-- R35. Built-in agents `build`, `plan` (read-only plus `todo`), `explore` (read-only, step cap 100), and the hidden `title` and `compaction` agents exist. Custom agents load from the config `agent` key and from `.cx/agents/*.md` frontmatter (model, prompt, tools, permission, steps).
+- R35. Built-in agents `build`, `plan` (read-only plus `todo`), `explore` (a read-only subagent, step cap 100), `general` (a subagent), and the hidden `title` and `compaction` agents exist. Custom agents load from the config `agent` key and from `~/.cx/agents/*.md`, `.cx/agents/*.md` and `.claude/agents/*.md` front matter (model, prompt, tools, permissions, steps). Details: `2026-12-16-cx-m3b-agents-design.md`.
 - R36. The `task` tool spawns a child session running a named agent. Its rules are the intersection of the parent's and the agent's, so it can never get a permission the parent lacks. Up to 4 children run in parallel. `worktree: true` runs the child in a fresh git worktree. `task_id` resumes a prior child.
 - R37. After `edit`, `write`, or `apply_patch` on a file whose language server (rust-analyzer, gopls, typescript-language-server, pyright, zls, clangd) is on PATH, cx waits up to 3 s for diagnostics and appends any errors to the tool result.
 - R38. `cx worktree list|create|remove` manages git worktrees on branches `cx/<name>`.
@@ -355,7 +355,7 @@ MCP (R33–R34), hooks (R25), skills (R26), agents/subagents (R35–R36), LSP (R
 | **M1a Headless core** | build/Taskfile/CI/fuzz skeleton, shared, config, credential store, gateway (gemini, anthropic_messages, openai_chat protocols; fake provider; `google-cloud`, `anthropic`, custom OpenAI-compatible providers), agent loop, core tools, sessions, `cx ask`; M1 permission default (§6) | R1–R5, R6, R7, R10, R11 (google-cloud flow), R12–R21, R31, R40, R42; R9 for `anthropic` and custom |
 | **M1b Providers + UI** | openai_responses protocol; `google-plan`, `google`, `openai`, `chatgpt`, `copilot` providers and their auth flows; inline UI | R8, R9 (remaining providers), R11 (remaining flows), R28–R30 |
 | **M2 Control** | permissions and mode switching (`/mode`, shift-tab, `--mode`), hooks, skills, compaction, project-config trust gate | R22–R27, R41 |
-| **M3 Extend** | M3a: MCP plus toolbox (`2026-12-15-cx-m3a-mcp-design.md`); M3b: agents/subagents/`task`, `vcs/` worktree service and `cx worktree` (needed by `task worktree: true`); M3c: ACP | R32–R36, R38 |
+| **M3 Extend** | M3a: MCP plus toolbox (`2026-12-15-cx-m3a-mcp-design.md`); M3b: agents/subagents/`task`, `vcs/` worktree service and `cx worktree` (needed by `task worktree: true`) (`2026-12-16-cx-m3b-agents-design.md`; phase 1, agents for the primary conversation, done); M3c: ACP | R32–R36, R38 |
 | **M4 Power** | LSP diagnostics, workflows | R37, R39 |
 
 M1a and M1b are separate milestone specs and plans. M1a is fully usable headless before any UI work starts.
@@ -415,7 +415,7 @@ M1a and M1b are separate milestone specs and plans. M1a is fully usable headless
 - R32 → An ACP conformance e2e test (scripted JSON-RPC client) covers initialize, session/new, prompt, cancel, and permission request.
 - R33 → An e2e test with a stub stdio MCP server lists and calls `mcp__stub__echo`. Killing the server mid-session marks it unavailable and the turn continues.
 - R34 → With a stub exposing 50 tools, only `toolbox` is visible, and loading one tool makes it callable.
-- R35 → `cx agent list` shows built-ins plus a `.cx/agents/foo.md` agent. `plan` cannot call `write`.
+- R35 → `cx agent list` shows built-ins plus a `.cx/agents/foo.md` agent. `plan` cannot call `write` (`tests/e2e/agents.zig`).
 - R36 → A child of a `plan` parent cannot write even if its agent allows writes. Four children overlap in time. `worktree: true` creates `cx/<name>`.
 - R37 → An e2e test writes a Zig file with a type error (zls on PATH), and the tool result contains the diagnostic.
 - R38 → `cx worktree create x` creates branch `cx/x`, `list` shows it, and `remove` deletes it.

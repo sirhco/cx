@@ -748,7 +748,7 @@ test "M3a R33: the docs describe remote servers, and the main spec points to the
     for ([_][]const u8{
         "mcp__<server>__<tool>`. Server instructions are added to the system prompt. A crashed server is marked unavailable without failing the turn. Details: `2026-12-15-cx-m3a-mcp-design.md`.",
         "| `mcp/` | MCP client (stdio, streamable HTTP, HTTP+SSE), the server manager | `Manager.start()`, `Manager.ready()`, `Manager.call()` | shared, config |",
-        "| **M3 Extend** | M3a: MCP plus toolbox (`2026-12-15-cx-m3a-mcp-design.md`); M3b: agents/subagents/`task`, `vcs/` worktree service and `cx worktree` (needed by `task worktree: true`); M3c: ACP |",
+        "| **M3 Extend** | M3a: MCP plus toolbox (`2026-12-15-cx-m3a-mcp-design.md`); M3b: ",
     }) |w| {
         errdefer std.debug.print("the main spec lacks {s}\n", .{w});
         try expect(contains(main_spec, w));

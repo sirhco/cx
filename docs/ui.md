@@ -2,7 +2,7 @@
 
 `cx` in a terminal opens it. It needs a model: set `model` in `~/.cx/config.jsonc`, start with `--model provider/model`, or choose one with `/model`. `cx -r <id>` continues a given session; cx prints the id when you leave. `cx -c` continues the session of the project that was started last, even if you have used an older one since.
 
-cx does not take over the screen. Finished replies and tool results are ordinary terminal output, so scrolling, searching and copying work as always. Only the last lines change: what the model does now, the text you type, and a footer with the model, the permission mode, how full the context is, and the estimated cost, or the tokens when there is no price.
+cx does not take over the screen. Finished replies and tool results are ordinary terminal output, so scrolling, searching and copying work as always. Only the last lines change: what the model does now, the text you type, and a footer with the model, the agent, the permission mode, how full the context is, and the estimated cost, or the tokens when there is no price.
 
 The window needs at least 20 columns and 6 rows. A few terminals, such as xterm and the Linux console, do not re-wrap their lines when the window gets narrower. There, some finished lines can disappear from the screen. The session still has them.
 
@@ -32,6 +32,7 @@ A paste never sends a message. If the end of a paste gets lost, cx says so, and 
 |---|---|
 | `/model` | a list of models; `/model provider/model` takes any model, also one that is not in the list |
 | `/mode` | a list of permission modes; `/mode auto` sets one, see [Permissions](permissions.md) |
+| `/agent` | a list of the primary agents; `/agent plan` chooses one for the next turns, see [Agents](agents.md) |
 | `/permissions` | shows the mode, rules and approvals, and removes an approval |
 | `/hooks` | lists every hook and whether it runs, and trusts or distrusts this project's hooks; see [Hooks](hooks.md) |
 | `/skills` | lists the skills, and the shadowed and skipped ones with the reason; see [Skills](skills.md) |
@@ -59,6 +60,10 @@ When the project's config has hooks or MCP servers that you have not answered fo
 ## MCP servers
 
 MCP servers start after the first screen is drawn. The first message of a conversation waits until none is starting; Esc stops the wait, and Up brings the message back. A server that fails or stops shows one dim line, such as `MCP github failed: no answer within 10000 ms (/mcp)`. The permission question for an MCP tool shows its server, its tool and its arguments. See [MCP servers](mcp.md).
+
+## Agents
+
+`cx --agent plan` starts with an agent; `/agent` changes it between turns. The footer shows it after the model, and `-c`, `-r` and `/resume` bring back the agent of the session. Definitions that cx skipped are dim lines at start. After the first turn of a new session, the title agent names the session; the turn shows as running until it has (at most 15 seconds, or Esc). See [Agents](agents.md).
 
 ## Compaction
 
