@@ -8,6 +8,7 @@ pub const discover = @import("discover.zig");
 pub const Running = @import("running.zig").Running;
 pub const list_cmd = @import("list_cmd.zig");
 pub const title = @import("title.zig");
+pub const task_tool = @import("task_tool.zig");
 pub const Agent = defs.Agent;
 pub const max_children = defs.max_children;
 pub const max_tasks_per_turn = defs.max_tasks_per_turn;
@@ -25,4 +26,5 @@ test {
     _ = @import("running.zig");
     _ = @import("list_cmd.zig");
     _ = @import("title.zig");
+    _ = @import("task_tool.zig");
 }
