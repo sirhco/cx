@@ -27,4 +27,7 @@ test {
     _ = @import("list_cmd.zig");
     _ = @import("title.zig");
     _ = @import("task_tool.zig");
+    _ = @import("slots.zig");
+    _ = @import("offer.zig");
+    _ = @import("child_surface.zig");
 }
