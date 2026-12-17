@@ -86,11 +86,11 @@ test "R4, R5: the mode changes in a running turn, and /clear keeps it" {
     try expect(try p.fileExists("a") and try p.fileExists("b"));
     for ([_][]const u8{ "accept-edits", "auto", "ask", "accept-edits" }) |mode| {
         try t.send("\x1b[Z");
-        try t.see(try std.fmt.allocPrint(p.arena.allocator(), "fake/m · {s} · ", .{mode}));
+        try t.see(try std.fmt.allocPrint(p.arena.allocator(), "fake/m · build · {s} · ", .{mode}));
     }
     try t.send("/clear\r");
     try t.see("new session");
-    try t.see("fake/m · accept-edits · ");
+    try t.see("fake/m · build · accept-edits · ");
     try ui.quit(t);
 }
 

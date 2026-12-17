@@ -9,7 +9,7 @@ const gpa = std.testing.allocator;
 const expect = std.testing.expect;
 
 /// Shown once cx has loaded.
-const ready = "fake/m · ask";
+const ready = "fake/m · build · ask";
 
 fn contains(hay: []const u8, needle: []const u8) bool {
     return std.mem.indexOf(u8, hay, needle) != null;
@@ -1079,7 +1079,7 @@ test "R29: an unknown session ends cx, a missing key does not" {
     for ([_][]const u8{ "HOME", "CX_HOME" }) |k| try expect(std.mem.startsWith(u8, p.env.get(k).?, p.base));
     const t = try Term.start(p, &.{ "--model", "anthropic/claude-sonnet-5-5" });
     defer t.deinit();
-    try t.see("anthropic/claude-sonnet-5-5 · ask");
+    try t.see("anthropic/claude-sonnet-5-5 · build · ask");
     try t.send("go\r");
     try t.see("ANTHROPIC_API_KEY, run `cx auth login");
     try quit(t);

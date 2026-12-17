@@ -87,13 +87,17 @@ pub const Action = union(enum) {
     mcp_server: []u8,
     /// Connect this server again (M3a R20). Owned.
     reconnect: []u8,
+    /// Pass the agents to `App.showAgents` (M3b R9).
+    list_agents,
+    /// Make this agent the primary one (M3b R9). Owned.
+    choose_agent: []u8,
 
     fn deinit(a: Action, gpa: std.mem.Allocator) void {
         switch (a) {
-            .send, .read_output, .open_session, .compact, .skill, .mcp_server, .reconnect => |t| gpa.free(t),
+            .send, .read_output, .open_session, .compact, .skill, .mcp_server, .reconnect, .choose_agent => |t| gpa.free(t),
             .answer => |x| if (x.answer == .text) gpa.free(x.answer.text),
             .forget => |f| f.deinit(),
-            .cancel, .quit, .abandon, .clear, .list_sessions, .set_mode, .list_permissions, .trust, .list_hooks, .list_skills, .list_mcp => {},
+            .cancel, .quit, .abandon, .clear, .list_sessions, .set_mode, .list_permissions, .trust, .list_hooks, .list_skills, .list_mcp, .list_agents => {},
         }
     }
 };
@@ -177,6 +181,8 @@ pub const App = struct {
     model: ?[]u8 = null,
     /// Null while loading.
     mode: ?permissions.Mode = null,
+    /// The primary agent of the next turn (M3b R9); borrowed from the runtime; empty while loading.
+    agent: []const u8 = "",
     /// The open session's; borrowed.
     ledger: ?*runtime.Ledger = null,
     /// The trust question of the start is open: nothing is sent until it is answered (M2c R7).
@@ -207,6 +213,8 @@ pub const App = struct {
             mcp_servers: struct { names: []const []const u8, runs: bool },
             /// The server whose `Reconnect`/`Back` this is.
             mcp_actions: []const u8,
+            /// The rows' labels are the agents' names (M3b R9).
+            agents,
         },
         /// The user has seen the row that is chosen now.
         seen: bool = false,
@@ -489,7 +497,7 @@ pub const App = struct {
     fn command(app: *App, c: commands.Command, now: i64) !void {
         switch (c) {
             .unknown => return app.say(commands.unknown_text, now),
-            .model, .clear, .@"resume", .compact => {
+            .model, .clear, .@"resume", .compact, .agent => {
                 if (app.phase == .loading) return app.say("cx is still loading", now);
                 if (app.phase == .running) return app.say(turn_runs_text, now);
             },
@@ -522,6 +530,11 @@ pub const App = struct {
             .hooks => try app.actions.append(app.gpa, .list_hooks),
             .skills => try app.actions.append(app.gpa, .list_skills),
             .mcp => try app.actions.append(app.gpa, .list_mcp),
+            .agent => |name| if (name) |n| {
+                const own = try app.gpa.dupe(u8, n);
+                errdefer app.gpa.free(own);
+                try app.actions.append(app.gpa, .{ .choose_agent = own });
+            } else try app.actions.append(app.gpa, .list_agents),
             .clear => try app.actions.append(app.gpa, .clear),
             .@"resume" => try app.actions.append(app.gpa, .list_sessions),
             .compact => |focus| {
@@ -544,7 +557,7 @@ pub const App = struct {
     }
 
     /// Only once cx has loaded, like everything that a list does.
-    fn setModel(app: *App, name: []const u8) !void {
+    pub fn setModel(app: *App, name: []const u8) !void {
         const own = try app.gpa.dupe(u8, name);
         app.gpa.free(app.model.?);
         app.model = own;
@@ -650,6 +663,11 @@ pub const App = struct {
                         errdefer f.deinit();
                         try app.actions.append(app.gpa, .{ .forget = f });
                     },
+                    .agents => {
+                        const own = try app.gpa.dupe(u8, l.picker.items[i].label);
+                        errdefer app.gpa.free(own);
+                        try app.actions.append(app.gpa, .{ .choose_agent = own });
+                    },
                     .mcp_servers => |s| {
                         const own = try app.gpa.dupe(u8, s.names[i]);
                         errdefer app.gpa.free(own);
@@ -726,6 +744,14 @@ pub const App = struct {
         for (names, views) |*n, v| n.* = try p.arena.allocator().dupe(u8, v.name);
         app.closeList();
         app.list = .{ .picker = p, .of = .{ .mcp_servers = .{ .names = names, .runs = trust orelse false } } };
+    }
+
+    /// M3b R9: the agents' list, at the current one.
+    pub fn showAgents(app: *App, items: []const picker.Item, current: usize) !void {
+        var p = try picker.Picker.init(app.gpa, "Agent", items);
+        p.selected = current;
+        app.closeList();
+        app.list = .{ .picker = p, .of = .agents };
     }
 
     /// M3a R28: one server's detail, then `Reconnect` (when it is offered) and `Back`.
@@ -1178,20 +1204,20 @@ pub const App = struct {
             try rows.append(arena, if (notice) |text|
                 try picker.cut(arena, &.{.{ .text = text, .style = .{ .fg = .yellow } }}, w)
             else
-                try footer.row(arena, app.model, app.mode, app.ledger, w));
+                try footer.row(arena, app.model, app.agent, app.mode, app.ledger, w));
             return .{ .finished = app.finished.items, .rows = rows.items, .cursor = at, .prompt = true };
         }
         if (app.list) |*l| {
             try rows.appendSlice(arena, try l.picker.rows(arena, w, h.list));
             app.shows_list = h.list > 1; // the first one is the title
-            if (h.footer > 0) try rows.append(arena, try footer.row(arena, app.model, app.mode, app.ledger, w));
+            if (h.footer > 0) try rows.append(arena, try footer.row(arena, app.model, app.agent, app.mode, app.ledger, w));
             return .{ .finished = app.finished.items, .rows = rows.items, .cursor = null };
         }
         const shown = if (h.composer < composer.rows.len) try app.editor.view(arena, w, h.composer) else composer;
         const cursor: Cursor = .{ .row = rows.items.len + shown.cursor.row, .col = shown.cursor.col };
         try rows.appendSlice(arena, shown.rows);
         if (h.list > 0) try rows.appendSlice(arena, try app.complete.rows(arena, w, h.list));
-        if (h.footer > 0) try rows.append(arena, try footer.row(arena, app.model, app.mode, app.ledger, w));
+        if (h.footer > 0) try rows.append(arena, try footer.row(arena, app.model, app.agent, app.mode, app.ledger, w));
         return .{ .finished = app.finished.items, .rows = rows.items, .cursor = cursor };
     }
 

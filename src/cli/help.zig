@@ -7,7 +7,7 @@ pub const text =
     \\cx - a lightweight agentic coding harness
     \\
     \\Usage:
-    \\  cx [-c | -r <id>] [--model <p/m>] [--mode <mode>]
+    \\  cx [-c | -r <id>] [--model <p/m>] [--mode <mode>] [--agent <name>]
     \\                                Open the interactive UI
     \\  cx ask [options] "<prompt>"   Run one headless turn
     \\  cx auth login <provider>      Sign in (chatgpt, copilot, google-cloud)
@@ -18,7 +18,7 @@ pub const text =
     \\  cx --version                  Print the version
     \\  cx --help                     Print this help
     \\
-    \\ask options (--model, --mode, -c and -r also without ask):
+    \\ask options (--model, --mode, --agent, -c and -r also without ask):
     \\  --json            Emit NDJSON events
     \\  --model <p/m>     provider/model, e.g. anthropic/claude-sonnet-5-5
     \\  --mode <mode>     What runs without asking: ask, accept-edits, auto or

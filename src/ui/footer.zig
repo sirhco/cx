@@ -15,15 +15,17 @@ const faint: style.Style = .{ .fg = .gray };
 const min_name = 4;
 
 /// `model` is empty while there is none. It and `mode` are null while cx still loads. The mode
-/// comes first when there is little room.
-pub fn row(arena: std.mem.Allocator, model: ?[]const u8, mode: ?permissions.Mode, ledger: ?*const runtime.Ledger, width: usize) !Row {
+/// comes first when there is little room. `agent` (M3b R10) goes with the model, so it is cut
+/// first; empty: none is shown.
+pub fn row(arena: std.mem.Allocator, model: ?[]const u8, agent: []const u8, mode: ?permissions.Mode, ledger: ?*const runtime.Ledger, width: usize) !Row {
     const name = if (model) |m| (if (m.len > 0) m else "no model") else "loading…";
     const used = if (ledger) |l| l.context_tokens else null;
     const context = if (used != null and model != null and model.?.len > 0)
         try std.fmt.allocPrint(arena, "context {d}%", .{percent(used.?, window(model.?))})
     else
         "context –";
-    const whole = try picker.oneLine(arena, name);
+    const one = try picker.oneLine(arena, name);
+    const whole = if (model != null and agent.len > 0) try std.mem.concat(arena, u8, &.{ one, " · ", agent }) else one;
     const shown_mode: Span = .{ .text = if (mode) |m| m.name() else "", .style = switch (mode orelse .ask) {
         .ask => faint,
         .accept_edits, .auto => .{ .fg = .yellow },
@@ -88,7 +90,7 @@ test "R22, R23: the footer" {
     const expect = struct {
         fn f(al: std.mem.Allocator, model: ?[]const u8, ledger: *const runtime.Ledger, want: []const u8) !void {
             var out: std.ArrayList(u8) = .empty;
-            for ((try row(al, model, if (model != null) .ask else null, ledger, 100)).spans) |s| try out.appendSlice(al, s.text);
+            for ((try row(al, model, "", if (model != null) .ask else null, ledger, 100)).spans) |s| try out.appendSlice(al, s.text);
             try std.testing.expectEqualStrings(want, out.items);
         }
     }.f;
@@ -103,7 +105,7 @@ test "R22, R23: the footer" {
     try std.testing.expectEqualStrings("$0.0012", try money(a, 1_200_000_000));
     try std.testing.expectEqualStrings("$12.35", try money(a, 12_345_000_000_000));
     try std.testing.expectEqualStrings("4.5M", try tokens(a, 4_540_000));
-    try std.testing.expectEqual(@as(usize, 10), (try row(a, "fake/m", .full_access, &l, 10)).cols);
+    try std.testing.expectEqual(@as(usize, 10), (try row(a, "fake/m", "", .full_access, &l, 10)).cols);
 }
 
 test "R5: the mode is whole in every width, and the model has what is left" {
@@ -114,7 +116,7 @@ test "R5: the mode is whole in every width, and the model has what is left" {
     defer l.deinit();
     const long = "openrouter/nousresearch/hermes-3-llama-3.1-405b:free";
     for ([_][]const u8{ long, "fake/m", "" }) |model| for (std.enums.values(permissions.Mode)) |mode| for (10..101) |width| {
-        const r = try row(a, model, mode, &l, width);
+        const r = try row(a, model, "", mode, &l, width);
         try std.testing.expect(r.cols <= width);
         var out: std.ArrayList(u8) = .empty;
         for (r.spans) |s| try out.appendSlice(a, s.text);
@@ -136,4 +138,23 @@ test "R5: the mode is whole in every width, and the model has what is left" {
         try std.testing.expect(std.mem.endsWith(u8, name, "…") and std.mem.startsWith(u8, all, name[0 .. name.len - "…".len]));
         try std.testing.expectEqual(width, r.cols);
     };
+}
+
+test "M3b R10: the agent goes with the model, and is cut first" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var l: runtime.Ledger = .init(std.testing.allocator);
+    defer l.deinit();
+    const text = struct {
+        fn f(al: std.mem.Allocator, r: Row) ![]const u8 {
+            var out: std.ArrayList(u8) = .empty;
+            for (r.spans) |s| try out.appendSlice(al, s.text);
+            return out.items;
+        }
+    }.f;
+    try std.testing.expect(std.mem.startsWith(u8, try text(a, try row(a, "fake/m", "plan", .ask, &l, 100)), "fake/m · plan · ask · context"));
+    const narrow = try text(a, try row(a, "fake/m", "plan", .ask, &l, 16));
+    try std.testing.expectEqualStrings("fake/m · … · ask", narrow);
+    try std.testing.expectEqualStrings("loading… · context – · 0 tokens", try text(a, try row(a, null, "plan", null, &l, 100)));
 }

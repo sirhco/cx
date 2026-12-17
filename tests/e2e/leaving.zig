@@ -25,7 +25,7 @@ fn script(runs: Runs) []const u8 {
 fn withCommand(p: *H.Project, runs: Runs) !*Term {
     const t = try Term.start(p, &.{});
     errdefer t.deinit();
-    try t.see("fake/m · ask");
+    try t.see("fake/m · build · ask");
     try t.send("go\r");
     try t.see("Allow shell?");
     try io.sleep(.fromMilliseconds(1100), .awake); // until `y` answers

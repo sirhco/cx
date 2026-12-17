@@ -212,7 +212,7 @@ test "R18: in the UI a hook's ask asks in auto mode and over a session approval,
     );
     const t = try Term.start(p, &.{});
     defer t.deinit();
-    try t.see("fake/m · auto");
+    try t.see("fake/m · build · auto");
     // No ask from the hook yet: the usual prompt, and `touch …` approved for this session.
     try t.send("go\r");
     try t.see("y once · a this session · p this project · n no");

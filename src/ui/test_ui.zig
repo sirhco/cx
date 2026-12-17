@@ -109,6 +109,18 @@ pub const TestUi = struct {
     /// The same, with `files` (a path relative to the temp folder, such as `repo/cx.jsonc` or
     /// `home/skills/x/SKILL.md`, and its bytes) written before loading.
     pub fn initFiles(script: []const u8, config: []const u8, mode: @FieldType(run.Options, "mode"), files: []const [2][]const u8) !*TestUi {
+        return initExtra(script, config, files, .{ .mode = mode });
+    }
+
+    /// Options of the command line.
+    pub const Extra = struct {
+        mode: @FieldType(run.Options, "mode") = null,
+        agent: ?[]const u8 = null,
+        model: ?[]const u8 = null,
+    };
+
+    /// The same, with `extra`.
+    pub fn initExtra(script: []const u8, config: []const u8, files: []const [2][]const u8, extra: Extra) !*TestUi {
         const gpa = std.testing.allocator;
         const io = std.testing.io;
         const t = try gpa.create(TestUi);
@@ -135,7 +147,7 @@ pub const TestUi = struct {
         }) |v| try t.env.put(v[0], v[1]);
         t.pty = try Pty.open(80, 24);
         errdefer t.pty.close();
-        try t.ui.init(.{ .gpa = gpa, .io = io, .env = &t.env, .in = t.pty.slave, .out = t.pty.slave, .cwd = try std.fs.path.join(a, &.{ base, "repo" }), .walk = null, .mode = mode });
+        try t.ui.init(.{ .gpa = gpa, .io = io, .env = &t.env, .in = t.pty.slave, .out = t.pty.slave, .cwd = try std.fs.path.join(a, &.{ base, "repo" }), .walk = null, .mode = extra.mode, .agent = extra.agent, .model = extra.model });
         errdefer _ = t.leave();
         t.ui.load.tty = &t.ui.tty;
         run.Load.task(&t.ui.load);

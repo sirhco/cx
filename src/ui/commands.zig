@@ -26,6 +26,8 @@ pub const Command = union(enum) {
     skills,
     /// List the MCP servers (M3a R28).
     mcp,
+    /// The agent named after it; null opens the list (M3b R9).
+    agent: ?[]const u8,
     /// The rest of the line: what the summary should keep in view. May be empty.
     compact: []const u8,
     /// Looks like a command and is none.
@@ -44,6 +46,7 @@ pub fn parse(text: []const u8) ?Command {
     if (words.next() != null) return .unknown;
     if (std.mem.eql(u8, name, "model")) return .{ .model = arg };
     if (std.mem.eql(u8, name, "mode")) return .{ .mode = arg };
+    if (std.mem.eql(u8, name, "agent")) return .{ .agent = arg };
     if (arg != null) return .unknown;
     inline for (.{ "clear", "resume", "cost", "help", "quit", "permissions", "hooks", "skills", "mcp" }) |n| if (std.mem.eql(u8, name, n)) return @field(Command, n);
     return .unknown;
@@ -57,6 +60,7 @@ pub fn message(text: []const u8) []const u8 {
 pub const help_text =
     \\/model [provider/model]  choose the model for the next turns
     \\/mode [mode]             choose what runs without asking: ask, accept-edits, auto, full-access
+    \\/agent [name]            choose the agent for the next turns
     \\/permissions             show rules and remembered approvals, and remove an approval
     \\/hooks                   list hooks, and trust or distrust this project's hooks
     \\/skills                  list skills; /<skill> [text] sends one with your text
@@ -134,6 +138,9 @@ test "R27: commands, messages, and words that are no command" {
     try std.testing.expect(parse("/resume").? == .@"resume");
     try std.testing.expectEqual(null, parse("/model").?.model);
     try std.testing.expectEqualStrings("a/b", parse("/model a/b ").?.model.?);
+    try std.testing.expectEqual(null, parse("/agent").?.agent);
+    try std.testing.expectEqualStrings("plan", parse("/agent plan").?.agent.?);
+    try std.testing.expect(parse("/agent a b").? == .unknown);
     try std.testing.expectEqualStrings("/x", message("//x"));
     for (std.meta.fieldNames(Command)) |n| if (!std.mem.eql(u8, n, "unknown")) try std.testing.expect(std.mem.indexOf(u8, help_text, n) != null);
 }

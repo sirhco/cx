@@ -185,7 +185,7 @@ test "M3a R18: Esc stops a call that hangs, and the server is told" {
     try p.tmp.dir.writeFile(io, .{ .sub_path = "home/config.jsonc", .data = try std.fmt.allocPrint(p.arena.allocator(), "{{\"mcp\":{{{s}}}}}", .{try entry(p, "fake", script, "")}) });
     const t = try Term.start(p, &.{ "--mode", "full-access" });
     defer t.deinit();
-    try t.see("fake/m · full-access");
+    try t.see("fake/m · build · full-access");
     try t.send("go\r");
     try waitLog(p, "mcp.log", "\"method\":\"tools/call\"");
     try t.send("\x1b");
@@ -387,7 +387,7 @@ test "M3a R20: after a crash Reconnect makes calls work, and a tool the server n
     try p.tmp.dir.writeFile(io, .{ .sub_path = "home/config.jsonc", .data = try std.fmt.allocPrint(a, "{{\"mcp\":{{{s}}}}}", .{try entry(p, "fake", script, "")}) });
     const t = try Term.start(p, &.{ "--mode", "full-access" });
     defer t.deinit();
-    try t.see("fake/m · full-access");
+    try t.see("fake/m · build · full-access");
     try t.send("one\r");
     try t.see("reply-one");
     try t.see("MCP fake stopped: ");

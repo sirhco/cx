@@ -12,7 +12,7 @@ pub const max_rows = 8;
 pub const Mention = struct { at: usize, query: []const u8 };
 
 /// What `/` completes, in the order of `/help`.
-pub const commands = [_][]const u8{ "/model", "/mode", "/permissions", "/hooks", "/skills", "/mcp", "/compact", "/clear", "/resume", "/cost", "/help", "/quit" };
+pub const commands = [_][]const u8{ "/model", "/mode", "/agent", "/permissions", "/hooks", "/skills", "/mcp", "/compact", "/clear", "/resume", "/cost", "/help", "/quit" };
 
 /// A skill that `/` completes after the commands (R30): its name without `/`, and its
 /// description on one line.

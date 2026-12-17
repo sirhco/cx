@@ -8,6 +8,7 @@ pub const Args = struct {
     resume_id: ?[]const u8 = null,
     model: ?[]const u8 = null,
     mode: ?permissions.Mode = null,
+    agent: ?[]const u8 = null,
 };
 
 pub const ParseError = error{ MissingValue, UnknownOption, ConflictingOptions, UnknownMode };
@@ -26,6 +27,8 @@ pub fn parse(first: []const u8, rest: []const []const u8) ParseError!Args {
             a.model = next(rest, &i) orelse return error.MissingValue;
         } else if (is(x, "--mode", "--mode")) {
             a.mode = permissions.Mode.parse(next(rest, &i) orelse return error.MissingValue) orelse return error.UnknownMode;
+        } else if (is(x, "--agent", "--agent")) {
+            a.agent = next(rest, &i) orelse return error.MissingValue;
         } else return error.UnknownOption;
     }
     if (a.cont and a.resume_id != null) return error.ConflictingOptions;
@@ -68,6 +71,7 @@ pub fn run(init: std.process.Init, a: Args) !u8 {
         .resume_id = a.resume_id,
         .model = a.model,
         .mode = a.mode,
+        .agent = a.agent,
     }, &err.interface);
 }
 
@@ -80,6 +84,8 @@ test "R2: options of the UI" {
     try std.testing.expectError(error.ConflictingOptions, parse("-c", &.{ "-r", "x" }));
     try std.testing.expectError(error.UnknownOption, parse("--yes", &.{}));
     try std.testing.expectError(error.UnknownOption, parse("-c", &.{"hello"}));
+    try std.testing.expectEqualStrings("plan", (try parse("--agent", &.{"plan"})).agent.?);
+    try std.testing.expectError(error.MissingValue, parse("-c", &.{"--agent"}));
 }
 
 test "R3: --mode of the UI" {

@@ -10,6 +10,8 @@ const runtime = @import("../runtime/runtime.zig");
 const session = @import("../session/session.zig");
 const hooks_mod = @import("../hooks/hooks.zig");
 const skills_mod = @import("../skills/skills.zig");
+const subagent = @import("../subagent/subagent.zig");
+const agent_commands = @import("agent_commands.zig");
 const app_mod = @import("app.zig");
 const bridge = @import("bridge.zig");
 const extension_commands = @import("extension_commands.zig");
@@ -44,6 +46,8 @@ pub const Options = struct {
     resume_id: ?[]const u8 = null,
     model: ?[]const u8 = null,
     mode: ?permissions.Mode = null,
+    /// `--agent` (M3b R9).
+    agent: ?[]const u8 = null,
     in: std.posix.fd_t = 0,
     out: std.posix.fd_t = 1,
     /// `err` is a terminal, so as good as always the one of `out`. Messages then go to `out`,
@@ -91,6 +95,9 @@ pub const Load = struct {
     skills: ?skills_mod.Set = null,
     /// Empty when none is set.
     model: []const u8 = "",
+    /// The start agent (M3b R9), and the skip and note lines of the agents (R5).
+    chosen: ?subagent.Chosen = null,
+    agent_lines: []const []const u8 = &.{},
     /// Lines for the transcript.
     warnings: []const u8 = "",
     /// Why cx cannot start.
@@ -134,9 +141,14 @@ pub const Load = struct {
         };
         // R28: after the first paint, like everything here.
         l.skills = try skills_mod.find(o.gpa, o.io, rt.home, rt.root);
-        // As in `cx ask`: the option, the session's model, the config, the environment.
+        // M3b R3–R5, R9: after the first paint, like everything here.
+        try rt.findAgents();
+        l.agent_lines = try rt.agents.startLines(a);
+        const chosen = subagent.choose(&rt.agents, o.agent, if (l.conv) |c| c.recorded_agent else "", rt.cfg.default_agent);
+        l.chosen = chosen;
+        // As in `cx ask`: the option, the session's model, the agent's, the config, the environment.
         const recorded = if (l.conv) |c| c.recorded_model else "";
-        l.model = try a.dupe(u8, o.model orelse if (recorded.len > 0) recorded else rt.cfg.model orelse o.env.get("CX_MODEL") orelse "");
+        l.model = try a.dupe(u8, o.model orelse if (recorded.len > 0) recorded else chosen.agent.model orelse rt.cfg.model orelse o.env.get("CX_MODEL") orelse "");
     }
 };
 
@@ -180,6 +192,8 @@ pub const Ui = struct {
     /// (atomic, for an exit that does not wait for that task).
     conv: ?*runtime.Conversation = null,
     turn: ?std.Io.Future(void) = null,
+    /// The agent of the turn that runs (M3b R9); `startTurn` sets it.
+    turn_agent: ?*const subagent.Agent = null,
     /// The turn failed with an error: see `reloadSession`. Its task sets it.
     turn_broke: bool = false,
     /// When the turn that runs was first cancelled.
@@ -433,6 +447,8 @@ pub const Ui = struct {
         try ui.giveSkills();
         var lines = std.mem.tokenizeScalar(u8, l.warnings, '\n');
         while (lines.next()) |line| try ui.app.note(line, .{ .fg = .yellow });
+        for (l.agent_lines) |line| try ui.app.note(line, .{ .fg = .gray });
+        if (l.chosen) |c| try ui.useAgent(c);
         if (ui.conv) |c| {
             c.skills = &ui.skills;
             try ui.app.resumed(c);
@@ -442,6 +458,30 @@ pub const Ui = struct {
         if (rt.hooks.hasProject() and rt.trust_answer == null) try ui.app.askTrust(rt.hooks.project, rt.hooks.servers);
         try ui.app.loaded(l.model, ui.now());
         ui.startWalk();
+    }
+
+    /// M3b R9: the agent of the next turns, and what was said about the names that could not be.
+    fn useAgent(ui: *Ui, c: subagent.Chosen) !void {
+        var arena = std.heap.ArenaAllocator.init(ui.o.gpa);
+        defer arena.deinit();
+        if (c.refused) |n| try ui.app.note(try subagent.discover.refusedText(arena.allocator(), n), .{ .fg = .red });
+        if (c.fell_back) |n| try ui.app.note(try subagent.discover.fellBackText(arena.allocator(), n), .{ .fg = .yellow });
+        ui.app.agent = c.agent.name;
+    }
+
+    fn listAgents(ui: *Ui) !void {
+        var arena = std.heap.ArenaAllocator.init(ui.o.gpa);
+        defer arena.deinit();
+        const r = try agent_commands.rows(arena.allocator(), &ui.rt.?.agents, ui.app.agent);
+        try ui.app.showAgents(r.items, r.current);
+    }
+
+    /// M3b R9: `/agent <name>`. Its model replaces the conversation's unless `--model` named one.
+    fn chooseAgent(ui: *Ui, name: []const u8) !void {
+        const x = ui.rt.?.agents.primary(name) orelse return ui.useAgent(.{ .agent = ui.rt.?.agents.primary(ui.app.agent) orelse ui.rt.?.agents.get("build").?, .refused = name });
+        ui.app.agent = x.name;
+        try ui.app.noteFmt("agent: {s}", .{x.name}, .{ .fg = .gray });
+        if (x.model) |m| if (ui.o.model == null) try ui.app.setModel(m);
     }
 
     /// The skills for `/` completion and `/<name>`.
@@ -554,6 +594,11 @@ pub const Ui = struct {
             },
             .list_skills => try ui.app.showSkills(&ui.skills),
             .list_mcp => try ui.showMcp(),
+            .list_agents => try ui.listAgents(),
+            .choose_agent => |name| {
+                defer ui.o.gpa.free(name);
+                try ui.chooseAgent(name);
+            },
             .mcp_server => |name| {
                 defer ui.o.gpa.free(name);
                 try ui.showMcpServer(name);
@@ -710,6 +755,8 @@ pub const Ui = struct {
         };
         try ui.replaceSession(conv);
         try ui.app.sessionOpened(conv);
+        // M3b R10: the session's agent goes on with it.
+        try ui.useAgent(subagent.choose(&rt.agents, null, conv.recorded_agent, rt.cfg.default_agent));
     }
 
     fn readOutput(ui: *Ui, handle: []const u8) !void {
@@ -748,6 +795,7 @@ pub const Ui = struct {
         ui.cancelled_at = null;
         ui.turn_broke = false;
         ui.turn_skill = skill;
+        ui.turn_agent = ui.rt.?.agents.primary(ui.app.agent);
         ui.turn = ui.o.io.concurrent(turnTask, .{ ui, prompt, model }) catch |e| {
             try ui.app.turnEnded(.{ .err = e }, ui.now());
             ui.o.gpa.free(prompt);
@@ -800,12 +848,17 @@ pub const Ui = struct {
         };
         if (going_on) |line| surface.onHookWarning(line);
         var turn = ui.turnFor(conv, surface, model);
+        // M3b R1, R6–R8: next to `turn`, which points into it.
+        const who = ui.turn_agent orelse rt.agents.get("build").?;
+        var running: subagent.Running = undefined;
+        running.init(who);
+        running.apply(&turn, rt.cfg.max_steps);
         const r = agent.runTurnShown(&turn, text, if (ui.turn_skill) prompt else null);
         if (r) |res| {
             // R17: nothing was logged, so the session's title and time stay.
             if (res.status == .blocked) return .{ .status = .blocked };
         } else |_| ui.turn_broke = true;
-        try updateMeta(conv, surface, model, "", prompt);
+        try updateMeta(conv, surface, model, who.name, prompt);
         return .{ .status = (try r).status };
     }
 
