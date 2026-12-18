@@ -19,6 +19,8 @@ pub const web_tools = @import("web_tools.zig");
 pub const skill_tool = @import("skill_tool.zig");
 pub const html_md = @import("html_md.zig");
 pub const targets = @import("targets.zig");
+/// M3b R30: `checkAt` is `vcs`'s safety check.
+pub const git_files = @import("git_files.zig");
 pub const mcp_tools = @import("mcp_tools.zig");
 pub const mcp_targets = @import("mcp_targets.zig");
 pub const McpSet = mcp_tools.McpSet;

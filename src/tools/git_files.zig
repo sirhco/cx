@@ -12,46 +12,41 @@ const Context = tool.Context;
 /// The git folder of the project at `real_root` when `git status` and the like can start no
 /// program there; null when they can, or when that cannot be told.
 pub fn check(ctx: *Context, real_root: []const u8) error{ OutOfMemory, Canceled }!?[]const u8 {
-    return find(ctx, real_root) catch |e| switch (e) {
+    return checkAt(ctx.arena, ctx.io, real_root);
+}
+
+/// `check` without a `Context` (M3b R30): `vcs` gets it as its `SafeCheck`. In `arena`.
+pub fn checkAt(arena: std.mem.Allocator, io: std.Io, real_root: []const u8) error{ OutOfMemory, Canceled }!?[]const u8 {
+    return find(arena, io, real_root) catch |e| switch (e) {
         error.OutOfMemory => error.OutOfMemory,
         error.Canceled => error.Canceled,
         else => null,
     };
 }
 
-/// PATH without the folders that are empty, relative or in the project at `real_root`: git looks for
-/// other programs there, such as those of the user's filters. For a linked worktree, whose git
-/// folder is elsewhere, also without those in the repository's main folder. Null when none is left.
+/// See `shared.git_env.programPath`.
 pub fn programPath(ctx: *Context, real_root: []const u8, git_dir: []const u8) !?[]const u8 {
-    const a = ctx.arena;
-    var main: ?[]const u8 = null;
-    if (permissions.patterns.below(git_dir, real_root) == null) {
-        // `check` made sure that it is `worktrees/<name>` in the common folder.
-        const common = std.fs.path.dirnamePosix(std.fs.path.dirnamePosix(git_dir) orelse return null) orelse return null;
-        main = if (std.mem.eql(u8, std.fs.path.basename(common), ".git")) std.fs.path.dirnamePosix(common) else common;
-    }
-    return shared.paths.programPath(a, ctx.io, ctx.env.get("PATH"), real_root, if (main) |m| &.{m} else &.{});
+    return shared.git_env.programPath(ctx.arena, ctx.io, ctx.env.get("PATH"), real_root, git_dir);
 }
 
-fn find(ctx: *Context, real_root: []const u8) !?[]const u8 {
-    const a = ctx.arena;
+fn find(a: std.mem.Allocator, io: std.Io, real_root: []const u8) !?[]const u8 {
     const dot_git = try std.fs.path.join(a, &.{ real_root, ".git" });
-    const st = try std.Io.Dir.cwd().statFile(ctx.io, dot_git, .{ .follow_symlinks = false });
+    const st = try std.Io.Dir.cwd().statFile(io, dot_git, .{ .follow_symlinks = false });
     const git_dir = switch (st.kind) {
         .directory => dot_git,
         .file => dir: {
-            const text = try read(ctx, &.{dot_git}, 4096) orelse return null;
+            const text = try read(a, io, &.{dot_git}, 4096) orelse return null;
             if (!std.mem.startsWith(u8, text, "gitdir: ")) return null;
-            break :dir try resolve(ctx, real_root, text["gitdir: ".len..]) orelse return null;
+            break :dir try resolve(a, io, real_root, text["gitdir: ".len..]) orelse return null;
         },
         else => return null,
     };
-    const common = if (try read(ctx, &.{ git_dir, "commondir" }, 4096)) |text| dir: {
+    const common = if (try read(a, io, &.{ git_dir, "commondir" }, 4096)) |text| dir: {
         // Only as `git worktree add` makes it, and for this project.
-        const c = try resolve(ctx, git_dir, text) orelse return null;
+        const c = try resolve(a, io, git_dir, text) orelse return null;
         if (!std.mem.eql(u8, std.fs.path.dirnamePosix(git_dir) orelse "", try std.fs.path.join(a, &.{ c, "worktrees" }))) return null;
-        const back = try read(ctx, &.{ git_dir, "gitdir" }, 4096) orelse return null;
-        const to = try resolve(ctx, git_dir, back) orelse return null;
+        const back = try read(a, io, &.{ git_dir, "gitdir" }, 4096) orelse return null;
+        const to = try resolve(a, io, git_dir, back) orelse return null;
         if (!std.mem.eql(u8, to, dot_git)) return null;
         break :dir c;
     } else dir: {
@@ -63,33 +58,33 @@ fn find(ctx: *Context, real_root: []const u8) !?[]const u8 {
     const me = if (builtin.os.tag == .linux) std.os.linux.geteuid() else std.c.geteuid();
     for ([_][]const u8{ git_dir, common }) |d| if (try state_guard.ownerOf(d) != me) return null;
     // The folder of a linked worktree is in there, too.
-    if (!try ownFiles(ctx, common)) return null;
+    if (!try ownFiles(a, io, common)) return null;
     // Objects of other repositories.
     for ([_][]const u8{ "alternates", "http-alternates" }) |name| {
-        const text = try read(ctx, &.{ common, "objects/info", name }, 4096) orelse continue;
+        const text = try read(a, io, &.{ common, "objects/info", name }, 4096) orelse continue;
         if (text.len > 4096) return null;
         var lines = std.mem.splitScalar(u8, text, '\n');
         while (lines.next()) |l| if (l.len > 0 and l[0] != '#') return null;
     }
 
     // Without these it is no repository for git, and `git diff` compares any two files.
-    if (!git_repo.head(try read(ctx, &.{ git_dir, "HEAD" }, 4096) orelse return null)) return null;
+    if (!git_repo.head(try read(a, io, &.{ git_dir, "HEAD" }, 4096) orelse return null)) return null;
     for ([_][]const u8{ "objects", "refs" }) |name| {
-        const d = try std.Io.Dir.cwd().statFile(ctx.io, try std.fs.path.join(a, &.{ common, name }), .{ .follow_symlinks = false });
+        const d = try std.Io.Dir.cwd().statFile(io, try std.fs.path.join(a, &.{ common, name }), .{ .follow_symlinks = false });
         if (d.kind != .directory) return null;
     }
 
-    const format = git_repo.config(try read(ctx, &.{ common, "config" }, git_repo.max_config_bytes) orelse return null) orelse return null;
-    if (try read(ctx, &.{ git_dir, "config.worktree" }, git_repo.max_config_bytes)) |text| if (git_repo.config(text) == null) return null;
+    const format = git_repo.config(try read(a, io, &.{ common, "config" }, git_repo.max_config_bytes) orelse return null) orelse return null;
+    if (try read(a, io, &.{ git_dir, "config.worktree" }, git_repo.max_config_bytes)) |text| if (git_repo.config(text) == null) return null;
     const hook = try std.fs.path.join(a, &.{ common, "hooks/post-index-change" });
-    if (std.Io.Dir.cwd().statFile(ctx.io, hook, .{})) |h| {
+    if (std.Io.Dir.cwd().statFile(io, hook, .{})) |h| {
         if (h.permissions.toMode() & 0o111 != 0) return null;
     } else |e| switch (e) {
         error.FileNotFound, error.NotDir => {},
         else => return e,
     }
     // None yet in a new repository.
-    if (try read(ctx, &.{ git_dir, "index" }, git_repo.max_index_bytes)) |bytes| if (!git_repo.index(bytes, format)) return null;
+    if (try read(a, io, &.{ git_dir, "index" }, git_repo.max_index_bytes)) |bytes| if (!git_repo.index(bytes, format)) return null;
     return git_dir;
 }
 
@@ -98,22 +93,21 @@ const max_names = 20_000;
 
 /// Whether all that git reads in the folder `common` is in it: it follows links there, and shows
 /// what is in many of those files. False when there are too many to tell.
-fn ownFiles(ctx: *Context, common: []const u8) !bool {
-    const a = ctx.arena;
+fn ownFiles(a: std.mem.Allocator, io: std.Io, common: []const u8) !bool {
     var left: usize = max_names;
     var folders: std.ArrayList([]const u8) = .empty;
     try folders.append(a, "");
     while (folders.pop()) |folder| {
         const objects = std.mem.eql(u8, folder, "objects");
-        var dir = try std.Io.Dir.cwd().openDir(ctx.io, if (folder.len == 0) common else try std.fs.path.join(a, &.{ common, folder }), .{ .iterate = true, .follow_symlinks = false });
-        defer dir.close(ctx.io);
+        var dir = try std.Io.Dir.cwd().openDir(io, if (folder.len == 0) common else try std.fs.path.join(a, &.{ common, folder }), .{ .iterate = true, .follow_symlinks = false });
+        defer dir.close(io);
         var it = dir.iterate();
-        while (try it.next(ctx.io)) |e| {
+        while (try it.next(io)) |e| {
             if (left == 0) return false;
             left -= 1;
             // Not used by the commands that run unasked, and links in some projects.
             if (folder.len == 0 and permissions.command.isOneOf(&.{ "hooks", "modules", "annex" }, e.name)) continue;
-            const kind = if (e.kind == .unknown) (try dir.statFile(ctx.io, e.name, .{ .follow_symlinks = false })).kind else e.kind;
+            const kind = if (e.kind == .unknown) (try dir.statFile(io, e.name, .{ .follow_symlinks = false })).kind else e.kind;
             switch (kind) {
                 // A socket is that of git's own file watcher.
                 .file, .unix_domain_socket => {},
@@ -131,19 +125,19 @@ fn ownFiles(ctx: *Context, common: []const u8) !bool {
 }
 
 /// Null when the file does not exist. `max`: the most bytes it may have.
-fn read(ctx: *Context, parts: []const []const u8, max: usize) !?[]const u8 {
-    const path = try std.fs.path.join(ctx.arena, parts);
-    var file = shared.regular_file.open(ctx.io, path, .{ .follow_symlinks = false }) catch |e| return if (e == error.FileNotFound) null else e;
-    defer file.close(ctx.io);
-    return try shared.regular_file.readOpenAlloc(ctx.io, file, ctx.arena, max + 1);
+fn read(a: std.mem.Allocator, io: std.Io, parts: []const []const u8, max: usize) !?[]const u8 {
+    const path = try std.fs.path.join(a, parts);
+    var file = shared.regular_file.open(io, path, .{ .follow_symlinks = false }) catch |e| return if (e == error.FileNotFound) null else e;
+    defer file.close(io);
+    return try shared.regular_file.readOpenAlloc(io, file, a, max + 1);
 }
 
 /// The path that a file of git names, which is all that is in it.
-fn resolve(ctx: *Context, dir: []const u8, text: []const u8) !?[]const u8 {
+fn resolve(a: std.mem.Allocator, io: std.Io, dir: []const u8, text: []const u8) !?[]const u8 {
     const name = std.mem.trimEnd(u8, text, "\r\n");
     if (name.len == 0 or name.len > std.Io.Dir.max_path_bytes or std.mem.indexOfAny(u8, name, "\x00\n") != null) return null;
     // Not cleaned by its text: git follows a link before a `..` after it.
-    return state_guard.realPath(ctx.arena, ctx.io, if (name[0] == '/') name else try std.fs.path.join(ctx.arena, &.{ dir, name }));
+    return state_guard.realPath(a, io, if (name[0] == '/') name else try std.fs.path.join(a, &.{ dir, name }));
 }
 
 // ---------------------------------------------------------------- tests

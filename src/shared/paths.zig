@@ -118,7 +118,7 @@ pub fn worktreeMain(arena: std.mem.Allocator, io: std.Io, real_root: []const u8)
 }
 
 /// `path` is `folder` or inside it, by the text.
-fn below(path: []const u8, folder: []const u8) bool {
+pub fn below(path: []const u8, folder: []const u8) bool {
     const f = std.mem.trimEnd(u8, folder, "/");
     if (!std.mem.startsWith(u8, path, f)) return false;
     const rest = path[f.len..];

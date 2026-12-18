@@ -112,39 +112,11 @@ fn run(ctx: *Context, args: std.json.Value) anyerror!Output {
     };
 }
 
-/// The user's own settings count, so those are set here that would make git start a program that
-/// the project has: its own one by a relative name, or one that the settings of a submodule name.
-const git_settings = [_][2][]const u8{
-    .{ "diff.autoRefreshIndex", "false" },
-    .{ "core.fsmonitor", "false" },
-    .{ "core.hooksPath", "/dev/null" },
-    // These run git in a submodule, also in one that only a commit names.
-    .{ "diff.submodule", "short" },
-    .{ "status.submoduleSummary", "false" },
-    // These start the programs for signatures, which nothing that runs unasked needs.
-    .{ "log.showSignature", "false" },
-    .{ "format.pretty", "medium" },
-    // So does `branch.sort`, and a setting cannot clear that.
-    .{ "gpg.program", "/dev/null" },
-    .{ "gpg.openpgp.program", "/dev/null" },
-    .{ "gpg.x509.program", "/dev/null" },
-    .{ "gpg.ssh.program", "/dev/null" },
-};
-
 /// The environment in which git uses the repository that was checked, whatever it would find by
 /// itself, and writes nothing to it.
 fn gitEnv(ctx: *Context, git_dir: []const u8) !std.process.Environ.Map {
-    var m = try ctx.env.clone(ctx.gpa);
+    var m = try shared.git_env.clean(ctx.gpa, ctx.env);
     errdefer m.deinit();
-    // They choose other repositories, objects, settings, programs and files to write to. Only what
-    // stands for the user's own settings files stays.
-    for (ctx.env.keys()) |k| {
-        if (!std.mem.startsWith(u8, k, "GIT_")) continue;
-        const own = for ([_][]const u8{ "GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM", "GIT_CONFIG_NOSYSTEM", "GIT_CONFIG_COUNT", "GIT_ATTR_NOSYSTEM" }) |x| {
-            if (std.mem.eql(u8, k, x)) break true;
-        } else std.mem.startsWith(u8, k, "GIT_CONFIG_KEY_") or std.mem.startsWith(u8, k, "GIT_CONFIG_VALUE_");
-        if (!own) _ = m.swapRemove(k);
-    }
     try m.put("GIT_DIR", git_dir);
     try m.put("GIT_WORK_TREE", ctx.root);
     try m.put("GIT_OPTIONAL_LOCKS", "0");
@@ -155,11 +127,11 @@ fn gitEnv(ctx: *Context, git_dir: []const u8) !std.process.Environ.Map {
     try m.put("GIT_NO_LAZY_FETCH", "1");
     // After the settings that the user's environment already has.
     const n: u32 = std.fmt.parseInt(u16, ctx.env.get("GIT_CONFIG_COUNT") orelse "0", 10) catch 0;
-    for (git_settings, n..) |s, i| {
+    for (shared.git_env.settings, n..) |s, i| {
         try m.put(try std.fmt.allocPrint(ctx.arena, "GIT_CONFIG_KEY_{d}", .{i}), s[0]);
         try m.put(try std.fmt.allocPrint(ctx.arena, "GIT_CONFIG_VALUE_{d}", .{i}), s[1]);
     }
-    try m.put("GIT_CONFIG_COUNT", try std.fmt.allocPrint(ctx.arena, "{d}", .{n + git_settings.len}));
+    try m.put("GIT_CONFIG_COUNT", try std.fmt.allocPrint(ctx.arena, "{d}", .{n + shared.git_env.settings.len}));
     return m;
 }
 
