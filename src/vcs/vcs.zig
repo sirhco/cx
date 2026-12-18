@@ -4,6 +4,7 @@
 const std = @import("std");
 pub const names = @import("names.zig");
 pub const git = @import("git.zig");
+pub const porcelain = @import("porcelain.zig");
 /// Temp repositories, for tests here and in `cli` and `subagent`.
 pub const testing = @import("testing.zig");
 pub const Git = git.Git;
@@ -16,5 +17,6 @@ test {
     std.testing.refAllDecls(@This());
     _ = @import("names.zig");
     _ = @import("git.zig");
+    _ = @import("porcelain.zig");
     _ = @import("testing.zig");
 }
