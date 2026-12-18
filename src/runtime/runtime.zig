@@ -23,6 +23,20 @@ pub const Ledger = @import("ledger.zig").Ledger;
 pub const McpView = mcp.manager.View;
 pub const McpState = mcp.manager.State;
 
+/// M3c R13, R14: the most runtimes (project roots) `cx acp` keeps at once.
+pub const max_runtimes = 4;
+
+/// M2c R10 (M3c R3): the stderr line for project hooks and servers that do not run, because
+/// nobody answered the trust question (`cx ask`, `cx acp`).
+pub fn skippedLine(buf: *[256]u8, hooks_: usize, servers: usize) []const u8 {
+    var w: std.Io.Writer = .fixed(buf);
+    if (hooks_ > 0) w.print("{d} project hook{s}", .{ hooks_, if (hooks_ == 1) "" else "s" }) catch unreachable;
+    if (hooks_ > 0 and servers > 0) w.writeAll(" and ") catch unreachable;
+    if (servers > 0) w.print("{d} project MCP server{s}", .{ servers, if (servers == 1) "" else "s" }) catch unreachable;
+    w.writeAll(" skipped: this project is not trusted; answer the question in cx, or pass --trust-project") catch unreachable;
+    return w.buffered();
+}
+
 pub const Runtime = struct {
     /// Must be thread-safe: concurrent tools allocate from it (see `agent.Turn.gpa`).
     gpa: std.mem.Allocator,
@@ -65,9 +79,10 @@ pub const Runtime = struct {
 
     comptime {
         // For the parent turn and each child that runs at once (M3b R35): background shell jobs
-        // (two groups each), the foreground command, a wave of hooks and one more; then the hooks
-        // of the conversation, and one group per MCP server.
-        std.debug.assert(shared.process.max_groups >= (1 + subagent.max_children) * (2 * tools.max_shell_jobs + 1 + hooks.max_parallel + 1) + hooks.max_parallel + mcp.max_servers);
+        // (two groups each), the foreground command, a wave of hooks and one more. Only one turn
+        // runs at a time, also in `cx acp` (M3c R14). Then, for each runtime `cx acp` keeps, the
+        // hooks of a conversation and one group per MCP server.
+        std.debug.assert(shared.process.max_groups >= (1 + subagent.max_children) * (2 * tools.max_shell_jobs + 1 + hooks.max_parallel + 1) + max_runtimes * (hooks.max_parallel + mcp.max_servers));
     }
 
     /// Builds the runtime for the process cwd, printing config warnings to stderr.
@@ -214,12 +229,17 @@ pub const Runtime = struct {
     /// that names the servers that are not ready, or null. Does nothing more once the set is
     /// fixed; while a server may run, the secrets are collected again before every turn.
     pub fn prepareTools(self: *Runtime, a: std.mem.Allocator, conv: *Conversation) error{ OutOfMemory, Canceled, Cancelled }!?[]const u8 {
+        return self.prepareToolsFor(a, conv, &self.cancel);
+    }
+
+    /// `prepareTools` for a turn with a cancel flag of its own (M3c R3: each `cx acp` session).
+    pub fn prepareToolsFor(self: *Runtime, a: std.mem.Allocator, conv: *Conversation, cancel: *const std.atomic.Value(bool)) error{ OutOfMemory, Canceled, Cancelled }!?[]const u8 {
         // Every turn: a key stored since the last one (`cx auth login` in another terminal; cx
         // has no sign-in inside a running session) is redacted from this turn on. Only while a
         // server is allowed, which is when anything is redacted: else no store read at all.
         if (self.mcp.hasAllowed()) try self.refreshSecrets();
         if (conv.mcp != null) return null;
-        try self.mcp.waitStarting(&self.cancel);
+        try self.mcp.waitStarting(cancel);
         const snap = try self.mcp.snapshot(a);
         // M3b R14: the `task` tool joins here, its description fixed for the conversation.
         const ta = conv.tools_arena.allocator();
@@ -634,4 +654,28 @@ test "M3b R14: the conversation's set has the task tool, its description lists t
     try std.testing.expect(std.mem.indexOf(u8, t.description, "\n- general: ") != null);
     try std.testing.expect(r.conv.mcp.?.registry.find("read") != null);
     // `r.deinit` closes the conversation: the testing allocator finds a leak or a double free.
+}
+
+test "M3c R14: the process table holds one turn and the hooks and servers of four runtimes" {
+    try std.testing.expectEqual(@as(usize, 512), shared.process.max_groups);
+    try std.testing.expectEqual(@as(usize, 4), max_runtimes);
+    const one_turn = (1 + subagent.max_children) * (2 * tools.max_shell_jobs + 1 + hooks.max_parallel + 1);
+    try std.testing.expect(one_turn + max_runtimes * (hooks.max_parallel + mcp.max_servers) <= shared.process.max_groups);
+}
+
+test "M3c R3: prepareToolsFor waits on the caller's cancel flag, not the runtime's" {
+    const r = try McpRig.init("{\"mcp\":{\"slow\":{\"type\":\"local\",\"command\":[\"/bin/sleep\",\"30\"],\"timeout_ms\":60000}}}");
+    defer r.deinit();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    try r.rt.startMcp();
+    var mine: std.atomic.Value(bool) = .init(true);
+    try std.testing.expectError(error.Cancelled, r.rt.prepareToolsFor(arena.allocator(), r.conv, &mine));
+    try std.testing.expect(!r.rt.cancel.load(.acquire));
+    try std.testing.expect(r.conv.mcp == null);
+}
+
+test "M3c R3: the trust line is cx ask's" {
+    var buf: [256]u8 = undefined;
+    try std.testing.expectEqualStrings("1 project hook and 2 project MCP servers skipped: this project is not trusted; answer the question in cx, or pass --trust-project", skippedLine(&buf, 1, 2));
 }

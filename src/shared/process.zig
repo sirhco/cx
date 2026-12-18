@@ -110,8 +110,9 @@ pub fn childEnv(gpa: std.mem.Allocator, env: *const std.process.Environ.Map) !st
 
 /// Most commands at once; with more, `Command.spawn` fails. Room for the shell's foreground
 /// command and background jobs and a wave of hooks, of the parent turn and 4 children (M3b R35),
-/// and 32 MCP servers (`runtime` asserts it).
-pub const max_groups = 256;
+/// and the hooks and 32 MCP servers of each of `cx acp`'s 4 runtimes (M3c R14; `runtime`
+/// asserts it).
+pub const max_groups = 512;
 /// The places of `groups` that `Command.spawn` uses. Tests lower it to fill the table quickly.
 pub var table_limit: usize = max_groups;
 
@@ -1201,6 +1202,6 @@ test "a full table refuses a command, and a reaped one leaves it without its gro
 }
 
 test "M3b R35: the table holds the parent's and 4 children's commands" {
-    try std.testing.expectEqual(@as(usize, 256), max_groups);
+    try std.testing.expectEqual(@as(usize, 512), max_groups);
     try std.testing.expectEqual(max_groups, table_limit);
 }

@@ -21,14 +21,8 @@ pub const usage_text = "usage: cx ask [--json] [--model <p/m>] [--mode <mode>] [
 /// M3a R9: on stderr, once, when the project's hooks and servers do not run; a part whose count
 /// is 0 is left out. The longest line, with two 20-digit counts, is under 200 bytes, so the
 /// writes into 256 bytes cannot fail.
-pub fn skippedLine(buf: *[256]u8, hooks_: usize, servers: usize) []const u8 {
-    var w: std.Io.Writer = .fixed(buf);
-    if (hooks_ > 0) w.print("{d} project hook{s}", .{ hooks_, if (hooks_ == 1) "" else "s" }) catch unreachable;
-    if (hooks_ > 0 and servers > 0) w.writeAll(" and ") catch unreachable;
-    if (servers > 0) w.print("{d} project MCP server{s}", .{ servers, if (servers == 1) "" else "s" }) catch unreachable;
-    w.writeAll(" skipped: this project is not trusted; answer the question in cx, or pass --trust-project") catch unreachable;
-    return w.buffered();
-}
+/// M3c: shared with `cx acp`.
+pub const skippedLine = runtime.skippedLine;
 pub const no_model_text = "no model configured: pass --model provider/model or set \"model\" in ~/.cx/config.jsonc";
 /// Most bytes of the prompt words joined with spaces.
 pub const max_prompt_words_bytes = 64 * 1024;
