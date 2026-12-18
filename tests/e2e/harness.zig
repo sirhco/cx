@@ -200,7 +200,16 @@ pub const Project = struct {
         return p.runArgv(argv, null);
     }
 
+    /// `run` with `dir` (absolute) as the folder cx runs in.
+    pub fn runIn(p: *Project, dir: []const u8, args: []const []const u8, stdin: ?[]const u8) !Result {
+        return p.runArgvIn(dir, try p.argvWithBin(args), stdin);
+    }
+
     fn runArgv(p: *Project, argv: []const []const u8, stdin: ?[]const u8) !Result {
+        return p.runArgvIn(p.repo, argv, stdin);
+    }
+
+    fn runArgvIn(p: *Project, cwd: []const u8, argv: []const []const u8, stdin: ?[]const u8) !Result {
         const io = p.io;
         const a = p.arena.allocator();
         p.seq += 1;
@@ -220,7 +229,7 @@ pub const Project = struct {
         const t0 = std.Io.Timestamp.now(io, .awake).toMilliseconds();
         var child = try std.process.spawn(io, .{
             .argv = argv,
-            .cwd = .{ .path = p.repo },
+            .cwd = .{ .path = cwd },
             .environ_map = &p.env,
             .stdin = if (in_f) |f| .{ .file = f } else .ignore,
             .stdout = .{ .file = out_f },

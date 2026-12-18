@@ -304,4 +304,5 @@ test {
     _ = @import("mcp.zig");
     _ = @import("agents.zig");
     _ = @import("tasks.zig");
+    _ = @import("worktrees.zig");
 }
