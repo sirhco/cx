@@ -295,51 +295,32 @@ pub fn execute(ctx: Ctx, a: AskArgs, out: *std.Io.Writer, err: *std.Io.Writer) !
         .plain => |*p| p.deinit(),
         .json => {},
     };
-    var turn: agent.Turn = .{
-        .gpa = gpa,
-        .io = ctx.io,
-        .env = ctx.env,
-        .cfg = &rt.cfg,
-        .gw = &rt.gw,
-        .registry = &rt.registry,
-        .session = conv.sess,
-        .history = &conv.history,
-        .history_arena = conv.arena.allocator(),
+    // M3b R1, R6–R8, R14–R27 (M3c: shared with `cx acp`): the turn, its agent and its runner.
+    var rig: runtime.TurnRig = undefined;
+    try rig.init(rt, .{
+        .conv = conv,
         .surface = ui.surface(),
+        .model = model,
+        .agent = chosen.agent,
         .cancel = &rt.cancel,
-        .model_ref = model,
-        .root = rt.root,
         .cwd = rt.cwd,
         .yes = a.yes,
-        .tool_state = &rt.tool_state,
         .permissions = &rt.permissions,
-        .net = &rt.net,
-        .gauge = &conv.gauge,
-        .hooks = &rt.hooks,
-        .hook_session = &conv.hook_session,
+        .tool_state = &rt.tool_state,
         .skills = &skill_set,
-    };
-    // M3b R1, R6–R8: next to `turn`, which points into it.
-    var running: subagent.Running = undefined;
-    running.init(chosen.agent);
-    running.apply(&turn, rt.cfg.max_steps);
-    // M3b R14–R27: the turn's `task` calls; next to `turn`, which points into it.
-    var runner: subagent.Runner = undefined;
-    try runner.init(gpa, &turn, .{ .store = &rt.store, .agents = &rt.agents, .parent = chosen.agent, .max_steps = rt.cfg.max_steps });
-    defer runner.deinit();
+    });
+    defer rig.deinit();
 
     // M3a R12, R13: the first request waits for starting servers (a resumed session's wait; a
     // new one's is over), SIGINT meanwhile (or since the session opened) cancels the turn; then
     // the turn uses the set fixed here. Its errors become the outcome.
     var waited = std.heap.ArenaAllocator.init(gpa);
     defer waited.deinit();
-    const prepared = rt.prepareTools(waited.allocator(), conv);
+    const prepared = rig.prepare(waited.allocator());
     printMcpEvents(rt, err);
     const outcome: anyerror!agent.TurnResult = if (prepared) |line| run: {
         if (line) |text| sinks.warning(err, text) catch {};
-        turn.registry = &conv.mcp.?.registry;
-        turn.mcp = conv.mcp;
-        break :run agent.runTurn(&turn, prompt);
+        break :run agent.runTurn(&rig.turn, prompt);
     } else |e| switch (e) {
         error.OutOfMemory => error.OutOfMemory,
         error.Canceled => error.Canceled,

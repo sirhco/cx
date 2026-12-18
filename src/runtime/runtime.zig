@@ -16,9 +16,12 @@ const tools = @import("../tools/tools.zig");
 const hooks = @import("../hooks/hooks.zig");
 const mcp = @import("../mcp/mcp.zig");
 const subagent = @import("../subagent/subagent.zig");
+const agent = @import("../agent/agent.zig");
 pub const conversation = @import("conversation.zig");
 pub const Conversation = conversation.Conversation;
 pub const Ledger = @import("ledger.zig").Ledger;
+pub const TurnRig = @import("turn_rig.zig").TurnRig;
+pub const TurnParts = @import("turn_rig.zig").Parts;
 /// What `/mcp` shows of a server (M3a R28), and its state.
 pub const McpView = mcp.manager.View;
 pub const McpState = mcp.manager.State;
@@ -464,6 +467,7 @@ test {
 test {
     _ = @import("conversation.zig");
     _ = @import("ledger.zig");
+    _ = @import("turn_rig.zig");
 }
 
 const McpRig = struct {
@@ -678,4 +682,36 @@ test "M3c R3: prepareToolsFor waits on the caller's cancel flag, not the runtime
 test "M3c R3: the trust line is cx ask's" {
     var buf: [256]u8 = undefined;
     try std.testing.expectEqualStrings("1 project hook and 2 project MCP servers skipped: this project is not trusted; answer the question in cx, or pass --trust-project", skippedLine(&buf, 1, 2));
+}
+
+test "M3c: TurnRig builds the turn with the caller's state and cancel, and prepare fixes the tools" {
+    const r = try McpRig.init("{\"model\":\"fake/m\"}");
+    defer r.deinit();
+    try r.rt.findAgents();
+    var state = tools.State.init(std.testing.allocator);
+    defer state.deinit(std.testing.io);
+    var flag: std.atomic.Value(bool) = .init(false);
+    var rec: agent.test_loop.RecordingSurface = .{};
+    var rig: TurnRig = undefined;
+    try rig.init(r.rt, .{
+        .conv = r.conv,
+        .surface = rec.get(),
+        .model = "fake/m",
+        .agent = r.rt.agents.get("build").?,
+        .cancel = &flag,
+        .cwd = "/elsewhere",
+        .permissions = &r.rt.permissions,
+        .tool_state = &state,
+    });
+    defer rig.deinit();
+    try std.testing.expect(rig.turn.cancel == &flag);
+    try std.testing.expect(rig.turn.tool_state == &state);
+    try std.testing.expectEqualStrings("/elsewhere", rig.turn.cwd);
+    try std.testing.expectEqualStrings(r.rt.root, rig.turn.root);
+    try std.testing.expectEqualStrings("fake/m", rig.turn.model_ref);
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    try std.testing.expectEqual(@as(?[]const u8, null), try rig.prepare(arena.allocator()));
+    try std.testing.expect(rig.turn.mcp == r.conv.mcp);
+    try std.testing.expect(rig.turn.registry == &r.conv.mcp.?.registry);
 }
