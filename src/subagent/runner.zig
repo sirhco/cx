@@ -191,7 +191,7 @@ pub const Runner = struct {
                     return worktree_task.cancelled_text;
                 };
                 r.tree_mutex.lockUncancelable(r.io);
-                const got = worktree_task.reopen(r.treeEnv(), ra, a, id, m.worktree, m.worktree_path, secrets);
+                const got = worktree_task.reopen(r.treeEnv(), ra, a, id, .{ .name = m.worktree, .path = m.worktree_path, .id = m.worktree_id }, secrets);
                 r.tree_mutex.unlock(r.io);
                 switch (try got) {
                     .refused => |why| {
@@ -221,6 +221,7 @@ pub const Runner = struct {
                 .title = title(ok.args.description),
                 .worktree = if (tree) |t| t.name else "",
                 .worktree_path = if (tree) |t| t.path else "",
+                .worktree_id = if (tree) |t| t.id else "",
             }) catch |e| {
                 if (tree) |t| r.dropTree(t);
                 return switch (e) {
@@ -396,7 +397,7 @@ pub const Runner = struct {
             error.OutOfMemory => return error.OutOfMemory,
             error.Canceled => c: {
                 tctx.task_canceled = true;
-                break :c try std.fmt.allocPrint(a, "worktree: {s} (not removed: the task was cancelled)\n", .{t.path});
+                break :c try std.fmt.allocPrint(a, "worktree: {s} (not removed: the task was cancelled)\n", .{try shared.sanitize.visible(a, t.path)});
             },
         } else "";
         const text = try task_tool.resultText(a, p.sess.id, p.child.name, status, clean, head, final);

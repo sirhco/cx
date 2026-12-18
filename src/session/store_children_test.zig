@@ -135,12 +135,13 @@ test "M3b R32: a child's meta keeps its worktree" {
     defer arena.deinit();
     const a = arena.allocator();
     const p = try f.parent(a, "/p");
-    const s = try f.store.createChildIn("/p", "fake/small", .{ .parent = p, .agent = "general", .title = "Fix", .worktree = "fix", .worktree_path = "/p/.worktrees/fix" });
+    const s = try f.store.createChildIn("/p", "fake/small", .{ .parent = p, .agent = "general", .title = "Fix", .worktree = "fix", .worktree_path = "/p/.worktrees/fix", .worktree_id = "0123abcd" });
     const id = try a.dupe(u8, s.id);
     s.close();
     const m = (try f.store.childMeta(a, "/p", id)).?;
     try std.testing.expectEqualStrings("fix", m.worktree);
     try std.testing.expectEqualStrings("/p/.worktrees/fix", m.worktree_path);
+    try std.testing.expectEqualStrings("0123abcd", m.worktree_id);
     try std.testing.expectEqualStrings(p, m.parent);
     try std.testing.expectEqualStrings("Fix", m.title);
     // A child without one has none.
@@ -148,4 +149,5 @@ test "M3b R32: a child's meta keeps its worktree" {
     const plain = (try f.store.childMeta(a, "/p", c)).?;
     try std.testing.expectEqualStrings("", plain.worktree);
     try std.testing.expectEqualStrings("", plain.worktree_path);
+    try std.testing.expectEqualStrings("", plain.worktree_id);
 }

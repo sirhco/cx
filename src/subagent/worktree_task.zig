@@ -17,6 +17,8 @@ pub const max_files = 50;
 pub const Tree = struct {
     name: []const u8,
     path: []const u8,
+    /// R32: its identity (`cx-id`), recorded in the child's meta; "" for one made before cx had it.
+    id: []const u8 = "",
     /// The folder cx runs in had changes when the worktree was made (a new task only).
     dirty_source: bool = false,
     /// The child's project: the worktree.
@@ -44,64 +46,88 @@ pub const Env = struct {
 
 /// R28, R29: a new worktree named after `description`. `ra` holds the tree, `a` a refusal's text.
 pub fn start(e: Env, ra: std.mem.Allocator, a: std.mem.Allocator, description: []const u8, secrets: []const []const u8) error{OutOfMemory}!Started {
+    return startWith(e, ra, a, description, secrets, tools.targets.places);
+}
+
+/// `start` with the function that gives the worktree's places (a test's may fail).
+fn startWith(e: Env, ra: std.mem.Allocator, a: std.mem.Allocator, description: []const u8, secrets: []const []const u8, comptime placesOf: @TypeOf(tools.targets.places)) error{OutOfMemory}!Started {
     var git = e.git(secrets, e.cancel);
     var w = vcs.Worktrees.open(a, &git, e.root) catch |err| return refusal(e, &git, err);
     const made = w.create(description) catch |err| return refusal(e, &git, err);
-    const places = tools.targets.places(ra, e.io, e.env, made.path) catch |err| {
-        // The new worktree goes again. A cancel that `std.Io` delivered, here or during the
-        // removal, is put back once.
+    const places = placesOf(ra, e.io, e.env, made.path) catch |err| {
+        // The new worktree goes again, whatever the parent's cancel flag says (as in `end`). A
+        // cancel that `std.Io` delivered, here or during the removal, is put back once.
+        git.cancel = null;
         const cancelled = if (w.remove(made.name, true)) |_| false else |x| x == error.Canceled;
         if (err == error.Canceled or cancelled) {
             e.io.recancel();
             return .{ .refused = cancelled_text };
         }
         if (err == error.OutOfMemory) return error.OutOfMemory;
-        return .{ .refused = try std.fmt.allocPrint(a, "the worktree {s} cannot be looked at: {t}", .{ made.path, err }) };
+        return .{ .refused = try std.fmt.allocPrint(a, "the worktree {s} cannot be looked at: {t}", .{ try shared.sanitize.visible(a, made.path), err }) };
     };
     return .{ .tree = .{
         .name = try ra.dupe(u8, made.name),
         .path = try ra.dupe(u8, made.path),
+        .id = try ra.dupe(u8, made.id),
         .dirty_source = made.dirty_source,
         .places = places,
         .secrets = secrets,
     } };
 }
 
-/// R32: a resumed task's recorded worktree, while its folder and branch are there.
-pub fn reopen(e: Env, ra: std.mem.Allocator, a: std.mem.Allocator, id: []const u8, name: []const u8, path: []const u8, secrets: []const []const u8) error{OutOfMemory}!Started {
+/// The worktree a task was made with, as its meta records it.
+pub const Recorded = struct {
+    name: []const u8,
+    path: []const u8,
+    /// Its `cx-id`; "" in a meta of a cx without it.
+    id: []const u8,
+};
+
+/// R32: a resumed task's recorded worktree, while its folder and branch are there and it is the
+/// same worktree: names and git's entry ids are reused, its `cx-id` is not. A meta without an id
+/// takes only a worktree without one, made by a cx without it too.
+pub fn reopen(e: Env, ra: std.mem.Allocator, a: std.mem.Allocator, id: []const u8, rec: Recorded, secrets: []const []const u8) error{OutOfMemory}!Started {
     const removed: Started = .{ .refused = try std.fmt.allocPrint(a, "the worktree of task {s} was removed; start a new task", .{id}) };
+    const name = rec.name;
+    const path = rec.path;
     var git = e.git(secrets, e.cancel);
     var w = vcs.Worktrees.open(a, &git, e.root) catch |err| return if (err == error.NotARepository) removed else refusal(e, &git, err);
     const l = (w.find(name) catch |err| return refusal(e, &git, err)) orelse return removed;
     if (l.state == .missing or !std.mem.eql(u8, l.path, path)) return removed;
+    const have = (w.idOf(path) catch |err| return refusal(e, &git, err)) orelse "";
+    if (!std.mem.eql(u8, have, rec.id)) return removed;
     const places = tools.targets.places(ra, e.io, e.env, path) catch |err| {
         if (err == error.OutOfMemory) return error.OutOfMemory;
         if (err == error.Canceled) {
             e.io.recancel();
             return .{ .refused = cancelled_text };
         }
-        return .{ .refused = try std.fmt.allocPrint(a, "the worktree {s} cannot be looked at: {t}", .{ path, err }) };
+        return .{ .refused = try std.fmt.allocPrint(a, "the worktree {s} cannot be looked at: {t}", .{ try shared.sanitize.visible(a, path), err }) };
     };
-    return .{ .tree = .{ .name = try ra.dupe(u8, name), .path = try ra.dupe(u8, path), .places = places, .secrets = secrets } };
+    return .{ .tree = .{ .name = try ra.dupe(u8, name), .path = try ra.dupe(u8, path), .id = try ra.dupe(u8, rec.id), .places = places, .secrets = secrets } };
 }
 
 /// R32: the result's lines about the worktree, after the child. One without changes and new
 /// commits is removed with its branch; otherwise it stays and the lines say what is in it. In `a`.
 pub fn end(e: Env, a: std.mem.Allocator, t: Tree) error{ OutOfMemory, Canceled }![]const u8 {
     var out: std.ArrayList(u8) = .empty;
-    if (t.dirty_source) try out.print(a, "warning: the task started from the last commit; the uncommitted changes of {s} are not in its worktree\n", .{e.root});
+    // Paths as `cx worktree` prints them: control characters written out.
+    const shown = try shared.sanitize.visible(a, t.path);
+    if (t.dirty_source) try out.print(a, "warning: the task started from the last commit; the uncommitted changes of {s} are not in its worktree\n", .{try shared.sanitize.visible(a, e.root)});
     // Not stopped by the parent's cancel: a cancelled child's empty worktree goes too.
     var git = e.git(t.secrets, null);
     const kept = keep(a, &git, e.root, t.name) catch |err| switch (err) {
         error.OutOfMemory, error.Canceled => |x| return x,
         error.Failed, error.NotARepository => {
-            try out.print(a, "worktree: {s} (not removed: {s})\n", .{ t.path, git.why });
+            try out.print(a, "worktree: {s} (not removed: {s})\n", .{ shown, git.why });
             return out.items;
         },
     };
     const ch = kept orelse return out.items;
-    try out.print(a, "worktree: {s}\nbranch: cx/{s}\ncommits: {d}\nchanged files:\n", .{ t.path, t.name, ch.commits });
-    for (ch.files[0..@min(ch.files.len, max_files)]) |f| try out.print(a, "  {s}\n", .{try shared.sanitize.line(a, f)});
+    try out.print(a, "worktree: {s}\nbranch: cx/{s}\ncommits: {d}\nchanged files:\n", .{ shown, t.name, ch.commits });
+    // One line each: `visible` keeps line breaks, which a file's name may have.
+    for (ch.files[0..@min(ch.files.len, max_files)]) |f| try out.print(a, "  {s}\n", .{try shared.sanitize.line(a, try shared.sanitize.visible(a, f))});
     if (ch.files.len > max_files) try out.print(a, "  … {d} more\n", .{ch.files.len - max_files});
     return out.items;
 }
@@ -170,4 +196,64 @@ test "M3b R32, R34: what start refuses" {
     var outside = e;
     outside.root = t.base;
     try std.testing.expectEqualStrings(needs_repo_text, (try start(outside, a, a, "x", &.{})).refused);
+}
+
+test "M3b R32: a resumed task runs only in the worktree it was made with, not a later one of its name" {
+    const t = try vcs.testing.TestRepo.init(true);
+    defer t.deinit();
+    const a = t.arena.allocator();
+    var flag = std.atomic.Value(bool).init(false);
+    const e: Env = .{ .gpa = t.gpa, .io = std.testing.io, .env = &t.env, .cancel = &flag, .root = t.root };
+    const first = (try start(e, a, a, "Fix auth", &.{})).tree;
+    const rec_a: Recorded = .{ .name = first.name, .path = first.path, .id = first.id };
+    // Task A's worktree ends empty and goes; task B gets its name, path and git entry id.
+    try std.testing.expectEqualStrings("", try end(e, a, first));
+    const second = (try start(e, a, a, "Fix auth", &.{})).tree;
+    try std.testing.expectEqualStrings(first.path, second.path);
+    try t.sh(second.path, "echo b > b.txt");
+    try std.testing.expectEqualStrings("the worktree of task A1 was removed; start a new task", (try reopen(e, a, a, "A1", rec_a, &.{})).refused);
+    // B's worktree is left alone, and B itself resumes there.
+    try std.testing.expectEqualStrings("b\n", try t.read("repo/.worktrees/fix-auth/b.txt"));
+    try std.testing.expectEqualStrings("cx/fix-auth\n", try t.shOut(t.root, "git branch --list --format='%(refname:short)' cx/fix-auth"));
+    const back = (try reopen(e, a, a, "B1", .{ .name = second.name, .path = second.path, .id = second.id }, &.{})).tree;
+    try std.testing.expectEqualStrings(second.id, back.id);
+    // A meta from before identities takes only a worktree without one.
+    try std.testing.expectEqualStrings("the worktree of task O1 was removed; start a new task", (try reopen(e, a, a, "O1", .{ .name = second.name, .path = second.path, .id = "" }, &.{})).refused);
+    try t.sh(t.root, "rm .git/worktrees/fix-auth/cx-id");
+    _ = (try reopen(e, a, a, "O1", .{ .name = second.name, .path = second.path, .id = "" }, &.{})).tree;
+}
+
+/// The test's cancel flag, set by `failingPlaces` as a cancel during `start` would be.
+var places_flag: ?*std.atomic.Value(bool) = null;
+
+fn failingPlaces(arena: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.Map, root: []const u8) @typeInfo(@TypeOf(tools.targets.places)).@"fn".return_type.? {
+    _ = .{ arena, io, env, root };
+    places_flag.?.store(true, .release);
+    return error.OutOfMemory;
+}
+
+test "M3b R32: a worktree whose places fail goes again, also with the parent's cancel flag set" {
+    const t = try vcs.testing.TestRepo.init(true);
+    defer t.deinit();
+    const a = t.arena.allocator();
+    var flag = std.atomic.Value(bool).init(false);
+    places_flag = &flag;
+    defer places_flag = null;
+    const e: Env = .{ .gpa = t.gpa, .io = std.testing.io, .env = &t.env, .cancel = &flag, .root = t.root };
+    try std.testing.expectError(error.OutOfMemory, startWith(e, a, a, "gone", &.{}, failingPlaces));
+    try std.testing.expect(flag.load(.acquire));
+    try std.testing.expect(!t.exists("repo/.worktrees/gone"));
+    try std.testing.expectEqualStrings("", try t.shOut(t.root, "git branch --list 'cx/*'"));
+}
+
+test "M3b R32: the result's paths have their control characters written out" {
+    const t = try vcs.testing.TestRepo.init(true);
+    defer t.deinit();
+    const a = t.arena.allocator();
+    var flag = std.atomic.Value(bool).init(false);
+    const e: Env = .{ .gpa = t.gpa, .io = std.testing.io, .env = &t.env, .cancel = &flag, .root = t.root };
+    const tree: Tree = .{ .name = "nope", .path = "/x/\x1b[31mred", .dirty_source = true, .places = undefined, .secrets = &.{} };
+    const lines = try end(e, a, tree);
+    try std.testing.expect(std.mem.indexOfScalar(u8, lines, 0x1b) == null);
+    try std.testing.expect(std.mem.indexOf(u8, lines, "\nworktree: /x/\\x1b[31mred (not removed: no cx worktree named nope)\n") != null);
 }

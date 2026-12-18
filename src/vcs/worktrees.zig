@@ -15,6 +15,10 @@ pub const exclude_line = "/.worktrees/";
 pub const no_commit_text = "the repository has no commit yet; a worktree needs one";
 /// R29: in a worktree's entry folder `<common>/worktrees/<id>`, the commit it was made from.
 pub const base_file = "cx-base";
+/// R32: in a worktree's entry folder, the random identity of this one worktree. git reuses names
+/// and entry ids; a resumed task checks this to know the worktree it was made with.
+pub const id_file = "cx-id";
+pub const not_a_folder_text = "cx keeps its worktrees only in a real folder: .worktrees in the main folder is a link or a file";
 const branch_prefix = "refs/heads/cx/";
 const max_small_bytes = 4096;
 const max_exclude_bytes = 1 << 20;
@@ -28,6 +32,8 @@ pub const Made = struct {
     branch: []const u8,
     /// R32: the folder cx runs in had changes or untracked files.
     dirty_source: bool,
+    /// R32: the worktree's identity, in its `cx-id`.
+    id: []const u8,
 };
 
 pub const State = enum { changes, clean, missing };
@@ -81,6 +87,7 @@ pub const Worktrees = struct {
     /// folder cx runs in.
     pub fn create(w: *Worktrees, requested: []const u8) Error!Made {
         const a = w.arena;
+        try w.ownFolder();
         const head = try w.git.exec(a, w.here, &.{ "rev-parse", "--verify", "-q", "HEAD" }, .read, &.{ 0, 1 });
         if (head.code != 0) return w.git.fail(no_commit_text);
         const base = std.mem.trimEnd(u8, head.stdout, "\r\n");
@@ -89,16 +96,80 @@ pub const Worktrees = struct {
         const name = try w.freeName(requested);
         const path = try std.fs.path.join(a, &.{ w.main, folder, name });
         const branch = try std.fmt.allocPrint(a, "cx/{s}", .{name});
+        // From here on, a failure (a cancel, the time running out, a signal) removes what git made.
+        const id = w.add(path, branch, base) catch |e| {
+            w.undo(path, branch);
+            return e;
+        };
+        return .{ .name = name, .path = path, .branch = branch, .dirty_source = dirty, .id = id };
+    }
+
+    /// `git worktree add`, then the entry's `cx-base` and `cx-id`: the new identity.
+    fn add(w: *Worktrees, path: []const u8, branch: []const u8, base: []const u8) Error![]const u8 {
+        const a = w.arena;
+        const io = w.git.io;
         _ = try w.git.run(a, w.here, &.{ "worktree", "add", "-q", "-b", branch, path, "HEAD" }, .write);
+        const entry = try w.entryOf(path) orelse return w.git.fail("git made the worktree, but its entry in the git folder cannot be found");
         // Without it, `changes` counts the commits that no other branch has.
-        if (try w.entryOf(path)) |entry| {
-            const file = try std.fs.path.join(a, &.{ entry, base_file });
-            std.Io.Dir.cwd().writeFile(w.git.io, .{ .sub_path = file, .data = try std.mem.concat(a, u8, &.{ base, "\n" }) }) catch |e| switch (e) {
-                error.Canceled => return error.Canceled,
-                else => {},
-            };
+        std.Io.Dir.cwd().writeFile(io, .{ .sub_path = try std.fs.path.join(a, &.{ entry, base_file }), .data = try std.mem.concat(a, u8, &.{ base, "\n" }) }) catch |e| switch (e) {
+            error.Canceled => return error.Canceled,
+            else => {},
+        };
+        var random: [16]u8 = undefined;
+        io.random(&random);
+        const id = try a.dupe(u8, &std.fmt.bytesToHex(random, .lower));
+        const file = try std.fs.path.join(a, &.{ entry, id_file });
+        std.Io.Dir.cwd().writeFile(io, .{ .sub_path = file, .data = try std.mem.concat(a, u8, &.{ id, "\n" }) }) catch |e| switch (e) {
+            error.Canceled => return error.Canceled,
+            else => return w.git.fail(try std.fmt.allocPrint(a, "{s} cannot be written: {t}", .{ file, e })),
+        };
+        return id;
+    }
+
+    /// R32: what a failed `add` left: the worktree (locked or half made), then the branch. Not
+    /// stopped by the cancel flag; `Git.why` keeps the failure's text. Best effort.
+    fn undo(w: *Worktrees, path: []const u8, branch: []const u8) void {
+        var git = w.git.*;
+        git.cancel = null;
+        var arena = std.heap.ArenaAllocator.init(git.gpa);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var u: Worktrees = w.*;
+        u.git = &git;
+        u.arena = a;
+        const io = git.io;
+        if (u.entryOf(path) catch null) |entry| {
+            // Twice: a worktree that git was still making is locked.
+            if (git.run(a, w.main, &.{ "worktree", "remove", "-f", "-f", path }, .write)) |_| {} else |_| {
+                // Only this worktree's entry and folder: never a whole-repository prune.
+                std.Io.Dir.cwd().deleteTree(io, entry) catch {};
+                std.Io.Dir.cwd().deleteTree(io, path) catch {};
+            }
         }
-        return .{ .name = name, .path = path, .branch = branch, .dirty_source = dirty };
+        // The name was free before `add`: a branch of that name is the one it made.
+        const ref = std.fmt.allocPrint(a, "refs/heads/{s}", .{branch}) catch return;
+        const there = git.exec(a, w.main, &.{ "rev-parse", "--verify", "-q", ref }, .read, &.{ 0, 1 }) catch return;
+        if (there.code == 0) _ = git.run(a, w.main, &.{ "branch", "-D", branch }, .write) catch {};
+    }
+
+    /// R32: the identity in the `cx-id` of the worktree at `path`; null without one.
+    pub fn idOf(w: *Worktrees, path: []const u8) Error!?[]const u8 {
+        const entry = try w.entryOf(path) orelse return null;
+        const text = try w.readSmall(try std.fs.path.join(w.arena, &.{ entry, id_file })) orelse return null;
+        const id = std.mem.trimEnd(u8, text, "\r\n");
+        return if (id.len == 0) null else id;
+    }
+
+    /// `<main>/.worktrees` is absent or a real folder: never a link that git would follow and
+    /// make worktrees elsewhere through.
+    fn ownFolder(w: *Worktrees) Error!void {
+        const dir = try std.fs.path.join(w.arena, &.{ w.main, folder });
+        const st = std.Io.Dir.cwd().statFile(w.git.io, dir, .{ .follow_symlinks = false }) catch |e| switch (e) {
+            error.Canceled => return error.Canceled,
+            error.FileNotFound => return,
+            else => return w.git.fail(try std.fmt.allocPrint(w.arena, "{s} cannot be looked at: {t}", .{ dir, e })),
+        };
+        if (st.kind != .directory) return w.git.fail(not_a_folder_text);
     }
 
     /// R31: each cx worktree with its state.
@@ -175,6 +246,7 @@ pub const Worktrees = struct {
     /// R31: the entries of `git worktree list` that are cx's, `missing` or `clean`.
     fn entries(w: *Worktrees) Error![]Listed {
         const a = w.arena;
+        try w.ownFolder();
         const out = try w.git.run(a, w.main, &.{ "worktree", "list", "--porcelain" }, .read);
         const all = porcelain.parse(a, out) catch |e| switch (e) {
             error.OutOfMemory => return error.OutOfMemory,
@@ -256,6 +328,7 @@ pub const Worktrees = struct {
     /// R28: the first of `<n>`, `<n>-2` … `<n>-50` whose folder and branch are both free.
     fn freeName(w: *Worktrees, requested: []const u8) Error![]const u8 {
         const a = w.arena;
+        try w.ownFolder();
         var base_buf: [names.max_len]u8 = undefined;
         const base = names.sanitize(&base_buf, requested);
         const taken = try w.cxBranches();

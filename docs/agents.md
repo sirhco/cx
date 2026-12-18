@@ -149,7 +149,7 @@ The `task` calls that follow one another in a model step run together, at most 4
 
 ### Worktrees
 
-With `worktree: true`, cx makes a git worktree for the task before it starts: the folder `.worktrees/<name>` in the repository's main folder, on a new branch `cx/<name>` from the last commit of the folder cx runs in. The name comes from the description: lower case, `a-z`, `0-9` and `-`, at most 40 characters, `task` when nothing is left. When the folder or the branch is taken, cx tries `<name>-2` up to `<name>-50`. cx adds `/.worktrees/` to `.git/info/exclude` (never to `.gitignore`), and leaves anything else in `.worktrees` alone.
+With `worktree: true`, cx makes a git worktree for the task before it starts: the folder `.worktrees/<name>` in the repository's main folder, on a new branch `cx/<name>` from the last commit of the folder cx runs in. The name comes from the description: lower case, `a-z`, `0-9` and `-`, at most 40 characters, `task` when nothing is left. When the folder or the branch is taken, cx tries `<name>-2` up to `<name>-50`. Unless git ignores `.worktrees` already, cx adds `/.worktrees/` to the repository's `info/exclude` (`.git/info/exclude`, never `.gitignore`), and leaves anything else in `.worktrees` alone. A `.worktrees` that is a link or a file is refused: `cx keeps its worktrees only in a real folder: .worktrees in the main folder is a link or a file`. When making the worktree fails or is cancelled partway, cx removes what git made of it, the branch too.
 
 The child works in the worktree: it is the child's project folder for its tools, its prompt, its hooks and its permissions. A file of your main folder is outside that project for the child, so reading or changing it asks as for any folder outside the project.
 
@@ -164,11 +164,11 @@ changed files:
   ?? src/auth_test.zig
 ```
 
-At most 50 files are listed, then `… N more`. When your folder had changes that were not committed, the result starts with a warning (`warning: the task started from the last commit; the uncommitted changes of <folder> are not in its worktree`). When cx cannot remove an empty worktree, the result says `worktree: <path> (not removed: <why>)`.
+At most 50 files are listed, then `… N more`. When your folder had changes that were not committed, a warning comes before these lines, also when the worktree was removed: `warning: the task started from the last commit; the uncommitted changes of <folder> are not in its worktree`. When cx cannot remove an empty worktree, the result has the line `worktree: <path> (not removed: <why>)` in their place; for a task cancelled while cx removed it, `<why>` is `the task was cancelled`.
 
-A `task_id` call goes on in the task's worktree, with or without `worktree`. When that worktree was removed, the call fails: `the worktree of task <id> was removed; start a new task`.
+A `task_id` call goes on in the task's worktree, with or without `worktree`. When that worktree was removed, the call fails: `the worktree of task <id> was removed; start a new task`. It fails the same way when a later worktree took the same name: cx gives each worktree an identity of its own and records it with the task.
 
-Before every git command cx runs the same check as auto mode's for git: a repository whose config could start a program (hooks, filters, `core.sshCommand`, `core.fsmonitor` and other keys) or that cx cannot read is refused with that check's message. Git runs with hooks off, without prompts, without fetching, with a `PATH` that leaves out the project, and with at most 30 s and 1 MiB of output per command. `worktree: true` outside a git repository fails with `worktree: true needs a git repository`; in a repository without a commit, with `the repository has no commit yet; a worktree needs one`.
+Before every git command cx runs the same check as auto mode's for git: a repository whose config could start a program (hooks, filters, `core.sshCommand`, `core.fsmonitor` and other keys) or that cx cannot read is refused: `cx does not run git in this repository: its settings or files could make git start other programs`. Git runs with hooks off, without prompts, without fetching, with a `PATH` that leaves out the project, and with at most 30 s and 1 MiB of output per command. `worktree: true` outside a git repository fails with `worktree: true needs a git repository`; in a repository without a commit, with `the repository has no commit yet; a worktree needs one`.
 
 ### Limits
 

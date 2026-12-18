@@ -23,8 +23,9 @@ const max_blob_read: usize = 1 << 30;
 
 /// `agent`: the primary agent of the last turn (M3b R10), or a child's agent; empty in sessions of
 /// older versions. `parent`: for a child (M3b R17), the session whose `task` call made it.
-/// `worktree` and `worktree_path`: the name and folder of a task's worktree (M3b R32).
-pub const Meta = struct { id: []const u8, project_root: []const u8, created_ms: i64, updated_ms: i64, title: []const u8 = "", model: []const u8 = "", agent: []const u8 = "", parent: []const u8 = "", worktree: []const u8 = "", worktree_path: []const u8 = "" };
+/// `worktree`, `worktree_path` and `worktree_id`: the name, folder and identity (its `cx-id`) of a
+/// task's worktree (M3b R32).
+pub const Meta = struct { id: []const u8, project_root: []const u8, created_ms: i64, updated_ms: i64, title: []const u8 = "", model: []const u8 = "", agent: []const u8 = "", parent: []const u8 = "", worktree: []const u8 = "", worktree_path: []const u8 = "", worktree_id: []const u8 = "" };
 
 /// One session in `Store.list`.
 pub const Summary = struct { id: []const u8, title: []const u8, updated_ms: i64 };
@@ -35,7 +36,7 @@ pub const max_listed_metas = 1000;
 const IndexLine = struct { id: []const u8, project: []const u8, created_ms: i64, parent: ?[]const u8 = null, agent: ?[]const u8 = null };
 
 /// What a child session records besides a session's usual fields.
-pub const ChildOf = struct { parent: []const u8, agent: []const u8, title: []const u8, worktree: []const u8 = "", worktree_path: []const u8 = "" };
+pub const ChildOf = struct { parent: []const u8, agent: []const u8, title: []const u8, worktree: []const u8 = "", worktree_path: []const u8 = "", worktree_id: []const u8 = "" };
 
 const Permissions = std.Io.File.Permissions;
 const file_perm: Permissions = if (@hasDecl(Permissions, "fromMode")) .fromMode(0o600) else .default_file;
@@ -142,6 +143,7 @@ pub const Store = struct {
             meta.title = c.title;
             meta.worktree = c.worktree;
             meta.worktree_path = c.worktree_path;
+            meta.worktree_id = c.worktree_id;
             line.parent = c.parent;
             line.agent = c.agent;
         }

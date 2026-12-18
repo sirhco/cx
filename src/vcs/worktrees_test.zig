@@ -171,3 +171,68 @@ test "M3b R30: hooks never run" {
     try t.sh(t.root, "git worktree add -q -b plain ../plain");
     try std.testing.expect(t.exists("hook-ran"));
 }
+
+test "M3b R32: each worktree gets an identity of its own in its entry, also under a reused name" {
+    const t = try TestRepo.init(true);
+    defer t.deinit();
+    var g = t.git();
+    var w = try Worktrees.open(t.arena.allocator(), &g, t.root);
+    const first = try w.create("same");
+    try std.testing.expectEqual(@as(usize, 32), first.id.len);
+    try std.testing.expectEqualStrings(try std.fmt.allocPrint(t.arena.allocator(), "{s}\n", .{first.id}), try t.read("repo/.git/worktrees/same/cx-id"));
+    try std.testing.expectEqualStrings(first.id, (try w.idOf(first.path)).?);
+    try w.remove("same", false);
+    const again = try w.create("same");
+    try std.testing.expectEqualStrings(first.path, again.path);
+    try std.testing.expect(!std.mem.eql(u8, first.id, again.id));
+    try std.testing.expectEqualStrings(again.id, (try w.idOf(again.path)).?);
+}
+
+test "M3b R32: a worktree add that runs out of time leaves no worktree, entry or branch, and keeps its failure" {
+    const t = try TestRepo.init(true);
+    defer t.deinit();
+    const a = t.arena.allocator();
+    // The real git, then a fake in front of it that makes the worktree and then hangs.
+    const real = std.mem.trimEnd(u8, try t.shOut(t.base, "command -v git"), "\n");
+    try t.tmp.dir.createDirPath(io, "fake");
+    try t.tmp.dir.writeFile(io, .{ .sub_path = "fake/git", .data = try std.fmt.allocPrint(a,
+        \\#!/bin/sh
+        \\case " $* " in
+        \\*" worktree add "*) "{s}" "$@"; /bin/sleep 5 ;;
+        \\*) exec "{s}" "$@" ;;
+        \\esac
+        \\
+    , .{ real, real }) });
+    try t.sh(t.base, "chmod +x fake/git");
+    try t.env.put("PATH", try t.path("fake"));
+    var g = t.git();
+    g.timeout_ms = 1000;
+    var w = try Worktrees.open(a, &g, t.root);
+    try std.testing.expectError(error.Failed, w.create("slow"));
+    try std.testing.expectEqualStrings("git worktree took longer than 1 s", g.why);
+    try std.testing.expect(!t.exists("repo/.worktrees/slow"));
+    try std.testing.expect(!t.exists("repo/.git/worktrees/slow"));
+    try std.testing.expectEqualStrings("", try t.shOut(t.root, "git branch --list 'cx/*'"));
+    // The name is free again.
+    g.timeout_ms = git_mod.default_timeout_ms;
+    try t.env.put("PATH", "/usr/bin:/bin:/opt/homebrew/bin:/usr/local/bin");
+    try std.testing.expectEqualStrings("slow", (try w.create("slow")).name);
+}
+
+test "M3b R29: a .worktrees that is a link is refused, and nothing is made where it points" {
+    const t = try TestRepo.init(true);
+    defer t.deinit();
+    try t.sh(t.base, "mkdir elsewhere && ln -s ../elsewhere repo/.worktrees");
+    var g = t.git();
+    var w = try Worktrees.open(t.arena.allocator(), &g, t.root);
+    try std.testing.expectError(error.Failed, w.create("x"));
+    try std.testing.expectEqualStrings(worktrees.not_a_folder_text, g.why);
+    try std.testing.expectError(error.Failed, w.list());
+    try std.testing.expectEqualStrings(worktrees.not_a_folder_text, g.why);
+    try std.testing.expectEqualStrings("", try t.shOut(t.base, "ls -A elsewhere"));
+    try std.testing.expectEqualStrings("", try t.shOut(t.root, "git branch --list 'cx/*'"));
+    // A file there is refused too.
+    try t.sh(t.root, "rm .worktrees && touch .worktrees");
+    try std.testing.expectError(error.Failed, w.create("x"));
+    try std.testing.expectEqualStrings(worktrees.not_a_folder_text, g.why);
+}

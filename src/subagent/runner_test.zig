@@ -537,6 +537,7 @@ test "M3b R32: a worktree that the child left empty goes, with its branch; the m
     const meta = (try r.h.store.childMeta(a, r.h.root, id)).?;
     try std.testing.expectEqualStrings("look", meta.worktree);
     try std.testing.expectEqualStrings(try std.fs.path.join(a, &.{ r.h.root, ".worktrees", "look" }), meta.worktree_path);
+    try std.testing.expectEqual(@as(usize, 32), meta.worktree_id.len);
     try std.testing.expectError(error.FileNotFound, r.h.tmp.dir.access(r.h.io, "repo/.worktrees/look", .{}));
     try std.testing.expectEqualStrings("", try sh(r, "git branch --list cx/look"));
 }
