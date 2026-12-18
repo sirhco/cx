@@ -15,6 +15,7 @@ const TaskSlots = @import("slots.zig").TaskSlots;
 const child_surface = @import("child_surface.zig");
 const offer = @import("offer.zig");
 const Running = @import("running.zig").Running;
+const worktree_task = @import("worktree_task.zig");
 const chat = shared.chat;
 
 pub const Options = struct {
@@ -39,6 +40,8 @@ const Pending = struct {
     prompt: []const u8,
     model: []const u8,
     resumed: bool,
+    /// M3b R32: the child's worktree, made or found by `prepare`.
+    tree: ?worktree_task.Tree = null,
     taken: bool = false,
 };
 
@@ -58,6 +61,9 @@ pub const Runner = struct {
     /// Under `mutex`.
     pending: [defs.max_tasks_per_turn]Pending = undefined,
     pending_len: usize = 0,
+    /// M3b R30, R32: one worktree command of this runner at a time. A removal deletes folders
+    /// under `.git` that another command's safety check would be walking.
+    tree_mutex: std.Io.Mutex = .init,
 
     pub fn init(r: *Runner, gpa: std.mem.Allocator, turn: *agent.Turn, opts: Options) error{OutOfMemory}!void {
         r.* = .{
@@ -88,6 +94,7 @@ pub const Runner = struct {
         for (r.pending[0..r.pending_len]) |p| if (!p.taken) {
             r.slots.forget(r.io, p.ticket);
             p.sess.close();
+            if (p.tree) |t| r.dropTree(t);
         };
         r.pending_len = 0;
         r.arena.deinit();
@@ -109,6 +116,32 @@ pub const Runner = struct {
         r.slots.forget(r.io, p.ticket);
         // The child session stays, empty: nothing names it.
         p.sess.close();
+        if (p.tree) |t| r.dropTree(t);
+    }
+
+    /// `worktree_task.drop` under `tree_mutex`.
+    fn dropTree(r: *Runner, t: worktree_task.Tree) void {
+        r.tree_mutex.lockUncancelable(r.io);
+        defer r.tree_mutex.unlock(r.io);
+        worktree_task.drop(r.treeEnv(), t);
+    }
+
+    fn treeEnv(r: *Runner) worktree_task.Env {
+        const pt = r.parent;
+        return .{ .gpa = r.gpa, .io = r.io, .env = pt.env, .cancel = pt.cancel, .root = pt.root };
+    }
+
+    /// R30: the provider secrets that git's failure texts hide, of the parent's and the child's
+    /// models; in the runner's arena. Null after a cancel of the task, which stays pending.
+    fn secretsFor(r: *Runner, model: []const u8) error{OutOfMemory}!?[]const []const u8 {
+        const known = gateway.secrets.known(r.parent.gw, r.arena.allocator(), &.{ r.parent.model_ref, model }) catch |e| switch (e) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.Canceled => {
+                r.io.recancel();
+                return null;
+            },
+        };
+        return known;
     }
 
     fn prepare(ctx: *anyopaque, a: std.mem.Allocator, call: chat.ToolCall) error{OutOfMemory}!?[]const u8 {
@@ -126,6 +159,7 @@ pub const Runner = struct {
         const pt = r.parent;
         const model = ok.child.model orelse pt.model_ref;
         var resumed = false;
+        var tree: ?worktree_task.Tree = null;
         const sess = if (ok.args.task_id) |id| s: {
             const meta = r.opts.store.childMeta(a, pt.root, id) catch |e| switch (e) {
                 error.OutOfMemory => return error.OutOfMemory,
@@ -149,12 +183,54 @@ pub const Runner = struct {
                 opened.close();
                 return task_tool.too_many_text;
             }
+            // R32: a resumed task runs in its recorded worktree, whatever `worktree` says.
+            const m = meta.?;
+            if (m.worktree_path.len > 0) {
+                const secrets = try r.secretsFor(model) orelse {
+                    opened.close();
+                    return worktree_task.cancelled_text;
+                };
+                r.tree_mutex.lockUncancelable(r.io);
+                const got = worktree_task.reopen(r.treeEnv(), ra, a, id, m.worktree, m.worktree_path, secrets);
+                r.tree_mutex.unlock(r.io);
+                switch (try got) {
+                    .refused => |why| {
+                        opened.close();
+                        return why;
+                    },
+                    .tree => |t| tree = t,
+                }
+            }
             break :s opened;
-        } else if (full) return task_tool.too_many_text else r.opts.store.createChild(pt.root, model, pt.session.id, ok.child.name, title(ok.args.description)) catch |e| switch (e) {
-            error.OutOfMemory => return error.OutOfMemory,
-            else => return try std.fmt.allocPrint(a, "the task's session cannot be created: {s}", .{@errorName(e)}),
+        } else n: {
+            if (full) return task_tool.too_many_text;
+            // R32: the worktree first, so that a failure refuses the call before it has a session.
+            if (ok.args.worktree) {
+                const secrets = try r.secretsFor(model) orelse return worktree_task.cancelled_text;
+                r.tree_mutex.lockUncancelable(r.io);
+                const got = worktree_task.start(r.treeEnv(), ra, a, ok.args.description, secrets);
+                r.tree_mutex.unlock(r.io);
+                switch (try got) {
+                    .refused => |why| return why,
+                    .tree => |t| tree = t,
+                }
+            }
+            break :n r.opts.store.createChildIn(pt.root, model, .{
+                .parent = pt.session.id,
+                .agent = ok.child.name,
+                .title = title(ok.args.description),
+                .worktree = if (tree) |t| t.name else "",
+                .worktree_path = if (tree) |t| t.path else "",
+            }) catch |e| {
+                if (tree) |t| r.dropTree(t);
+                return switch (e) {
+                    error.OutOfMemory => error.OutOfMemory,
+                    else => try std.fmt.allocPrint(a, "the task's session cannot be created: {s}", .{@errorName(e)}),
+                };
+            };
         };
         errdefer sess.close();
+        errdefer if (!resumed) if (tree) |t| r.dropTree(t);
         const p: Pending = .{
             .call_id = try ra.dupe(u8, call.id),
             .ticket = undefined,
@@ -165,6 +241,7 @@ pub const Runner = struct {
             .prompt = try ra.dupe(u8, ok.args.prompt),
             .model = try ra.dupe(u8, model),
             .resumed = resumed,
+            .tree = tree,
         };
         r.mutex.lockUncancelable(r.io);
         defer r.mutex.unlock(r.io);
@@ -263,8 +340,9 @@ pub const Runner = struct {
             .surface = surface.surface(),
             .cancel = pt.cancel,
             .model_ref = p.model,
-            .root = pt.root,
-            .cwd = pt.cwd,
+            // R32: a worktree is the child's project.
+            .root = if (p.tree) |t| t.path else pt.root,
+            .cwd = if (p.tree) |t| t.path else pt.cwd,
             .yes = pt.yes,
             .permissions = pt.permissions,
             .tool_state = &state,
@@ -279,6 +357,7 @@ pub const Runner = struct {
         running.apply(&child, r.opts.max_steps);
         child.offered = &offered;
         child.agent_rules = &rules;
+        child.places = if (p.tree) |t| t.places else null;
         const res = agent.runTurn(&child, p.prompt) catch |e| return r.failed(tctx, p, e);
         // R23: a call nobody could approve (`--yes` refuses danger without asking) ends the
         // parent's turn as the child's; the runner is the one place that sees every such end.
@@ -309,7 +388,18 @@ pub const Runner = struct {
                 break :c "the reason is left out: the task was cancelled";
             },
         };
-        const text = try task_tool.resultText(a, p.sess.id, p.child.name, status, clean, final);
+        // R32: the worktree after the child, whatever its end.
+        // A1: one worktree command at a time in this runner (see `tree_mutex`).
+        if (p.tree != null) r.tree_mutex.lockUncancelable(r.io);
+        defer if (p.tree != null) r.tree_mutex.unlock(r.io);
+        const head: []const u8 = if (p.tree) |t| worktree_task.end(r.treeEnv(), a, t) catch |e| switch (e) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.Canceled => c: {
+                tctx.task_canceled = true;
+                break :c try std.fmt.allocPrint(a, "worktree: {s} (not removed: the task was cancelled)\n", .{t.path});
+            },
+        } else "";
+        const text = try task_tool.resultText(a, p.sess.id, p.child.name, status, clean, head, final);
         return .{ .text = text, .status = status.toolStatus() };
     }
 };

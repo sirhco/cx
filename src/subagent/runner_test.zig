@@ -9,6 +9,8 @@ const session = @import("../session/session.zig");
 const defs = @import("defs.zig");
 const discover = @import("discover.zig");
 const task_tool = @import("task_tool.zig");
+const worktree_task = @import("worktree_task.zig");
+const vcs = @import("../vcs/vcs.zig");
 const Runner = @import("runner.zig").Runner;
 const LoopHarness = agent.test_loop.LoopHarness;
 const chat = shared.chat;
@@ -163,7 +165,8 @@ test "M3b R15, R34: refused calls are failed results and the turn goes on; the 3
     const got = try r.results();
     try std.testing.expectEqual(@as(usize, 35), got.len);
     try std.testing.expectEqualStrings("agent \"plan\" cannot run as a task; available: explore, general, small", got[0]);
-    try std.testing.expectEqualStrings(task_tool.worktree_text, got[1]);
+    // M3b R30: the rig's `.git` is an empty folder, which the safety check refuses.
+    try std.testing.expectEqualStrings(vcs.unsafe_text, got[1]);
     for (got[2..34]) |text| try std.testing.expect(has(text, "status: done"));
     try std.testing.expectEqualStrings(task_tool.too_many_text, got[34]);
     try std.testing.expectEqual(@as(usize, 32), r.runner.slots.order_len);
@@ -495,4 +498,168 @@ test "M3b R14: a parent that may start nothing is not offered task" {
     _ = try agent.runTurn(t, "go");
     const reqs = try r.requests("go");
     for (reqs[0].object.get("tools").?.array.items) |n| try std.testing.expect(!std.mem.eql(u8, n.string, "task"));
+}
+
+inline fn treeCall(comptime description: []const u8, comptime prompt: []const u8, comptime name: []const u8) []const u8 {
+    return "{\"name\":\"task\",\"args\":{\"description\":\"" ++ description ++ "\",\"prompt\":\"" ++ prompt ++ "\",\"agent\":\"" ++ name ++ "\",\"worktree\":true}}";
+}
+
+/// `/bin/sh -c line` in the rig's project; its output, in the history arena.
+fn sh(r: *Rig, line: []const u8) ![]const u8 {
+    const out = try shared.process.run(gpa, r.h.io, .{ .argv = &.{ "/bin/sh", "-c", line }, .cwd = r.h.root, .env = &r.h.env, .timeout_ms = 60_000, .max_output_bytes = 1 << 16 });
+    defer gpa.free(out.output);
+    if (out.exit_code != 0) {
+        std.debug.print("{s}\n{s}\n", .{ line, out.output });
+        return error.CommandFailed;
+    }
+    return r.h.history_arena.allocator().dupe(u8, out.output);
+}
+
+/// Makes the rig's project a git repository with one commit (M3b Global Constraints).
+fn gitRepo(r: *Rig) !void {
+    for ([_][2][]const u8{ .{ "PATH", "/usr/bin:/bin:/opt/homebrew/bin:/usr/local/bin" }, .{ "HOME", r.h.base }, .{ "GIT_CONFIG_GLOBAL", "/dev/null" }, .{ "GIT_CONFIG_NOSYSTEM", "1" } }) |v| try r.h.env.put(v[0], v[1]);
+    try r.h.tmp.dir.deleteTree(r.h.io, "repo/.git");
+    _ = try sh(r, "git -c init.defaultBranch=main init -q && echo one > a && git add a && " ++ vcs.testing.commit ++ " -m one");
+}
+
+test "M3b R32: a worktree that the child left empty goes, with its branch; the meta names it" {
+    const r = try Rig.init("{\"tool_calls\":[" ++ treeCall("Look", "job-l", "small") ++ "]}\n" ++
+        "{\"match\":\"job-l\",\"text\":\"nothing to change\"}\n" ++
+        "{\"text\":\"all done\"}\n", 10);
+    defer r.deinit();
+    try gitRepo(r);
+    const res = try agent.runTurn(try r.attach("build"), "go");
+    try std.testing.expectEqual(agent.TurnResult.Status.done, res.status);
+    const a = r.h.history_arena.allocator();
+    const got = try r.results();
+    const id = Rig.idOf(got[0]);
+    try std.testing.expectEqualStrings(try std.fmt.allocPrint(a, "task_id: {s}\nagent: small\nstatus: done\n\nnothing to change", .{id}), got[0]);
+    const meta = (try r.h.store.childMeta(a, r.h.root, id)).?;
+    try std.testing.expectEqualStrings("look", meta.worktree);
+    try std.testing.expectEqualStrings(try std.fs.path.join(a, &.{ r.h.root, ".worktrees", "look" }), meta.worktree_path);
+    try std.testing.expectError(error.FileNotFound, r.h.tmp.dir.access(r.h.io, "repo/.worktrees/look", .{}));
+    try std.testing.expectEqualStrings("", try sh(r, "git branch --list cx/look"));
+}
+
+test "M3b R32: a worktree that the child wrote to stays, with the result lines; changes of the project are warned about" {
+    const r = try Rig.init("{\"tool_calls\":[" ++ treeCall("Write it", "job-w", "small") ++ "]}\n" ++
+        "{\"match\":\"job-w\",\"tool_calls\":[{\"name\":\"write\",\"args\":{\"path\":\"w.txt\",\"content\":\"x\"}}]}\n" ++
+        "{\"match\":\"job-w\",\"text\":\"wrote\"}\n" ++
+        "{\"text\":\"all done\"}\n", 10);
+    defer r.deinit();
+    try gitRepo(r);
+    _ = try sh(r, "echo two > a");
+    _ = try agent.runTurn(try r.attach("build"), "go");
+    const a = r.h.history_arena.allocator();
+    const got = try r.results();
+    const id = Rig.idOf(got[0]);
+    const path = try std.fs.path.join(a, &.{ r.h.root, ".worktrees", "write-it" });
+    try std.testing.expectEqualStrings(try std.fmt.allocPrint(a, "task_id: {s}\nagent: small\nstatus: done\n" ++
+        "warning: the task started from the last commit; the uncommitted changes of {s} are not in its worktree\n" ++
+        "worktree: {s}\nbranch: cx/write-it\ncommits: 0\nchanged files:\n  ?? w.txt\n\nwrote", .{ id, r.h.root, path }), got[0]);
+    // The child's root was its worktree, made from the last commit.
+    try r.h.tmp.dir.access(r.h.io, "repo/.worktrees/write-it/w.txt", .{});
+    try std.testing.expectError(error.FileNotFound, r.h.tmp.dir.access(r.h.io, "repo/w.txt", .{}));
+    try std.testing.expectEqualStrings("one\n", try r.h.tmp.dir.readFileAlloc(r.h.io, "repo/.worktrees/write-it/a", a, .limited(64)));
+    try std.testing.expectEqualStrings("two\n", try r.h.tmp.dir.readFileAlloc(r.h.io, "repo/a", a, .limited(64)));
+}
+
+test "M3b R32, R34: a resumed task runs in its worktree; when that is gone, the call fails and the turn goes on" {
+    const turn_one = "{\"tool_calls\":[" ++ treeCall("Again", "job-a one", "small") ++ "]}\n" ++
+        "{\"match\":\"job-a one\",\"tool_calls\":[{\"name\":\"write\",\"args\":{\"path\":\"w.txt\",\"content\":\"x\"}}]}\n" ++
+        "{\"match\":\"job-a one\",\"text\":\"first\"}\n" ++
+        "{\"text\":\"turn one done\"}\n";
+    const r = try Rig.init(turn_one, 10);
+    defer r.deinit();
+    try gitRepo(r);
+    _ = try agent.runTurn(try r.attach("build"), "go");
+    const a = r.h.history_arena.allocator();
+    const id = try a.dupe(u8, Rig.idOf((try r.results())[0]));
+    const path = try std.fs.path.join(a, &.{ r.h.root, ".worktrees", "again" });
+    r.runner.deinit();
+    // Turn two: the same task, without `worktree`, goes on in its worktree.
+    const turn_two = try std.fmt.allocPrint(a, "{{\"tool_calls\":[{{\"name\":\"task\",\"args\":{{\"description\":\"Again\",\"prompt\":\"job-a two\",\"agent\":\"small\",\"task_id\":\"{s}\"}}}}]}}\n" ++
+        "{{\"match\":\"job-a two\",\"tool_calls\":[{{\"name\":\"write\",\"args\":{{\"path\":\"v.txt\",\"content\":\"y\"}}}}]}}\n" ++
+        "{{\"match\":\"job-a two\",\"text\":\"second\"}}\n" ++
+        "{{\"text\":\"turn two done\"}}\n", .{id});
+    try r.h.tmp.dir.writeFile(r.h.io, .{ .sub_path = "script.jsonl", .data = try std.mem.concat(a, u8, &.{ turn_one, turn_two }) });
+    r.h.history.clearRetainingCapacity();
+    _ = try agent.runTurn(try r.attach("build"), "go on");
+    try std.testing.expectEqualStrings(try std.fmt.allocPrint(a, "task_id: {s}\nagent: small\nstatus: done\n" ++
+        "worktree: {s}\nbranch: cx/again\ncommits: 0\nchanged files:\n  ?? v.txt\n  ?? w.txt\n\nsecond", .{ id, path }), (try r.results())[0]);
+    try r.h.tmp.dir.access(r.h.io, "repo/.worktrees/again/v.txt", .{});
+    r.runner.deinit();
+    // Turn three: the worktree was removed.
+    _ = try sh(r, "git worktree remove --force .worktrees/again && git branch -D cx/again");
+    const turn_three = try std.fmt.allocPrint(a, "{{\"tool_calls\":[{{\"name\":\"task\",\"args\":{{\"description\":\"Again\",\"prompt\":\"job-a three\",\"agent\":\"small\",\"task_id\":\"{s}\"}}}}]}}\n" ++
+        "{{\"text\":\"turn three done\"}}\n", .{id});
+    try r.h.tmp.dir.writeFile(r.h.io, .{ .sub_path = "script.jsonl", .data = try std.mem.concat(a, u8, &.{ turn_one, turn_two, turn_three }) });
+    r.h.history.clearRetainingCapacity();
+    const res = try agent.runTurn(try r.attach("build"), "and on");
+    try std.testing.expectEqual(agent.TurnResult.Status.done, res.status);
+    try std.testing.expectEqualStrings(try std.fmt.allocPrint(a, "the worktree of task {s} was removed; start a new task", .{id}), (try r.results())[0]);
+}
+
+test "M3b R32: a removal that fails keeps the worktree and says why" {
+    const r = try Rig.init("{\"tool_calls\":[" ++ treeCall("Lock", "job-k", "small") ++ "]}\n" ++
+        "{\"match\":\"job-k\",\"tool_calls\":[{\"name\":\"shell\",\"args\":{\"command\":\"git worktree lock .\"}}]}\n" ++
+        "{\"match\":\"job-k\",\"text\":\"locked\"}\n" ++
+        "{\"text\":\"all done\"}\n", 10);
+    defer r.deinit();
+    try gitRepo(r);
+    _ = try agent.runTurn(try r.attach("build"), "go");
+    const a = r.h.history_arena.allocator();
+    const path = try std.fs.path.join(a, &.{ r.h.root, ".worktrees", "lock" });
+    const got = (try r.results())[0];
+    errdefer std.debug.print("{s}\n", .{got});
+    try std.testing.expect(has(got, try std.fmt.allocPrint(a, "\nworktree: {s} (not removed: git worktree failed: fatal: cannot remove a locked working tree", .{path})));
+    try r.h.tmp.dir.access(r.h.io, "repo/.worktrees/lock", .{});
+}
+
+test "M3b R32, R34: worktree: true needs a git repository, and the turn goes on" {
+    const r = try Rig.init("{\"tool_calls\":[" ++ treeCall("Tree", "job-t", "small") ++ "]}\n" ++
+        "{\"text\":\"all done\"}\n", 10);
+    defer r.deinit();
+    try r.h.tmp.dir.deleteTree(r.h.io, "repo/.git");
+    const res = try agent.runTurn(try r.attach("build"), "go");
+    try std.testing.expectEqual(agent.TurnResult.Status.done, res.status);
+    try std.testing.expectEqualStrings(worktree_task.needs_repo_text, (try r.results())[0]);
+    // Refused before it had a session or a slot.
+    try std.testing.expectEqual(@as(usize, 0), r.runner.slots.order_len);
+}
+
+test "M3b R28, R32: four worktree tasks of one step get their own names and all go when they end together" {
+    const r = try Rig.init("{\"tool_calls\":[" ++ treeCall("Same", "job-s1", "small") ++ "," ++ treeCall("Same", "job-s2", "small") ++ "," ++
+        treeCall("Same", "job-s3", "small") ++ "," ++ treeCall("Same", "job-s4", "small") ++ "]}\n" ++
+        "{\"match\":\"job-s1\",\"text\":\"one\"}\n" ++
+        "{\"match\":\"job-s2\",\"text\":\"two\"}\n" ++
+        "{\"match\":\"job-s3\",\"text\":\"three\"}\n" ++
+        "{\"match\":\"job-s4\",\"text\":\"four\"}\n" ++
+        "{\"text\":\"all done\"}\n", 10);
+    defer r.deinit();
+    try gitRepo(r);
+    _ = try agent.runTurn(try r.attach("build"), "go");
+    const a = r.h.history_arena.allocator();
+    const got = try r.results();
+    try std.testing.expectEqual(@as(usize, 4), got.len);
+    // A child that ends early frees its name, so a later call may reuse `same`
+    // (R28 asks only that names be unique among worktrees that exist). The
+    // test therefore checks shape and cleanup, not which call got which name.
+    var seen: [4][]const u8 = undefined;
+    for (got, 0..) |res, i| {
+        errdefer std.debug.print("{s}\n", .{res});
+        // Each was removed: no `worktree:` line, no `not removed`.
+        try std.testing.expect(has(res, "\nstatus: done\n\n") and !has(res, "worktree:"));
+        const meta = (try r.h.store.childMeta(a, r.h.root, Rig.idOf(res))).?;
+        const n = meta.worktree;
+        try std.testing.expect(std.mem.eql(u8, n, "same") or
+            (std.mem.startsWith(u8, n, "same-") and n.len > "same-".len and
+                std.mem.indexOfNone(u8, n["same-".len..], "0123456789") == null));
+        seen[i] = n;
+    }
+    // While all four existed together their names were distinct: at least the
+    // first call's name is `same`.
+    try std.testing.expectEqualStrings("same", seen[0]);
+    try std.testing.expectEqualStrings("", try sh(r, "git branch --list 'cx/*'"));
+    try std.testing.expectEqualStrings("", try sh(r, "ls .worktrees"));
 }

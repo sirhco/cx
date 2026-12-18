@@ -212,8 +212,8 @@ test "M3b R24: the end line of a failed, a cancelled and a capped task; a refusa
     try T.expectEqualStrings("✗ task  Fix · general  (failed, 1.0 s)\n  ✓ glob  *\n  failed: HTTP 500 · 1 tool call · 1.0 s\n", try shown(a, try card(a, &store, "t1", .{ .name = "task", .arg = "Fix · general", .status = .failed, .elapsed_ms = 1000, .content = head ++ "status: failed\nerror: HTTP 500\n\nthe agent ended without a final message" }, 80)));
     try T.expectEqualStrings("– task  Fix · general  (cancelled, 1.0 s)\n  cancelled · 0 tool calls · 1.0 s\n", try shown(a, try card(a, &store, "none", .{ .name = "task", .arg = "Fix · general", .status = .cancelled, .elapsed_ms = 1000, .content = head ++ "status: cancelled\n\nx" }, 80)));
     try T.expectEqualStrings("✓ task  Fix · general  (1.0 s)\n  ✓ glob  *\n  step limit · 1 tool call · 1.0 s\n", try shown(a, try card(a, &store, "t1", .{ .name = "task", .arg = "Fix · general", .status = .ok, .elapsed_ms = 1000, .content = head ++ "status: step limit\n\nx" }, 80)));
-    const refused = try shown(a, try card(a, &store, "t9", .{ .name = "task", .arg = "", .status = .failed, .elapsed_ms = 0, .content = "worktrees are not supported yet" }, 80));
-    try T.expect(std.mem.indexOf(u8, refused, "worktrees are not supported yet") != null);
+    const refused = try shown(a, try card(a, &store, "t9", .{ .name = "task", .arg = "", .status = .failed, .elapsed_ms = 0, .content = "worktree: true needs a git repository" }, 80));
+    try T.expect(std.mem.indexOf(u8, refused, "worktree: true needs a git repository") != null);
 }
 
 test "M3b R24: a task's title and its child lines" {

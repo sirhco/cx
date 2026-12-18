@@ -14,7 +14,6 @@ pub const max_prompt_bytes = 64 * 1024;
 pub const max_shown_name_bytes = 64;
 
 pub const no_final_text = "the agent ended without a final message";
-pub const worktree_text = "worktrees are not supported yet";
 pub const too_many_text = std.fmt.comptimePrint("not run: more than {d} tasks in this turn; do the rest yourself or in the next turn", .{defs.max_tasks_per_turn});
 pub const description_text = "description must be 1 to 100 bytes after trimming";
 pub const prompt_text = "prompt must not be blank or over 64 KiB";
@@ -90,7 +89,6 @@ pub fn check(a: std.mem.Allocator, args_json: []const u8, set: *const discover.S
     args.description = try cleanDescription(a, args.description);
     if (args.description.len == 0 or args.description.len > max_description_bytes) return .{ .refused = description_text };
     if (chat.isBlank(args.prompt) or args.prompt.len > max_prompt_bytes) return .{ .refused = prompt_text };
-    if (args.worktree) return .{ .refused = worktree_text };
     const names = try namesText(a, set, parent);
     const shown = try shownName(a, args.agent);
     const child = set.get(args.agent) orelse
@@ -149,12 +147,14 @@ pub const Status = enum {
     }
 };
 
-/// R16: what the parent's model gets. `err`: for `failed`, redacted already. `final`: the child's
-/// last text; blank: `no_final_text`.
-pub fn resultText(a: std.mem.Allocator, id: []const u8, agent: []const u8, status: Status, err: []const u8, final: []const u8) error{OutOfMemory}![]const u8 {
+/// R16: what the parent's model gets. `err`: for `failed`, redacted already. `head`: more lines
+/// before the blank one, each ending in `\n` (M3b R32: the worktree's). `final`: the child's last
+/// text; blank: `no_final_text`.
+pub fn resultText(a: std.mem.Allocator, id: []const u8, agent: []const u8, status: Status, err: []const u8, head: []const u8, final: []const u8) error{OutOfMemory}![]const u8 {
     var out: std.ArrayList(u8) = .empty;
     try out.print(a, "task_id: {s}\nagent: {s}\nstatus: {s}\n", .{ id, agent, status.text() });
     if (status == .failed) try out.print(a, "error: {s}\n", .{err});
+    try out.appendSlice(a, head);
     try out.print(a, "\n{s}", .{if (chat.isBlank(final)) no_final_text else final});
     return out.items;
 }
@@ -226,7 +226,8 @@ test "M3b R15: what may start, and each refusal" {
     try expectChecked(&set, "build", "{\"description\":\"" ++ repeat("x", 101) ++ "\",\"prompt\":\"Look\",\"agent\":\"explore\"}", description_text);
     try expectChecked(&set, "build", "{\"description\":\"" ++ repeat("x", 100) ++ "\",\"prompt\":\"Look\",\"agent\":\"explore\"}", "ok explore [" ++ repeat("x", 100) ++ "]");
     try expectChecked(&set, "build", "{\"description\":\"d\",\"prompt\":\" \\n\",\"agent\":\"explore\"}", prompt_text);
-    try expectChecked(&set, "build", "{\"description\":\"d\",\"prompt\":\"Look\",\"agent\":\"explore\",\"worktree\":true}", worktree_text);
+    // M3b R32: the runner makes the worktree; the checks let it through.
+    try expectChecked(&set, "build", "{\"description\":\"d\",\"prompt\":\"Look\",\"agent\":\"explore\",\"worktree\":true}", "ok explore [d]");
     try expectChecked(&set, "build", "{\"description\":\"d\",\"prompt\":\"Look\",\"agent\":\"no\\npe\"}", "no agent named \"no pe\"; " ++ names);
     try expectChecked(&set, "build", "{\"description\":\"d\",\"prompt\":\"Look\",\"agent\":\"plan\"}", "agent \"plan\" cannot run as a task; " ++ names);
     try expectChecked(&set, "build", "{\"description\":\"d\",\"prompt\":\"Look\",\"agent\":\"title\"}", "agent \"title\" cannot run as a task; " ++ names);
@@ -276,10 +277,12 @@ test "M3b R16: the result for each status" {
     defer arena.deinit();
     const a = arena.allocator();
     const id = "0123456789abcdef0123";
-    try T.expectEqualStrings("task_id: " ++ id ++ "\nagent: explore\nstatus: done\n\nFound it.", try resultText(a, id, "explore", .done, "", "Found it."));
-    try T.expectEqualStrings("task_id: " ++ id ++ "\nagent: explore\nstatus: step limit\n\n" ++ no_final_text, try resultText(a, id, "explore", .step_limit, "", ""));
-    try T.expectEqualStrings("task_id: " ++ id ++ "\nagent: explore\nstatus: failed\nerror: HTTP 500\n\n" ++ no_final_text, try resultText(a, id, "explore", .failed, "HTTP 500", " \n"));
-    try T.expectEqualStrings("task_id: " ++ id ++ "\nagent: explore\nstatus: cancelled\n\npartial", try resultText(a, id, "explore", .cancelled, "", "partial"));
+    try T.expectEqualStrings("task_id: " ++ id ++ "\nagent: explore\nstatus: done\n\nFound it.", try resultText(a, id, "explore", .done, "", "", "Found it."));
+    try T.expectEqualStrings("task_id: " ++ id ++ "\nagent: explore\nstatus: step limit\n\n" ++ no_final_text, try resultText(a, id, "explore", .step_limit, "", "", ""));
+    try T.expectEqualStrings("task_id: " ++ id ++ "\nagent: explore\nstatus: failed\nerror: HTTP 500\n\n" ++ no_final_text, try resultText(a, id, "explore", .failed, "HTTP 500", "", " \n"));
+    try T.expectEqualStrings("task_id: " ++ id ++ "\nagent: explore\nstatus: cancelled\n\npartial", try resultText(a, id, "explore", .cancelled, "", "", "partial"));
+    // M3b R32: the worktree's lines come before the blank line.
+    try T.expectEqualStrings("task_id: " ++ id ++ "\nagent: explore\nstatus: failed\nerror: x\nworktree: /p/.worktrees/w\n\n" ++ no_final_text, try resultText(a, id, "explore", .failed, "x", "worktree: /p/.worktrees/w\n", ""));
     try T.expectEqual(chat.ToolStatus.ok, Status.done.toolStatus());
     try T.expectEqual(chat.ToolStatus.ok, Status.step_limit.toolStatus());
     try T.expectEqual(chat.ToolStatus.failed, Status.failed.toolStatus());
@@ -312,7 +315,6 @@ test "fuzz: task_args" {
                     try std.testing.expect(d.len >= 1 and d.len <= max_description_bytes);
                     for (d) |c| try std.testing.expect(c >= 0x20 and c != 0x7f);
                     try std.testing.expect(!chat.isBlank(o.args.prompt) and o.args.prompt.len <= max_prompt_bytes);
-                    try std.testing.expect(!o.args.worktree);
                     try std.testing.expect(o.child.mode == .subagent or o.child.mode == .all);
                 },
             }
