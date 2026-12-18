@@ -25,7 +25,8 @@ const max_blob_read: usize = 1 << 30;
 /// older versions. `parent`: for a child (M3b R17), the session whose `task` call made it.
 /// `worktree`, `worktree_path` and `worktree_id`: the name, folder and identity (its `cx-id`) of a
 /// task's worktree (M3b R32).
-pub const Meta = struct { id: []const u8, project_root: []const u8, created_ms: i64, updated_ms: i64, title: []const u8 = "", model: []const u8 = "", agent: []const u8 = "", parent: []const u8 = "", worktree: []const u8 = "", worktree_path: []const u8 = "", worktree_id: []const u8 = "" };
+/// `mode` (M3c R8): the permission mode `cx acp` last used for the session; empty when none.
+pub const Meta = struct { id: []const u8, project_root: []const u8, created_ms: i64, updated_ms: i64, title: []const u8 = "", model: []const u8 = "", agent: []const u8 = "", parent: []const u8 = "", worktree: []const u8 = "", worktree_path: []const u8 = "", worktree_id: []const u8 = "", mode: []const u8 = "" };
 
 /// One session in `Store.list`.
 pub const Summary = struct { id: []const u8, title: []const u8, updated_ms: i64 };
@@ -917,4 +918,27 @@ test "reopen drops a torn line longer than one scan chunk" {
     @memcpy(tail[0..head.len], head);
     @memset(tail[head.len..], 'x');
     try reopenWithTail(tail);
+}
+
+test "M3c R8: the meta keeps a mode, and a meta without one reads as empty" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(home);
+    var store = Store.init(gpa, io, home);
+    const s = try store.create("/a", "fake/m");
+    defer s.close();
+    try s.writeMeta(.{ .id = s.id, .project_root = "/a", .created_ms = 1, .updated_ms = 2, .model = "fake/m", .mode = "accept-edits" });
+    const meta_path = try std.fs.path.join(gpa, &.{ s.dir_path, "meta.json" });
+    defer gpa.free(meta_path);
+    const text = try std.Io.Dir.cwd().readFileAlloc(io, meta_path, gpa, .limited(1 << 16));
+    defer gpa.free(text);
+    const meta = try std.json.parseFromSlice(Meta, gpa, text, .{ .ignore_unknown_fields = true });
+    defer meta.deinit();
+    try std.testing.expectEqualStrings("accept-edits", meta.value.mode);
+    const old = try std.json.parseFromSlice(Meta, gpa, "{\"id\":\"x\",\"project_root\":\"/a\",\"created_ms\":1,\"updated_ms\":1}", .{ .ignore_unknown_fields = true });
+    defer old.deinit();
+    try std.testing.expectEqualStrings("", old.value.mode);
 }

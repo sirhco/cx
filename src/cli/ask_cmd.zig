@@ -375,7 +375,7 @@ pub fn execute(ctx: Ctx, a: AskArgs, out: *std.Io.Writer, err: *std.Io.Writer) !
         err.flush() catch {};
     }
 
-    if (!blocked and !waited_out) conv.updateMeta(model, chosen.agent.name, prompt) catch |e| {
+    if (!blocked and !waited_out) conv.updateMeta(model, chosen.agent.name, null, prompt) catch |e| {
         err.print("cx: warning: could not update the session meta: {t}\n", .{e}) catch {};
     };
     var id_buf: [20]u8 = undefined;

@@ -912,7 +912,7 @@ pub const Ui = struct {
 
     /// Without it the turn is still good, so a failure is only reported.
     pub fn updateMeta(conv: *runtime.Conversation, surface: agent.Surface, model: []const u8, agent_name: []const u8, prompt: []const u8) !void {
-        conv.updateMeta(model, agent_name, prompt) catch |e| {
+        conv.updateMeta(model, agent_name, null, prompt) catch |e| {
             if (e == error.Canceled) return e;
             var buf: [160]u8 = undefined;
             const text = std.fmt.bufPrint(&buf, "could not update the session's title and time: {t}", .{e}) catch "could not update the session's title and time";
