@@ -78,6 +78,7 @@ const sample =
     \\detached
     \\prunable gitdir file points to non-existent location
     \\
+    \\
 ;
 
 test "M3b R31: worktree list --porcelain" {
@@ -118,7 +119,13 @@ test "fuzz: git_worktree_list" {
             var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
             defer arena.deinit();
             const entries = try parse(arena.allocator(), bytes);
-            try std.testing.expect(entries.len <= max_entries);
+            // One entry for each line whose key is `worktree`, and none for any other.
+            var want: usize = 0;
+            var lines = std.mem.splitScalar(u8, bytes, '\n');
+            while (lines.next()) |l| {
+                if (std.mem.eql(u8, l, "worktree") or std.mem.startsWith(u8, l, "worktree ")) want += 1;
+            }
+            try std.testing.expectEqual(want, entries.len);
             const lo = @intFromPtr(bytes.ptr);
             for (entries) |e| for ([_][]const u8{ e.path, e.head, e.branch }) |s| {
                 // Each a piece of one line of the input.

@@ -50,9 +50,11 @@ pub fn candidate(buf: *[max_len]u8, base: []const u8, i: u32) []const u8 {
     return buf[0 .. keep.len + suffix.len];
 }
 
-/// Whether `name` could be one of R28's: 1 to 40 of `a-z0-9-`, without `-` at either end.
+/// Whether `name` could be one of R28's: 1 to 40 of `a-z0-9-`, without `-` at either end or two
+/// `-` in a row (`sanitize` joins runs, and `candidate` drops a `-` before its suffix's).
 pub fn valid(name: []const u8) bool {
     if (name.len == 0 or name.len > max_len or name[0] == '-' or name[name.len - 1] == '-') return false;
+    if (std.mem.indexOf(u8, name, "--") != null) return false;
     for (name) |c| switch (c) {
         'a'...'z', '0'...'9', '-' => {},
         else => return false,
@@ -90,5 +92,5 @@ test "M3b R28, R35: the suffix series stays within 40 characters" {
 
 test "M3b R28: valid names" {
     for ([_][]const u8{ "x", "fix-auth", "x-50", repeat("a", 40) }) |n| try std.testing.expect(valid(n));
-    for ([_][]const u8{ "", "-x", "x-", "X", "a b", "a/b", "..", repeat("a", 41) }) |n| try std.testing.expect(!valid(n));
+    for ([_][]const u8{ "", "-x", "x-", "X", "a b", "a/b", "..", "a--b", "x--2", repeat("a", 41) }) |n| try std.testing.expect(!valid(n));
 }

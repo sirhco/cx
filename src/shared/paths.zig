@@ -119,10 +119,16 @@ pub fn worktreeMain(arena: std.mem.Allocator, io: std.Io, real_root: []const u8)
 
 /// `path` is `folder` or inside it, by the text.
 pub fn below(path: []const u8, folder: []const u8) bool {
+    return under(path, folder) != null;
+}
+
+/// `path` from the slash after `folder` on; empty for the folder itself; null when `path` is not
+/// `folder` or inside it, by the text.
+pub fn under(path: []const u8, folder: []const u8) ?[]const u8 {
     const f = std.mem.trimEnd(u8, folder, "/");
-    if (!std.mem.startsWith(u8, path, f)) return false;
+    if (!std.mem.startsWith(u8, path, f)) return null;
     const rest = path[f.len..];
-    return rest.len == 0 or rest[0] == '/';
+    return if (rest.len == 0 or rest[0] == '/') rest else null;
 }
 
 pub fn projectHash(root: []const u8) [16]u8 {

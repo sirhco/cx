@@ -88,7 +88,10 @@ pub const Git = struct {
         };
         defer res.deinit(g.gpa);
         if (res.cancelled) return g.fail(try std.fmt.allocPrint(arena, "git {s} was cancelled", .{sub}));
-        if (res.timed_out) return g.fail(try std.fmt.allocPrint(arena, "git {s} took longer than {d} s", .{ sub, g.timeout_ms / 1000 }));
+        if (res.timed_out) return g.fail(if (g.timeout_ms < 1000)
+            try std.fmt.allocPrint(arena, "git {s} took longer than {d} ms", .{ sub, g.timeout_ms })
+        else
+            try std.fmt.allocPrint(arena, "git {s} took longer than {d} s", .{ sub, g.timeout_ms / 1000 }));
         if (res.stdout_cut) return g.fail(try std.fmt.allocPrint(arena, "git {s} wrote more than 1 MiB", .{sub}));
         const code = res.exit_code orelse return g.fail(try std.fmt.allocPrint(arena, "git {s} failed: it was stopped by a signal", .{sub}));
         if (std.mem.indexOfScalar(u8, ok, code) == null) {
@@ -129,12 +132,31 @@ fn find(arena: std.mem.Allocator, io: std.Io, path: []const u8) error{ OutOfMemo
     return null;
 }
 
-/// At most `max` bytes of `text`, not ending inside a UTF-8 sequence.
+/// At most `max` bytes of `text`, a `sanitize.visible` result: not ending inside a UTF-8 sequence
+/// or inside a written-out `\x1b` or `\u{202e}`.
 fn cut(text: []const u8, max: usize) []const u8 {
     if (text.len <= max) return text;
     var n = max;
     while (n > 0 and (text[n] & 0xc0) == 0x80) n -= 1;
+    // A written-out character is at most 10 bytes (`\u{10ffff}`): one that starts in the last 9
+    // and ends past the cut is left out whole.
+    var p = n -| 9;
+    while (p < n) : (p += 1) {
+        if (text[p] != '\\') continue;
+        const end = escapeEnd(text, p) orelse continue;
+        if (end > n) return text[0..p];
+        p = end - 1;
+    }
     return text[0..n];
+}
+
+/// Where the written-out character `\x..` or `\u{..}` at `p` ends; null when none starts there.
+fn escapeEnd(text: []const u8, p: usize) ?usize {
+    if (p + 1 >= text.len) return null;
+    if (text[p + 1] == 'x') return @min(p + 4, text.len);
+    if (text[p + 1] != 'u' or p + 2 >= text.len or text[p + 2] != '{') return null;
+    const close = std.mem.indexOfScalarPos(u8, text, p + 3, '}') orelse return null;
+    return if (close - p < 10) close + 1 else null;
 }
 
 fn has(hay: []const u8, needle: []const u8) bool {
@@ -230,4 +252,56 @@ test "M3b R30: git is looked for only in the clean PATH" {
     try std.testing.expectError(error.Failed, g.run(a, t.root, &.{"status"}, .read));
     try std.testing.expectEqualStrings("git was not found in PATH", g.why);
     try std.testing.expect(!t.exists("repo/bin/git.ran"));
+}
+
+test "M3b R30, R35: a cancel, a signal, a git that cannot start, and a time under 1 s" {
+    const t = try testing.TestRepo.init(false);
+    defer t.deinit();
+    const a = t.arena.allocator();
+    try fakeGit(t,
+        \\for a; do last=$a; done
+        \\case "$last" in
+        \\slow) /bin/sleep 5 ;;
+        \\killed) kill -9 $$ ;;
+        \\esac
+    );
+    var g = t.git();
+    var stop: std.atomic.Value(bool) = .init(true);
+    g.cancel = &stop;
+    try std.testing.expectError(error.Failed, g.run(a, t.root, &.{"slow"}, .read));
+    try std.testing.expectEqualStrings("git slow was cancelled", g.why);
+    try std.testing.expect(!g.exited);
+    g.cancel = null;
+    try std.testing.expectError(error.Failed, g.run(a, t.root, &.{"killed"}, .read));
+    try std.testing.expectEqualStrings("git killed failed: it was stopped by a signal", g.why);
+    try std.testing.expect(!g.exited);
+    g.timeout_ms = 300;
+    try std.testing.expectError(error.Failed, g.run(a, t.root, &.{"slow"}, .read));
+    try std.testing.expectEqualStrings("git slow took longer than 300 ms", g.why);
+    g.timeout_ms = default_timeout_ms;
+    // A `git` whose interpreter is missing: found, but it cannot start.
+    try t.tmp.dir.writeFile(std.testing.io, .{ .sub_path = "fake/git", .data = "#!/nonexistent/sh\n" });
+    try std.testing.expectError(error.Failed, g.run(a, t.root, &.{"status"}, .read));
+    try std.testing.expect(std.mem.startsWith(u8, g.why, "git status could not start: "));
+    try std.testing.expect(!g.exited);
+}
+
+const repeat = @import("fuzz_seed").repeat;
+
+test "M3b R30: a failure's reason is never cut inside a written-out character" {
+    // 197 bytes, then `\x1b`: a cut at 200 would end in `\x1`.
+    const shown = repeat("y", 197) ++ "\\x1b" ++ "z";
+    try std.testing.expectEqualStrings(repeat("y", 197), cut(shown, max_reason_bytes));
+    try std.testing.expectEqualStrings(repeat("y", 194) ++ "\\x1b" ++ "zz", cut(repeat("y", 194) ++ "\\x1b" ++ "zzz", max_reason_bytes));
+    try std.testing.expectEqualStrings(repeat("y", 195), cut(repeat("y", 195) ++ "\\u{202e}", max_reason_bytes));
+    try std.testing.expectEqualStrings(repeat("y", 191) ++ "\\u{202e}" ++ "z", cut(repeat("y", 191) ++ "\\u{202e}" ++ "zzz", max_reason_bytes));
+    try std.testing.expectEqualStrings(repeat("y", 200), cut(repeat("y", 201), max_reason_bytes));
+    // Through the runner: git's stderr has the control character itself.
+    const t = try testing.TestRepo.init(false);
+    defer t.deinit();
+    const a = t.arena.allocator();
+    try fakeGit(t, "/usr/bin/head -c 197 /dev/zero | /usr/bin/tr '\\000' y >&2; printf '\\033zz\\n' >&2; exit 1");
+    var g = t.git();
+    try std.testing.expectError(error.Failed, g.run(a, t.root, &.{"esc"}, .read));
+    try std.testing.expectEqualStrings("git esc failed: " ++ repeat("y", 197), g.why);
 }

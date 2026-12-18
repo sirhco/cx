@@ -213,13 +213,8 @@ fn onePath(pattern: []const u8, path: []const u8, at: Places, p: Target.Path, al
     return glob(pattern, if (anchored) rel[@min(1, rel.len)..] else rel, anchored, p, allow);
 }
 
-/// `path` from the slash after `folder` on; empty for the folder itself.
-pub fn below(path: []const u8, folder: []const u8) ?[]const u8 {
-    const f = std.mem.trimEnd(u8, folder, "/");
-    if (!std.mem.startsWith(u8, path, f)) return null;
-    const rest = path[f.len..];
-    return if (rest.len == 0 or rest[0] == '/') rest else null;
-}
+/// `path` from the slash after `folder` on; empty for the folder itself (`shared.paths.under`).
+pub const below = @import("../shared/shared.zig").paths.under;
 
 /// As in `.gitignore`: what matches a folder matches all that is in it, a pattern without a
 /// slash matches a name at any depth, and one with a slash at its end only folders.
