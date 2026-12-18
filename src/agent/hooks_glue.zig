@@ -256,7 +256,8 @@ pub fn firstLine(text: []const u8) []const u8 {
 /// The `question` tool's asker: it notifies (R23), then asks as the surface's own does.
 pub fn asker(t: *Turn) ?tools.Asker {
     const inner = t.surface.asker orelse return null;
-    return if (active(t)) .{ .ctx = t, .askFn = askNotified } else inner;
+    // M3c R11: the wrapper takes typed answers only if the asker it wraps does.
+    return if (active(t)) .{ .ctx = t, .askFn = askNotified, .free_text = inner.free_text } else inner;
 }
 
 fn askNotified(ctx_: *anyopaque, question: []const u8, options: []const []const u8) anyerror![]const u8 {

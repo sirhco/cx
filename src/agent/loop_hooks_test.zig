@@ -274,6 +274,24 @@ test "M2c R23: Notification fires for the question tool with the question's firs
     try expectHas(try h.sessionLog(), "\"content\":\"A\"");
 }
 
+test "M3c R11: with hooks active, the question tool's asker keeps the surface's free_text" {
+    const h = try LoopHarness.init(ok3, 10, &.{});
+    defer h.deinit();
+    try h.addHook(.Notification, "", "true\n", false);
+    const Never = struct {
+        fn ask(_: *anyopaque, _: []const u8, _: []const []const u8) anyerror![]const u8 {
+            return "";
+        }
+    };
+    var dummy: u8 = 0;
+    h.surface_state.asker = .{ .ctx = &dummy, .askFn = Never.ask, .free_text = false };
+    const t = h.turn();
+    try std.testing.expect(hooks_glue.active(t));
+    try std.testing.expect(!hooks_glue.asker(t).?.free_text);
+    h.surface_state.asker.?.free_text = true;
+    try std.testing.expect(hooks_glue.asker(h.turn()).?.free_text);
+}
+
 test "M2c R14, R24: hooks that fail or crash never fail a turn" {
     const h = try LoopHarness.init(ok3, 10, &.{});
     defer h.deinit();
