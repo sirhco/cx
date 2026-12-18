@@ -51,7 +51,7 @@ fn find(a: std.mem.Allocator, io: std.Io, real_root: []const u8) !?[]const u8 {
         break :dir c;
     } else dir: {
         // Not any folder that a `.git` file names.
-        if (permissions.patterns.below(git_dir, real_root) == null) return null;
+        if (!shared.paths.below(git_dir, real_root)) return null;
         break :dir git_dir;
     };
 
@@ -113,7 +113,7 @@ fn ownFiles(a: std.mem.Allocator, io: std.Io, common: []const u8) !bool {
                 .file, .unix_domain_socket => {},
                 // git shows nothing of an object that does not have the content that its name says.
                 // The user's filter for LFS writes to `lfs/tmp` and `lfs/objects/ab/cd`.
-                .directory => if (if (permissions.patterns.below(folder, "lfs")) |in|
+                .directory => if (if (shared.paths.under(folder, "lfs")) |in|
                     (in.len == 0 and std.mem.eql(u8, e.name, "objects")) or std.mem.eql(u8, in, "/objects")
                 else
                     !(objects and e.name.len == 2)) try folders.append(a, try std.fs.path.join(a, &.{ folder, e.name })),
@@ -200,6 +200,24 @@ test "R13: repositories in which git starts nothing" {
     // git follows the link before the `..`, to settings that start a program.
     try r.sh("cp -R .git ../deep && mkdir ../deep/er && git config -f ../deep/config core.fsmonitor x && ln -s ../../deep/er .git/x && echo x/.. > .git/commondir");
     try std.testing.expectEqual(null, try check(ctx, root));
+}
+
+test "M3b R30: checkAt, the safety check that vcs gets, without a Context" {
+    const r = try Repo.init();
+    defer r.deinit();
+    const io = std.testing.io;
+    const root = try std.fs.path.join(r.a, &.{ r.t.base, "repo" });
+    try std.testing.expectEqualStrings(try std.fs.path.join(r.a, &.{ root, ".git" }), (try checkAt(r.a, io, root)).?);
+    // A linked worktree: its own git folder.
+    try r.sh("git worktree add -q ../tree");
+    const tree = try std.fs.path.join(r.a, &.{ r.t.base, "tree" });
+    try std.testing.expectEqualStrings(try std.fs.path.join(r.a, &.{ root, ".git/worktrees/tree" }), (try checkAt(r.a, io, tree)).?);
+    // No repository: nothing to tell, so null.
+    try std.testing.expectEqual(null, try checkAt(r.a, io, r.t.base));
+    // A setting that starts a program.
+    try r.sh("git config core.sshCommand x");
+    try std.testing.expectEqual(null, try checkAt(r.a, io, root));
+    try std.testing.expectEqual(null, try checkAt(r.a, io, tree));
 }
 
 fn runs(r: Repo, git_dir: ?[]const u8, line: []const u8) ![]const u8 {

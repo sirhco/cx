@@ -185,3 +185,15 @@ test "M3b R33: outside a git repository" {
         try std.testing.expectEqualStrings("", r.out);
     }
 }
+
+test "M3b R31, R33: list shows a worktree whose folder is gone as missing" {
+    const t = try vcs.testing.TestRepo.init(true);
+    defer t.deinit();
+    const a = t.arena.allocator();
+    const gone = try t.path("repo/.worktrees/gone");
+    try std.testing.expectEqual(@as(u8, 0), (try runCmd(a, &t.env, t.root, &.{ "create", "gone" })).code);
+    try t.sh(t.root, "rm -rf .worktrees/gone");
+    const listed = try runCmd(a, &t.env, t.root, &.{"list"});
+    try std.testing.expectEqual(@as(u8, 0), listed.code);
+    try std.testing.expectEqualStrings(try std.fmt.allocPrint(a, "gone  cx/gone  {s}  missing\n", .{gone}), listed.out);
+}
