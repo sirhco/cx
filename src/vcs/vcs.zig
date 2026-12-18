@@ -5,6 +5,12 @@ const std = @import("std");
 pub const names = @import("names.zig");
 pub const git = @import("git.zig");
 pub const porcelain = @import("porcelain.zig");
+pub const worktrees = @import("worktrees.zig");
+pub const Worktrees = worktrees.Worktrees;
+pub const Made = worktrees.Made;
+pub const Listed = worktrees.Listed;
+pub const State = worktrees.State;
+pub const Changes = worktrees.Changes;
 /// Temp repositories, for tests here and in `cli` and `subagent`.
 pub const testing = @import("testing.zig");
 pub const Git = git.Git;
@@ -18,5 +24,7 @@ test {
     _ = @import("names.zig");
     _ = @import("git.zig");
     _ = @import("porcelain.zig");
+    _ = @import("worktrees.zig");
+    _ = @import("worktrees_test.zig");
     _ = @import("testing.zig");
 }

@@ -1,0 +1,173 @@
+//! M3b R28–R31 against temp repositories (`vcs.testing`): create, list, changes and remove, from
+//! the main folder and from inside a worktree.
+const std = @import("std");
+const git_mod = @import("git.zig");
+const worktrees = @import("worktrees.zig");
+const testing = @import("testing.zig");
+const Worktrees = worktrees.Worktrees;
+const TestRepo = testing.TestRepo;
+const io = std.testing.io;
+
+fn has(hay: []const u8, needle: []const u8) bool {
+    return std.mem.indexOf(u8, hay, needle) != null;
+}
+
+test "M3b R28, R29: create makes cx/<name> in the main folder's .worktrees, records its base, and excludes the folder once" {
+    const t = try TestRepo.init(true);
+    defer t.deinit();
+    var g = t.git();
+    var w = try Worktrees.open(t.arena.allocator(), &g, t.root);
+    try std.testing.expectEqualStrings(t.root, w.main);
+    const made = try w.create("Fix Auth!!");
+    try std.testing.expectEqualStrings("fix-auth", made.name);
+    try std.testing.expectEqualStrings(try t.path("repo/.worktrees/fix-auth"), made.path);
+    try std.testing.expectEqualStrings("cx/fix-auth", made.branch);
+    try std.testing.expect(!made.dirty_source);
+    try std.testing.expectEqualStrings("cx/fix-auth\n", try t.shOut(made.path, "git branch --show-current"));
+    try std.testing.expectEqualStrings(try t.shOut(t.root, "git rev-parse HEAD"), try t.read("repo/.git/worktrees/fix-auth/cx-base"));
+    // R31: clean right after create, by its base.
+    const listed = try w.list();
+    try std.testing.expectEqual(@as(usize, 1), listed.len);
+    try std.testing.expectEqual(worktrees.State.clean, listed[0].state);
+    try std.testing.expectEqualStrings("fix-auth-2", (try w.create("fix auth")).name);
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, try t.read("repo/.git/info/exclude"), "/.worktrees/\n"));
+    try std.testing.expect(!t.exists("repo/.gitignore"));
+    // The main folder stays clean: `.worktrees` is excluded.
+    try std.testing.expectEqualStrings("", try t.shOut(t.root, "git status --porcelain=v1"));
+    // A folder with changes is told.
+    try t.sh(t.root, "echo two > a");
+    try std.testing.expect((try w.create("x")).dirty_source);
+}
+
+test "M3b R28, R35: a taken folder of any kind or a taken branch moves to the next name; the 51st fails" {
+    const t = try TestRepo.init(true);
+    defer t.deinit();
+    try t.sh(t.root, "mkdir .worktrees && touch .worktrees/x && ln -s nowhere .worktrees/x-2 && for i in $(seq 3 25); do mkdir .worktrees/x-$i; done && for i in $(seq 26 50); do git branch cx/x-$i; done");
+    var g = t.git();
+    var w = try Worktrees.open(t.arena.allocator(), &g, t.root);
+    try std.testing.expectError(error.Failed, w.create("x"));
+    try std.testing.expectEqualStrings("no free worktree name: x and x-2 to x-50 are taken", g.why);
+    try t.sh(t.root, "rmdir .worktrees/x-7");
+    try std.testing.expectEqualStrings("x-7", (try w.create("X")).name);
+    // None of what was there is listed: only the one cx made.
+    const listed = try w.list();
+    try std.testing.expectEqual(@as(usize, 1), listed.len);
+    try std.testing.expectEqualStrings("x-7", listed[0].name);
+}
+
+test "M3b R31: only cx worktrees directly in .worktrees are listed or removed" {
+    const t = try TestRepo.init(true);
+    defer t.deinit();
+    const a = t.arena.allocator();
+    var g = t.git();
+    var w = try Worktrees.open(a, &g, t.root);
+    _ = try w.create("mine");
+    try t.sh(t.root, "mkdir -p .worktrees/notes && git worktree add -q -b feature/x .worktrees/feat && git worktree add -q -b cx/out ../out && git worktree add -q -b cx/other .worktrees/renamed");
+    const listed = try w.list();
+    try std.testing.expectEqual(@as(usize, 1), listed.len);
+    try std.testing.expectEqualStrings("mine", listed[0].name);
+    try std.testing.expectEqualStrings("cx/mine", listed[0].branch);
+    for ([_][]const u8{ "feat", "out", "renamed", "notes", "other" }) |n| {
+        try std.testing.expectError(error.Failed, w.remove(n, true));
+        try std.testing.expectEqualStrings(try std.fmt.allocPrint(a, "no cx worktree named {s}", .{n}), g.why);
+    }
+    for ([_][]const u8{ "repo/.worktrees/feat", "out", "repo/.worktrees/renamed", "repo/.worktrees/notes" }) |p| try std.testing.expect(t.exists(p));
+}
+
+test "M3b R31: changes counts files and new commits from the base; remove refuses them without --force" {
+    const t = try TestRepo.init(true);
+    defer t.deinit();
+    var g = t.git();
+    var w = try Worktrees.open(t.arena.allocator(), &g, t.root);
+    const b = try w.create("b");
+    try t.sh(b.path, "echo x > new.txt");
+    var ch = try w.changes("b");
+    try std.testing.expectEqual(@as(usize, 1), ch.files.len);
+    try std.testing.expectEqualStrings("?? new.txt", ch.files[0]);
+    try std.testing.expectEqual(@as(u64, 0), ch.commits);
+    try std.testing.expectEqual(worktrees.State.changes, (try w.list())[0].state);
+    try std.testing.expectError(error.Failed, w.remove("b", false));
+    try std.testing.expectEqualStrings("worktree b has 1 changed files and 0 new commits; pass --force to remove it", g.why);
+    // A new commit after create counts 1 from `cx-base`.
+    try t.sh(b.path, "git add new.txt && " ++ testing.commit ++ " -m two");
+    ch = try w.changes("b");
+    try std.testing.expectEqual(@as(usize, 0), ch.files.len);
+    try std.testing.expectEqual(@as(u64, 1), ch.commits);
+    try std.testing.expectError(error.Failed, w.remove("b", false));
+    try std.testing.expectEqualStrings("worktree b has 0 changed files and 1 new commits; pass --force to remove it", g.why);
+    // Without a base: the commits that no other local branch has.
+    try t.sh(t.root, "rm .git/worktrees/b/cx-base");
+    try std.testing.expectEqual(@as(u64, 1), (try w.changes("b")).commits);
+    try t.sh(t.root, "git branch keep cx/b");
+    try std.testing.expectEqual(@as(u64, 0), (try w.changes("b")).commits);
+    try t.sh(t.root, "git branch -D keep");
+    try w.remove("b", true);
+    try std.testing.expect(!t.exists("repo/.worktrees/b"));
+    try std.testing.expectEqualStrings("", try t.shOut(t.root, "git branch --list cx/b"));
+    // A clean one goes without --force.
+    _ = try w.create("c");
+    try w.remove("c", false);
+    try std.testing.expectEqual(@as(usize, 0), (try w.list()).len);
+    try std.testing.expectError(error.Failed, w.changes("c"));
+    try std.testing.expectEqualStrings("no cx worktree named c", g.why);
+}
+
+test "M3b R31: removing a missing worktree deletes only its own entry" {
+    const t = try TestRepo.init(true);
+    defer t.deinit();
+    var g = t.git();
+    var w = try Worktrees.open(t.arena.allocator(), &g, t.root);
+    _ = try w.create("m");
+    try t.sh(t.root, "git worktree add -q -b other ../other && rm -rf .worktrees/m ../other");
+    const listed = try w.list();
+    try std.testing.expectEqual(@as(usize, 1), listed.len);
+    try std.testing.expectEqual(worktrees.State.missing, listed[0].state);
+    try w.remove("m", false);
+    const left = try t.shOut(t.root, "git worktree list --porcelain");
+    try std.testing.expect(has(left, "/other\n") and !has(left, "/repo/.worktrees/m\n"));
+    try std.testing.expect(!t.exists("repo/.git/worktrees/m"));
+    try std.testing.expectEqualStrings("", try t.shOut(t.root, "git branch --list cx/m"));
+}
+
+test "M3b R29: from inside a worktree, create and list use the main folder's .worktrees" {
+    const t = try TestRepo.init(true);
+    defer t.deinit();
+    var g = t.git();
+    var w = try Worktrees.open(t.arena.allocator(), &g, t.root);
+    const x = try w.create("x");
+    var inside = try Worktrees.open(t.arena.allocator(), &g, x.path);
+    try std.testing.expectEqualStrings(t.root, inside.main);
+    try std.testing.expectEqualStrings(try t.path("repo/.worktrees/y"), (try inside.create("y")).path);
+    const listed = try inside.list();
+    try std.testing.expectEqual(@as(usize, 2), listed.len);
+    try std.testing.expectEqualStrings("x", listed[0].name);
+    try std.testing.expectEqualStrings("y", listed[1].name);
+    try std.testing.expect(!t.exists("repo/.worktrees/x/.worktrees"));
+}
+
+test "M3b R29: no commit yet, and no repository" {
+    const t = try TestRepo.init(false);
+    defer t.deinit();
+    var g = t.git();
+    var w = try Worktrees.open(t.arena.allocator(), &g, t.root);
+    try std.testing.expectError(error.Failed, w.create("x"));
+    try std.testing.expectEqualStrings(worktrees.no_commit_text, g.why);
+    try std.testing.expectError(error.NotARepository, Worktrees.open(t.arena.allocator(), &g, t.base));
+    try std.testing.expectEqualStrings(git_mod.not_a_repository_text, g.why);
+}
+
+test "M3b R30: hooks never run" {
+    const t = try TestRepo.init(true);
+    defer t.deinit();
+    const a = t.arena.allocator();
+    try t.tmp.dir.createDirPath(io, "repo/.git/hooks");
+    try t.tmp.dir.writeFile(io, .{ .sub_path = "repo/.git/hooks/post-checkout", .data = try std.fmt.allocPrint(a, "#!/bin/sh\n/usr/bin/touch '{s}'\n", .{try t.path("hook-ran")}) });
+    try t.sh(t.root, "chmod +x .git/hooks/post-checkout");
+    var g = t.git();
+    var w = try Worktrees.open(a, &g, t.root);
+    _ = try w.create("h");
+    try std.testing.expect(!t.exists("hook-ran"));
+    // The same hook runs for a git without cx's settings.
+    try t.sh(t.root, "git worktree add -q -b plain ../plain");
+    try std.testing.expect(t.exists("hook-ran"));
+}
