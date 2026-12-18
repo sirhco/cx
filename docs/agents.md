@@ -119,7 +119,7 @@ A primary agent that may start a subagent is offered the `task` tool. Its descri
 | `prompt` | the whole task, up to 64 KiB; the child sees nothing else of the conversation |
 | `agent` | the agent that runs it; the parent agent's `tools` decide which it may start (`task(explore)`) |
 | `task_id` | optional: an earlier task of the same agent in this session, to go on with it |
-| `worktree` | `true` is refused for now: `worktrees are not supported yet` |
+| `worktree` | optional: `true` runs the child in a git worktree of its own (see [Worktrees](#worktrees)) |
 
 The model gets one result per call:
 
@@ -128,6 +128,7 @@ task_id: <id>
 agent: explore
 status: done | cancelled | step limit | failed
 error: <reason>          (only when failed)
+worktree: <path>         (only for a worktree that stays; see Worktrees)
 
 <the child's last message>
 ```
@@ -146,15 +147,51 @@ A child is offered only the tools both agents allow, never `task`, and nothing t
 
 The `task` calls that follow one another in a model step run together, at most 4 at once; the rest wait and start in the order the model wrote them. Their results come back in that order too. Other calls of the step run before or after the tasks, never at the same time: a call between two tasks waits for the first, and the second waits for it. Esc, Ctrl-C and SIGINT stop every child: running ones end `cancelled`, waiting ones never start, and each child's log ends with a cancelled turn.
 
+### Worktrees
+
+With `worktree: true`, cx makes a git worktree for the task before it starts: the folder `.worktrees/<name>` in the repository's main folder, on a new branch `cx/<name>` from the last commit of the folder cx runs in. The name comes from the description: lower case, `a-z`, `0-9` and `-`, at most 40 characters, `task` when nothing is left. When the folder or the branch is taken, cx tries `<name>-2` up to `<name>-50`. cx adds `/.worktrees/` to `.git/info/exclude` (never to `.gitignore`), and leaves anything else in `.worktrees` alone.
+
+The child works in the worktree: it is the child's project folder for its tools, its prompt, its hooks and its permissions. A file of your main folder is outside that project for the child, so reading or changing it asks as for any folder outside the project.
+
+When the child ends, cx looks at the worktree. When the child changed no file and made no commit, cx removes the worktree and its branch. Otherwise the worktree stays, and the result says what is in it:
+
+```
+worktree: /path/to/repo/.worktrees/fix-auth
+branch: cx/fix-auth
+commits: 1
+changed files:
+  M src/auth.zig
+  ?? src/auth_test.zig
+```
+
+At most 50 files are listed, then `… N more`. When your folder had changes that were not committed, the result starts with a warning (`warning: the task started from the last commit; the uncommitted changes of <folder> are not in its worktree`). When cx cannot remove an empty worktree, the result says `worktree: <path> (not removed: <why>)`.
+
+A `task_id` call goes on in the task's worktree, with or without `worktree`. When that worktree was removed, the call fails: `the worktree of task <id> was removed; start a new task`.
+
+Before every git command cx runs the same check as auto mode's for git: a repository whose config could start a program (hooks, filters, `core.sshCommand`, `core.fsmonitor` and other keys) or that cx cannot read is refused with that check's message. Git runs with hooks off, without prompts, without fetching, with a `PATH` that leaves out the project, and with at most 30 s and 1 MiB of output per command. `worktree: true` outside a git repository fails with `worktree: true needs a git repository`; in a repository without a commit, with `the repository has no commit yet; a worktree needs one`.
+
 ### Limits
 
-4 children at once, 32 tasks per turn, a 64 KiB prompt, a 100-byte description, 20 earlier ids listed in a `task_id` error, and 20 child lines per card in the UI.
+4 children at once, 32 tasks per turn, a 64 KiB prompt, a 100-byte description, 20 earlier ids listed in a `task_id` error, 20 child lines per card in the UI, 50 changed files in a result, worktree names of 40 characters and 50 tries, and 30 s and 1 MiB of output per git command.
 
 ### What to keep in mind
 
 - An approval given in a child counts for the parent (see above).
 - A project agent's description is in the `task` tool's description, and its prompt steers the child, even though cx frames it as data; its `model` may choose a costlier configured model. `cx agent list` shows where each agent comes from and its model.
 - The model writes each child's prompt. A child knows only that prompt, not your conversation.
+- Your own global git config (for example a Git LFS filter) still runs in worktree commands, as in your own shell. The safety check refuses many real repositories, for config keys it does not know; worktrees are then unavailable there, with its message.
+- An approval you give a worktree child for "every edit in the project" also counts for the parent, in your main folder.
+- Kept worktrees take disk space until you run `cx worktree remove`.
+
+## `cx worktree`
+
+```
+cx worktree list
+cx worktree create [name]
+cx worktree remove <name> [--force]
+```
+
+`list` shows cx's worktrees of the repository you are in (also from inside one of them): its name, branch, folder and state, `changes`, `clean` or `missing` (the folder is gone). Worktrees that cx did not make, and any other folder in `.worktrees`, are not listed. `create` makes one as a task would (`task` when no name is given) and prints its folder. `remove` removes a worktree and its branch; with changed files or new commits it refuses unless you pass `--force`. Outside a git repository each prints `cx: not in a git repository`. Kept worktrees stay until you remove them.
 
 ## The title agent
 

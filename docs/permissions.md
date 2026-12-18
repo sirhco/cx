@@ -150,7 +150,7 @@ An agent (see [Agents](agents.md)) may have "ask" and "deny" rules, in the same 
 
 ### Children of a task
 
-A child started by the `task` tool is judged with everything the parent is (your mode, rules, approvals, the project's rules) plus the rules of both the parent's agent and its own; the stricter answer wins. It is offered only the tools both agents allow, and none that a rule without a pattern of either agent denies. Its questions carry its label (`explore · Find auth code: Allow shell?`). An approval you give it counts for the parent too. In `cx ask`, its question denies the call and `cx ask` exits 2, unless `--yes`. See [Agents](agents.md#tasks).
+A child started by the `task` tool is judged with everything the parent is (your mode, rules, approvals, the project's rules) plus the rules of both the parent's agent and its own; the stricter answer wins. It is offered only the tools both agents allow, and none that a rule without a pattern of either agent denies. Its questions carry its label (`explore · Find auth code: Allow shell?`). An approval you give it counts for the parent too. In `cx ask`, its question denies the call and `cx ask` exits 2, unless `--yes`. A child with `worktree: true` has its worktree as its project: patterns and "inside the project" count from the worktree, and your main folder is outside it. See [Agents](agents.md#tasks).
 
 ### Rules of a project
 

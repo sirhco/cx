@@ -78,3 +78,42 @@ test "M3b R33: a wrong argument prints the usage" {
         try std.testing.expectEqualStrings("usage: cx worktree list | create [name] | remove <name> [--force]\n", r.stderr);
     }
 }
+
+inline fn treeTask(comptime description: []const u8, comptime prompt: []const u8) []const u8 {
+    return "{\"name\":\"task\",\"args\":{\"description\":\"" ++ description ++ "\",\"prompt\":\"" ++ prompt ++ "\",\"agent\":\"general\",\"worktree\":true}}";
+}
+
+test "M3b R32: a worktree task that changed nothing leaves no worktree and no branch" {
+    const p = try H.Project.init("{\"tool_calls\":[" ++ treeTask("Look", "job-l") ++ "]}\n" ++
+        "{\"match\":\"job-l\",\"text\":\"nothing to do\"}\n" ++
+        "{\"text\":\"parent done\"}\n");
+    defer p.deinit();
+    try gitRepo(p);
+    const r = try p.run(&.{ "ask", "go" }, null);
+    try std.testing.expectEqual(@as(u8, 0), r.code);
+    try expect(contains(r.stdout, "parent done"));
+    try expect(contains(try p.fakeLog(), "status: done"));
+    try expect(!try p.fileExists(".worktrees/look"));
+    try std.testing.expectEqualStrings("", (try p.runRaw(&.{ "git", "branch", "--list", "cx/look" })).stdout);
+    try std.testing.expectEqualStrings("no cx worktrees\n", (try p.run(&.{ "worktree", "list" }, null)).stdout);
+}
+
+test "M3b R32: a worktree task that wrote a file keeps its worktree and says what is in it" {
+    const p = try H.Project.init("{\"tool_calls\":[" ++ treeTask("Write", "job-w") ++ "]}\n" ++
+        "{\"match\":\"job-w\",\"tool_calls\":[{\"name\":\"write\",\"args\":{\"path\":\"w.txt\",\"content\":\"x\"}}]}\n" ++
+        "{\"match\":\"job-w\",\"text\":\"wrote it\"}\n" ++
+        "{\"text\":\"parent done\"}\n");
+    defer p.deinit();
+    try gitRepo(p);
+    const r = try p.run(&.{ "ask", "--yes", "go" }, null);
+    try std.testing.expectEqual(@as(u8, 0), r.code);
+    const log = try p.fakeLog();
+    // The fake log cuts a tool result short, so only its first lines are there.
+    try expect(contains(log, "status: done\\nworktree: "));
+    try std.testing.expectEqualStrings("+ cx/write\n", (try p.runRaw(&.{ "git", "branch", "--list", "cx/write" })).stdout);
+    try std.testing.expectEqualStrings("?? w.txt\n", (try p.runRaw(&.{ "git", "-C", ".worktrees/write", "status", "--porcelain" })).stdout);
+    try expect(try p.fileExists(".worktrees/write/w.txt"));
+    try expect(!try p.fileExists("w.txt"));
+    const listed = try p.run(&.{ "worktree", "list" }, null);
+    try expect(contains(listed.stdout, "write  cx/write  ") and contains(listed.stdout, "  changes\n"));
+}
