@@ -96,6 +96,8 @@ pub const question: Tool = .{
 };
 
 pub const no_user_message = "no interactive user is available; proceed using your best judgment without the user's input";
+/// M3c R11: a question without choices, where only choices can be answered.
+pub const no_free_text_message = "this editor cannot take a typed answer; ask in your reply instead";
 
 const QuestionArgs = struct {
     question: []const u8,
@@ -116,6 +118,7 @@ fn runQuestion(ctx: *Context, args: std.json.Value) anyerror!Output {
             return tool.invalid(ctx, "invalid arguments: options[{d}] is longer than {d} bytes", .{ i, max_option_bytes });
     }
     const asker = ctx.asker orelse return .{ .text = no_user_message, .status = .failed };
+    if (!asker.free_text and options.len == 0) return .{ .text = no_free_text_message, .status = .failed };
     const answer = try asker.ask(a.question, options);
     // An allocator's lock may wait and so use up a cancel, which the turn has to see.
     const was = ctx.io.swapCancelProtection(.blocked);
@@ -459,4 +462,23 @@ test "concurrent todo calls each see a whole list, never a mix" {
     try std.testing.expectEqual(@as(u32, 0), bad.load(.monotonic));
     const n = t.todos.items.items.len;
     try std.testing.expect(n == max_todos or n == max_todos - 1);
+}
+
+test "M3c R11: an asker without typed answers fails a question without choices and is never asked" {
+    const shared = @import("../shared/shared.zig");
+    const TestEnv = @import("registry.zig").TestEnv;
+    const Registry = @import("registry.zig").Registry;
+    const t = try TestEnv.init(1024);
+    defer t.deinit();
+    var fake: FakeAsker = .{ .got_options = 99 };
+    t.ctx.asker = .{ .ctx = &fake, .askFn = FakeAsker.ask, .free_text = false };
+    const reg = Registry.init(&list);
+    const r = reg.execute(&t.ctx, .{ .id = "1", .name = "question", .args_json = "{\"question\":\"which?\"}" });
+    try std.testing.expectEqual(shared.chat.ToolStatus.failed, r.status);
+    try std.testing.expect(std.mem.indexOf(u8, r.content, no_free_text_message) != null);
+    // Not asked: the asker would have set the count.
+    try std.testing.expectEqual(@as(usize, 99), fake.got_options);
+    const with = reg.execute(&t.ctx, .{ .id = "2", .name = "question", .args_json = "{\"question\":\"which?\",\"options\":[\"one\",\"two\"]}" });
+    try std.testing.expectEqual(shared.chat.ToolStatus.ok, with.status);
+    try std.testing.expectEqualStrings("the second", with.content);
 }

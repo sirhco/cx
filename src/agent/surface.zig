@@ -31,6 +31,8 @@ pub const Ask = struct {
     project: ?[]const u8 = null,
     /// M3b R23: for a child's call, `<agent> · <description>: `, shown before the question.
     label: []const u8 = "",
+    /// M3c R6: for a child's call, the id of the parent's `task` call that runs it; else empty.
+    task_id: []const u8 = "",
 };
 
 /// What a compaction did (M2b R21). Valid during the call.

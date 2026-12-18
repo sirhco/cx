@@ -55,11 +55,16 @@ pub const RecordingSurface = struct {
     children: std.atomic.Value(u32) = .init(0),
     last_label: [128]u8 = undefined,
     last_label_len: usize = 0,
+    last_task_id: [64]u8 = undefined,
+    last_task_id_len: usize = 0,
     pub fn onChild(ctx: *anyopaque, _: []const u8, _: chat.ToolCall, _: chat.ToolStatus) void {
         _ = of(ctx).children.fetchAdd(1, .monotonic);
     }
     pub fn label(self: *const RecordingSurface) []const u8 {
         return self.last_label[0..self.last_label_len];
+    }
+    pub fn taskId(self: *const RecordingSurface) []const u8 {
+        return self.last_task_id[0..self.last_task_id_len];
     }
     pub fn onCompacting(ctx: *anyopaque) void {
         of(ctx).compactings += 1;
@@ -133,6 +138,8 @@ pub const RecordingSurface = struct {
         of(ctx).offered = q.session != null or q.project != null;
         of(ctx).last_label_len = @min(q.label.len, of(ctx).last_label.len);
         @memcpy(of(ctx).last_label[0..of(ctx).last_label_len], q.label[0..of(ctx).last_label_len]);
+        of(ctx).last_task_id_len = @min(q.task_id.len, of(ctx).last_task_id.len);
+        @memcpy(of(ctx).last_task_id[0..of(ctx).last_task_id_len], q.task_id[0..of(ctx).last_task_id_len]);
         of(ctx).asked_name_len = @min(q.call.name.len, of(ctx).asked_name.len);
         @memcpy(of(ctx).asked_name[0..of(ctx).asked_name_len], q.call.name[0..of(ctx).asked_name_len]);
         if (of(ctx).ask_delay_ms > 0) std.testing.io.sleep(.fromMilliseconds(@intCast(of(ctx).ask_delay_ms)), .awake) catch {};

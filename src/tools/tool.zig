@@ -22,6 +22,9 @@ pub const Offered = @import("offered.zig").Offered;
 pub const Asker = struct {
     ctx: *anyopaque,
     askFn: *const fn (ctx: *anyopaque, question: []const u8, options: []const []const u8) anyerror![]const u8,
+    /// M3c R11: whether a question without choices can be answered. `cx acp`'s editor offers
+    /// only buttons, so its asker sets this false.
+    free_text: bool = true,
 
     pub fn ask(self: Asker, question: []const u8, options: []const []const u8) anyerror![]const u8 {
         return self.askFn(self.ctx, question, options);

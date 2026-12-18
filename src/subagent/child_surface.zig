@@ -126,7 +126,8 @@ pub const ChildSurface = struct {
             .onCompactionUsageFn = onCompactionUsage,
             .wants_previews = p.wants_previews,
             .interactive = p.interactive,
-            .asker = if (p.asker != null) .{ .ctx = c, .askFn = askQuestion } else null,
+            // M3c R11: an asker that takes no typed answer stays one for the child.
+            .asker = if (p.asker) |pa| .{ .ctx = c, .askFn = askQuestion, .free_text = pa.free_text } else null,
         };
     }
 
@@ -185,6 +186,7 @@ pub const ChildSurface = struct {
         const c = of(ctx);
         var with_label = q;
         with_label.label = c.label;
+        with_label.task_id = c.task_id;
         const d = d: {
             // A cancel while it waits for its turn denies, as the surface's contract asks of a
             // cancelled wait; the cancel is requested again for the child's next cancel point.
@@ -570,4 +572,22 @@ test "M3b R23: a cancel that comes with a question's turn passes the turn on" {
     try T.expectEqual(@as(u64, 0), a.gone);
     try a.enter(T.io);
     a.leave(T.io);
+}
+
+fn noAnswer(_: *anyopaque, _: []const u8, _: []const []const u8) anyerror![]const u8 {
+    return "";
+}
+
+test "M3c R6, R11: a child's question names its task call; its asker keeps the parent's free_text" {
+    const f = try Fixture.init();
+    defer f.deinit();
+    var parent_asker: u8 = 0;
+    f.shared.parent.asker = .{ .ctx = &parent_asker, .askFn = noAnswer, .free_text = false };
+    var c = f.child();
+    defer c.deinit();
+    const s = c.surface();
+    _ = s.askPermission(.{ .call = .{ .id = "x", .name = "shell", .args_json = "{\"command\":\"ls\"}" } });
+    try T.expectEqualStrings("call_1", f.rec.taskId());
+    try T.expectEqualStrings("explore · Find x: ", f.rec.label());
+    try T.expect(!s.asker.?.free_text);
 }
