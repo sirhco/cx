@@ -42,6 +42,9 @@ pub const Git = struct {
     timeout_ms: u64 = default_timeout_ms,
     /// The text of the last `Failed` or `NotARepository`, in the arena of that call.
     why: []const u8 = "",
+    /// After a `Failed` from `run` or `exec`: git ran to its end and exited with a failing code.
+    /// False when it was stopped (cancel, time, signal), could not start, or did not fail.
+    exited: bool = false,
 
     pub fn fail(g: *Git, text: []const u8) error{Failed} {
         g.why = text;
@@ -56,6 +59,7 @@ pub const Git = struct {
     /// `run` for a command whose exit codes in `ok` are answers, such as `check-ignore`'s 1.
     pub fn exec(g: *Git, arena: std.mem.Allocator, dir: []const u8, args: []const []const u8, kind: Kind, ok: []const u8) Error!Out {
         const sub = args[0];
+        g.exited = false;
         const real = std.Io.Dir.realPathFileAbsoluteAlloc(g.io, dir, arena) catch |e| switch (e) {
             error.OutOfMemory, error.Canceled => |x| return x,
             else => return g.fail(try std.fmt.allocPrint(arena, "git {s}: the folder {s} cannot be found ({t})", .{ sub, try shared.sanitize.line(arena, dir), e })),
@@ -87,7 +91,11 @@ pub const Git = struct {
         if (res.timed_out) return g.fail(try std.fmt.allocPrint(arena, "git {s} took longer than {d} s", .{ sub, g.timeout_ms / 1000 }));
         if (res.stdout_cut) return g.fail(try std.fmt.allocPrint(arena, "git {s} wrote more than 1 MiB", .{sub}));
         const code = res.exit_code orelse return g.fail(try std.fmt.allocPrint(arena, "git {s} failed: it was stopped by a signal", .{sub}));
-        if (std.mem.indexOfScalar(u8, ok, code) == null) return g.fail(try g.reason(arena, sub, res.stderr, code));
+        if (std.mem.indexOfScalar(u8, ok, code) == null) {
+            const text = try g.reason(arena, sub, res.stderr, code);
+            g.exited = true;
+            return g.fail(text);
+        }
         return .{ .code = code, .stdout = try arena.dupe(u8, res.stdout) };
     }
 
@@ -196,9 +204,11 @@ test "M3b R30, R35: output past 1 MiB, a command past its time, and a failure's 
     g.timeout_ms = 1000;
     try std.testing.expectError(error.Failed, g.run(a, t.root, &.{"slow"}, .read));
     try std.testing.expectEqualStrings("git slow took longer than 1 s", g.why);
+    try std.testing.expect(!g.exited);
     g.timeout_ms = default_timeout_ms;
     try std.testing.expectError(error.Failed, g.run(a, t.root, &.{"bad"}, .read));
     try std.testing.expectEqualStrings("git bad failed: fatal: \\x1b[31mno\\x1b[0m [REDACTED] here", g.why);
+    try std.testing.expect(g.exited);
     try std.testing.expectError(error.Failed, g.run(a, t.root, &.{"quiet"}, .read));
     try std.testing.expectEqualStrings("git quiet failed: exit status 4", g.why);
     try std.testing.expectError(error.Failed, g.run(a, t.root, &.{"long"}, .read));

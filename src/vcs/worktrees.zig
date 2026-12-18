@@ -96,19 +96,42 @@ pub const Worktrees = struct {
         const name = try w.freeName(requested);
         const path = try std.fs.path.join(a, &.{ w.main, folder, name });
         const branch = try std.fmt.allocPrint(a, "cx/{s}", .{name});
-        // From here on, a failure (a cancel, the time running out, a signal) removes what git made.
-        const id = w.add(path, branch, base) catch |e| {
-            w.undo(path, branch);
+        // From here on, a failure (a cancel, the time running out, a signal) removes what this
+        // call made, and nothing else.
+        var made: Progress = .{};
+        const id = w.add(path, branch, base, &made) catch |e| {
+            w.undo(path, branch, made);
             return e;
         };
         return .{ .name = name, .path = path, .branch = branch, .dirty_source = dirty, .id = id };
     }
 
-    /// `git worktree add`, then the entry's `cx-base` and `cx-id`: the new identity.
-    fn add(w: *Worktrees, path: []const u8, branch: []const u8, base: []const u8) Error![]const u8 {
+    /// R32: a worktree, folder or branch that is there already is refused, never used or
+    /// removed. Then `git branch`, `git worktree add`, and the entry's `cx-base` and `cx-id`: the
+    /// new identity. `made` says what `undo` may remove.
+    fn add(w: *Worktrees, path: []const u8, branch: []const u8, base: []const u8, made: *Progress) Error![]const u8 {
         const a = w.arena;
         const io = w.git.io;
-        _ = try w.git.run(a, w.here, &.{ "worktree", "add", "-q", "-b", branch, path, "HEAD" }, .write);
+        if (try w.entryOf(path) != null)
+            return w.git.fail(try std.fmt.allocPrint(a, "git already has a worktree at {s}; cx leaves it alone", .{try shared.sanitize.visible(a, path)}));
+        if (try w.exists(path))
+            return w.git.fail(try std.fmt.allocPrint(a, "{s} was made while cx chose the name; cx leaves it alone", .{try shared.sanitize.visible(a, path)}));
+        if (try w.branchThere(branch))
+            return w.git.fail(try std.fmt.allocPrint(a, "the branch {s} was made while cx chose the name; cx leaves it alone", .{branch}));
+        // A git that exits with a failure made nothing: one that was stopped may have.
+        made.branch = .maybe;
+        _ = w.git.run(a, w.here, &.{ "branch", "--no-track", branch, base }, .write) catch |e| {
+            if (e == error.Failed and w.git.exited) made.branch = .no;
+            return e;
+        };
+        made.branch = .yes;
+        made.tree = .maybe;
+        _ = w.git.run(a, w.here, &.{ "worktree", "add", "-q", path, branch }, .write) catch |e| {
+            // git removes what it made before it exits; anything at `path` then is not cx's.
+            if (e == error.Failed and w.git.exited) made.tree = .no;
+            return e;
+        };
+        made.tree = .yes;
         const entry = try w.entryOf(path) orelse return w.git.fail("git made the worktree, but its entry in the git folder cannot be found");
         // Without it, `changes` counts the commits that no other branch has.
         std.Io.Dir.cwd().writeFile(io, .{ .sub_path = try std.fs.path.join(a, &.{ entry, base_file }), .data = try std.mem.concat(a, u8, &.{ base, "\n" }) }) catch |e| switch (e) {
@@ -126,30 +149,60 @@ pub const Worktrees = struct {
         return id;
     }
 
-    /// R32: what a failed `add` left: the worktree (locked or half made), then the branch. Not
-    /// stopped by the cancel flag; `Git.why` keeps the failure's text. Best effort.
-    fn undo(w: *Worktrees, path: []const u8, branch: []const u8) void {
+    /// R32: what a failed `add` made: the worktree (locked or half made), then the branch. Not
+    /// stopped by the cancel flag; `Git.why` keeps the failure's text, and says what is left. A
+    /// `std.Io` cancel skips the rest and is given again at the end.
+    fn undo(w: *Worktrees, path: []const u8, branch: []const u8, made: Progress) void {
         var git = w.git.*;
         git.cancel = null;
         var arena = std.heap.ArenaAllocator.init(git.gpa);
         defer arena.deinit();
-        const a = arena.allocator();
         var u: Worktrees = w.*;
         u.git = &git;
-        u.arena = a;
-        const io = git.io;
-        if (u.entryOf(path) catch null) |entry| {
-            // Twice: a worktree that git was still making is locked.
-            if (git.run(a, w.main, &.{ "worktree", "remove", "-f", "-f", path }, .write)) |_| {} else |_| {
+        u.arena = arena.allocator();
+        const left = u.undoSteps(path, branch, made) catch |e| switch (e) {
+            error.Canceled => return git.io.recancel(),
+            error.OutOfMemory => return,
+        };
+        if (left.len > 0) w.git.why = std.fmt.allocPrint(w.arena, "{s}; cx could not remove {s}", .{ w.git.why, left }) catch w.git.why;
+    }
+
+    /// `undo`'s work, in `w.arena`: what is left of what this call made ("" when nothing).
+    fn undoSteps(w: *Worktrees, path: []const u8, branch: []const u8, made: Progress) error{ OutOfMemory, Canceled }![]const u8 {
+        const a = w.arena;
+        const io = w.git.io;
+        var tree_left = false;
+        if (made.tree != .no) {
+            // `add` found nothing at `path` and no entry for it: what is there now, git made.
+            const entry = try quiet(?[]const u8, w.entryOf(path), null);
+            // Twice: a worktree that git was still making is locked. git finds it by its path, also
+            // when cx cannot find its entry.
+            if (w.git.run(a, w.main, &.{ "worktree", "remove", "-f", "-f", path }, .write)) |_| {} else |e| {
+                if (e == error.Canceled) return error.Canceled;
                 // Only this worktree's entry and folder: never a whole-repository prune.
-                std.Io.Dir.cwd().deleteTree(io, entry) catch {};
-                std.Io.Dir.cwd().deleteTree(io, path) catch {};
+                if (entry) |en| try removeTree(io, en);
+                try removeTree(io, path);
+            }
+            tree_left = try quiet(bool, w.exists(path), true) or try quiet(?[]const u8, w.entryOf(path), null) != null;
+        }
+        var branch_left = false;
+        if (made.branch != .no and try quiet(bool, w.branchThere(branch), false)) {
+            if (w.git.run(a, w.main, &.{ "branch", "-D", branch }, .write)) |_| {} else |e| {
+                if (e == error.Canceled) return error.Canceled;
+                branch_left = true;
             }
         }
-        // The name was free before `add`: a branch of that name is the one it made.
-        const ref = std.fmt.allocPrint(a, "refs/heads/{s}", .{branch}) catch return;
-        const there = git.exec(a, w.main, &.{ "rev-parse", "--verify", "-q", ref }, .read, &.{ 0, 1 }) catch return;
-        if (there.code == 0) _ = git.run(a, w.main, &.{ "branch", "-D", branch }, .write) catch {};
+        const shown = try shared.sanitize.visible(a, path);
+        if (tree_left and branch_left) return std.fmt.allocPrint(a, "{s} and the branch {s}", .{ shown, branch });
+        if (tree_left) return shown;
+        if (branch_left) return std.fmt.allocPrint(a, "the branch {s}", .{branch});
+        return "";
+    }
+
+    /// Whether the branch `name` (such as `cx/x`) is there.
+    fn branchThere(w: *Worktrees, name: []const u8) Error!bool {
+        const ref = try std.fmt.allocPrint(w.arena, "refs/heads/{s}", .{name});
+        return (try w.git.exec(w.arena, w.main, &.{ "rev-parse", "--verify", "-q", ref }, .read, &.{ 0, 1 })).code == 0;
     }
 
     /// R32: the identity in the `cx-id` of the worktree at `path`; null without one.
@@ -375,6 +428,31 @@ pub const Worktrees = struct {
         return std.fmt.allocPrint(w.arena, "no cx worktree named {s}", .{try shared.sanitize.line(w.arena, name)});
     }
 };
+
+/// What one `create` made, for `undo`. Each part was absent right before it was made.
+const Progress = struct {
+    branch: Step = .no,
+    tree: Step = .no,
+};
+
+/// `maybe`: git was stopped partway, so the part is cx's when it is there now.
+const Step = enum { no, maybe, yes };
+
+/// `r`'s value; `otherwise` for a failure that is not a cancel or a lack of memory.
+fn quiet(comptime T: type, r: Error!T, otherwise: T) error{ OutOfMemory, Canceled }!T {
+    return r catch |e| switch (e) {
+        error.OutOfMemory, error.Canceled => |x| x,
+        error.Failed, error.NotARepository => otherwise,
+    };
+}
+
+/// `path` and what is in it removed, best effort; a cancel is passed on.
+fn removeTree(io: std.Io, path: []const u8) error{Canceled}!void {
+    std.Io.Dir.cwd().deleteTree(io, path) catch |e| switch (e) {
+        error.Canceled => return error.Canceled,
+        else => {},
+    };
+}
 
 fn contains(list: []const []const u8, s: []const u8) bool {
     for (list) |x| if (std.mem.eql(u8, x, s)) return true;

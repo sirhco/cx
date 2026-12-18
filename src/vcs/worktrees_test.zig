@@ -236,3 +236,81 @@ test "M3b R29: a .worktrees that is a link is refused, and nothing is made where
     try std.testing.expectError(error.Failed, w.create("x"));
     try std.testing.expectEqualStrings(worktrees.not_a_folder_text, g.why);
 }
+
+/// A fake `git` in front of the real one: for a command with ` <when> ` in it, `first` runs with
+/// the real git before the command does. Another creator racing this one.
+fn raceGit(t: *TestRepo, when: []const u8, first: []const u8) !void {
+    const a = t.arena.allocator();
+    const real = std.mem.trimEnd(u8, try t.shOut(t.base, "command -v git"), "\n");
+    try t.tmp.dir.createDirPath(io, "fake");
+    try t.tmp.dir.writeFile(io, .{ .sub_path = "fake/git", .data = try std.fmt.allocPrint(a,
+        \\#!/bin/sh
+        \\case " $* " in
+        \\*" {s} "*) GIT="{s}"; {s} ;;
+        \\esac
+        \\exec "{s}" "$@"
+        \\
+    , .{ when, real, first, real }) });
+    try t.sh(t.base, "chmod +x fake/git");
+    try t.env.put("PATH", try t.path("fake"));
+}
+
+test "M3b R32: a worktree git still has registered at the folder is refused, and it and its branch stay" {
+    const t = try TestRepo.init(true);
+    defer t.deinit();
+    const a = t.arena.allocator();
+    try t.sh(t.root, "git worktree add -q -b userb .worktrees/foo && rm -rf .worktrees/foo");
+    var g = t.git();
+    var w = try Worktrees.open(a, &g, t.root);
+    try std.testing.expectError(error.Failed, w.create("foo"));
+    try std.testing.expectEqualStrings(try std.fmt.allocPrint(a, "git already has a worktree at {s}; cx leaves it alone", .{try t.path("repo/.worktrees/foo")}), g.why);
+    const left = try t.shOut(t.root, "git worktree list --porcelain");
+    try std.testing.expect(has(left, "/repo/.worktrees/foo\n") and has(left, "branch refs/heads/userb\n"));
+    try std.testing.expect(t.exists("repo/.git/worktrees/foo/gitdir"));
+    try t.sh(t.root, "git rev-parse --verify -q refs/heads/userb");
+    try std.testing.expectEqualStrings("", try t.shOut(t.root, "git branch --list 'cx/*'"));
+}
+
+test "M3b R32: a worktree and branch made by another creator after the name was chosen stay" {
+    const t = try TestRepo.init(true);
+    defer t.deinit();
+    const a = t.arena.allocator();
+    // The other makes `cx/race` and its worktree just before cx's `git branch`.
+    try raceGit(t, "branch", "\"$GIT\" worktree add -q -b cx/race .worktrees/race >/dev/null 2>&1");
+    var g = t.git();
+    var w = try Worktrees.open(a, &g, t.root);
+    try std.testing.expectError(error.Failed, w.create("race"));
+    try std.testing.expect(has(g.why, "git branch failed: ") and has(g.why, "already exists") and !has(g.why, "cx could not remove"));
+    try std.testing.expectEqualStrings("cx/race\n", try t.shOut(try t.path("repo/.worktrees/race"), "git branch --show-current"));
+    try std.testing.expect(t.exists("repo/.git/worktrees/race/gitdir"));
+    try std.testing.expect(has(try t.shOut(t.root, "git worktree list --porcelain"), "/repo/.worktrees/race\n"));
+}
+
+test "M3b R32: a worktree made at the folder by another creator after cx's branch stays; cx removes only its branch" {
+    const t = try TestRepo.init(true);
+    defer t.deinit();
+    const a = t.arena.allocator();
+    try raceGit(t, "worktree add", "\"$GIT\" worktree add -q -b other .worktrees/race >/dev/null 2>&1");
+    var g = t.git();
+    var w = try Worktrees.open(a, &g, t.root);
+    try std.testing.expectError(error.Failed, w.create("race"));
+    try std.testing.expect(has(g.why, "git worktree failed: ") and has(g.why, "already exists") and !has(g.why, "cx could not remove"));
+    try std.testing.expectEqualStrings("other\n", try t.shOut(try t.path("repo/.worktrees/race"), "git branch --show-current"));
+    try std.testing.expect(t.exists("repo/.git/worktrees/race/gitdir"));
+    // The branch cx made is gone.
+    try std.testing.expectEqualStrings("", try t.shOut(t.root, "git branch --list 'cx/*'"));
+}
+
+test "M3b R32: when the new worktree's entry cannot be found, cx removes the folder it made and says what is left" {
+    const t = try TestRepo.init(true);
+    defer t.deinit();
+    const a = t.arena.allocator();
+    try raceGit(t, "worktree add", "\"$GIT\" \"$@\" && echo /elsewhere/.git > .git/worktrees/lost/gitdir; exit $?");
+    var g = t.git();
+    var w = try Worktrees.open(a, &g, t.root);
+    try std.testing.expectError(error.Failed, w.create("lost"));
+    // git still counts the branch as checked out by the entry it cannot find, so it stays: said.
+    try std.testing.expectEqualStrings("git made the worktree, but its entry in the git folder cannot be found; cx could not remove the branch cx/lost", g.why);
+    try std.testing.expect(!t.exists("repo/.worktrees/lost"));
+    try std.testing.expectEqualStrings("+ cx/lost\n", try t.shOut(t.root, "git branch --list 'cx/*'"));
+}
