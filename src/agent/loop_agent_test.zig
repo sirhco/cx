@@ -186,3 +186,24 @@ test "M3b R7: an agent's read deny leaves an instruction file out of the system 
         try std.testing.expectEqual(!denied, std.mem.indexOf(u8, tail, "AGENTS-MARKER") != null);
     }
 }
+
+test "M3b R32: a turn with places of its own is judged by them" {
+    // `../../main.txt` from the worktree is in the parent's project, outside the worktree.
+    const script = "{\"tool_calls\":[{\"name\":\"write\",\"args\":{\"path\":\"in.txt\",\"content\":\"x\"}},{\"name\":\"write\",\"args\":{\"path\":\"../../main.txt\",\"content\":\"x\"}}]}\n{\"text\":\"done\"}\n";
+    const h = try LoopHarness.init(script, 10, tools.builtin(&.{}));
+    defer h.deinit();
+    try h.tmp.dir.createDirPath(h.io, "repo/.worktrees/x");
+    h.permissions.setMode(.accept_edits);
+    h.surface_state.decision = .deny;
+    const a = h.history_arena.allocator();
+    const wt = try std.fs.path.join(a, &.{ h.root, ".worktrees", "x" });
+    const t = h.turn();
+    t.root = wt;
+    t.cwd = wt;
+    t.places = try tools.targets.places(a, h.io, &h.env, wt);
+    _ = try loop.runTurn(t, "go");
+    // In the worktree: written without a question. In the main folder: asked, and denied.
+    try std.testing.expectEqual(@as(u32, 1), h.surface_state.asks);
+    try h.tmp.dir.access(h.io, "repo/.worktrees/x/in.txt", .{});
+    try std.testing.expectError(error.FileNotFound, h.tmp.dir.access(h.io, "repo/main.txt", .{}));
+}

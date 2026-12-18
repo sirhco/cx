@@ -7,6 +7,7 @@ pub const compact_apply = @import("compact_apply.zig");
 pub const Store = store.Store;
 pub const Session = store.Session;
 pub const Meta = store.Meta;
+pub const ChildOf = store.ChildOf;
 pub const Summary = store.Summary;
 pub const validBlobHandle = store.validBlobHandle;
 pub const outputHandle = store.outputHandle;

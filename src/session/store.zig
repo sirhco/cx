@@ -23,7 +23,8 @@ const max_blob_read: usize = 1 << 30;
 
 /// `agent`: the primary agent of the last turn (M3b R10), or a child's agent; empty in sessions of
 /// older versions. `parent`: for a child (M3b R17), the session whose `task` call made it.
-pub const Meta = struct { id: []const u8, project_root: []const u8, created_ms: i64, updated_ms: i64, title: []const u8 = "", model: []const u8 = "", agent: []const u8 = "", parent: []const u8 = "" };
+/// `worktree` and `worktree_path`: the name and folder of a task's worktree (M3b R32).
+pub const Meta = struct { id: []const u8, project_root: []const u8, created_ms: i64, updated_ms: i64, title: []const u8 = "", model: []const u8 = "", agent: []const u8 = "", parent: []const u8 = "", worktree: []const u8 = "", worktree_path: []const u8 = "" };
 
 /// One session in `Store.list`.
 pub const Summary = struct { id: []const u8, title: []const u8, updated_ms: i64 };
@@ -34,7 +35,7 @@ pub const max_listed_metas = 1000;
 const IndexLine = struct { id: []const u8, project: []const u8, created_ms: i64, parent: ?[]const u8 = null, agent: ?[]const u8 = null };
 
 /// What a child session records besides a session's usual fields.
-const ChildOf = struct { parent: []const u8, agent: []const u8, title: []const u8 };
+pub const ChildOf = struct { parent: []const u8, agent: []const u8, title: []const u8, worktree: []const u8 = "", worktree_path: []const u8 = "" };
 
 const Permissions = std.Io.File.Permissions;
 const file_perm: Permissions = if (@hasDecl(Permissions, "fromMode")) .fromMode(0o600) else .default_file;
@@ -116,7 +117,12 @@ pub const Store = struct {
 
     /// M3b R17: a new session of the `task` call of `parent`, running `agent`, titled `title`.
     pub fn createChild(self: *Store, project_root: []const u8, model: []const u8, parent: []const u8, agent: []const u8, title: []const u8) !*Session {
-        return self.make(project_root, model, .{ .parent = parent, .agent = agent, .title = title });
+        return self.createChildIn(project_root, model, .{ .parent = parent, .agent = agent, .title = title });
+    }
+
+    /// `createChild` with all of `ChildOf`: M3b R32's worktree too.
+    pub fn createChildIn(self: *Store, project_root: []const u8, model: []const u8, child: ChildOf) !*Session {
+        return self.make(project_root, model, child);
     }
 
     fn make(self: *Store, project_root: []const u8, model: []const u8, child: ?ChildOf) !*Session {
@@ -134,6 +140,8 @@ pub const Store = struct {
             meta.parent = c.parent;
             meta.agent = c.agent;
             meta.title = c.title;
+            meta.worktree = c.worktree;
+            meta.worktree_path = c.worktree_path;
             line.parent = c.parent;
             line.agent = c.agent;
         }

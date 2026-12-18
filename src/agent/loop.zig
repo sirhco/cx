@@ -97,6 +97,9 @@ pub const Turn = struct {
     spawner: ?tools.Spawner = null,
     /// Set on a child's turn (M3b R19, R26).
     child: ?Child = null,
+    /// A worktree child's project (M3b R32): its permission decisions and prompt use these in
+    /// place of `permissions.places`. Null: those.
+    places: ?permissions.patterns.Places = null,
 };
 
 pub const TurnResult = struct {
@@ -146,7 +149,7 @@ pub fn runTurnShown(t: *Turn, user_text: []const u8, shown: ?[]const u8) !TurnRe
     try t.session.append(.{ .message = user });
 
     var left_out: prompt.LeftOut = .{};
-    const built = try prompt.build(ta, t.io, t.env, t.cfg, &.{ .user_rules = t.permissions.user_rules, .project_rules = t.permissions.project_rules, .agent_rules = t.agent_rules, .places = t.permissions.places }, &t.tool_state.mounts, t.root, t.cwd, std.Io.Timestamp.now(t.io, .real).toMilliseconds(), &left_out);
+    const built = try prompt.build(ta, t.io, t.env, t.cfg, &.{ .user_rules = t.permissions.user_rules, .project_rules = t.permissions.project_rules, .agent_rules = t.agent_rules, .places = t.places orelse t.permissions.places }, &t.tool_state.mounts, t.root, t.cwd, std.Io.Timestamp.now(t.io, .real).toMilliseconds(), &left_out);
     // R28: the conversation's skills, every turn.
     // M3a R27: the servers' instructions after the skills. M3b R8: the agent's prompt last.
     const base_prompt = try prompt.withAgent(ta, try prompt.withMcp(ta, try prompt.withSkills(ta, built, t.skills), t.mcp), t.agent_prompt);
@@ -564,6 +567,7 @@ fn judge(t: *Turn, tool: tools.Tool, call: chat.ToolCall, slot: *Slot, pre: hook
         .hook_allows = pre.user_allows,
         .hook_asks = pre.ask_source,
         .agent_rules = t.agent_rules,
+        .places = t.places,
     }) catch |e| {
         if (e == error.Canceled) keepCanceled(t);
         return null;

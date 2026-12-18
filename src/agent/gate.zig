@@ -52,6 +52,8 @@ pub const Extra = struct {
     hook_asks: ?[]const u8 = null,
     /// The turn's agent's rules (M3b R7).
     agent_rules: []const permissions.decide.AgentRules = &.{},
+    /// A worktree child's project (M3b R32), in place of `state.places`.
+    places: ?permissions.patterns.Places = null,
 };
 
 /// `ctx.arena` holds the result. Notices a cancel of the task, so call it with that unblocked.
@@ -60,7 +62,7 @@ pub fn judge(state: *permissions.State, ctx: *tools.Context, tool: tools.Tool, c
     // `collect` looks up what a command reads only when a rule is about that.
     policy.* = try policyWith(state, ctx.arena, extra);
     ctx.policy = policy;
-    const facts = try tools.targets.collect(ctx, state.places, tool, call);
+    const facts = try tools.targets.collect(ctx, extra.places orelse state.places, tool, call);
     // Once more, as the facts can take a while: the mode may have changed.
     policy.* = try policyWith(state, ctx.arena, extra);
     var verdict = permissions.decide.decide(policy.*, facts.targets);
@@ -70,6 +72,7 @@ pub fn judge(state: *permissions.State, ctx: *tools.Context, tool: tools.Tool, c
 
 fn policyWith(state: *permissions.State, arena: std.mem.Allocator, extra: Extra) error{OutOfMemory}!permissions.decide.Policy {
     var p = try state.policy(arena);
+    if (extra.places) |at| p.places = at;
     p.places.skill_roots = extra.skill_roots;
     p.hook_allows = extra.hook_allows;
     p.agent_rules = extra.agent_rules;
