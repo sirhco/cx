@@ -13,6 +13,7 @@ pub const wildmatch = @import("wildmatch.zig");
 pub const fold = @import("fold.zig");
 pub const regex = @import("regex.zig");
 pub const git_env = @import("git_env.zig");
+pub const jsonrpc = @import("jsonrpc.zig");
 
 test {
     std.testing.refAllDecls(@This());
@@ -31,4 +32,5 @@ test {
     _ = @import("fold.zig");
     _ = @import("regex.zig");
     _ = @import("git_env.zig");
+    _ = @import("jsonrpc.zig");
 }

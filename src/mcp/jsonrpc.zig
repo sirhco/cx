@@ -1,86 +1,29 @@
 //! JSON-RPC 2.0 as MCP uses it (M3a R10, R11, R15, R19): what cx sends, what it reads, and the
-//! shapes of `initialize` and `tools/list` results. Every message is at most 4 MiB (R30).
+//! shapes of `initialize` and `tools/list` results. Every message is at most 4 MiB (R30). The
+//! generic framing is `shared.jsonrpc` (M3c R15); this file re-exports it.
 const std = @import("std");
+const shared = @import("../shared/shared.zig");
 const content = @import("content.zig");
+const rpc = shared.jsonrpc;
 
-pub const max_message_bytes = 4 << 20;
-/// Past this many levels of arrays and objects a message is invalid: `std.json.Stringify`
-/// recurses once per level, and a 64-level schema inside a `tools/list` reply still fits.
-pub const max_message_depth = 128;
+pub const max_message_bytes = rpc.max_message_bytes;
+pub const max_message_depth = rpc.max_message_depth;
 pub const protocol_version = "2025-06-18";
 pub const accepted_versions = [_][]const u8{ "2025-06-18", "2025-03-26", "2024-11-05" };
-pub const method_not_found: i64 = -32601;
+pub const method_not_found = rpc.method_not_found;
 /// The version cx reports in `clientInfo`.
 pub const client_version = "0.1.0";
 
-pub const Request = struct {
-    /// The id as JSON text (a string or a number), to answer with.
-    id_json: []const u8,
-    method: []const u8,
-    params: ?std.json.Value,
-};
-pub const Notification = struct { method: []const u8, params: ?std.json.Value };
-pub const Response = struct {
-    /// Null when the id is not an integer: not one of cx's requests.
-    id: ?i64,
-    value: std.json.Value,
-};
-pub const Failure = struct { id: ?i64, code: i64, message: []const u8 };
-
-pub const Message = union(enum) {
-    request: Request,
-    notification: Notification,
-    result: Response,
-    failure: Failure,
-};
-
-/// One message. `error.TooLarge` past 4 MiB; `error.Invalid` for anything that is not a JSON-RPC
-/// 2.0 request, notification or response, or that is nested past 128 levels.
-pub fn parse(a: std.mem.Allocator, bytes: []const u8) error{ OutOfMemory, TooLarge, Invalid }!Message {
-    if (bytes.len > max_message_bytes) return error.TooLarge;
-    // `std.json.Stringify` recurses per level (the id below, schemas and results later).
-    if (content.nestedOver(bytes, max_message_depth)) return error.Invalid;
-    const v = std.json.parseFromSliceLeaky(std.json.Value, a, bytes, .{ .duplicate_field_behavior = .use_last }) catch |e|
-        return if (e == error.OutOfMemory) error.OutOfMemory else error.Invalid;
-    if (v != .object) return error.Invalid;
-    const o = v.object;
-    const version = o.get("jsonrpc") orelse return error.Invalid;
-    if (version != .string or !std.mem.eql(u8, version.string, "2.0")) return error.Invalid;
-    const params = o.get("params");
-    if (o.get("method")) |m| {
-        if (m != .string or m.string.len == 0) return error.Invalid;
-        const id = o.get("id") orelse return .{ .notification = .{ .method = m.string, .params = params } };
-        if (id != .string and id != .integer) return error.Invalid;
-        return .{ .request = .{ .id_json = try std.json.Stringify.valueAlloc(a, id, .{}), .method = m.string, .params = params } };
-    }
-    const id_value = o.get("id") orelse return error.Invalid;
-    const id: ?i64 = if (id_value == .integer) id_value.integer else null;
-    if (o.get("result")) |r| return .{ .result = .{ .id = id, .value = r } };
-    const e = o.get("error") orelse return error.Invalid;
-    if (e != .object) return error.Invalid;
-    const code = e.object.get("code") orelse return error.Invalid;
-    if (code != .integer) return error.Invalid;
-    const message = if (e.object.get("message")) |msg| (if (msg == .string) msg.string else "") else "";
-    return .{ .failure = .{ .id = id, .code = code.integer, .message = message } };
-}
-
-pub fn request(a: std.mem.Allocator, id: i64, method: []const u8, params_json: ?[]const u8) error{OutOfMemory}![]u8 {
-    if (params_json) |p| return std.fmt.allocPrint(a, "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"method\":{f},\"params\":{s}}}", .{ id, std.json.fmt(method, .{}), p });
-    return std.fmt.allocPrint(a, "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"method\":{f}}}", .{ id, std.json.fmt(method, .{}) });
-}
-
-pub fn notification(a: std.mem.Allocator, method: []const u8, params_json: ?[]const u8) error{OutOfMemory}![]u8 {
-    if (params_json) |p| return std.fmt.allocPrint(a, "{{\"jsonrpc\":\"2.0\",\"method\":{f},\"params\":{s}}}", .{ std.json.fmt(method, .{}), p });
-    return std.fmt.allocPrint(a, "{{\"jsonrpc\":\"2.0\",\"method\":{f}}}", .{std.json.fmt(method, .{})});
-}
-
-pub fn response(a: std.mem.Allocator, id_json: []const u8, result_json: []const u8) error{OutOfMemory}![]u8 {
-    return std.fmt.allocPrint(a, "{{\"jsonrpc\":\"2.0\",\"id\":{s},\"result\":{s}}}", .{ id_json, result_json });
-}
-
-pub fn errorResponse(a: std.mem.Allocator, id_json: []const u8, code: i64, message: []const u8) error{OutOfMemory}![]u8 {
-    return std.fmt.allocPrint(a, "{{\"jsonrpc\":\"2.0\",\"id\":{s},\"error\":{{\"code\":{d},\"message\":{f}}}}}", .{ id_json, code, std.json.fmt(message, .{}) });
-}
+pub const Request = rpc.Request;
+pub const Notification = rpc.Notification;
+pub const Response = rpc.Response;
+pub const Failure = rpc.Failure;
+pub const Message = rpc.Message;
+pub const parse = rpc.parse;
+pub const request = rpc.request;
+pub const notification = rpc.notification;
+pub const response = rpc.response;
+pub const errorResponse = rpc.errorResponse;
 
 /// R10: `initialize`'s params: the version, no capabilities, and who cx is.
 pub fn initializeParams(a: std.mem.Allocator, version: []const u8) error{OutOfMemory}![]u8 {

@@ -57,35 +57,8 @@ pub fn schemaJson(a: std.mem.Allocator, schema: ?std.json.Value) error{OutOfMemo
 /// JSON: `std.json.Stringify` recurses once per level.
 pub const max_depth = 64;
 
-/// Whether `bytes` opens more than `max` arrays and objects at once. Iterative; brackets inside
-/// strings do not count. Bytes that are not JSON give an answer that does not matter: the parser
-/// refuses them next.
-pub fn nestedOver(bytes: []const u8, max: usize) bool {
-    var depth: usize = 0;
-    var in_string = false;
-    var i: usize = 0;
-    while (i < bytes.len) : (i += 1) {
-        const c = bytes[i];
-        if (in_string) {
-            if (c == '\\') {
-                i += 1;
-            } else if (c == '"') {
-                in_string = false;
-            }
-            continue;
-        }
-        switch (c) {
-            '"' => in_string = true,
-            '[', '{' => {
-                depth += 1;
-                if (depth > max) return true;
-            },
-            ']', '}' => depth -|= 1,
-            else => {},
-        }
-    }
-    return false;
-}
+/// Whether `bytes` opens more than `max` arrays and objects at once (M3c R15: now in `shared`).
+pub const nestedOver = shared.jsonrpc.nestedOver;
 
 /// Whether `v` has more than `max_depth` levels of arrays and objects, found with an explicit
 /// stack of at most `max_depth` slices (no recursion).
