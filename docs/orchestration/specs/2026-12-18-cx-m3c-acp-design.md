@@ -234,7 +234,7 @@ cx still does its own file and shell work. This closes architecture-spec R32 and
   - **Closed ids:** a closed session's id and root are remembered (256 at most, oldest dropped). A prompt on such an id reopens the session as `session/load` would, without replay.
 - **R14.** Concurrency.
   - At most one turn runs at a time in the process. A prompt for another session while a turn runs waits in line (16 at most, first in, first out). Past 16, it gets `-32603` ("too many prompts waiting").
-  - Each turn runs on a task started with `io.concurrent`. If that fails with `ConcurrencyUnavailable`, the prompt gets `-32603`.
+  - Turns run on one turn task started with `io.concurrent` when a prompt arrives and none is running. It drains the line and then ends. If starting it fails with `ConcurrencyUnavailable`, the prompt gets `-32603`.
   - The stdin reader never waits on a turn or a permission answer.
   - Writes to stdout are blocking line writes under one mutex, so lines never interleave.
   - `shared.process.max_groups` grows from 256 to 512. The runtime assert covers one turn's worth of commands plus 4 runtimes' MCP servers and hooks.
@@ -255,7 +255,7 @@ cx still does its own file and shell work. This closes architecture-spec R32 and
   - codes `parse_error -32700`, `invalid_request -32600`, `method_not_found -32601`, `invalid_params -32602`, `internal_error -32603` and `resource_not_found -32002`.
 
   `mcp/jsonrpc.zig` keeps its MCP constants and shapes, and re-exports the rest.
-- **`src/acp/acp.zig`** (front door): `serve(gpa, io, env, cwd_abs, in, out, err, Options{model, mode}) !u8`.
+- **`src/acp/acp.zig`** (front door): `serve(gpa, io, env, in, out, err, Options{model, mode, version}) u8`. There is no process `cwd`, because each session names its own and reading the folder would be I/O before `initialize`. `version` comes from the caller, because `acp` cannot import `cli`.
 - **`src/acp/wire.zig`:** pure ACP shapes.
   - Decoders `decodeInitialize`, `decodeNew`, `decodeLoad`, `decodePrompt`, `decodeSetMode`, `decodeSetConfig` and `decodePermissionReply`. Each turns a `std.json.Value` into a typed struct, or returns `error.InvalidParams` with a reason.
   - Writers for each result and each `session/update` variant.
@@ -371,8 +371,8 @@ stdin EOF → cancel all → await turn → exit 0
   - the choices are offered as buttons, and the chosen one is returned;
   - Skip gives the skipped text;
   - with no choices, the tool fails with the stated text and sends no request.
-- R12 → e2e:
-  - cancel during streaming gives `cancelled` within 500 ms;
+- R12 → e2e (the 500 ms bound is inside cx; the e2e test allows 1,000 ms as seen by the client, for pipe and CI slack):
+  - cancel during streaming gives `cancelled` in time;
   - cancel during a permission wait gives `cancelled`;
   - cancel of a waiting prompt gives `cancelled`.
 - R13 → e2e: a 4 MiB + 1 line gets `-32600` and the server goes on; a non-JSON line gets `-32700`; an unknown method gets `-32601`. Unit tests cover the LRU close, the busy refusal, the runtime cap and reopen by remembered id.
