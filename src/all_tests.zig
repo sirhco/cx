@@ -15,4 +15,5 @@ test {
     _ = @import("subagent/subagent.zig");
     _ = @import("tools/tools.zig");
     _ = @import("ui/ui.zig");
+    _ = @import("vcs/vcs.zig");
 }
