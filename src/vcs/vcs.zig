@@ -3,8 +3,18 @@
 //! (`tools.git_files.checkAt`).
 const std = @import("std");
 pub const names = @import("names.zig");
+pub const git = @import("git.zig");
+/// Temp repositories, for tests here and in `cli` and `subagent`.
+pub const testing = @import("testing.zig");
+pub const Git = git.Git;
+pub const SafeCheck = git.SafeCheck;
+pub const Error = git.Error;
+pub const unsafe_text = git.unsafe_text;
+pub const not_a_repository_text = git.not_a_repository_text;
 
 test {
     std.testing.refAllDecls(@This());
     _ = @import("names.zig");
+    _ = @import("git.zig");
+    _ = @import("testing.zig");
 }
