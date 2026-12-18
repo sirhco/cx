@@ -132,7 +132,7 @@ pub const Worktrees = struct {
             return e;
         };
         made.tree = .yes;
-        const entry = try w.entryOf(path) orelse return w.git.fail("git made the worktree, but its entry in the git folder cannot be found");
+        const entry = try w.entryOf(path) orelse return w.git.fail(try std.fmt.allocPrint(a, "git made the worktree, but its entry in the git folder cannot be found; git may keep the worktree registered, and the branch {s} cannot be deleted until `git worktree prune` removes that", .{branch}));
         // Without it, `changes` counts the commits that no other branch has.
         std.Io.Dir.cwd().writeFile(io, .{ .sub_path = try std.fs.path.join(a, &.{ entry, base_file }), .data = try std.mem.concat(a, u8, &.{ base, "\n" }) }) catch |e| switch (e) {
             error.Canceled => return error.Canceled,
@@ -260,12 +260,14 @@ pub const Worktrees = struct {
         }
         if (l.state == .missing) {
             // Only this entry: never a whole-repository `git worktree prune`.
-            if (try w.entryOf(l.path)) |entry| std.Io.Dir.cwd().deleteTree(w.git.io, entry) catch |e| switch (e) {
+            const entry = try w.entryOf(l.path) orelse return w.git.fail(try std.fmt.allocPrint(a, "the folder of worktree {s} is gone and cx cannot find its entry in the git folder; `git worktree prune` and then `git branch -D {s}` remove what is left", .{ l.name, l.branch }));
+            std.Io.Dir.cwd().deleteTree(w.git.io, entry) catch |e| switch (e) {
                 error.Canceled => return error.Canceled,
                 else => return w.git.fail(try std.fmt.allocPrint(a, "{s} cannot be removed: {t}", .{ entry, e })),
             };
         } else if (force) {
-            _ = try w.git.run(a, w.main, &.{ "worktree", "remove", "--force", l.path }, .write);
+            // Twice: also one that git left locked, as for a cx that was killed while making it.
+            _ = try w.git.run(a, w.main, &.{ "worktree", "remove", "-f", "-f", l.path }, .write);
         } else {
             _ = try w.git.run(a, w.main, &.{ "worktree", "remove", l.path }, .write);
         }
@@ -351,12 +353,15 @@ pub const Worktrees = struct {
         return id;
     }
 
-    /// The folder `<common>/worktrees/<id>` whose `gitdir` file names `<path>/.git`.
+    /// The folder `<common>/worktrees/<id>` whose `gitdir` file names `<path>/.git`: by the text,
+    /// or, as git matches, by the real paths of both sides (links, and the case of a file system
+    /// that ignores it).
     fn entryOf(w: *Worktrees, path: []const u8) Error!?[]const u8 {
         const a = w.arena;
         const io = w.git.io;
         const top = try std.fs.path.join(a, &.{ w.common, "worktrees" });
         const want = try std.fs.path.join(a, &.{ path, ".git" });
+        const want_real = try w.realOf(path);
         var dir = std.Io.Dir.cwd().openDir(io, top, .{ .iterate = true }) catch |err| switch (err) {
             error.Canceled => return error.Canceled,
             else => return null,
@@ -373,9 +378,31 @@ pub const Worktrees = struct {
             if (ent.kind != .directory and ent.kind != .unknown) continue;
             const entry = try std.fs.path.join(a, &.{ top, ent.name });
             const text = try w.readSmall(try std.fs.path.join(a, &.{ entry, "gitdir" })) orelse continue;
-            if (std.mem.eql(u8, std.mem.trimEnd(u8, text, "\r\n"), want)) return entry;
+            const named = std.mem.trimEnd(u8, text, "\r\n");
+            if (std.mem.eql(u8, named, want)) return entry;
+            const real = want_real orelse continue;
+            if (!std.mem.endsWith(u8, named, "/.git")) continue;
+            const named_real = try w.realOf(named[0 .. named.len - "/.git".len]) orelse continue;
+            if (std.mem.eql(u8, named_real, real)) return entry;
         }
         return null;
+    }
+
+    /// The real path of the absolute `path`; of its parent and its own name when it is gone; null
+    /// when neither can be found.
+    fn realOf(w: *Worktrees, path: []const u8) Error!?[]const u8 {
+        if (path.len == 0 or path[0] != '/') return null;
+        if (try w.realPath(path)) |r| return r;
+        const parent = std.fs.path.dirnamePosix(path) orelse return null;
+        const r = try w.realPath(parent) orelse return null;
+        return try std.fs.path.join(w.arena, &.{ r, std.fs.path.basenamePosix(path) });
+    }
+
+    fn realPath(w: *Worktrees, path: []const u8) Error!?[]const u8 {
+        return std.Io.Dir.realPathFileAbsoluteAlloc(w.git.io, path, w.arena) catch |e| switch (e) {
+            error.OutOfMemory, error.Canceled => |x| return x,
+            else => return null,
+        };
     }
 
     /// R28: the first of `<n>`, `<n>-2` … `<n>-50` whose folder and branch are both free.
@@ -457,4 +484,25 @@ fn removeTree(io: std.Io, path: []const u8) error{Canceled}!void {
 fn contains(list: []const []const u8, s: []const u8) bool {
     for (list) |x| if (std.mem.eql(u8, x, s)) return true;
     return false;
+}
+
+test "M3b R32: a folder made at the chosen name before git runs is refused, and nothing is made or removed" {
+    const testing = @import("testing.zig");
+    const t = try testing.TestRepo.init(true);
+    defer t.deinit();
+    const a = t.arena.allocator();
+    var g = t.git();
+    var w = try Worktrees.open(a, &g, t.root);
+    // As `create` would have it after `freeName`: then another program makes the folder.
+    const path = try t.path("repo/.worktrees/late");
+    try t.sh(t.root, "mkdir -p .worktrees/late && touch .worktrees/late/theirs");
+    var made: Progress = .{};
+    try std.testing.expectError(error.Failed, w.add(path, "cx/late", std.mem.trimEnd(u8, try t.shOut(t.root, "git rev-parse HEAD"), "\n"), &made));
+    try std.testing.expectEqualStrings(try std.fmt.allocPrint(a, "{s} was made while cx chose the name; cx leaves it alone", .{path}), g.why);
+    // `undo` removes nothing.
+    try std.testing.expectEqual(Step.no, made.branch);
+    try std.testing.expectEqual(Step.no, made.tree);
+    w.undo(path, "cx/late", made);
+    try std.testing.expect(t.exists("repo/.worktrees/late/theirs"));
+    try std.testing.expectEqualStrings("", try t.shOut(t.root, "git branch --list 'cx/*'"));
 }
