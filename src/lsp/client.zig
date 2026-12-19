@@ -331,6 +331,13 @@ pub const Client = struct {
         c.sendLocked(exit, nowMs(c.io) + reply_wait_ms) catch {};
     }
 
+    /// Ends the group at once, quietly: no warning, and the name is not marked broken (R11).
+    /// `shutdown` or `destroy` still has to run.
+    pub fn kill(c: *Client) void {
+        c.stopping.store(true, .release);
+        c.cmd.signal(.KILL);
+    }
+
     /// Frees the client, unless `shutdown` had to leave it to a stuck sender (`leaked`): its
     /// memory and tasks are then leaked on purpose, as the sender may still touch them; the
     /// group was killed.

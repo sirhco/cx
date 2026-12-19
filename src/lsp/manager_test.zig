@@ -424,7 +424,7 @@ fn shutdownTask(m: *Manager) void {
     m.shutdown();
 }
 
-test "M4a R11, R20: Don't trust and shutdown end a server a call still uses, and free it only after the call lets go" {
+test "M4a R11, R20: a server a call still uses ends at once, and is freed only after the call lets go or 1.5 s pass" {
     const r = try Run.create();
     defer r.deinit();
     r.start(try r.fake("{\"log\":\"LOG\",\"rules\":[{\"contains\":\"slow\",\"delay_ms\":1500}]}"), true, .{});
@@ -439,7 +439,7 @@ test "M4a R11, R20: Don't trust and shutdown end a server a call still uses, and
     m.setTrusted(false);
     try testing.expectEqualStrings("", try f.await(io));
     try testing.expect(try rig.groupGone((try r.starts())[0], 1500));
-    // A reference held past the server's end keeps its place and client.
+    // A reference held past the server's end keeps its place and client until it is let go.
     m.setTrusted(true);
     _ = try r.write("b.zig", "fine");
     const c = hold(m, 1).?;
@@ -449,19 +449,32 @@ test "M4a R11, R20: Don't trust and shutdown end a server a call still uses, and
     try testing.expectEqual(@as(usize, 1), places(m));
     try testing.expectEqual(.stopped, c.stateNow()); // still valid memory
     _ = hold(m, -1);
-    const t0 = rig.nowMs();
+    var t0 = rig.nowMs();
     while (places(m) > 0 and rig.nowMs() - t0 < 1000) try io.sleep(.fromMilliseconds(10), .awake);
     try testing.expectEqual(@as(usize, 0), places(m));
-    // The same for shutdown: it returns only once the call has let go.
+    // A reference never let go (a stuck send): the place frees after 1.5 s; the client is left
+    // to the call (here the test, which ends it).
     m.setTrusted(true);
     _ = try r.write("c.zig", "fine");
     const c2 = hold(m, 1).?;
-    var s = try io.concurrent(shutdownTask, .{m});
-    try testing.expect(try rig.groupGone((try r.starts())[2], 1500));
-    try io.sleep(.fromMilliseconds(100), .awake);
-    try testing.expectEqual(@as(usize, 1), places(m));
-    try testing.expectEqual(.stopped, c2.stateNow());
-    _ = hold(m, -1);
-    s.await(io);
+    t0 = rig.nowMs();
+    m.setTrusted(false);
+    while (places(m) > 0 and rig.nowMs() - t0 < 2500) try io.sleep(.fromMilliseconds(10), .awake);
     try testing.expectEqual(@as(usize, 0), places(m));
+    try testing.expect(rig.nowMs() - t0 >= manager.release_wait_ms - 100);
+    try testing.expectEqual(.stopped, c2.stateNow());
+    c2.destroy();
+    // The same for shutdown: it returns within about 1.5 s, the call still holding its client.
+    m.setTrusted(true);
+    _ = try r.write("d.zig", "fine");
+    const c3 = hold(m, 1).?;
+    t0 = rig.nowMs();
+    var s = try io.concurrent(shutdownTask, .{m});
+    try testing.expect(try rig.groupGone((try r.starts())[3], 1500));
+    s.await(io);
+    const took = rig.nowMs() - t0;
+    try testing.expect(took >= 1400 and took < 2000);
+    try testing.expectEqual(@as(usize, 0), places(m));
+    try testing.expectEqual(.stopped, c3.stateNow());
+    c3.destroy();
 }
