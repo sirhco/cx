@@ -7,6 +7,7 @@ pub const kinds = @import("kinds.zig");
 pub const commands = @import("commands.zig");
 pub const server = @import("server.zig");
 pub const permission = @import("permission.zig");
+pub const surface = @import("surface.zig");
 
 test {
     std.testing.refAllDecls(@This());
@@ -15,4 +16,5 @@ test {
     _ = @import("commands.zig");
     _ = @import("server.zig");
     _ = @import("permission.zig");
+    _ = @import("surface.zig");
 }

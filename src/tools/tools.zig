@@ -13,6 +13,7 @@ pub const patch = @import("patch.zig");
 pub const preview_mod = @import("preview.zig");
 pub const preview = preview_mod.preview;
 pub const Preview = preview_mod.Preview;
+pub const PreviewFile = preview_mod.File;
 pub const search_tools = @import("search_tools.zig");
 pub const shell_tool = @import("shell_tool.zig");
 pub const web_tools = @import("web_tools.zig");
