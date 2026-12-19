@@ -1,6 +1,7 @@
 //! `cx acp`'s sessions (M3c R3, R4, R13): a runtime for each project root, at most 4, and at
 //! most 16 open sessions over them. Each session has its own permission state, tool state,
-//! cancel flag, `cwd`, model and mode. Not locked: the server calls it under its mutex.
+//! cancel flag, `cwd`, model and mode. Not locked: the server calls it under its mutex,
+//! except `catalog`. Only the server's reader task uses `Sessions`.
 const std = @import("std");
 const shared = @import("../shared/shared.zig");
 const config = @import("../config/config.zig");
@@ -90,8 +91,9 @@ pub const AcpSession = struct {
     }
 };
 
-/// A closed session whose id still reopens, in the folder it had.
-const Remembered = struct { id: [20]u8, cwd: []u8 };
+/// A closed session whose id still reopens, in the folder it had, and its last turn number:
+/// turns whose user message never reached the history leave the count below it (R6).
+const Remembered = struct { id: [20]u8, cwd: []u8, turn_no: u32 };
 
 pub const Options = struct {
     gpa: std.mem.Allocator,
@@ -139,6 +141,8 @@ pub const Sessions = struct {
     why: []const u8 = "",
     /// How many `catalog` sweeps ran: a test counts them (I1).
     sweeps: u32 = 0,
+    /// Test only: called inside each `catalog` sweep, so a test can see what is held then.
+    on_sweep: ?*const fn (*Sessions) void = null,
 
     pub fn init(o: Options) Sessions {
         return .{ .o = o };
@@ -192,19 +196,25 @@ pub const Sessions = struct {
             _ = x.open.orderedRemove(i);
             break;
         };
-        x.remember(s.id(), s.cwd);
+        x.remember(s.id(), s.cwd, s.turn_no);
         s.destroy();
     }
 
-    fn remember(x: *Sessions, id: []const u8, cwd: []const u8) void {
+    fn remember(x: *Sessions, id: []const u8, cwd: []const u8, turn_no: u32) void {
         if (id.len != 20) return;
         for (x.remembered.items) |r| if (std.mem.eql(u8, &r.id, id)) return;
         if (x.remembered.items.len == max_remembered) {
             x.o.gpa.free(x.remembered.orderedRemove(0).cwd);
         }
-        var r: Remembered = .{ .id = undefined, .cwd = x.o.gpa.dupe(u8, cwd) catch return };
+        var r: Remembered = .{ .id = undefined, .cwd = x.o.gpa.dupe(u8, cwd) catch return, .turn_no = turn_no };
         @memcpy(&r.id, id);
         x.remembered.append(x.o.gpa, r) catch x.o.gpa.free(r.cwd);
+    }
+
+    /// R6: the last turn number of remembered `id`; 0 when it is not remembered.
+    fn rememberedTurn(x: *Sessions, id: []const u8) u32 {
+        for (x.remembered.items) |r| if (std.mem.eql(u8, &r.id, id)) return r.turn_no;
+        return 0;
     }
 
     fn forget(x: *Sessions, id: []const u8) void {
@@ -388,6 +398,8 @@ pub const Sessions = struct {
         if (!validId(id)) return x.fail(error.NotFound, "session not found", .{});
         const cwd = try x.checkCwd(given_cwd);
         defer x.o.gpa.free(cwd);
+        // R6: read before `makeRoom`, which may push `id` out of the remembered list.
+        const last_turn = x.rememberedTurn(id);
         try x.makeRoom();
         const project = try x.projectFor(cwd);
         const rt = project.rt;
@@ -412,15 +424,21 @@ pub const Sessions = struct {
         // R4, R8: the recorded mode, else the default.
         const mode = permissions.Mode.parse(conv.recorded_mode) orelse x.defaultMode(rt);
         const s = try x.adopt(project, conv, cwd, model, mode);
+        // R6: a reopened session's numbers go on from its last turn, never back.
+        s.turn_no = @max(s.turn_no, last_turn);
         x.forget(id);
         return s;
     }
 
     /// R9: the built-in models of providers with a credential, then the models of the providers
     /// the config names. Each once. Credential checks may read the Keychain (a `security`
-    /// process on macOS): once per provider, so a handler sweeps once and reuses the list.
+    /// process on macOS): once per provider, so a handler sweeps once and reuses the list. The
+    /// server calls it without its mutex: it reads only `s.project`, fixed for the session's
+    /// life, and the runtime's config and gateway, which turns read without the mutex too;
+    /// `s` and its runtime are closed only by the task that calls this.
     pub fn catalog(x: *Sessions, a: std.mem.Allocator, s: *AcpSession) error{ OutOfMemory, Canceled }![]const []const u8 {
         x.sweeps += 1;
+        if (x.on_sweep) |f| f(x);
         const rt = s.rt();
         var out: std.ArrayList([]const u8) = .empty;
         var checked: std.StringHashMapUnmanaged(bool) = .empty;
@@ -669,6 +687,30 @@ test "M3c R4 (I2): a loaded session keeps its recorded model over --model; a new
     try T.expectEqualStrings("fake/n", (try h.s.load(id, p0)).model);
     h.s.close(h.s.find(id).?);
     try T.expectEqualStrings("fake/n", (try h.s.reopen(id)).?.model);
+}
+
+test "M3c R6, R13: a closed session's turn number survives eviction, reopen and load" {
+    var h: Home = undefined;
+    try h.init("{\"model\":\"fake/m\"}", .{});
+    defer h.deinit();
+    var arena = std.heap.ArenaAllocator.init(T.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const p0 = try h.dir(a, "p0");
+    const s = try h.s.create(p0);
+    const id = try a.dupe(u8, s.id());
+    // Numbers were taken by turns whose user message never reached the history.
+    s.turn_no = 5;
+    try T.expectEqual(@as(u32, 0), userTurns(s.conv.history.items));
+    // Evicted: the 16 sessions after it push it out.
+    for (0..max_sessions) |_| _ = try h.s.create(p0);
+    try T.expect(h.s.find(id) == null);
+    const back = (try h.s.reopen(id)).?;
+    try T.expect(back.turn_no >= 5);
+    // Closed again, then loaded by id in the same process: still not lower.
+    back.turn_no = 7;
+    h.s.close(back);
+    try T.expect((try h.s.load(id, p0)).turn_no >= 7);
 }
 
 test "M3c R4: turn numbers count user messages that are not a compaction summary" {

@@ -396,7 +396,7 @@ stdin EOF → cancel all → await turn → exit 0
   - Lifting this later needs a bigger process table and per-turn MCP accounting.
 - **Per-session permission state.** A project approval must reach every open session of that root. The reload at each turn start does this, and an e2e test covers two sessions.
 - **Unanswered permission requests.** One the editor never answers blocks only that turn, and the prompts waiting behind it. `session/cancel` or EOF ends it.
-- **A slow Keychain stalls the reader.** The credential check at `session/new` runs on the reader task, so a slow Keychain delays the reply. It is bounded by the auth store's own timeout.
+- **A slow Keychain stalls the reader.** The credential check at `session/new` runs on the reader task, so a slow Keychain delays the reply. It is bounded by the auth store's own timeout. It runs without the server mutex, so a running turn never waits on it.
 - **Editor-named MCP servers are ignored.** The warning and the docs say so.
 - **Hostile or buggy clients.** Such a client is outside the threat model, just as the user's terminal is. Its input is still size-capped and fuzzed.
 - **Third turn-setup copy.** The plan names a shared `runtime` helper, so the three surfaces do not drift.

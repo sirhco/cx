@@ -64,8 +64,9 @@ pub const Server = struct {
     out: server.Out,
     diag: server.Out,
     pending: server.Pending,
-    /// Guards `line`, `active`, `current`, `sessions`, and each session's `state`, `model`,
-    /// `turn_no` and `meta_dirty`. Taken before `Out.mutex`, never after.
+    /// Guards `line`, `active`, `current`, `sessions` (but not its `catalog` sweep: `sweep`),
+    /// and each session's `state`, `model`, `turn_no` and `meta_dirty`. Taken before
+    /// `Out.mutex`, never after.
     mutex: std.Io.Mutex = .init,
     line: server.Line(*Job) = .{},
     /// The drain task works through `line`.
@@ -205,8 +206,9 @@ pub const Server = struct {
         try x.out.failure(a, id_json, c, text);
     }
 
-    /// R9: `cat` is the handler's one `catalog` sweep: credential checks may read the Keychain,
-    /// and the server mutex is held.
+    /// R9: `cat` is the handler's one `catalog` sweep, taken without the server mutex
+    /// (credential checks may read the Keychain). The caller holds the mutex: `s.model` is
+    /// read here.
     fn choices(a: std.mem.Allocator, s: *sessions.AcpSession, cat: []const []const u8) HandleError!wire.Choices {
         return .{ .mode = s.modeName(), .model = s.model, .models = try sessions.Sessions.withCurrent(a, s.model, cat) };
     }
@@ -225,26 +227,48 @@ pub const Server = struct {
         if (count > 0) x.diag.warning(x.gpa, "the editor's MCP servers are not started; configure them for cx in ~/.cx/config.jsonc or cx.jsonc");
     }
 
+    /// R9 (I1): the handler's one credential sweep, without the server mutex, so a slow
+    /// Keychain read never stalls the drain task. Safe: only the reader (this task, through
+    /// the handlers) creates, closes or destroys a session or a project, so `s` and its
+    /// runtime live through the sweep; and `catalog` reads only `s.project`, the runtime's
+    /// config and gateway, which turns already read without the mutex. `Sessions` itself is
+    /// only touched by the reader. Call it with the mutex not held.
+    fn sweep(x: *Server, a: std.mem.Allocator, s: *sessions.AcpSession) HandleError![]const []const u8 {
+        return x.sessions.catalog(a, s);
+    }
+
     fn newSession(x: *Server, a: std.mem.Allocator, r: jsonrpc.Request) HandleError!void {
         var why: []const u8 = "";
         const p = wire.decodeNew(r.params, &why) catch return x.out.failure(a, r.id_json, jsonrpc.invalid_params, why);
+        const s = blk: {
+            x.mutex.lockUncancelable(x.io);
+            defer x.mutex.unlock(x.io);
+            break :blk x.sessions.create(p.cwd) catch |e| return x.sessionFailure(a, r.id_json, e);
+        };
+        const cat = try x.sweep(a, s);
         x.mutex.lockUncancelable(x.io);
         defer x.mutex.unlock(x.io);
-        const s = x.sessions.create(p.cwd) catch |e| return x.sessionFailure(a, r.id_json, e);
         x.warnServers(p.mcp_servers);
-        try x.out.result(a, r.id_json, try wire.newResult(a, s.id(), try choices(a, s, try x.sessions.catalog(a, s))));
+        try x.out.result(a, r.id_json, try wire.newResult(a, s.id(), try choices(a, s, cat)));
         try x.sendCommands(a, s);
     }
 
     fn loadSession(x: *Server, a: std.mem.Allocator, r: jsonrpc.Request) HandleError!void {
         var why: []const u8 = "";
         const p = wire.decodeLoad(r.params, &why) catch return x.out.failure(a, r.id_json, jsonrpc.invalid_params, why);
+        const s = blk: {
+            x.mutex.lockUncancelable(x.io);
+            defer x.mutex.unlock(x.io);
+            break :blk x.sessions.load(p.session_id, p.cwd) catch |e| return x.sessionFailure(a, r.id_json, e);
+        };
+        const cat = try x.sweep(a, s);
         x.mutex.lockUncancelable(x.io);
         defer x.mutex.unlock(x.io);
-        const s = x.sessions.load(p.session_id, p.cwd) catch |e| return x.sessionFailure(a, r.id_json, e);
         x.warnServers(p.mcp_servers);
+        // `s` is idle (`load` refuses a busy one), and only this task queues prompts: no turn
+        // has touched its history since.
         try replay.send(&x.out, a, s.id(), s.conv.history.items, s.cwd);
-        try x.out.result(a, r.id_json, try wire.loadResult(a, try choices(a, s, try x.sessions.catalog(a, s))));
+        try x.out.result(a, r.id_json, try wire.loadResult(a, try choices(a, s, cat)));
         try x.sendCommands(a, s);
     }
 
@@ -342,24 +366,33 @@ pub const Server = struct {
         var why: []const u8 = "";
         const p = wire.decodeSetMode(r.params, &why) catch return x.out.failure(a, r.id_json, jsonrpc.invalid_params, why);
         const mode = permissions.Mode.parse(p.mode_id) orelse return x.out.failure(a, r.id_json, jsonrpc.invalid_params, "unknown mode");
+        const s = blk: {
+            x.mutex.lockUncancelable(x.io);
+            defer x.mutex.unlock(x.io);
+            break :blk x.sessions.find(p.session_id) orelse return x.out.failure(a, r.id_json, jsonrpc.resource_not_found, "session not found");
+        };
+        const cat = try x.sweep(a, s);
         x.mutex.lockUncancelable(x.io);
         defer x.mutex.unlock(x.io);
-        const s = x.sessions.find(p.session_id) orelse return x.out.failure(a, r.id_json, jsonrpc.resource_not_found, "session not found");
-        try x.applyMode(a, s, mode, try x.sessions.catalog(a, s));
+        try x.applyMode(a, s, mode, cat);
         try x.out.result(a, r.id_json, "{}");
     }
 
     fn setConfig(x: *Server, a: std.mem.Allocator, r: jsonrpc.Request) HandleError!void {
         var why: []const u8 = "";
         const p = wire.decodeSetConfig(r.params, &why) catch return x.out.failure(a, r.id_json, jsonrpc.invalid_params, why);
-        x.mutex.lockUncancelable(x.io);
-        defer x.mutex.unlock(x.io);
-        const s = x.sessions.find(p.session_id) orelse return x.out.failure(a, r.id_json, jsonrpc.resource_not_found, "session not found");
         const is_mode = std.mem.eql(u8, p.config_id, "mode");
+        const s = blk: {
+            x.mutex.lockUncancelable(x.io);
+            defer x.mutex.unlock(x.io);
+            break :blk x.sessions.find(p.session_id) orelse return x.out.failure(a, r.id_json, jsonrpc.resource_not_found, "session not found");
+        };
         if (!is_mode and !std.mem.eql(u8, p.config_id, "model")) return x.out.failure(a, r.id_json, jsonrpc.invalid_params, "unknown config option");
         const mode = if (is_mode) permissions.Mode.parse(p.value) orelse return x.out.failure(a, r.id_json, jsonrpc.invalid_params, "unknown mode") else null;
         // I1: one sweep for the check, the update and the reply.
-        const cat = try x.sessions.catalog(a, s);
+        const cat = try x.sweep(a, s);
+        x.mutex.lockUncancelable(x.io);
+        defer x.mutex.unlock(x.io);
         if (mode) |m| {
             try x.applyMode(a, s, m, cat);
         } else {
@@ -826,4 +859,39 @@ test "M3c R13 (M4): an editor reply that cannot be copied ends its request at on
     var arena = std.heap.ArenaAllocator.init(T.allocator);
     defer arena.deinit();
     try T.expect(p.wait(t, arena.allocator()) == .cancelled);
+}
+
+/// Counts, for the test below, whether `Server.mutex` was free during each sweep.
+const SweepProbe = struct {
+    var free: u32 = 0;
+    var held: u32 = 0;
+
+    fn check(x: *sessions.Sessions) void {
+        const srv: *Server = @fieldParentPtr("sessions", x);
+        if (srv.mutex.tryLock()) {
+            srv.mutex.unlock(srv.io);
+            free += 1;
+        } else held += 1;
+    }
+};
+
+test "M3c R9: the credential sweep runs without the server mutex in new, load, set_mode and set_config_option" {
+    var l: Live = undefined;
+    try l.init();
+    defer l.deinit();
+    SweepProbe.free = 0;
+    SweepProbe.held = 0;
+    l.x.sessions.on_sweep = SweepProbe.check;
+    const s = try l.open();
+    try l.send("{{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"session/load\",\"params\":{{\"sessionId\":\"{s}\",\"cwd\":\"{s}/p\",\"mcpServers\":[]}}}}", .{ s.id(), l.base });
+    try l.send("{{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"session/set_mode\",\"params\":{{\"sessionId\":\"{s}\",\"modeId\":\"auto\"}}}}", .{s.id()});
+    try l.send("{{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"session/set_config_option\",\"params\":{{\"sessionId\":\"{s}\",\"configId\":\"model\",\"value\":\"fake/n\"}}}}", .{s.id()});
+    try l.send("{{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"session/set_config_option\",\"params\":{{\"sessionId\":\"{s}\",\"configId\":\"mode\",\"value\":\"ask\"}}}}", .{s.id()});
+    try T.expectEqual(@as(u32, 5), l.x.sessions.sweeps);
+    try T.expectEqual(@as(u32, 0), SweepProbe.held);
+    try T.expectEqual(@as(u32, 5), SweepProbe.free);
+    // The last one still answered with a result.
+    var arena = std.heap.ArenaAllocator.init(T.allocator);
+    defer arena.deinit();
+    try T.expect((try l.last(arena.allocator())).get("result") != null);
 }
