@@ -15,6 +15,7 @@ const permissions = @import("../permissions/permissions.zig");
 const tools = @import("../tools/tools.zig");
 const hooks = @import("../hooks/hooks.zig");
 const mcp = @import("../mcp/mcp.zig");
+const lsp = @import("../lsp/lsp.zig");
 const subagent = @import("../subagent/subagent.zig");
 const agent = @import("../agent/agent.zig");
 pub const conversation = @import("conversation.zig");
@@ -71,6 +72,10 @@ pub const Runtime = struct {
     cancel: std.atomic.Value(bool),
     /// The MCP servers of the config (M3a). `startMcp` starts them.
     mcp: mcp.Manager,
+    /// M4a R6: the listed language servers and their lines; as long as `lsp`.
+    lsp_arena: std.heap.ArenaAllocator,
+    /// M4a: the language servers, started by edits once the project is trusted.
+    lsp: lsp.Manager,
     /// The agents (M3b R3): the built-ins until `findAgents` reads the rest.
     agents: subagent.Set,
     /// M3a R31: the provider secrets for `redactProviders`, in wiped memory. `secrets_mutex` is a
@@ -84,8 +89,8 @@ pub const Runtime = struct {
         // For the parent turn and each child that runs at once (M3b R35): background shell jobs
         // (two groups each), the foreground command, a wave of hooks and one more. Only one turn
         // runs at a time, also in `cx acp` (M3c R14). Then, for each runtime `cx acp` keeps, the
-        // hooks of a conversation and one group per MCP server.
-        std.debug.assert(shared.process.max_groups >= (1 + subagent.max_children) * (2 * tools.max_shell_jobs + 1 + hooks.max_parallel + 1) + max_runtimes * (hooks.max_parallel + mcp.max_servers));
+        // hooks of a conversation, one group per MCP server and one per language server (M4a R27).
+        std.debug.assert(shared.process.max_groups >= (1 + subagent.max_children) * (2 * tools.max_shell_jobs + 1 + hooks.max_parallel + 1) + max_runtimes * (hooks.max_parallel + mcp.max_servers + lsp.max_servers));
     }
 
     /// Builds the runtime for the process cwd, printing config warnings to stderr.
@@ -135,9 +140,15 @@ pub const Runtime = struct {
                 warn.flush() catch {};
             },
         };
-        // M2c R6, R8 (M3a R6): read only when the project has hooks or MCP servers. In the UI
-        // this runs after the first paint.
-        var hook_lists = hooks.Hooks.init(loaded.user_hooks, loaded.project_hooks, loaded.project_mcp, &.{}, false);
+        // M4a R6: the project's language servers; their lines are part of what trust covers.
+        var larena = std.heap.ArenaAllocator.init(gpa);
+        errdefer larena.deinit();
+        const listed = try listServers(larena.allocator(), io, env, root, state.places.real_root, loaded.lsp);
+        const lines = try larena.allocator().alloc([]const u8, listed.len);
+        for (listed, lines) |l, *o| o.* = l.line;
+        // M2c R6, R8 (M3a R6, M4a R7): read only when the project has hooks, MCP servers or
+        // language servers. In the UI this runs after the first paint.
+        var hook_lists = hooks.Hooks.init(loaded.user_hooks, loaded.project_hooks, loaded.project_mcp, lines, false);
         var trust_answer: ?bool = null;
         if (hook_lists.hasProject()) {
             const looked = try hooks.trust.lookup(parena.allocator(), io, home, state.places.real_root, &hook_lists.print);
@@ -172,6 +183,9 @@ pub const Runtime = struct {
             .trust_answer = trust_answer,
             .cancel = .init(false),
             .mcp = manager,
+            .lsp_arena = larena,
+            // R9: the stored answer; `cx ask` and `cx acp` set it again, the UI on Trust.
+            .lsp = lsp.Manager.init(gpa, io, env, listed, hook_lists.runs_project, .{}),
             .agents = .builtinsOnly(gpa),
             .secrets_wiping = .init(gpa),
         };
@@ -227,6 +241,31 @@ pub const Runtime = struct {
         try self.mcp.start(.{ .home = home, .root = self.root, .user_path = user_path, .project_path = path }, self.hooks.projectRuns(self.io));
     }
 
+    /// M4a R26: the turn's way to the language servers; `tools` never imports `lsp`.
+    pub fn diagnoser(self: *Runtime) tools.Diagnoser {
+        return .{ .ctx = self, .afterWriteFn = afterWrite };
+    }
+
+    fn afterWrite(ctx: *anyopaque, arena: std.mem.Allocator, w: tools.Written) error{ OutOfMemory, Canceled }![]const u8 {
+        const self: *Runtime = @ptrCast(@alignCast(ctx));
+        const files = try arena.alloc(lsp.File, w.files.len);
+        for (w.files, files) |f, *o| o.* = .{ .abs = f.abs, .text = f.text };
+        return self.lsp.afterWrite(arena, .{ .root = w.root, .files = files, .gone = w.gone, .cancel = w.cancel, .patch = w.patch });
+    }
+
+    /// M4a R20: the language servers end on a task of their own while the MCP servers end, so
+    /// ending cx takes no longer than MCP's bound (M3a R17). The front ends call this where they
+    /// called `mcp.shutdown()`.
+    pub fn shutdownServers(self: *Runtime) void {
+        var f = self.io.concurrent(lsp.Manager.shutdown, .{&self.lsp}) catch {
+            self.mcp.shutdown();
+            self.lsp.shutdown();
+            return;
+        };
+        self.mcp.shutdown();
+        f.await(self.io);
+    }
+
     /// M3a R12, R13: before the first turn of `conv`, waits until no allowed server is starting
     /// (`error.Cancelled` when `cancel` is set meanwhile), then fixes its set. Returns the line
     /// that names the servers that are not ready, or null. Does nothing more once the set is
@@ -264,6 +303,9 @@ pub const Runtime = struct {
         const gpa = self.gpa;
         // First: servers use env, net, the gateway (redaction) and the config's lists.
         self.mcp.deinit();
+        // The language servers use env and `loaded`'s strings.
+        self.lsp.deinit();
+        self.lsp_arena.deinit();
         // It borrows the strings of `loaded`.
         self.agents.deinit();
         if (self.secrets_arena) |*s| s.deinit();
@@ -289,6 +331,16 @@ pub const Runtime = struct {
         self.agents = set;
     }
 };
+
+/// M4a R6: the servers the config leaves, then the ones the project lists. A bare command is
+/// looked up on `PATH` without the project's folders and a linked worktree's main folder.
+fn listServers(a: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.Map, root: []const u8, real_root: []const u8, rules: config.lsp_rules.Rules) error{ OutOfMemory, Canceled }![]const lsp.Listed {
+    const list = try lsp.resolve(a, rules);
+    if (list.len == 0) return &.{};
+    const main = try shared.paths.worktreeMain(a, io, real_root);
+    const excluded: []const []const u8 = if (main) |m| try a.dupe([]const u8, &.{m}) else &.{};
+    return lsp.detect(a, io, env.get("PATH"), list, root, real_root, excluded);
+}
 
 /// `text` may quote a repository.
 fn writeWarning(gpa: std.mem.Allocator, w: *std.Io.Writer, text: []const u8) !void {
@@ -484,8 +536,11 @@ const McpRig = struct {
         r.* = .{ .tmp = std.testing.tmpDir(.{}), .base = undefined, .env = .init(gpa) };
         try r.tmp.dir.createDirPath(io, "repo/.git");
         try r.tmp.dir.createDirPath(io, "home/.cx");
-        try r.tmp.dir.writeFile(io, .{ .sub_path = "home/.cx/config.jsonc", .data = user_config });
         r.base = try r.tmp.dir.realPathFileAlloc(io, ".", gpa);
+        // M4a: `BASE` in the config stands for the temp folder.
+        const filled = try std.mem.replaceOwned(u8, gpa, user_config, "BASE", r.base);
+        defer gpa.free(filled);
+        try r.tmp.dir.writeFile(io, .{ .sub_path = "home/.cx/config.jsonc", .data = filled });
         var buf: [4096]u8 = undefined;
         try r.env.put("HOME", try std.fmt.bufPrint(&buf, "{s}/home", .{r.base}));
         try r.env.put("CX_HOME", try std.fmt.bufPrint(&buf, "{s}/home/.cx", .{r.base}));
@@ -660,11 +715,12 @@ test "M3b R14: the conversation's set has the task tool, its description lists t
     // `r.deinit` closes the conversation: the testing allocator finds a leak or a double free.
 }
 
-test "M3c R14: the process table holds one turn and the hooks and servers of four runtimes" {
+test "M3c R14, M4a R27: the process table holds one turn and the hooks, MCP and language servers of four runtimes" {
     try std.testing.expectEqual(@as(usize, 512), shared.process.max_groups);
     try std.testing.expectEqual(@as(usize, 4), max_runtimes);
+    try std.testing.expectEqual(@as(usize, 4), lsp.max_servers);
     const one_turn = (1 + subagent.max_children) * (2 * tools.max_shell_jobs + 1 + hooks.max_parallel + 1);
-    try std.testing.expect(one_turn + max_runtimes * (hooks.max_parallel + mcp.max_servers) <= shared.process.max_groups);
+    try std.testing.expect(one_turn + max_runtimes * (hooks.max_parallel + mcp.max_servers + lsp.max_servers) <= shared.process.max_groups);
 }
 
 test "M3c R3: prepareToolsFor waits on the caller's cancel flag, not the runtime's" {
@@ -706,6 +762,7 @@ test "M3c: TurnRig builds the turn with the caller's state and cancel, and prepa
     defer rig.deinit();
     try std.testing.expect(rig.turn.cancel == &flag);
     try std.testing.expect(rig.turn.tool_state == &state);
+    try std.testing.expect(rig.turn.diagnoser.?.ctx == @as(*anyopaque, r.rt));
     try std.testing.expectEqualStrings("/elsewhere", rig.turn.cwd);
     try std.testing.expectEqualStrings(r.rt.root, rig.turn.root);
     try std.testing.expectEqualStrings("fake/m", rig.turn.model_ref);
@@ -714,4 +771,105 @@ test "M3c: TurnRig builds the turn with the caller's state and cancel, and prepa
     try std.testing.expectEqual(@as(?[]const u8, null), try rig.prepare(arena.allocator()));
     try std.testing.expect(rig.turn.mcp == r.conv.mcp);
     try std.testing.expect(rig.turn.registry == &r.conv.mcp.?.registry);
+}
+
+/// The fake language server's absolute path (`mcp_test_options` gives it relative to the build
+/// root, where unit tests run).
+fn fakeLsp(a: std.mem.Allocator) ![]const u8 {
+    return std.Io.Dir.cwd().realPathFileAlloc(std.testing.io, @import("mcp_test_options").fake_lsp_path, a);
+}
+
+/// A user config with the fake as the user-added server `fake` for `.zig`, its script at
+/// `BASE/lsp.json`.
+fn fakeLspConfig(a: std.mem.Allocator) ![]const u8 {
+    return std.fmt.allocPrint(a, "{{\"model\":\"fake/m\",\"lsp\":{{\"fake\":{{\"command\":[{f},\"BASE/lsp.json\"],\"extensions\":[\".zig\"]}}}}}}", .{std.json.fmt(try fakeLsp(a), .{})});
+}
+
+test "M4a R6, R7, R9: a listed server's line reaches the hooks; without an answer nothing is trusted" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const r = try McpRig.init(try fakeLspConfig(a));
+    defer r.deinit();
+    try std.testing.expectEqual(@as(usize, 1), r.rt.hooks.lsp_lines.len);
+    try std.testing.expectEqualStrings(try std.fmt.allocPrint(a, "LSP fake: {s} {s}/lsp.json", .{ try fakeLsp(a), r.base }), r.rt.hooks.lsp_lines[0]);
+    try std.testing.expect(r.rt.hooks.hasProject());
+    try std.testing.expectEqual(@as(?bool, null), r.rt.trust_answer);
+    try std.testing.expect(!r.rt.lsp.trusted);
+    // `lsp: false` lists nothing, and the fingerprint is M3a's.
+    const off = try McpRig.init("{\"model\":\"fake/m\",\"lsp\":false}");
+    defer off.deinit();
+    try std.testing.expectEqual(@as(usize, 0), off.rt.hooks.lsp_lines.len);
+    try std.testing.expect(!off.rt.hooks.hasProject());
+}
+
+/// Builds a runtime in `base/<sub>` and returns its lsp lines' count and its fingerprint.
+fn listedFrom(base: []const u8, env: *const std.process.Environ.Map, sub: []const u8) !struct { lines: usize, print: [64]u8 } {
+    var buf: [4096]u8 = undefined;
+    var warn_buf: [2048]u8 = undefined;
+    var warn: std.Io.Writer = .fixed(&warn_buf);
+    const rt = try Runtime.initWith(std.testing.allocator, std.testing.io, env, try std.fmt.bufPrint(&buf, "{s}/{s}", .{ base, sub }), &warn);
+    defer rt.deinit();
+    return .{ .lines = rt.hooks.lsp_lines.len, .print = rt.hooks.print };
+}
+
+test "M4a R6: detection looks at the project root only, so the list and the fingerprint do not depend on the cwd" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "repo/.git");
+    try tmp.dir.createDirPath(io, "repo/sub");
+    try tmp.dir.createDirPath(io, "home/.cx");
+    try tmp.dir.writeFile(io, .{ .sub_path = "home/.cx/config.jsonc", .data = "{\"model\":\"fake/m\"}" });
+    // The fake as `zls`, outside the project, first on PATH: the built-in `zls` resolves.
+    try std.Io.Dir.cwd().copyFile(@import("mcp_test_options").fake_lsp_path, tmp.dir, "bin/zls", io, .{ .make_path = true });
+    const base = try tmp.dir.realPathFileAlloc(io, ".", a);
+    var env: std.process.Environ.Map = .init(gpa);
+    defer env.deinit();
+    try env.put("HOME", try std.fmt.allocPrint(a, "{s}/home", .{base}));
+    try env.put("CX_HOME", try std.fmt.allocPrint(a, "{s}/home/.cx", .{base}));
+    try env.put("CX_NO_KEYCHAIN", "1");
+    try env.put("PATH", try std.fmt.allocPrint(a, "{s}/bin:/usr/bin:/bin", .{base}));
+    // A marker only below the root lists nothing, from the root or from that folder.
+    try tmp.dir.writeFile(io, .{ .sub_path = "repo/sub/build.zig", .data = "" });
+    const below_root = try listedFrom(base, &env, "repo");
+    const below_sub = try listedFrom(base, &env, "repo/sub");
+    try std.testing.expectEqual(@as(usize, 0), below_root.lines);
+    try std.testing.expectEqual(@as(usize, 0), below_sub.lines);
+    try std.testing.expectEqualSlices(u8, &below_root.print, &below_sub.print);
+    // A marker in the root lists `zls` from either folder, with one fingerprint.
+    try tmp.dir.writeFile(io, .{ .sub_path = "repo/build.zig", .data = "" });
+    const at_root = try listedFrom(base, &env, "repo");
+    const at_sub = try listedFrom(base, &env, "repo/sub");
+    try std.testing.expectEqual(@as(usize, 1), at_root.lines);
+    try std.testing.expectEqual(@as(usize, 1), at_sub.lines);
+    try std.testing.expectEqualSlices(u8, &at_root.print, &at_sub.print);
+    try std.testing.expect(!std.mem.eql(u8, &at_root.print, &below_root.print));
+}
+
+test "M4a R20, R26: the runtime's diagnoser reaches the manager; shutdownServers ends the servers" {
+    const io = std.testing.io;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const r = try McpRig.init(try fakeLspConfig(a));
+    defer r.deinit();
+    try r.tmp.dir.writeFile(io, .{ .sub_path = "lsp.json", .data = try std.fmt.allocPrint(a, "{{\"log\":\"{s}/lsp.log\",\"rules\":[{{\"contains\":\"bad\",\"message\":\"no\"}}]}}", .{r.base}) });
+    try r.tmp.dir.writeFile(io, .{ .sub_path = "repo/a.zig", .data = "bad" });
+    r.rt.lsp.setTrusted(true);
+    var cancel: std.atomic.Value(bool) = .init(false);
+    const abs = try std.fs.path.join(a, &.{ r.rt.root, "a.zig" });
+    const got = try r.rt.diagnoser().afterWrite(a, .{ .root = r.rt.root, .files = &.{.{ .abs = abs, .text = "bad" }}, .cancel = &cancel });
+    try std.testing.expectEqualStrings("\n\nLSP errors detected in this file, please fix:\n<diagnostics file=\"a.zig\">\nERROR [1:1] no\n</diagnostics>", got);
+    const log = try r.tmp.dir.readFileAlloc(io, "lsp.log", a, .limited(1 << 20));
+    const start = try std.json.parseFromSliceLeaky(std.json.Value, a, log[0..std.mem.indexOfScalar(u8, log, '\n').?], .{});
+    const pid: std.posix.pid_t = @intCast(start.object.get("pid").?.integer);
+    const t0 = std.Io.Timestamp.now(io, .awake).toMilliseconds();
+    r.rt.shutdownServers();
+    try std.testing.expect(std.Io.Timestamp.now(io, .awake).toMilliseconds() - t0 < 1500);
+    try std.testing.expectError(error.ProcessNotFound, std.posix.kill(-pid, @fromBackingInt(@intCast(0))));
 }

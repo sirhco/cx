@@ -59,6 +59,8 @@ pub const TurnRig = struct {
             .hooks = &rt.hooks,
             .hook_session = &p.conv.hook_session,
             .skills = p.skills,
+            // M4a R26: `cx ask` and `cx acp` reach the language servers through it.
+            .diagnoser = rt.diagnoser(),
         };
         // M3b R1, R6–R8: the agent's tools, rules, prompt and step limit.
         rig.running.init(p.agent);
