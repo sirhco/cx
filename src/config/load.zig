@@ -7,6 +7,7 @@ const hook_rules = @import("hook_rules.zig");
 const mcp_rules = @import("mcp_rules.zig");
 const lsp_rules = @import("lsp_rules.zig");
 const agent_rules = @import("agent_rules.zig");
+const workflow_rules = @import("workflow_rules.zig");
 const permissions = @import("../permissions/permissions.zig");
 const shared = @import("../shared/shared.zig");
 
@@ -199,6 +200,7 @@ fn mergeText(a: std.mem.Allocator, merged: *std.json.Value, path: []const u8, te
             try mcp_rules.takeProject(a, &v, path, &rules.project_mcp, warnings);
             try agent_rules.takeProject(a, &v, path, warnings);
             try lsp_rules.takeProject(a, &v, path, &rules.lsp, warnings);
+            try workflow_rules.takeProject(a, &v, path, warnings);
         },
         .user => {
             var problem: permission_rules.Problem = .{};
@@ -228,6 +230,12 @@ fn mergeText(a: std.mem.Allocator, merged: *std.json.Value, path: []const u8, te
                 if (e == error.OutOfMemory) return error.OutOfMemory;
                 const pos = keyPosition(json, lsp_problem.key);
                 setError("{s}:{d}:{d} {s}: {s}", .{ path, pos.line, pos.col, lsp_problem.key, lsp_problem.text });
+                return error.ConfigInvalid;
+            };
+            var wf_problem: workflow_rules.Problem = .{};
+            workflow_rules.takeUser(&v, &wf_problem) catch {
+                const pos = keyPosition(json, wf_problem.key);
+                setError("{s}:{d}:{d} workflow.{s}: {s}", .{ path, pos.line, pos.col, wf_problem.key, wf_problem.text });
                 return error.ConfigInvalid;
             };
         },

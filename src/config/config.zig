@@ -20,6 +20,8 @@ pub const mcp_rules = @import("mcp_rules.zig");
 pub const McpServer = mcp_rules.Server;
 pub const agent_rules = @import("agent_rules.zig");
 pub const lsp_rules = @import("lsp_rules.zig");
+pub const workflow_rules = @import("workflow_rules.zig");
+pub const Workflow = types.Workflow;
 
 test {
     std.testing.refAllDecls(@This());
@@ -31,6 +33,7 @@ test {
     _ = @import("mcp_rules.zig");
     _ = @import("agent_rules.zig");
     _ = @import("lsp_rules.zig");
+    _ = @import("workflow_rules.zig");
     _ = @import("keys.zig");
     _ = @import("schema.zig");
 }

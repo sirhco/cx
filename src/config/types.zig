@@ -47,6 +47,21 @@ pub const Compaction = struct {
     };
 };
 
+/// M4b-1 R14: `cx workflow`'s check. Only from the user's layers.
+pub const Workflow = struct {
+    /// The check command; null: `--check`, or the one found in the project.
+    check: ?[]const u8 = null,
+    check_timeout_s: u32 = 1200,
+
+    pub const min_timeout_s = 1;
+    pub const max_timeout_s = 86_400;
+
+    pub const schema_more = struct {
+        pub const check = "\"minLength\":1";
+        pub const check_timeout_s = "\"minimum\":1,\"maximum\":86400";
+    };
+};
+
 pub const Config = struct {
     /// "provider/model"
     model: ?[]const u8 = null,
@@ -78,6 +93,8 @@ pub const Config = struct {
     agent: std.json.ArrayHashMap(AgentEntry) = .{},
     /// The primary agent of a new session (M3b R9). Only from the user's layers.
     default_agent: ?[]const u8 = null,
+    /// M4b-1 R14: only from the user's layers.
+    workflow: Workflow = .{},
 
     /// What the types do not say, for the schema.
     pub const schema_more = struct {

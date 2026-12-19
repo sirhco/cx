@@ -187,3 +187,10 @@ test "M4a R5: the schema has lsp as a boolean or an object of at most 32 entries
     const v = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, s, .{});
     defer v.deinit();
 }
+
+test "M4b-1 R14: the schema has the workflow key with its limits" {
+    var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer out.deinit();
+    try writeTypeBody(&out.writer, @import("types.zig").Workflow);
+    try std.testing.expectEqualStrings("\"type\":\"object\",\"additionalProperties\":false,\"properties\":{\"check\":{\"type\":\"string\",\"minLength\":1},\"check_timeout_s\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":86400}}", out.written());
+}
