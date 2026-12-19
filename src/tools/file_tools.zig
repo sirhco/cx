@@ -8,6 +8,7 @@ const tool = @import("tool.zig");
 const edit_apply = @import("edit_apply.zig");
 const read_tracker = @import("read_tracker.zig");
 const patch = @import("patch.zig");
+const diagnose = @import("diagnose.zig");
 const regular_file = @import("../shared/shared.zig").regular_file;
 const state_guard = @import("state_guard.zig");
 
@@ -325,7 +326,8 @@ fn runWrite(ctx: *Context, args: std.json.Value) anyerror!Output {
         else => return e,
     };
     try ctx.reads.record(ctx.io, a.abs, a.content);
-    return .{ .text = try std.fmt.allocPrint(ctx.arena, "wrote {d} bytes to {s}", .{ a.content.len, a.path }) };
+    const text = try std.fmt.allocPrint(ctx.arena, "wrote {d} bytes to {s}", .{ a.content.len, a.path });
+    return diagnose.append(ctx, text, &.{.{ .abs = a.abs, .text = a.content }}, &.{}, false);
 }
 
 // ---------------------------------------------------------------- edit
@@ -395,7 +397,9 @@ fn runEdit(ctx: *Context, args: std.json.Value) anyerror!Output {
         else => return e,
     };
     try ctx.reads.record(ctx.io, a.abs, applied.text);
-    return .{ .text = try std.fmt.allocPrint(ctx.arena, "edited {s} ({t}, {d} replacement(s))", .{ a.path, applied.strategy, applied.count }) };
+    const text = try std.fmt.allocPrint(ctx.arena, "edited {s} ({t}, {d} replacement(s))", .{ a.path, applied.strategy, applied.count });
+    // Before the deferred free of `applied.text`.
+    return diagnose.append(ctx, text, &.{.{ .abs = a.abs, .text = applied.text }}, &.{}, false);
 }
 
 fn ambiguous(ctx: *Context, path: []const u8, diag: *const edit_apply.Diagnostics) !Output {

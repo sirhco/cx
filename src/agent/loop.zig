@@ -95,6 +95,8 @@ pub const Turn = struct {
     max_steps: ?u32 = null,
     /// Starts this turn's `task` calls (M3b R14); null: `task` is an ordinary tool, which fails.
     spawner: ?tools.Spawner = null,
+    /// The language servers (M4a R26), copied into each tool context and into a child's turn.
+    diagnoser: ?tools.Diagnoser = null,
     /// Set on a child's turn (M3b R19, R26).
     child: ?Child = null,
     /// A worktree child's project (M3b R32): its permission decisions and prompt use these in
@@ -657,6 +659,7 @@ pub fn context(t: *Turn, arena: std.mem.Allocator) tools.Context {
         .mcp = t.mcp,
         .offered = t.offered,
         .spawner = t.spawner,
+        .diagnoser = t.diagnoser,
     };
 }
 

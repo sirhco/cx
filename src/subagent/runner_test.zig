@@ -565,6 +565,36 @@ test "M3b R32: a worktree that the child wrote to stays, with the result lines; 
     try std.testing.expectEqualStrings("two\n", try r.h.tmp.dir.readFileAlloc(r.h.io, "repo/a", a, .limited(64)));
 }
 
+/// A diagnoser that keeps the roots it was given and appends a marker.
+const Recorder = struct {
+    roots: std.ArrayList([]const u8) = .empty,
+    a: std.mem.Allocator,
+
+    fn afterWrite(ctx: *anyopaque, _: std.mem.Allocator, w: tools.Written) error{ OutOfMemory, Canceled }![]const u8 {
+        const r: *Recorder = @ptrCast(@alignCast(ctx));
+        try r.roots.append(r.a, try r.a.dupe(u8, w.root));
+        return "\n\nLSP marker";
+    }
+};
+
+test "M4a R26: a child's writes reach its parent's diagnoser, rooted in its worktree" {
+    const r = try Rig.init("{\"tool_calls\":[" ++ treeCall("Write it", "job-w", "small") ++ "]}\n" ++
+        "{\"match\":\"job-w\",\"tool_calls\":[{\"name\":\"write\",\"args\":{\"path\":\"w.zig\",\"content\":\"x\"}}]}\n" ++
+        "{\"match\":\"job-w\",\"text\":\"wrote\"}\n" ++
+        "{\"text\":\"all done\"}\n", 10);
+    defer r.deinit();
+    try gitRepo(r);
+    const a = r.h.history_arena.allocator();
+    var rec: Recorder = .{ .a = a };
+    const t = try r.attach("build");
+    t.diagnoser = .{ .ctx = &rec, .afterWriteFn = Recorder.afterWrite };
+    _ = try agent.runTurn(t, "go");
+    try std.testing.expectEqual(@as(usize, 1), rec.roots.items.len);
+    try std.testing.expectEqualStrings(try std.fs.path.join(a, &.{ r.h.root, ".worktrees", "write-it" }), rec.roots.items[0]);
+    const log = try r.childLog(Rig.idOf((try r.results())[0]));
+    try std.testing.expect(has(log, "wrote 1 bytes to w.zig\\n\\nLSP marker"));
+}
+
 test "M3b R32, R34: a resumed task runs in its worktree; when that is gone, the call fails and the turn goes on" {
     const turn_one = "{\"tool_calls\":[" ++ treeCall("Again", "job-a one", "small") ++ "]}\n" ++
         "{\"match\":\"job-a one\",\"tool_calls\":[{\"name\":\"write\",\"args\":{\"path\":\"w.txt\",\"content\":\"x\"}}]}\n" ++

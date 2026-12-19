@@ -354,6 +354,8 @@ pub const Runner = struct {
             .hooks = pt.hooks,
             .hook_session = null,
             .child = .{ .parent_session_id = pt.session.id, .agent = p.child.name },
+            // M4a R26: the parent's language servers; the worktree is the child's root (R12).
+            .diagnoser = pt.diagnoser,
         };
         running.apply(&child, r.opts.max_steps);
         child.offered = &offered;

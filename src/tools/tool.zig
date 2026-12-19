@@ -64,6 +64,33 @@ pub const Spawner = struct {
     }
 };
 
+/// M4a R21: a file that `edit`, `write` or `apply_patch` wrote, with the text written.
+pub const WrittenFile = struct { abs: []const u8, text: []const u8 };
+
+/// M4a R21: what a writing tool wrote, for the language servers.
+pub const Written = struct {
+    /// `Context.root`: the project, or a worktree child's worktree (R12).
+    root: []const u8,
+    /// In the order written; a move's destination with its text.
+    files: []const WrittenFile,
+    /// Deleted files, and moved files' old paths.
+    gone: []const []const u8 = &.{},
+    cancel: *const std.atomic.Value(bool),
+    /// From `apply_patch`: a heading per file (R24).
+    patch: bool = false,
+};
+
+/// M4a R26: gives written files to the language servers and returns the text to append to the
+/// tool's result ("" for none). `runtime` implements it over `lsp.Manager`.
+pub const Diagnoser = struct {
+    ctx: *anyopaque,
+    afterWriteFn: *const fn (ctx: *anyopaque, arena: std.mem.Allocator, w: Written) error{ OutOfMemory, Canceled }![]const u8,
+
+    pub fn afterWrite(self: Diagnoser, arena: std.mem.Allocator, w: Written) error{ OutOfMemory, Canceled }![]const u8 {
+        return self.afterWriteFn(self.ctx, arena, w);
+    }
+};
+
 /// The model's plan, replaced wholesale by each `todo` call. `items` and their strings
 /// live in `arena`. `todo` calls may run concurrently (the agent loop batches `.meta`
 /// tools), so every read or write of `items`/`arena` holds `mutex`.
@@ -105,6 +132,8 @@ pub const Context = struct {
     call_id: []const u8 = "",
     /// The turn's `task` starter (M3b R14); null: `task` cannot run.
     spawner: ?Spawner = null,
+    /// The language servers (M4a R26); null: no diagnostics after writes.
+    diagnoser: ?Diagnoser = null,
     /// The paths that a decision was made about, as they were then. A file tool fails when
     /// it opens something else under one of them.
     decided: []const Decided = &.{},

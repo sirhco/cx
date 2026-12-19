@@ -24,6 +24,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const tool = @import("tool.zig");
 const file_tools = @import("file_tools.zig");
+const diagnose = @import("diagnose.zig");
 
 const Allocator = std.mem.Allocator;
 const Context = tool.Context;
@@ -680,7 +681,24 @@ fn runApplyPatch(ctx: *Context, args: std.json.Value) anyerror!Output {
         if (i > 0) try out.writer.writeByte('\n');
         try summary(&out.writer, s.op);
     }
-    return .{ .text = out.written() };
+    // M4a R21: every step was written. Before the deferred `freeSteps`.
+    var files: std.ArrayList(tool.WrittenFile) = .empty;
+    var gone: std.ArrayList([]const u8) = .empty;
+    patchWritten(ctx.arena, steps, &files, &gone) catch return .{ .text = out.written() };
+    return diagnose.append(ctx, out.written(), files.items, gone.items, true);
+}
+
+/// M4a R21: the files `steps` wrote, in order (a move's destination with its text), and the
+/// paths they removed (deleted files, moved sources).
+fn patchWritten(a: std.mem.Allocator, steps: []const Step, files: *std.ArrayList(tool.WrittenFile), gone: *std.ArrayList([]const u8)) error{OutOfMemory}!void {
+    for (steps) |s| switch (s.op) {
+        .add => try files.append(a, .{ .abs = s.abs, .text = s.content }),
+        .delete => try gone.append(a, s.abs),
+        .update => if (s.abs_dest.len > 0) {
+            try files.append(a, .{ .abs = s.abs_dest, .text = s.content });
+            try gone.append(a, s.abs);
+        } else try files.append(a, .{ .abs = s.abs, .text = s.content }),
+    };
 }
 
 fn opPath(op: Op) []const u8 {

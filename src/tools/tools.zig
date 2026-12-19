@@ -35,6 +35,10 @@ pub const projectFiles = @import("file_list.zig").projectFiles;
 pub const Context = tool.Context;
 pub const Asker = tool.Asker;
 pub const Spawner = tool.Spawner;
+pub const Diagnoser = tool.Diagnoser;
+pub const Written = tool.Written;
+pub const WrittenFile = tool.WrittenFile;
+pub const diagnose = @import("diagnose.zig");
 /// The registry refuses larger arguments before `run` (the `task` tool checks first, M3b R22).
 pub const max_args_bytes = registry.max_args_bytes;
 pub const Output = tool.Output;
@@ -209,6 +213,7 @@ test {
     _ = @import("real_shell_test.zig");
     _ = @import("file_list.zig");
     _ = @import("patch.zig");
+    _ = @import("diagnose.zig");
     _ = @import("preview.zig");
     _ = @import("shell_jobs.zig");
     _ = @import("shell_tool.zig");
