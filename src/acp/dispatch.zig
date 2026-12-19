@@ -1,0 +1,680 @@
+//! `cx acp`'s server (M3c R1–R5, R8–R10, R12–R14): the stdin reader, the method handlers, and
+//! the one task that runs turns. The reader never waits on a turn or a permission answer.
+const std = @import("std");
+const shared = @import("../shared/shared.zig");
+const agent = @import("../agent/agent.zig");
+const gateway = @import("../gateway/gateway.zig");
+const permissions = @import("../permissions/permissions.zig");
+const runtime = @import("../runtime/runtime.zig");
+const skills = @import("../skills/skills.zig");
+const wire = @import("wire.zig");
+const commands = @import("commands.zig");
+const server = @import("server.zig");
+const surface = @import("surface.zig");
+const sessions = @import("sessions.zig");
+const replay = @import("replay.zig");
+const jsonrpc = shared.jsonrpc;
+
+pub const Options = struct {
+    /// `--model` and `--mode`.
+    model: ?[]const u8 = null,
+    mode: ?permissions.Mode = null,
+    /// `agentInfo.version`.
+    version: []const u8,
+};
+
+/// A prompt in line (R14). Its arena holds the reply's id, the text and the model.
+const Job = struct {
+    arena: std.heap.ArenaAllocator,
+    session: *sessions.AcpSession,
+    id_json: []const u8,
+    text: []const u8,
+    /// R9: the session's model when the prompt arrived.
+    model: []const u8,
+
+    fn create(gpa: std.mem.Allocator, s: *sessions.AcpSession, id_json: []const u8, blocks: []const wire.Block) error{OutOfMemory}!*Job {
+        const j = try gpa.create(Job);
+        j.arena = .init(gpa);
+        errdefer j.destroy(gpa);
+        const a = j.arena.allocator();
+        j.session = s;
+        j.id_json = try a.dupe(u8, id_json);
+        j.text = try commands.promptText(a, blocks);
+        j.model = try a.dupe(u8, s.model);
+        return j;
+    }
+
+    fn destroy(j: *Job, gpa: std.mem.Allocator) void {
+        j.arena.deinit();
+        gpa.destroy(j);
+    }
+
+    fn of(s: *sessions.AcpSession, j: *Job) bool {
+        return j.session == s;
+    }
+};
+
+/// How a turn ends, for its `session/prompt` reply.
+const Reply = union(enum) { stop: wire.StopReason, failed: []const u8 };
+
+pub const Server = struct {
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    opts: Options,
+    out: server.Out,
+    diag: server.Out,
+    pending: server.Pending,
+    /// Guards `line`, `active`, `current`, `sessions`, and each session's `state`, `model`,
+    /// `turn_no` and `meta_dirty`. Taken before `Out.mutex`, never after.
+    mutex: std.Io.Mutex = .init,
+    line: server.Line(*Job) = .{},
+    /// The drain task works through `line`.
+    active: bool = false,
+    drain: ?std.Io.Future(void) = null,
+    /// The session whose turn runs.
+    current: ?*sessions.AcpSession = null,
+    /// Its cancel flag, for `stdoutGone`, which may not take `mutex`.
+    current_cancel: std.atomic.Value(?*std.atomic.Value(bool)) = .init(null),
+    sessions: sessions.Sessions,
+    initialized: bool = false,
+
+    pub fn init(x: *Server, gpa: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.Map, out: *std.Io.Writer, err: *std.Io.Writer, opts: Options) void {
+        x.* = .{
+            .gpa = gpa,
+            .io = io,
+            .opts = opts,
+            .out = .init(io, out),
+            .diag = .init(io, err),
+            .pending = .init(gpa, io),
+            .sessions = undefined,
+        };
+        x.sessions = .init(.{ .gpa = gpa, .io = io, .env = env, .diag = &x.diag, .model = opts.model, .mode = opts.mode });
+        x.out.on_fail = .{ .ctx = x, .f = stdoutGone };
+    }
+
+    /// R14: stdout failed: the running turn and cx's open requests end now. The reader sees
+    /// `out.failed` when it next wakes (a line or EOF), and `run` then returns 1.
+    fn stdoutGone(ctx: *anyopaque) void {
+        const x: *Server = @ptrCast(@alignCast(ctx));
+        if (x.current_cancel.load(.seq_cst)) |flag| flag.store(true, .seq_cst);
+        x.pending.cancelAll();
+    }
+
+    pub fn deinit(x: *Server) void {
+        x.sessions.deinit();
+    }
+
+    /// R1, R13: reads lines until EOF, then stops the turn and the waiting prompts. 1 when stdout
+    /// failed, else 0.
+    pub fn run(x: *Server, in: *std.Io.Reader) u8 {
+        while (!x.out.failed.load(.acquire)) {
+            const got = in.takeDelimiter('\n') catch |e| switch (e) {
+                error.StreamTooLong => {
+                    // R13: the rest of the line goes; the server goes on.
+                    _ = in.discardDelimiterInclusive('\n') catch break;
+                    x.refuse(jsonrpc.invalid_request, "the message is larger than 4 MiB");
+                    continue;
+                },
+                error.ReadFailed => break,
+            } orelse break;
+            const line = std.mem.trimEnd(u8, got, "\r");
+            if (std.mem.trim(u8, line, " \t").len == 0) continue;
+            x.handleLine(line) catch |e| switch (e) {
+                error.OutOfMemory => x.out.failureNoMemory("null"),
+                error.Canceled => break,
+            };
+        }
+        x.shutdown();
+        return if (x.out.failed.load(.acquire)) 1 else 0;
+    }
+
+    fn refuse(x: *Server, code_: i64, message: []const u8) void {
+        var buf: [256]u8 = undefined;
+        var fba = std.heap.FixedBufferAllocator.init(&buf);
+        x.out.failure(fba.allocator(), "null", code_, message) catch x.out.failureNoMemory("null");
+    }
+
+    const HandleError = error{ OutOfMemory, Canceled };
+
+    fn handleLine(x: *Server, bytes: []const u8) HandleError!void {
+        var arena = std.heap.ArenaAllocator.init(x.gpa);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const m = jsonrpc.parse(a, bytes) catch |e| switch (e) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.TooLarge, error.Invalid => {
+                const c = try jsonrpc.refusalCode(a, bytes);
+                return x.out.failure(a, "null", c, if (c == jsonrpc.parse_error) "parse error" else "invalid request");
+            },
+        };
+        switch (m) {
+            .request => |r| x.request(a, r) catch |e| switch (e) {
+                error.OutOfMemory => x.out.failureNoMemory(r.id_json),
+                error.Canceled => return error.Canceled,
+            },
+            .notification => |n| try x.notification(a, n),
+            // R13: a reply to an id cx never sent (or not an integer) is ignored.
+            .result => |r| if (r.id) |id| x.pending.resolve(id, .{ .result = try std.json.Stringify.valueAlloc(x.gpa, r.value, .{}) }),
+            .failure => |f| if (f.id) |id| x.pending.resolve(id, .failed),
+        }
+    }
+
+    const Handler = *const fn (*Server, std.mem.Allocator, jsonrpc.Request) HandleError!void;
+
+    fn request(x: *Server, a: std.mem.Allocator, r: jsonrpc.Request) HandleError!void {
+        const is_init = std.mem.eql(u8, r.method, "initialize");
+        // R2: nothing before `initialize`.
+        if (!x.initialized and !is_init) return x.out.failure(a, r.id_json, jsonrpc.invalid_request, "initialize first");
+        const table = [_]struct { []const u8, Handler }{
+            .{ "initialize", initialize },
+            .{ "session/new", newSession },
+            .{ "session/load", loadSession },
+            .{ "session/prompt", prompt },
+            .{ "session/set_mode", setMode },
+            .{ "session/set_config_option", setConfig },
+        };
+        for (table) |t| if (std.mem.eql(u8, t[0], r.method)) return t[1](x, a, r);
+        return x.out.failure(a, r.id_json, jsonrpc.method_not_found, "method not found");
+    }
+
+    /// R13: unknown notifications are ignored; so are any before `initialize`.
+    fn notification(x: *Server, a: std.mem.Allocator, n: jsonrpc.Notification) HandleError!void {
+        if (x.initialized and std.mem.eql(u8, n.method, "session/cancel")) try x.cancel(a, n);
+    }
+
+    fn initialize(x: *Server, a: std.mem.Allocator, r: jsonrpc.Request) HandleError!void {
+        var why: []const u8 = "";
+        _ = wire.decodeInitialize(r.params, &why) catch return x.out.failure(a, r.id_json, jsonrpc.invalid_params, why);
+        x.initialized = true;
+        try x.out.result(a, r.id_json, try wire.initializeResult(a, x.opts.version));
+    }
+
+    /// The JSON-RPC error of a `Sessions` failure.
+    fn sessionFailure(x: *Server, a: std.mem.Allocator, id_json: []const u8, e: sessions.Error) HandleError!void {
+        const c: i64 = switch (e) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.Canceled => return error.Canceled,
+            error.InvalidCwd => jsonrpc.invalid_params,
+            error.NotFound => jsonrpc.resource_not_found,
+            error.Busy => jsonrpc.invalid_request,
+            error.TooManySessions, error.TooManyProjects, error.NoModel, error.StartFailed => jsonrpc.internal_error,
+        };
+        const text = shared.sanitize.line(a, x.sessions.why) catch return error.OutOfMemory;
+        try x.out.failure(a, id_json, c, text);
+    }
+
+    fn choices(x: *Server, a: std.mem.Allocator, s: *sessions.AcpSession) HandleError!wire.Choices {
+        return .{ .mode = s.modeName(), .model = s.model, .models = try x.sessions.models(a, s) };
+    }
+
+    fn sendUpdate(x: *Server, a: std.mem.Allocator, s: *sessions.AcpSession, u: anytype) HandleError!void {
+        try x.out.notify(a, "session/update", try wire.update(a, s.id(), u));
+    }
+
+    /// R10.
+    fn sendCommands(x: *Server, a: std.mem.Allocator, s: *sessions.AcpSession) HandleError!void {
+        try x.sendUpdate(a, s, wire.Commands{ .availableCommands = try commands.available(a, &s.project.skills) });
+    }
+
+    /// R3: cx does not start the editor's MCP servers.
+    fn warnServers(x: *Server, count: usize) void {
+        if (count > 0) x.diag.warning(x.gpa, "the editor's MCP servers are not started; configure them for cx in ~/.cx/config.jsonc or cx.jsonc");
+    }
+
+    fn newSession(x: *Server, a: std.mem.Allocator, r: jsonrpc.Request) HandleError!void {
+        var why: []const u8 = "";
+        const p = wire.decodeNew(r.params, &why) catch return x.out.failure(a, r.id_json, jsonrpc.invalid_params, why);
+        x.mutex.lockUncancelable(x.io);
+        defer x.mutex.unlock(x.io);
+        const s = x.sessions.create(p.cwd) catch |e| return x.sessionFailure(a, r.id_json, e);
+        x.warnServers(p.mcp_servers);
+        try x.out.result(a, r.id_json, try wire.newResult(a, s.id(), try x.choices(a, s)));
+        try x.sendCommands(a, s);
+    }
+
+    fn loadSession(x: *Server, a: std.mem.Allocator, r: jsonrpc.Request) HandleError!void {
+        var why: []const u8 = "";
+        const p = wire.decodeLoad(r.params, &why) catch return x.out.failure(a, r.id_json, jsonrpc.invalid_params, why);
+        x.mutex.lockUncancelable(x.io);
+        defer x.mutex.unlock(x.io);
+        const s = x.sessions.load(p.session_id, p.cwd) catch |e| return x.sessionFailure(a, r.id_json, e);
+        x.warnServers(p.mcp_servers);
+        try replay.send(&x.out, a, s.id(), s.conv.history.items, s.cwd);
+        try x.out.result(a, r.id_json, try wire.loadResult(a, try x.choices(a, s)));
+        try x.sendCommands(a, s);
+    }
+
+    /// An open session, or a remembered one reopened (R13). Holds `mutex`.
+    fn sessionOf(x: *Server, a: std.mem.Allocator, id_json: []const u8, id: []const u8) HandleError!?*sessions.AcpSession {
+        if (x.sessions.find(id)) |s| return s;
+        const s = x.sessions.reopen(id) catch |e| {
+            try x.sessionFailure(a, id_json, e);
+            return null;
+        };
+        if (s == null) try x.out.failure(a, id_json, jsonrpc.resource_not_found, "session not found");
+        return s;
+    }
+
+    fn prompt(x: *Server, a: std.mem.Allocator, r: jsonrpc.Request) HandleError!void {
+        var why: []const u8 = "";
+        const p = wire.decodePrompt(a, r.params, &why) catch |e| switch (e) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.InvalidParams => return x.out.failure(a, r.id_json, jsonrpc.invalid_params, why),
+        };
+        x.mutex.lockUncancelable(x.io);
+        defer x.mutex.unlock(x.io);
+        const s = (try x.sessionOf(a, r.id_json, p.session_id)) orelse return;
+        if (s.state != .idle) return x.out.failure(a, r.id_json, jsonrpc.invalid_request, "a prompt is already running in this session");
+        const job = try Job.create(x.gpa, s, r.id_json, p.blocks);
+        x.line.push(job) catch {
+            job.destroy(x.gpa);
+            return x.out.failure(a, r.id_json, jsonrpc.internal_error, "too many prompts waiting");
+        };
+        s.state = .waiting;
+        if (x.active) return;
+        // The old task has left the line (`active` is false): this await does not wait.
+        if (x.drain) |*f| {
+            f.await(x.io);
+            x.drain = null;
+        }
+        x.active = true;
+        x.drain = x.io.concurrent(drainLoop, .{x}) catch {
+            x.active = false;
+            _ = x.line.take(s, Job.of);
+            s.state = .idle;
+            job.destroy(x.gpa);
+            return x.out.failure(a, r.id_json, jsonrpc.internal_error, "cx cannot run a turn here: no concurrency available");
+        };
+    }
+
+    /// R12.
+    fn cancel(x: *Server, a: std.mem.Allocator, n: jsonrpc.Notification) HandleError!void {
+        var why: []const u8 = "";
+        const c = wire.decodeCancel(n.params, &why) catch return;
+        const waiting = w: {
+            x.mutex.lockUncancelable(x.io);
+            defer x.mutex.unlock(x.io);
+            const s = x.sessions.find(c.session_id) orelse return;
+            switch (s.state) {
+                .idle => return,
+                .running => {
+                    // The flag first: a request opened after this sees it (`Client.call`).
+                    s.cancel.store(true, .release);
+                    x.pending.cancelSession(s.id());
+                    return;
+                },
+                .waiting => {
+                    const job = x.line.take(s, Job.of) orelse return;
+                    s.state = .idle;
+                    break :w job;
+                },
+            }
+        };
+        defer waiting.destroy(x.gpa);
+        try x.out.result(a, waiting.id_json, try wire.stopResult(a, .cancelled));
+    }
+
+    /// R8: the mode, its updates, and the meta (now, or at the turn's end).
+    fn applyMode(x: *Server, a: std.mem.Allocator, s: *sessions.AcpSession, mode: permissions.Mode) HandleError!void {
+        s.setMode(mode);
+        x.record(s, null, mode.name());
+        try x.sendUpdate(a, s, wire.ModeUpdate{ .currentModeId = mode.name() });
+        try x.sendUpdate(a, s, wire.ConfigUpdate{ .configOptions = try wire.configOptions(a, try x.choices(a, s)) });
+    }
+
+    /// R8, R9: an idle session's meta is written now; a busy one's at its turn's end.
+    fn record(x: *Server, s: *sessions.AcpSession, model: ?[]const u8, mode: ?[]const u8) void {
+        if (s.state != .idle) {
+            s.meta_dirty = true;
+            return;
+        }
+        s.conv.recordChoice(model, mode) catch |e| {
+            var buf: [128]u8 = undefined;
+            x.diag.warning(x.gpa, std.fmt.bufPrint(&buf, "could not update the session meta: {t}", .{e}) catch "could not update the session meta");
+        };
+    }
+
+    fn setMode(x: *Server, a: std.mem.Allocator, r: jsonrpc.Request) HandleError!void {
+        var why: []const u8 = "";
+        const p = wire.decodeSetMode(r.params, &why) catch return x.out.failure(a, r.id_json, jsonrpc.invalid_params, why);
+        const mode = permissions.Mode.parse(p.mode_id) orelse return x.out.failure(a, r.id_json, jsonrpc.invalid_params, "unknown mode");
+        x.mutex.lockUncancelable(x.io);
+        defer x.mutex.unlock(x.io);
+        const s = x.sessions.find(p.session_id) orelse return x.out.failure(a, r.id_json, jsonrpc.resource_not_found, "session not found");
+        try x.applyMode(a, s, mode);
+        try x.out.result(a, r.id_json, "{}");
+    }
+
+    fn setConfig(x: *Server, a: std.mem.Allocator, r: jsonrpc.Request) HandleError!void {
+        var why: []const u8 = "";
+        const p = wire.decodeSetConfig(r.params, &why) catch return x.out.failure(a, r.id_json, jsonrpc.invalid_params, why);
+        x.mutex.lockUncancelable(x.io);
+        defer x.mutex.unlock(x.io);
+        const s = x.sessions.find(p.session_id) orelse return x.out.failure(a, r.id_json, jsonrpc.resource_not_found, "session not found");
+        if (std.mem.eql(u8, p.config_id, "mode")) {
+            const mode = permissions.Mode.parse(p.value) orelse return x.out.failure(a, r.id_json, jsonrpc.invalid_params, "unknown mode");
+            try x.applyMode(a, s, mode);
+        } else if (std.mem.eql(u8, p.config_id, "model")) {
+            const list = try x.sessions.models(a, s);
+            for (list) |m| {
+                if (std.mem.eql(u8, m, p.value)) break;
+            } else return x.out.failure(a, r.id_json, jsonrpc.invalid_params, "unknown model");
+            try s.setModel(p.value);
+            x.record(s, s.model, null);
+            try x.sendUpdate(a, s, wire.ConfigUpdate{ .configOptions = try wire.configOptions(a, try x.choices(a, s)) });
+        } else return x.out.failure(a, r.id_json, jsonrpc.invalid_params, "unknown config option");
+        try x.out.result(a, r.id_json, try wire.configResult(a, try x.choices(a, s)));
+    }
+
+    // ------------------------------------------------------------ the drain task
+
+    /// R14: runs the prompts in line, one at a time, then ends.
+    fn drainLoop(x: *Server) void {
+        while (true) {
+            const job = j: {
+                x.mutex.lockUncancelable(x.io);
+                defer x.mutex.unlock(x.io);
+                const j = x.line.pop() orelse {
+                    x.active = false;
+                    return;
+                };
+                j.session.state = .running;
+                j.session.cancel.store(false, .release);
+                x.current = j.session;
+                x.current_cancel.store(&j.session.cancel, .seq_cst);
+                // Stdout went away while the job waited: it starts cancelled. Sequentially
+                // consistent with `fail`/`stdoutGone`, so one side always sees the other.
+                if (x.out.failed.load(.seq_cst)) j.session.cancel.store(true, .seq_cst);
+                break :j j;
+            };
+            x.runJob(job);
+        }
+    }
+
+    fn runJob(x: *Server, job: *Job) void {
+        defer job.destroy(x.gpa);
+        const a = job.arena.allocator();
+        const reply: Reply = x.turn(job) catch |e| switch (e) {
+            error.OutOfMemory => .{ .failed = "out of memory" },
+            error.Canceled => .{ .stop = .cancelled },
+        };
+        {
+            x.mutex.lockUncancelable(x.io);
+            defer x.mutex.unlock(x.io);
+            job.session.state = .idle;
+            x.current = null;
+            x.current_cancel.store(null, .release);
+        }
+        // After idle: a client that prompts again on this answer is never refused as busy.
+        switch (reply) {
+            .stop => |why| x.out.result(a, job.id_json, wire.stopResult(a, why) catch return x.out.failureNoMemory(job.id_json)) catch x.out.failureNoMemory(job.id_json),
+            .failed => |text| x.out.failure(a, job.id_json, jsonrpc.internal_error, text) catch x.out.failureNoMemory(job.id_json),
+        }
+    }
+
+    /// R5: one turn of `job`'s session, as `cx ask` runs one.
+    fn turn(x: *Server, job: *Job) error{ OutOfMemory, Canceled }!Reply {
+        const s = job.session;
+        const rt = s.rt();
+        const a = job.arena.allocator();
+        // R7: approvals another session of this project stored.
+        s.permissions.load() catch |e| switch (e) {
+            error.Canceled, error.OutOfMemory => |y| return y,
+            else => {},
+        };
+        // R6: ids never repeat in a session. The number is taken before the turn runs, so an
+        // early error return cannot reuse it; a compaction can make the count fall, so it only
+        // grows.
+        const turn_no = blk: {
+            x.mutex.lockUncancelable(x.io);
+            defer x.mutex.unlock(x.io);
+            s.turn_no = @max(s.turn_no + 1, sessions.userTurns(s.conv.history.items) + 1);
+            break :blk s.turn_no;
+        };
+        var surf = surface.TurnSurface.init(.{
+            .gpa = x.gpa,
+            .io = x.io,
+            .client = .{ .out = &x.out, .pending = &x.pending },
+            .diag = &x.diag,
+            .session_id = s.id(),
+            .cwd = s.cwd,
+            .turn_no = turn_no,
+            .todos = &s.tool_state.todos,
+            .cancel = &s.cancel,
+        });
+        defer surf.deinit();
+        var rig: runtime.TurnRig = undefined;
+        try rig.init(rt, .{
+            .conv = s.conv,
+            .surface = surf.get(),
+            .model = job.model,
+            .agent = s.agent,
+            .cancel = &s.cancel,
+            .cwd = s.cwd,
+            .permissions = &s.permissions,
+            .tool_state = &s.tool_state,
+            .skills = &s.project.skills,
+        });
+        defer rig.deinit();
+
+        const prepared = rig.prepare(a);
+        sessions.mcpEvents(rt, &x.diag);
+        const call = commands.call(job.text, &s.project.skills);
+        const outcome: anyerror!agent.TurnResult = if (prepared) |line| run: {
+            if (line) |t| {
+                surf.get().onNotice(t);
+                x.diag.warning(x.gpa, t);
+            }
+            break :run switch (call) {
+                .text => agent.runTurn(&rig.turn, job.text),
+                // R10: not a turn; the meta stays.
+                .compact => |focus| agent.compactNow(&rig.turn, focus),
+                .skill => |k| if (try expandSkill(a, x.io, &s.project.skills, k.name, k.text, surf.get())) |full| agent.runTurnShown(&rig.turn, full, job.text) else .{ .status = .failed, .steps = 0, .usage = .{} },
+            };
+        } else |e| switch (e) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.Canceled => return error.Canceled,
+            error.Cancelled => .{ .status = .cancelled, .steps = 0, .usage = .{} },
+        };
+        // Cancelled while servers started: no request was sent, so the meta stays.
+        const waited_out = if (prepared) |_| false else |_| true;
+        // The turn is over: its background jobs end now.
+        s.tool_state.shells.killRunning(x.io);
+        sessions.mcpEvents(rt, &x.diag);
+
+        const r = outcome catch |e| switch (e) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.Canceled => return error.Canceled,
+            else => return .{ .failed = try std.fmt.allocPrint(a, "the turn stopped: {t}", .{e}) },
+        };
+        {
+            x.mutex.lockUncancelable(x.io);
+            defer x.mutex.unlock(x.io);
+            // R5, R8: the turn's model and agent, and the session's mode.
+            if (!waited_out and r.status != .blocked and call != .compact) s.conv.updateMeta(job.model, s.agent.name, s.modeName(), job.text) catch |e| {
+                var buf: [128]u8 = undefined;
+                x.diag.warning(x.gpa, std.fmt.bufPrint(&buf, "could not update the session meta: {t}", .{e}) catch "could not update the session meta");
+            };
+            // R8, R9: a choice made while the turn ran.
+            if (s.meta_dirty) {
+                s.meta_dirty = false;
+                s.conv.recordChoice(s.model, s.modeName()) catch {};
+            }
+        }
+        return switch (r.status) {
+            .done => .{ .stop = if (r.capped) .max_turn_requests else .end_turn },
+            .cancelled => .{ .stop = .cancelled },
+            .blocked => .{ .stop = .refusal },
+            .failed, .denied_noninteractive => .{ .failed = try failureText(a, rt, job.model, surf.failure() orelse "the turn failed") },
+        };
+    }
+
+    /// R1: EOF: waiting prompts answer `cancelled`, the running turn is cancelled and awaited.
+    fn shutdown(x: *Server) void {
+        {
+            x.mutex.lockUncancelable(x.io);
+            defer x.mutex.unlock(x.io);
+            while (x.line.pop()) |job| {
+                job.session.state = .idle;
+                const a = job.arena.allocator();
+                x.out.result(a, job.id_json, wire.stopResult(a, .cancelled) catch "{\"stopReason\":\"cancelled\"}") catch {};
+                job.destroy(x.gpa);
+            }
+            if (x.current) |s| s.cancel.store(true, .release);
+        }
+        x.pending.cancelAll();
+        if (x.drain) |*f| {
+            f.await(x.io);
+            x.drain = null;
+        }
+    }
+};
+
+/// R5: the failure message, redacted of the secrets cx knows and cleaned to one line.
+fn failureText(a: std.mem.Allocator, rt: *runtime.Runtime, model: []const u8, text: []const u8) error{ OutOfMemory, Canceled }![]const u8 {
+    const redacted = try gateway.secrets.redact(&rt.gw, a, &.{model}, text);
+    return shared.sanitize.line(a, redacted) catch return error.OutOfMemory;
+}
+
+/// R10: the UI's `expandSkill`, copied: `acp` cannot import `ui`. Null when the skill could not
+/// be read; the surface was told why.
+fn expandSkill(a: std.mem.Allocator, io: std.Io, set: *const skills.Set, name: []const u8, text: []const u8, s: agent.Surface) error{ OutOfMemory, Canceled }!?[]const u8 {
+    const why: []const u8 = blk: {
+        const skill = set.get(name) orelse break :blk "it is no longer installed";
+        switch (try skills.load(a, io, skill)) {
+            .body => |body| return try skills.expand(a, name, body, text),
+            .failed => |w| break :blk w,
+        }
+    };
+    const msg = try std.fmt.allocPrint(a, "skill \"{s}\" could not be read: {s}", .{ name, why });
+    s.onEvent(.{ .failure = .{ .kind = .internal, .message = msg } }) catch {};
+    return null;
+}
+
+/// The front door's `serve`.
+pub fn serve(gpa: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.Map, in: *std.Io.Reader, out: *std.Io.Writer, err: *std.Io.Writer, opts: Options) u8 {
+    const x = gpa.create(Server) catch return 1;
+    defer gpa.destroy(x);
+    x.init(gpa, io, env, out, err, opts);
+    defer x.deinit();
+    return x.run(in);
+}
+
+const T = std.testing;
+
+const Run = struct {
+    out: std.Io.Writer.Allocating,
+    err: std.Io.Writer.Allocating,
+    env: std.process.Environ.Map,
+    code: u8 = 0,
+
+    /// Serves `input` from memory. No session starts in these tests, so nothing reads a disk.
+    fn init(r: *Run, input: []const u8) !void {
+        r.* = .{ .out = .init(T.allocator), .err = .init(T.allocator), .env = .init(T.allocator) };
+        try r.env.put("CX_HOME", "/nonexistent/cx-test-home");
+        try r.env.put("CX_NO_KEYCHAIN", "1");
+        var in: std.Io.Reader = .fixed(input);
+        r.code = serve(T.allocator, T.io, &r.env, &in, &r.out.writer, &r.err.writer, .{ .version = "9.9.9" });
+    }
+    fn deinit(r: *Run) void {
+        r.out.deinit();
+        r.err.deinit();
+        r.env.deinit();
+    }
+    /// The reply lines, parsed.
+    fn replies(r: *Run, a: std.mem.Allocator) ![]const std.json.ObjectMap {
+        var list: std.ArrayList(std.json.ObjectMap) = .empty;
+        var lines = std.mem.splitScalar(u8, std.mem.trimEnd(u8, r.out.written(), "\n"), '\n');
+        while (lines.next()) |l| if (l.len > 0) try list.append(a, (try std.json.parseFromSliceLeaky(std.json.Value, a, l, .{})).object);
+        return list.items;
+    }
+};
+
+fn code(m: std.json.ObjectMap) i64 {
+    return m.get("error").?.object.get("code").?.integer;
+}
+
+test "M3c R2: requests before initialize are refused; initialize answers; EOF exits 0" {
+    var r: Run = undefined;
+    try r.init(
+        \\{"jsonrpc":"2.0","id":1,"method":"session/new","params":{"cwd":"/tmp","mcpServers":[]}}
+        \\{"jsonrpc":"2.0","id":2,"method":"initialize","params":{"protocolVersion":3,"clientCapabilities":{}}}
+        \\{"jsonrpc":"2.0","id":3,"method":"initialize","params":[]}
+        \\
+    );
+    defer r.deinit();
+    var arena = std.heap.ArenaAllocator.init(T.allocator);
+    defer arena.deinit();
+    const got = try r.replies(arena.allocator());
+    try T.expectEqual(@as(u8, 0), r.code);
+    try T.expectEqual(@as(usize, 3), got.len);
+    try T.expectEqual(jsonrpc.invalid_request, code(got[0]));
+    try T.expectEqual(@as(i64, 1), got[0].get("id").?.integer);
+    const result = got[1].get("result").?.object;
+    try T.expectEqual(@as(i64, 1), result.get("protocolVersion").?.integer);
+    try T.expectEqualStrings("9.9.9", result.get("agentInfo").?.object.get("version").?.string);
+    try T.expectEqual(jsonrpc.invalid_params, code(got[2]));
+}
+
+test "M3c R13: bad lines are refused with a null id and the server goes on; unknown methods; replies to unknown ids" {
+    const big = try T.allocator.alloc(u8, jsonrpc.max_message_bytes + 10);
+    defer T.allocator.free(big);
+    @memset(big, ' ');
+    big[0] = '[';
+    big[big.len - 1] = ']';
+    const input = try std.mem.concat(T.allocator, u8, &.{
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":1}}\n",
+        "not json\n",
+        "\n",
+        "{\"jsonrpc\":\"1.0\",\"id\":2,\"method\":\"x\"}\n",
+        big,
+        "\n",
+        "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"session/fly\",\"params\":{}}\n",
+        "{\"jsonrpc\":\"2.0\",\"method\":\"session/fly\",\"params\":{}}\n",
+        "{\"jsonrpc\":\"2.0\",\"id\":77,\"result\":{\"outcome\":{\"outcome\":\"cancelled\"}}}\n",
+        "{\"jsonrpc\":\"2.0\",\"method\":\"session/cancel\",\"params\":{\"sessionId\":\"nope\"}}\n",
+        "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"session/set_mode\",\"params\":{\"sessionId\":\"nope\",\"modeId\":\"auto\"}}\n",
+        "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"session/set_mode\",\"params\":{\"sessionId\":\"nope\",\"modeId\":\"yolo\"}}\n",
+        "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"session/prompt\",\"params\":{\"sessionId\":\"ffffffffffffffffffff\",\"prompt\":[{\"type\":\"text\",\"text\":\"hi\"}]}}\n",
+        "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"session/prompt\",\"params\":{\"sessionId\":\"s\",\"prompt\":[{\"type\":\"image\",\"data\":\"\",\"mimeType\":\"image/png\"}]}}\n",
+        "{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"session/new\",\"params\":{\"cwd\":\"relative\",\"mcpServers\":[]}}\n",
+        "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"session/load\",\"params\":{\"sessionId\":\"../x\",\"cwd\":\"/tmp\",\"mcpServers\":[]}}\n",
+    });
+    defer T.allocator.free(input);
+    var r: Run = undefined;
+    try r.init(input);
+    defer r.deinit();
+    var arena = std.heap.ArenaAllocator.init(T.allocator);
+    defer arena.deinit();
+    const got = try r.replies(arena.allocator());
+    try T.expectEqual(@as(u8, 0), r.code);
+    const want = [_]struct { ?i64, i64 }{
+        .{ null, jsonrpc.parse_error },
+        .{ null, jsonrpc.invalid_request },
+        .{ null, jsonrpc.invalid_request },
+        .{ 3, jsonrpc.method_not_found },
+        .{ 4, jsonrpc.resource_not_found },
+        .{ 5, jsonrpc.invalid_params },
+        .{ 6, jsonrpc.resource_not_found },
+        .{ 7, jsonrpc.invalid_params },
+        .{ 8, jsonrpc.invalid_params },
+        .{ 9, jsonrpc.resource_not_found },
+    };
+    try T.expectEqual(want.len + 1, got.len);
+    for (want, got[1..]) |w, g| {
+        const id = g.get("id").?;
+        if (w[0]) |n| try T.expectEqual(n, id.integer) else try T.expect(id == .null);
+        try T.expectEqual(w[1], code(g));
+    }
+}
+
+test "M3c R14: when stdout fails, serve ends with 1" {
+    var env: std.process.Environ.Map = .init(T.allocator);
+    defer env.deinit();
+    var tiny: [16]u8 = undefined;
+    var out: std.Io.Writer = .fixed(&tiny);
+    var err: std.Io.Writer.Allocating = .init(T.allocator);
+    defer err.deinit();
+    var in: std.Io.Reader = .fixed("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}\n{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"initialize\",\"params\":{}}\n");
+    try T.expectEqual(@as(u8, 1), serve(T.allocator, T.io, &env, &in, &out, &err.writer, .{ .version = "1" }));
+}

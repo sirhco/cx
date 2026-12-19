@@ -10,6 +10,9 @@ pub const text =
     \\  cx [-c | -r <id>] [--model <p/m>] [--mode <mode>] [--agent <name>]
     \\                                Open the interactive UI
     \\  cx ask [options] "<prompt>"   Run one headless turn
+    \\  cx acp [--model <p/m>] [--mode <mode>]
+    \\                                Serve the Agent Client Protocol on stdio,
+    \\                                for editors such as Zed
     \\  cx auth login <provider>      Sign in (chatgpt, copilot, google-cloud)
     \\                                or store an API key
     \\  cx auth list                  List stored credentials
@@ -39,7 +42,7 @@ pub const text =
 ;
 
 test "help names every M1a subcommand" {
-    for ([_][]const u8{ "cx ask", "cx auth login", "cx auth list", "cx auth logout", "cx agent list", "cx worktree list", "cx worktree create [name]", "cx worktree remove <name> [--force]", "--yes", "--mode", "/mode", "/permissions", "--json", "--continue", "--resume" }) |needle| {
+    for ([_][]const u8{ "cx ask", "cx acp", "cx auth login", "cx auth list", "cx auth logout", "cx agent list", "cx worktree list", "cx worktree create [name]", "cx worktree remove <name> [--force]", "--yes", "--mode", "/mode", "/permissions", "--json", "--continue", "--resume" }) |needle| {
         try std.testing.expect(std.mem.indexOf(u8, text, needle) != null);
     }
 }
