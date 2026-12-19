@@ -15,6 +15,9 @@ const chat = shared.chat;
 
 pub const max_output_bytes = 64 * 1024;
 pub const max_child_bytes = 16 * 1024;
+/// The diffs kept for final updates, in all. Past it, a call's final update has no diff; its
+/// question showed it.
+pub const max_diff_bytes = 4 * 1024 * 1024;
 const max_failure_bytes = 1024;
 
 pub const Options = struct {
@@ -41,8 +44,10 @@ pub const TurnSurface = struct {
     arena: std.heap.ArenaAllocator,
     /// `toolCallId`s whose `tool_call` was sent.
     announced: std.StringHashMapUnmanaged(void) = .empty,
-    /// The diffs a question showed, by `toolCallId`, for the final update (R6).
-    diffs: std.StringHashMapUnmanaged([]const wire.Content) = .empty,
+    /// The diffs a question showed, by `toolCallId`, for the final update (R6). An entry goes
+    /// when that update is sent; `diff_bytes` counts what they hold.
+    diffs: std.StringHashMapUnmanaged(*Kept) = .empty,
+    diff_bytes: usize = 0,
     /// The agent of each `task` call, by `toolCallId`.
     task_agents: std.StringHashMapUnmanaged([]const u8) = .empty,
     /// The child lines of each `task` call, by `toolCallId`.
@@ -58,8 +63,22 @@ pub const TurnSurface = struct {
     }
 
     pub fn deinit(s: *TurnSurface) void {
+        var it = s.diffs.valueIterator();
+        while (it.next()) |k| k.*.release(s.o.gpa);
         s.arena.deinit();
     }
+
+    /// One call's remembered diffs and its key, in an arena of their own.
+    const Kept = struct {
+        arena: std.heap.ArenaAllocator,
+        content: []const wire.Content = &.{},
+        bytes: usize,
+
+        fn release(k: *Kept, gpa: std.mem.Allocator) void {
+            k.arena.deinit();
+            gpa.destroy(k);
+        }
+    };
 
     pub fn get(s: *TurnSurface) agent.Surface {
         return .{
@@ -188,12 +207,19 @@ pub const TurnSurface = struct {
         defer tmp.deinit();
         const a = tmp.allocator();
         var content: std.ArrayList(wire.Content) = .empty;
+        // Freed once the final update is sent.
+        var kept: ?*Kept = null;
+        defer if (kept) |k| k.release(s.o.gpa);
         const id = id: {
             s.mutex.lockUncancelable(s.o.io);
             defer s.mutex.unlock(s.o.io);
             const id = s.announceLocked(a, call) catch return;
+            if (s.diffs.fetchRemove(id)) |kv| {
+                kept = kv.value;
+                s.diff_bytes -= kv.value.bytes;
+            }
             content.append(a, .text(kinds.cut(result.content, max_output_bytes))) catch return;
-            if (s.diffs.get(id)) |d| content.appendSlice(a, d) catch return;
+            if (kept) |k| content.appendSlice(a, k.content) catch return;
             if (std.mem.eql(u8, call.name, "question")) s.question_id = null;
             break :id id;
         };
@@ -259,18 +285,34 @@ pub const TurnSurface = struct {
         return d;
     }
 
-    /// R6: the diffs go with the call's final update. Copied into the turn's arena.
+    /// R6: the diffs go with the call's final update, copied, while `max_diff_bytes` allows.
     fn remember(s: *TurnSurface, id: []const u8, diffs: []const wire.Content) void {
-        s.mutex.lockUncancelable(s.o.io);
-        defer s.mutex.unlock(s.o.io);
-        const keep = s.arena.allocator();
+        var bytes = id.len;
+        for (diffs) |d| bytes += d.path.?.len + (if (d.oldText) |t| t.len else 0) + d.newText.?.len;
+        const gpa = s.o.gpa;
+        const k = gpa.create(Kept) catch return;
+        k.* = .{ .arena = .init(gpa), .bytes = bytes };
+        var keep_it = false;
+        defer if (!keep_it) k.release(gpa);
+        const keep = k.arena.allocator();
         const copy = keep.alloc(wire.Content, diffs.len) catch return;
         for (diffs, copy) |d, *c| c.* = .diff(
             keep.dupe(u8, d.path.?) catch return,
             if (d.oldText) |t| keep.dupe(u8, t) catch return else null,
             keep.dupe(u8, d.newText.?) catch return,
         );
-        s.diffs.put(keep, keep.dupe(u8, id) catch return, copy) catch {};
+        k.content = copy;
+        const key = keep.dupe(u8, id) catch return;
+        s.mutex.lockUncancelable(s.o.io);
+        defer s.mutex.unlock(s.o.io);
+        if (s.diffs.fetchRemove(id)) |old| {
+            s.diff_bytes -= old.value.bytes;
+            old.value.release(gpa);
+        }
+        if (s.diff_bytes + bytes > max_diff_bytes) return;
+        s.diffs.put(s.arena.allocator(), key, k) catch return;
+        s.diff_bytes += bytes;
+        keep_it = true;
     }
 
     fn onChild(ctx: *anyopaque, task_id: []const u8, call: chat.ToolCall, st: chat.ToolStatus) void {
@@ -278,7 +320,9 @@ pub const TurnSurface = struct {
         var tmp = std.heap.ArenaAllocator.init(s.o.gpa);
         defer tmp.deinit();
         const a = tmp.allocator();
-        const text = text: {
+        {
+            // Sent under `mutex` (then `Out.mutex`), so two tasks' updates leave in the order
+            // their lines were added: a later update never carries fewer lines.
             s.mutex.lockUncancelable(s.o.io);
             defer s.mutex.unlock(s.o.io);
             const keep = s.arena.allocator();
@@ -294,9 +338,8 @@ pub const TurnSurface = struct {
             // R6: past 16 KiB, later lines are dropped.
             if (lines.items.len + line.len > max_child_bytes) return;
             lines.appendSlice(keep, line) catch return;
-            break :text .{ entry.key_ptr.*, a.dupe(u8, lines.items) catch return };
-        };
-        s.send(a, wire.ToolUpdate{ .toolCallId = text[0], .content = &.{.text(text[1])} });
+            s.send(a, wire.ToolUpdate{ .toolCallId = entry.key_ptr.*, .content = &.{.text(lines.items)} });
+        }
     }
 
     fn onNotice(ctx: *anyopaque, text: []const u8) void {
@@ -652,4 +695,60 @@ test "M3c R6, R13: a tool result with invalid UTF-8 goes out as a valid UTF-8 li
     defer arena.deinit();
     const u = try f.updates(arena.allocator());
     try T.expectEqualStrings("denied by hook: \u{fffd} no", u[1].get("content").?.array.items[0].object.get("content").?.object.get("text").?.string);
+}
+
+fn childLines(s: agent.Surface, name: []const u8) void {
+    for (0..200) |_| s.onChild("k", .{ .id = "z", .name = name, .args_json = "{}" }, .ok);
+}
+
+test "M3c R6 (M1): child lines from two tasks reach the card in order: each update has more lines" {
+    var f: Fixture = undefined;
+    f.init();
+    defer f.deinit();
+    const s = f.s.get();
+    try s.onToolStart(.{ .id = "k", .name = "task", .args_json = "{\"description\":\"d\",\"prompt\":\"p\"}" });
+    var one = try T.io.concurrent(childLines, .{ s, "grep" });
+    var two = try T.io.concurrent(childLines, .{ s, "read" });
+    one.await(T.io);
+    two.await(T.io);
+    var arena = std.heap.ArenaAllocator.init(T.allocator);
+    defer arena.deinit();
+    const u = try f.updates(arena.allocator());
+    try T.expectEqual(@as(usize, 2 + 400), u.len);
+    var last: usize = 0;
+    for (u[2..]) |x| {
+        const n = x.get("content").?.array.items[0].object.get("content").?.object.get("text").?.string.len;
+        try T.expect(n > last);
+        last = n;
+    }
+}
+
+test "M3c R6 (M7): remembered diffs are capped in all and released by the final update" {
+    var f: Fixture = undefined;
+    f.init();
+    defer f.deinit();
+    f.s.remember("3-a", &.{.diff("/p/a.txt", "old", "new")});
+    try T.expectEqual(@as(u32, 1), f.s.diffs.count());
+    try T.expectEqual(@as(usize, "3-a".len + "/p/a.txt".len + 6), f.s.diff_bytes);
+    const call: chat.ToolCall = .{ .id = "a", .name = "write", .args_json = "{}" };
+    f.s.get().onToolFinish(call, .{ .call_id = "a", .name = "write", .content = "ok" }, 1);
+    try T.expectEqual(@as(u32, 0), f.s.diffs.count());
+    try T.expectEqual(@as(usize, 0), f.s.diff_bytes);
+    var arena = std.heap.ArenaAllocator.init(T.allocator);
+    defer arena.deinit();
+    const u = try f.updates(arena.allocator());
+    try T.expectEqualStrings("diff", u[1].get("content").?.array.items[1].object.get("type").?.string);
+    // Past the cap: not kept, and nothing else changes.
+    const big = try T.allocator.alloc(u8, max_diff_bytes);
+    defer T.allocator.free(big);
+    @memset(big, 'x');
+    f.s.remember("3-b", &.{.diff("/p/b.txt", null, "small")});
+    const kept = f.s.diff_bytes;
+    f.s.remember("3-c", &.{.diff("/p/c.txt", null, big)});
+    try T.expectEqual(@as(u32, 1), f.s.diffs.count());
+    try T.expectEqual(kept, f.s.diff_bytes);
+    // A second question on one call replaces its diffs.
+    f.s.remember("3-b", &.{.diff("/p/b.txt", null, "other")});
+    try T.expectEqual(@as(u32, 1), f.s.diffs.count());
+    try T.expectEqual(kept, f.s.diff_bytes);
 }
