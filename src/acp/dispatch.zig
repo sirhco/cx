@@ -29,7 +29,7 @@ const Job = struct {
     session: *sessions.AcpSession,
     id_json: []const u8,
     text: []const u8,
-    /// R9: the session's model when the prompt arrived.
+    /// R9: the session's model when the turn starts (`Server.next`).
     model: []const u8,
 
     fn create(gpa: std.mem.Allocator, s: *sessions.AcpSession, id_json: []const u8, blocks: []const wire.Block) error{OutOfMemory}!*Job {
@@ -156,7 +156,7 @@ pub const Server = struct {
             },
             .notification => |n| try x.notification(a, n),
             // R13: a reply to an id cx never sent (or not an integer) is ignored.
-            .result => |r| if (r.id) |id| x.pending.resolve(id, .{ .result = try std.json.Stringify.valueAlloc(x.gpa, r.value, .{}) }),
+            .result => |r| if (r.id) |id| try deliver(&x.pending, x.gpa, id, r.value),
             .failure => |f| if (f.id) |id| x.pending.resolve(id, .failed),
         }
     }
@@ -377,25 +377,27 @@ pub const Server = struct {
 
     /// R14: runs the prompts in line, one at a time, then ends.
     fn drainLoop(x: *Server) void {
-        while (true) {
-            const job = j: {
-                x.mutex.lockUncancelable(x.io);
-                defer x.mutex.unlock(x.io);
-                const j = x.line.pop() orelse {
-                    x.active = false;
-                    return;
-                };
-                j.session.state = .running;
-                j.session.cancel.store(false, .release);
-                x.current = j.session;
-                x.current_cancel.store(&j.session.cancel, .seq_cst);
-                // Stdout went away while the job waited: it starts cancelled. Sequentially
-                // consistent with `fail`/`stdoutGone`, so one side always sees the other.
-                if (x.out.failed.load(.seq_cst)) j.session.cancel.store(true, .seq_cst);
-                break :j j;
-            };
-            x.runJob(job);
-        }
+        while (x.next()) |job| x.runJob(job);
+    }
+
+    /// The next prompt in line, its session now running; null (and not `active`) when none.
+    fn next(x: *Server) ?*Job {
+        x.mutex.lockUncancelable(x.io);
+        defer x.mutex.unlock(x.io);
+        const j = x.line.pop() orelse {
+            x.active = false;
+            return null;
+        };
+        // R9: a model chosen while the prompt waited runs it. Out of memory keeps the old one.
+        if (j.arena.allocator().dupe(u8, j.session.model)) |m| j.model = m else |_| {}
+        j.session.state = .running;
+        j.session.cancel.store(false, .release);
+        x.current = j.session;
+        x.current_cancel.store(&j.session.cancel, .seq_cst);
+        // Stdout went away while the job waited: it starts cancelled. Sequentially
+        // consistent with `fail`/`stdoutGone`, so one side always sees the other.
+        if (x.out.failed.load(.seq_cst)) j.session.cancel.store(true, .seq_cst);
+        return j;
     }
 
     fn runJob(x: *Server, job: *Job) void {
@@ -536,6 +538,16 @@ pub const Server = struct {
         }
     }
 };
+
+/// R13: the editor's reply to request `id`, copied for its waiting request. When it cannot be
+/// copied, the request ends as cancelled now, not at a cancel or EOF.
+fn deliver(p: *server.Pending, gpa: std.mem.Allocator, id: i64, value: std.json.Value) error{OutOfMemory}!void {
+    const bytes = std.json.Stringify.valueAlloc(gpa, value, .{}) catch {
+        p.resolve(id, .cancelled);
+        return error.OutOfMemory;
+    };
+    p.resolve(id, .{ .result = bytes });
+}
 
 /// R5: the failure message, redacted of the secrets cx knows and cleaned to one line.
 fn failureText(a: std.mem.Allocator, rt: *runtime.Runtime, model: []const u8, text: []const u8) error{ OutOfMemory, Canceled }![]const u8 {
@@ -786,4 +798,32 @@ test "M3c R9 (I1): new, set_mode and set_config_option each check the credential
     try l.send("{{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"session/set_config_option\",\"params\":{{\"sessionId\":\"{s}\",\"configId\":\"mode\",\"value\":\"yolo\"}}}}", .{s.id()});
     try T.expectEqual(@as(u32, 4), l.x.sessions.sweeps);
     try T.expectEqual(jsonrpc.invalid_params, code(try l.last(a)));
+}
+
+test "M3c R9 (M2): a model chosen while a prompt waits runs that prompt" {
+    var l: Live = undefined;
+    try l.init();
+    defer l.deinit();
+    const s = try l.open();
+    const job = try Job.create(T.allocator, s, "9", &.{.{ .text = "hi" }});
+    try l.x.line.push(job);
+    s.state = .waiting;
+    try s.setModel("fake/n");
+    const got = l.x.next().?;
+    defer got.destroy(T.allocator);
+    try T.expect(got == job);
+    try T.expectEqualStrings("fake/n", got.model);
+    try T.expectEqual(sessions.State.running, s.state);
+    try T.expect(l.x.next() == null);
+    s.state = .idle;
+    l.x.current = null;
+}
+
+test "M3c R13 (M4): an editor reply that cannot be copied ends its request at once" {
+    var p: server.Pending = .init(T.allocator, T.io);
+    const t = p.open("s").?;
+    try T.expectError(error.OutOfMemory, deliver(&p, T.failing_allocator, t.id, .{ .integer = 1 }));
+    var arena = std.heap.ArenaAllocator.init(T.allocator);
+    defer arena.deinit();
+    try T.expect(p.wait(t, arena.allocator()) == .cancelled);
 }
