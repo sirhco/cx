@@ -23,7 +23,7 @@ A command is looked up in your `PATH` without the folders inside the project (an
 
 A language server is a program that cx runs by itself, and it reads the project's files and build config, so it starts only once you trust the project, as hooks and MCP servers do ([hooks](hooks.md#the-projects-hooks-and-trust), [MCP servers](mcp.md#trust)). The trust question, "Trust this project's hooks, MCP servers and language servers?", lists each server as `LSP <name>: <path> <arguments>`. A new or removed server, or a changed path or command, asks again. `/hooks` lists them under "language servers (they start on edits):" or "language servers (not trusted: they do not start):".
 
-"Trust" lets the servers start from the next edit. "Don't trust", in `/hooks` or `/mcp`, stops them at once. Stopping can take up to about 1.5 s for each server that does not answer. On a terminal narrower than about 64 columns the question's title is cut, not wrapped.
+"Trust" lets the servers start from the next edit. "Don't trust", in `/hooks` or `/mcp`, stops them at once. Servers stop in parallel, so stopping them all takes about 1.5 s at most. On a terminal narrower than 61 columns the question's title is cut, not wrapped.
 
 `cx ask` starts them when the stored answer is "Trust", or with `--trust-project`, which stores nothing; otherwise it counts them in its warning, such as `cx: warning: 1 language server skipped: this project is not trusted; answer the question in cx, or pass --trust-project`. `cx acp` starts them only with a stored "Trust". Subagents use the answer of the cx that runs them.
 
@@ -80,7 +80,7 @@ After `apply_patch`, each written file with errors gets `LSP errors detected in 
 - It starts on the first edit of one of its files, and has 3 s from the edit, its start included. One that is not ready by then keeps starting and is used from the next edit.
 - cx sends each file's whole text. A server keeps at most 256 open files; the one edited least recently is closed first.
 - At most 4 servers run per cx; a fifth stops the one edited least recently.
-- When cx ends, each server gets `shutdown` and `exit`, then up to 500 ms, then its group is killed.
+- When cx ends, each server gets `shutdown` and waits up to 500 ms for the reply, then gets `exit` and up to 500 ms more to end, then its group is killed.
 
 ## Failures
 
