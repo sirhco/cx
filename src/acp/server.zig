@@ -3,6 +3,7 @@
 const std = @import("std");
 const shared = @import("../shared/shared.zig");
 const jsonrpc = shared.jsonrpc;
+const wire = @import("wire.zig");
 
 /// Lines to one stream (stdout for JSON-RPC, stderr for diagnostics). Each is written whole and
 /// flushed under `mutex`, so lines of different tasks never interleave (R14). After a failed write
@@ -50,7 +51,8 @@ pub const Out = struct {
     }
 
     pub fn failure(o: *Out, a: std.mem.Allocator, id_json: []const u8, code: i64, message: []const u8) error{OutOfMemory}!void {
-        o.line(try jsonrpc.errorResponse(a, id_json, code, message));
+        // R13: a message that is not valid UTF-8 would be written as an array of numbers.
+        o.line(try jsonrpc.errorResponse(a, id_json, code, try wire.utf8(a, message)));
     }
 
     pub fn notify(o: *Out, a: std.mem.Allocator, method: []const u8, params_json: []const u8) error{OutOfMemory}!void {
@@ -307,6 +309,19 @@ test "M3c R14: lines of two tasks never interleave; after a failed write nothing
     try T.expect(bad.failed.load(.acquire));
     // R14: the hook runs once, at the first failure.
     try T.expectEqual(@as(u32, 1), calls);
+}
+
+test "M3c R13: an error message that is not valid UTF-8 goes out as a string with U+FFFD" {
+    var w: std.Io.Writer.Allocating = .init(T.allocator);
+    defer w.deinit();
+    var out: Out = .init(T.io, &w.writer);
+    var arena = std.heap.ArenaAllocator.init(T.allocator);
+    defer arena.deinit();
+    try out.failure(arena.allocator(), "7", -32603, "bad \xff end \xe2\x82");
+    const got = std.mem.trimEnd(u8, w.written(), "\n");
+    try T.expect(std.unicode.utf8ValidateSlice(got));
+    const v = try std.json.parseFromSliceLeaky(std.json.Value, arena.allocator(), got, .{});
+    try T.expectEqualStrings("bad \u{fffd} end \u{fffd}\u{fffd}", v.object.get("error").?.object.get("message").?.string);
 }
 
 test "M3c R13: ids are never reused; past 64 open requests none opens; a reply to an unknown id is ignored" {

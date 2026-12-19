@@ -4,6 +4,7 @@
 const std = @import("std");
 const shared = @import("../shared/shared.zig");
 const jsonrpc = shared.jsonrpc;
+const tools = @import("../tools/tools.zig");
 const commands = @import("commands.zig");
 
 pub const protocol_version: i64 = 1;
@@ -240,7 +241,55 @@ pub fn configOptions(a: std.mem.Allocator, c: Choices) Error![]const ConfigOptio
 }
 
 fn json(a: std.mem.Allocator, v: anytype) Error![]u8 {
-    return std.json.Stringify.valueAlloc(a, v, .{ .emit_null_optional_fields = false });
+    return std.json.Stringify.valueAlloc(a, try valid(a, v), .{ .emit_null_optional_fields = false });
+}
+
+/// R13: `s` as valid UTF-8, each byte that does not start a valid sequence as U+FFFD; `s` itself
+/// when it is valid. `std.json.Stringify` writes a string that is not valid UTF-8 as an array of
+/// numbers, and ACP wants strings (a file's old text in a diff or a hook's stderr may be neither).
+pub fn utf8(a: std.mem.Allocator, s: []const u8) Error![]const u8 {
+    // Each byte becomes at most the 3 bytes of U+FFFD: the budget never cuts.
+    return (try tools.sanitizedPrefix(a, s, s.len * 3, false)).text;
+}
+
+/// `v` with every string `utf8`: a copy, in `a`, of the structs, optionals, slices, arrays and
+/// unions that hold one. A type with its own `jsonStringify`, and `std.json.Value` (raw JSON,
+/// already valid), is kept as it is.
+fn valid(a: std.mem.Allocator, v: anytype) Error!@TypeOf(v) {
+    const V = @TypeOf(v);
+    switch (@typeInfo(V)) {
+        .@"struct" => |info| {
+            if (V == std.json.Value or comptime std.meta.hasFn(V, "jsonStringify")) return v;
+            var out = v;
+            inline for (info.field_names, info.field_attrs) |name, attrs| {
+                if (!attrs.@"comptime") @field(out, name) = try valid(a, @field(v, name));
+            }
+            return out;
+        },
+        .optional => return if (v) |x| try valid(a, x) else null,
+        .@"union" => |info| {
+            if (info.tag_type == null or V == std.json.Value or comptime std.meta.hasFn(V, "jsonStringify")) return v;
+            switch (v) {
+                inline else => |x, tag| return @unionInit(V, @tagName(tag), try valid(a, x)),
+            }
+        },
+        .pointer => |info| {
+            if (info.size != .slice) return v;
+            if (V == []const u8) return utf8(a, v);
+            if (V == []u8) return @constCast(try utf8(a, v));
+            if (info.child == u8) return v; // sentinel-terminated: cx's own text
+            const out = try a.alloc(info.child, v.len);
+            for (v, out) |x, *o| o.* = try valid(a, x);
+            return out;
+        },
+        .array => |info| {
+            if (info.child == u8) return v;
+            var out = v;
+            for (&out, v) |*o, x| o.* = try valid(a, x);
+            return out;
+        },
+        else => return v,
+    }
 }
 
 fn modeState(mode: []const u8) ModeState {
@@ -326,6 +375,32 @@ const testing = std.testing;
 
 fn value(a: std.mem.Allocator, text: []const u8) !?std.json.Value {
     return try std.json.parseFromSliceLeaky(std.json.Value, a, text, .{});
+}
+
+test "M3c R13: strings that are not valid UTF-8 are written as strings with U+FFFD" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const Pick = union(enum) { word: []const u8, n: u32 };
+    const contents = [_]Content{ .text("a\xffb"), .diff("/p/x", "old \xe2\x82", "new") };
+    const Shape = struct { update: ToolUpdate, maybe: ?[]const u8, picks: []const Pick, fine: []const u8 };
+    const out = try json(a, Shape{
+        .update = .{ .toolCallId = "1-c", .content = &contents },
+        .maybe = "\xff",
+        .picks = &.{ .{ .word = "\xc3" }, .{ .n = 2 } },
+        .fine = "caf\u{e9}",
+    });
+    try std.testing.expect(std.unicode.utf8ValidateSlice(out));
+    const v = try std.json.parseFromSliceLeaky(std.json.Value, a, out, .{});
+    const c = v.object.get("update").?.object.get("content").?.array.items;
+    try std.testing.expectEqualStrings("a\u{fffd}b", c[0].object.get("content").?.object.get("text").?.string);
+    try std.testing.expectEqualStrings("old \u{fffd}\u{fffd}", c[1].object.get("oldText").?.string);
+    try std.testing.expectEqualStrings("\u{fffd}", v.object.get("maybe").?.string);
+    try std.testing.expectEqualStrings("\u{fffd}", v.object.get("picks").?.array.items[0].object.get("word").?.string);
+    try std.testing.expectEqualStrings("caf\u{e9}", v.object.get("fine").?.string);
+    // A valid string is not copied.
+    const s: []const u8 = "ok";
+    try std.testing.expectEqual(s.ptr, (try utf8(a, s)).ptr);
 }
 
 test "M3c R2: the initialize result, field for field; any client version is read" {

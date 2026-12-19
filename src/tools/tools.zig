@@ -45,6 +45,7 @@ pub const ShellJobs = tool.ShellJobs;
 pub const FetchJobs = tool.FetchJobs;
 pub const decodeArgs = tool.decodeArgs;
 pub const sanitized = tool.sanitized;
+pub const sanitizedPrefix = tool.sanitizedPrefix;
 pub const private_state = @import("state_guard.zig").private_state;
 pub const Guard = @import("state_guard.zig").Guard;
 pub const Registry = registry.Registry;

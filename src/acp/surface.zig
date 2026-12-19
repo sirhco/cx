@@ -640,3 +640,16 @@ test "M3c R11: the asker shows choices on the running question's card; it takes 
     try T.expectEqualStrings(permission.skipped_text, try s.asker.?.ask("Child asks", &.{"x"}));
     e2.await(T.io);
 }
+
+test "M3c R6, R13: a tool result with invalid UTF-8 goes out as a valid UTF-8 line" {
+    var f: Fixture = undefined;
+    f.init();
+    defer f.deinit();
+    const call: chat.ToolCall = .{ .id = "h", .name = "shell", .args_json = "{\"command\":\"ls\"}" };
+    f.s.get().onToolFinish(call, .{ .call_id = "h", .name = "shell", .content = "denied by hook: \xff no", .status = .denied }, 0);
+    try T.expect(std.unicode.utf8ValidateSlice(f.w.written()));
+    var arena = std.heap.ArenaAllocator.init(T.allocator);
+    defer arena.deinit();
+    const u = try f.updates(arena.allocator());
+    try T.expectEqualStrings("denied by hook: \u{fffd} no", u[1].get("content").?.array.items[0].object.get("content").?.object.get("text").?.string);
+}
