@@ -58,7 +58,7 @@ pub const Git = struct {
 
     /// `run` for a command whose exit codes in `ok` are answers, such as `check-ignore`'s 1.
     pub fn exec(g: *Git, arena: std.mem.Allocator, dir: []const u8, args: []const []const u8, kind: Kind, ok: []const u8) Error!Out {
-        const sub = args[0];
+        const sub = subOf(args);
         g.exited = false;
         const real = std.Io.Dir.realPathFileAbsoluteAlloc(g.io, dir, arena) catch |e| switch (e) {
             error.OutOfMemory, error.Canceled => |x| return x,
@@ -111,6 +111,14 @@ pub const Git = struct {
         return std.fmt.allocPrint(arena, "git {s} failed: {s}", .{ sub, cut(shown, max_reason_bytes) });
     }
 };
+
+/// The git subcommand of `args`: the first argument after leading `-c <key=value>` pairs, so
+/// that a failure says `git commit failed: …` and not `git -c failed: …` (M4b-1 R9).
+fn subOf(args: []const []const u8) []const u8 {
+    var i: usize = 0;
+    while (i + 1 < args.len and std.mem.eql(u8, args[i], "-c")) i += 2;
+    return if (i < args.len) args[i] else "";
+}
 
 /// The first `git` in `path` that is a regular file that may be run.
 fn find(arena: std.mem.Allocator, io: std.Io, path: []const u8) error{ OutOfMemory, Canceled }!?[]const u8 {
@@ -304,4 +312,10 @@ test "M3b R30: a failure's reason is never cut inside a written-out character" {
     var g = t.git();
     try std.testing.expectError(error.Failed, g.run(a, t.root, &.{"esc"}, .read));
     try std.testing.expectEqualStrings("git esc failed: " ++ repeat("y", 197), g.why);
+}
+
+test "M4b-1 R9: the subcommand in a failure text comes after the -c settings" {
+    try std.testing.expectEqualStrings("commit", subOf(&.{ "-c", "commit.gpgsign=false", "-c", "gc.auto=0", "commit", "-q" }));
+    try std.testing.expectEqualStrings("status", subOf(&.{"status"}));
+    try std.testing.expectEqualStrings("-c", subOf(&.{"-c"}));
 }

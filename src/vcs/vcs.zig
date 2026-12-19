@@ -6,6 +6,10 @@ pub const names = @import("names.zig");
 pub const git = @import("git.zig");
 pub const porcelain = @import("porcelain.zig");
 pub const worktrees = @import("worktrees.zig");
+/// M4b-1: the git steps of `cx workflow`.
+pub const repo = @import("repo.zig");
+pub const MergeResult = repo.MergeResult;
+pub const Diff = repo.Diff;
 pub const Worktrees = worktrees.Worktrees;
 pub const Made = worktrees.Made;
 pub const Listed = worktrees.Listed;
@@ -26,5 +30,7 @@ test {
     _ = @import("porcelain.zig");
     _ = @import("worktrees.zig");
     _ = @import("worktrees_test.zig");
+    _ = @import("repo.zig");
+    _ = @import("repo_test.zig");
     _ = @import("testing.zig");
 }

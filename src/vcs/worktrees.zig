@@ -52,6 +52,9 @@ pub const Changes = struct {
     commits: u64,
 };
 
+/// M4b-1 R5, R6: `createExact` found the name or its branch taken.
+pub const ExactError = Error || error{Taken};
+
 pub const Worktrees = struct {
     git: *Git,
     /// Holds every result.
@@ -104,6 +107,32 @@ pub const Worktrees = struct {
             return e;
         };
         return .{ .name = name, .path = path, .branch = branch, .dirty_source = dirty, .id = id };
+    }
+
+    /// M4b-1 R5, R6, R16: nothing is in the way of a worktree `name`: no folder
+    /// `<main>/.worktrees/<name>` (a link to nothing counts) and no branch `cx/<name>`.
+    pub fn isFree(w: *Worktrees, name: []const u8) Error!bool {
+        if (try w.exists(try std.fs.path.join(w.arena, &.{ w.main, folder, name }))) return false;
+        return !try w.branchThere(try std.fmt.allocPrint(w.arena, "cx/{s}", .{name}));
+    }
+
+    /// M4b-1 R6, R16: a worktree with exactly `name` (valid for `names`) on a new branch
+    /// `cx/<name>` from `commit`. A taken name is `error.Taken`, never given a suffix.
+    pub fn createExact(w: *Worktrees, name: []const u8, commit: []const u8) ExactError!Made {
+        const a = w.arena;
+        try w.ownFolder();
+        if (!try w.isFree(name)) return error.Taken;
+        try w.exclude();
+        const dirty = (try w.git.run(a, w.here, &.{ "status", "--porcelain=v1" }, .read)).len > 0;
+        const path = try std.fs.path.join(a, &.{ w.main, folder, name });
+        const branch = try std.fmt.allocPrint(a, "cx/{s}", .{name});
+        // From here on, a failure removes what this call made, and nothing else.
+        var made: Progress = .{};
+        const id = w.add(path, branch, commit, &made) catch |e| {
+            w.undo(path, branch, made);
+            return e;
+        };
+        return .{ .name = try a.dupe(u8, name), .path = path, .branch = branch, .dirty_source = dirty, .id = id };
     }
 
     /// R32: a worktree, folder or branch that is there already is refused, never used or
