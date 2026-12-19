@@ -224,14 +224,19 @@ pub const Sessions = struct {
         x.close(oldest orelse return x.fail(error.TooManySessions, "too many sessions at work", .{}));
     }
 
-    fn checkCwd(x: *Sessions, cwd: []const u8) Error!void {
+    /// R3: `cwd`, resolved (`/p/`, `/p` and `/p/x/..` are one folder, so one project), in
+    /// `gpa`; the caller frees it.
+    fn checkCwd(x: *Sessions, cwd: []const u8) Error![]u8 {
         if (!std.fs.path.isAbsolute(cwd)) return x.fail(error.InvalidCwd, "cwd must be an absolute path", .{});
+        const resolved = try std.fs.path.resolveAlloc(x.o.gpa, &.{cwd});
+        errdefer x.o.gpa.free(resolved);
         // R3: it must be a folder: a file would pass `access`, and `projectRoot` would walk up.
-        var dir = std.Io.Dir.cwd().openDir(x.o.io, cwd, .{}) catch |e| switch (e) {
+        var dir = std.Io.Dir.cwd().openDir(x.o.io, resolved, .{}) catch |e| switch (e) {
             error.Canceled => return error.Canceled,
             else => return x.fail(error.InvalidCwd, "cwd is not a folder cx can open", .{}),
         };
         dir.close(x.o.io);
+        return resolved;
     }
 
     /// R3, R13: the runtime of `cwd`'s project root, started when there is none.
@@ -358,8 +363,9 @@ pub const Sessions = struct {
     }
 
     /// R3: a new session in `cwd`.
-    pub fn create(x: *Sessions, cwd: []const u8) Error!*AcpSession {
-        try x.checkCwd(cwd);
+    pub fn create(x: *Sessions, given_cwd: []const u8) Error!*AcpSession {
+        const cwd = try x.checkCwd(given_cwd);
+        defer x.o.gpa.free(cwd);
         try x.makeRoom();
         const project = try x.projectFor(cwd);
         const rt = project.rt;
@@ -374,13 +380,14 @@ pub const Sessions = struct {
     }
 
     /// R4: the open session `id`, or the stored one of `cwd`'s project, loaded.
-    pub fn load(x: *Sessions, id: []const u8, cwd: []const u8) Error!*AcpSession {
+    pub fn load(x: *Sessions, id: []const u8, given_cwd: []const u8) Error!*AcpSession {
         if (x.find(id)) |s| {
             if (s.state != .idle) return x.fail(error.Busy, "a prompt is running in this session", .{});
             return s;
         }
         if (!validId(id)) return x.fail(error.NotFound, "session not found", .{});
-        try x.checkCwd(cwd);
+        const cwd = try x.checkCwd(given_cwd);
+        defer x.o.gpa.free(cwd);
         try x.makeRoom();
         const project = try x.projectFor(cwd);
         const rt = project.rt;
@@ -551,6 +558,25 @@ test "M3c R3, R8: a bad cwd is refused; no model is refused; --model and --mode 
         defer arena.deinit();
         try T.expectEqualStrings("full-access", (try h.s.create(try h.dir(arena.allocator(), "p0"))).modeName());
     }
+}
+
+test "M3c R3 (M3): cwd is resolved: /p/, /p and /p/sub/.. are one folder and one project" {
+    var h: Home = undefined;
+    try h.init("{\"model\":\"fake/m\"}", .{});
+    defer h.deinit();
+    var arena = std.heap.ArenaAllocator.init(T.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const p0 = try h.dir(a, "p0");
+    const one = try h.s.create(p0);
+    const two = try h.s.create(try h.dir(a, "p0/"));
+    const three = try h.s.create(try h.dir(a, "p0/sub/.."));
+    try T.expect(one.project == two.project and two.project == three.project);
+    try T.expectEqualStrings(p0, two.cwd);
+    try T.expectEqualStrings(p0, three.cwd);
+    var open: usize = 0;
+    for (h.s.projects) |p| open += @intFromBool(p != null);
+    try T.expectEqual(@as(usize, 1), open);
 }
 
 test "M3c R13: past 16 sessions the least recently used idle one closes, and its id reopens" {
