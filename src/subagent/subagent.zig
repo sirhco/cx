@@ -13,6 +13,7 @@ pub const Runner = @import("runner.zig").Runner;
 pub const RunnerOptions = @import("runner.zig").Options;
 pub const child_surface = @import("child_surface.zig");
 pub const worktree_task = @import("worktree_task.zig");
+pub const child = @import("child.zig");
 pub const Agent = defs.Agent;
 pub const max_children = defs.max_children;
 pub const max_tasks_per_turn = defs.max_tasks_per_turn;
@@ -37,4 +38,5 @@ test {
     _ = @import("runner.zig");
     _ = @import("runner_test.zig");
     _ = @import("worktree_task.zig");
+    _ = @import("child.zig");
 }

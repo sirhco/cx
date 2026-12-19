@@ -5,7 +5,6 @@ const std = @import("std");
 const shared = @import("../shared/shared.zig");
 const agent = @import("../agent/agent.zig");
 const gateway = @import("../gateway/gateway.zig");
-const permissions = @import("../permissions/permissions.zig");
 const session = @import("../session/session.zig");
 const tools = @import("../tools/tools.zig");
 const defs = @import("defs.zig");
@@ -13,9 +12,8 @@ const discover = @import("discover.zig");
 const task_tool = @import("task_tool.zig");
 const TaskSlots = @import("slots.zig").TaskSlots;
 const child_surface = @import("child_surface.zig");
-const offer = @import("offer.zig");
-const Running = @import("running.zig").Running;
 const worktree_task = @import("worktree_task.zig");
+const child_mod = @import("child.zig");
 const chat = shared.chat;
 
 pub const Options = struct {
@@ -302,95 +300,53 @@ pub const Runner = struct {
 
     fn runChild(r: *Runner, tctx: *tools.Context, p: Pending) anyerror!tools.Output {
         const pt = r.parent;
-        var history_arena = std.heap.ArenaAllocator.init(r.gpa);
-        defer history_arena.deinit();
-        const ha = history_arena.allocator();
-        var history: std.ArrayList(chat.Message) = .empty;
-        var gauge: chat.Gauge = .{};
-        if (p.resumed) {
-            // R18: the child's history goes on; its tool state starts empty.
-            const bytes = p.sess.logBytes(r.gpa) catch |e| return r.failed(tctx, p, e);
-            defer r.gpa.free(bytes);
-            const loaded = session.replay.load(ha, bytes) catch |e| return r.failed(tctx, p, e);
-            history.appendSlice(ha, loaded.messages) catch |e| return r.failed(tctx, p, e);
-            for (loaded.messages) |m| gauge.added(m);
-        }
-        const start = history.items.len;
-        var state = tools.State.init(r.gpa);
-        defer state.deinit(r.io);
-        var surface: child_surface.ChildSurface = .{ .gpa = r.gpa, .io = r.io, .shared = &r.shared, .task_id = p.call_id, .label = p.label, .model = p.model };
-        defer surface.deinit();
-        var running: Running = undefined;
-        running.init(p.child);
-        const both: offer.Both = .{ .parent = r.opts.parent, .child = p.child };
-        const offered = both.offered();
-        const rules = [2]permissions.decide.AgentRules{
-            .{ .agent = r.opts.parent.name, .rules = r.opts.parent.rules },
-            .{ .agent = p.child.name, .rules = p.child.rules },
-        };
-        var child: agent.Turn = .{
+        const res = try child_mod.runChild(.{
             .gpa = pt.gpa,
             .io = pt.io,
             .env = pt.env,
             .cfg = pt.cfg,
             .gw = pt.gw,
             .registry = pt.registry,
-            .session = p.sess,
-            .history = &history,
-            .history_arena = ha,
-            .surface = surface.surface(),
-            .cancel = pt.cancel,
-            .model_ref = p.model,
-            // R32: a worktree is the child's project.
-            .root = if (p.tree) |t| t.path else pt.root,
-            .cwd = if (p.tree) |t| t.path else pt.cwd,
-            .yes = pt.yes,
-            .permissions = pt.permissions,
-            .tool_state = &state,
             .net = pt.net,
-            .gauge = &gauge,
-            .skills = pt.skills,
             .mcp = pt.mcp,
             .hooks = pt.hooks,
-            .hook_session = null,
-            .child = .{ .parent_session_id = pt.session.id, .agent = p.child.name },
+            .skills = pt.skills,
             // M4a R26: the parent's language servers; the worktree is the child's root (R12).
             .diagnoser = pt.diagnoser,
-        };
-        running.apply(&child, r.opts.max_steps);
-        child.offered = &offered;
-        child.agent_rules = &rules;
-        child.places = if (p.tree) |t| t.places else null;
-        const res = agent.runTurn(&child, p.prompt) catch |e| return r.failed(tctx, p, e);
-        // R23: a call nobody could approve (`--yes` refuses danger without asking) ends the
-        // parent's turn as the child's; the runner is the one place that sees every such end.
-        if (res.status == .denied_noninteractive) r.shared.nobody.store(true, .release);
-        const final = finalText(history.items[start..]);
+            .permissions = pt.permissions,
+            .yes = pt.yes,
+            .cancel = pt.cancel,
+            .shared = &r.shared,
+            .parent = r.opts.parent,
+            .parent_session_id = pt.session.id,
+        }, .{
+            .out = tctx.arena,
+            .agent = p.child,
+            .model = p.model,
+            .prompt = p.prompt,
+            .session = p.sess,
+            .label = p.label,
+            .id = p.call_id,
+            .root = pt.root,
+            .cwd = pt.cwd,
+            // R32: a worktree is the child's project.
+            .tree = if (p.tree) |t| .{ .name = t.name, .path = t.path, .id = t.id, .places = t.places } else null,
+            .max_steps = r.opts.max_steps,
+            .resumed = p.resumed,
+        });
+        if (res.io_canceled) tctx.task_canceled = true;
         const status: task_tool.Status = switch (res.status) {
             .cancelled => .cancelled,
             .failed => .failed,
             .done, .denied_noninteractive, .blocked => if (res.capped) .step_limit else .done,
         };
-        return r.result(tctx, p, status, if (status == .failed) surface.failure() else "", final);
+        return r.result(tctx, p, status, res.reason, res.final);
     }
 
-    /// R34: an error of the child's turn is its failure; the parent's turn goes on.
-    fn failed(r: *Runner, tctx: *tools.Context, p: Pending, e: anyerror) anyerror!tools.Output {
-        if (e == error.Canceled) tctx.task_canceled = true;
-        const why = if (e == error.OutOfMemory) "out of memory" else @errorName(e);
-        return r.result(tctx, p, if (e == error.Canceled) .cancelled else .failed, why, "");
-    }
-
-    /// R16. `err` is redacted here.
+    /// R16. `err` is redacted already (`child.runChild`).
     fn result(r: *Runner, tctx: *tools.Context, p: Pending, status: task_tool.Status, err: []const u8, final: []const u8) error{OutOfMemory}!tools.Output {
         const a = tctx.arena;
-        const clean = if (err.len == 0) "" else gateway.secrets.redact(r.parent.gw, a, &.{p.model}, err) catch |e| switch (e) {
-            error.OutOfMemory => return error.OutOfMemory,
-            error.Canceled => c: {
-                tctx.task_canceled = true;
-                break :c "the reason is left out: the task was cancelled";
-            },
-        };
+        const clean = err;
         // R32: the worktree after the child, whatever its end.
         // A1: one worktree command at a time in this runner (see `tree_mutex`).
         if (p.tree != null) r.tree_mutex.lockUncancelable(r.io);
@@ -407,16 +363,7 @@ pub const Runner = struct {
     }
 };
 
-/// R16: the last assistant text of this run that is not blank; "" for none.
-fn finalText(messages: []const chat.Message) []const u8 {
-    var i = messages.len;
-    while (i > 0) {
-        i -= 1;
-        const m = messages[i];
-        if (m.role == .assistant and !chat.isBlank(m.text)) return m.text;
-    }
-    return "";
-}
+const finalText = child_mod.finalText;
 
 /// R17: the description's first 60 characters (it is one clean line already).
 fn title(description: []const u8) []const u8 {
