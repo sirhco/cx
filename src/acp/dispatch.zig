@@ -129,7 +129,9 @@ pub const Server = struct {
     }
 
     fn refuse(x: *Server, code_: i64, message: []const u8) void {
-        var buf: [256]u8 = undefined;
+        // `allocPrint` grows its buffer by half again plus a cache line, so a 100-byte reply
+        // needs more than 256 bytes here; 1 KiB leaves room for a longer message.
+        var buf: [1024]u8 = undefined;
         var fba = std.heap.FixedBufferAllocator.init(&buf);
         x.out.failure(fba.allocator(), "null", code_, message) catch x.out.failureNoMemory("null");
     }
@@ -666,6 +668,30 @@ test "M3c R13: bad lines are refused with a null id and the server goes on; unkn
         if (w[0]) |n| try T.expectEqual(n, id.integer) else try T.expect(id == .null);
         try T.expectEqual(w[1], code(g));
     }
+}
+
+test "M3c R13: a line longer than the reader's buffer is refused with -32600 and the next line is read" {
+    // The reader's buffer is smaller than the line, as stdin's 4 MiB buffer is for a longer one.
+    const long = "[" ++ @as([400]u8, @splat(' ')) ++ "]";
+    var buf: [256]u8 = undefined;
+    var in: std.testing.Reader = .init(&buf, &.{
+        .{ .buffer = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":1}}\n" },
+        .{ .buffer = long ++ "\n" },
+        .{ .buffer = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"session/fly\",\"params\":{}}\n" },
+    });
+    var r: Run = .{ .out = .init(T.allocator), .err = .init(T.allocator), .env = .init(T.allocator) };
+    defer r.deinit();
+    r.code = serve(T.allocator, T.io, &r.env, &in.interface, &r.out.writer, &r.err.writer, .{ .version = "1" });
+    var arena = std.heap.ArenaAllocator.init(T.allocator);
+    defer arena.deinit();
+    const got = try r.replies(arena.allocator());
+    try T.expectEqual(@as(u8, 0), r.code);
+    try T.expectEqual(@as(usize, 3), got.len);
+    try T.expect(got[1].get("id").? == .null);
+    try T.expectEqual(jsonrpc.invalid_request, code(got[1]));
+    try T.expectEqualStrings("the message is larger than 4 MiB", got[1].get("error").?.object.get("message").?.string);
+    try T.expectEqual(@as(i64, 2), got[2].get("id").?.integer);
+    try T.expectEqual(jsonrpc.method_not_found, code(got[2]));
 }
 
 test "M3c R14: when stdout fails, serve ends with 1" {

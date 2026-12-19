@@ -398,9 +398,10 @@ test "M3c R13: strings that are not valid UTF-8 are written as strings with U+FF
     try std.testing.expectEqualStrings("\u{fffd}", v.object.get("maybe").?.string);
     try std.testing.expectEqualStrings("\u{fffd}", v.object.get("picks").?.array.items[0].object.get("word").?.string);
     try std.testing.expectEqualStrings("caf\u{e9}", v.object.get("fine").?.string);
-    // A valid string is not copied.
-    const s: []const u8 = "ok";
+    // A valid string is not copied, and nothing is allocated for it.
+    const s: []const u8 = "the message is larger than 4 MiB";
     try std.testing.expectEqual(s.ptr, (try utf8(a, s)).ptr);
+    try std.testing.expectEqual(s.ptr, (try utf8(std.testing.failing_allocator, s)).ptr);
 }
 
 test "M3c R2: the initialize result, field for field; any client version is read" {
