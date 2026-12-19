@@ -7,8 +7,10 @@ pub const plan_file = @import("plan_file.zig");
 pub const status = @import("status.zig");
 pub const check = @import("check.zig");
 pub const prompts = @import("prompts.zig");
+pub const report = @import("report.zig");
 pub const Task = plan_file.Task;
 pub const Plan = plan_file.Plan;
+pub const Status = report.Status;
 
 pub const Engine = enum { plan, sdd };
 
@@ -56,5 +58,6 @@ test {
     _ = @import("status.zig");
     _ = @import("check.zig");
     _ = @import("prompts.zig");
+    _ = @import("report.zig");
     _ = @import("fuzz.zig");
 }
