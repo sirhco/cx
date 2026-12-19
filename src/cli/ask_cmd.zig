@@ -15,6 +15,7 @@ const permissions = @import("../permissions/permissions.zig");
 const skills = @import("../skills/skills.zig");
 const subagent = @import("../subagent/subagent.zig");
 const sinks = @import("sinks.zig");
+const signals = @import("signals.zig");
 const chat = shared.chat;
 
 pub const usage_text = "usage: cx ask [--json] [--model <p/m>] [--mode <mode>] [--agent <name>] [--yes] [--trust-project] [-c | -r <id>] <prompt>";
@@ -215,14 +216,14 @@ pub fn execute(ctx: Ctx, a: AskArgs, out: *std.Io.Writer, err: *std.Io.Writer) !
     // R17: from before the servers start until after they end, SIGINT/SIGTERM/SIGHUP only set
     // `rt.cancel` (a second SIGINT or SIGTERM ends every command group and cx at once): on the
     // default action cx would die with server groups alive and remote sessions open.
-    if (ctx.handle_sigint) installCancelSignals(&rt.cancel);
+    if (ctx.handle_sigint) signals.installCancelSignals(&rt.cancel);
     // Before `rt.deinit` (defers run last first): the servers end here, and the caller learns
     // whether one left a stuck task behind; the old handlers come back only after that.
     defer {
         // M4a R20: the language servers end alongside MCP's.
         rt.shutdownServers();
         if (ctx.mcp_leaked) |flag| flag.* = rt.mcp.leaked();
-        if (ctx.handle_sigint) restoreCancelSignals();
+        if (ctx.handle_sigint) signals.restoreCancelSignals();
     }
     if (a.mode) |m| rt.permissions.setMode(m);
     // R10: nobody can be asked, so only a stored "yes" or the flag lets the project's hooks run.
@@ -491,42 +492,6 @@ pub const Ui = union(enum) {
     }
 };
 
-// ---------------------------------------------------------------- SIGINT, SIGTERM, SIGHUP
-//
-// The first of these signals sets the runtime's cancel flag, which the turn polls, so a
-// running tool's process group is stopped before cx exits (dying on the default action
-// would leave it running). A SIGINT or SIGTERM after that ends all commands and exits at
-// once with code 1. A further SIGHUP does not: when a window closes, the terminal and the
-// shell both send one, and the turn is to log its results. The handler only touches
-// atomics, `kill` and `_exit`.
-
-const cancel_signals = [_]std.posix.SIG{ .INT, .TERM, .HUP };
-
-var cancel_requested = std.atomic.Value(bool).init(false);
-var cancel_flag = std.atomic.Value(?*std.atomic.Value(bool)).init(null);
-var saved_actions: [cancel_signals.len]std.posix.Sigaction = undefined;
-
-fn onCancelSignal(sig: std.posix.SIG) callconv(.c) void {
-    if (cancel_requested.swap(true, .seq_cst) and sig != .HUP) shared.process.endNow(nothing);
-    if (cancel_flag.load(.acquire)) |c| c.store(true, .release);
-}
-
-fn nothing() void {}
-
-fn installCancelSignals(flag: *std.atomic.Value(bool)) void {
-    cancel_requested.store(false, .monotonic);
-    cancel_flag.store(flag, .release);
-    const act: std.posix.Sigaction = .{ .handler = .{ .handler = onCancelSignal }, .mask = std.posix.sigemptyset(), .flags = 0 };
-    for (cancel_signals, &saved_actions) |sig, *saved| std.posix.sigaction(sig, &act, saved);
-}
-
-/// Puts back the handlers `installCancelSignals` replaced, then forgets the flag.
-fn restoreCancelSignals() void {
-    for (cancel_signals, &saved_actions) |sig, *saved| std.posix.sigaction(sig, saved, null);
-    cancel_flag.store(null, .release);
-    cancel_requested.store(false, .monotonic);
-}
-
 // ---------------------------------------------------------------- tests
 
 test "parseAskArgs handles flags and joins the prompt" {
@@ -580,25 +545,6 @@ test "buildPrompt appends trimmed stdin on a new line and ignores blank stdin" {
         defer gpa.free(p);
         try std.testing.expectEqualStrings(c.want, p);
     }
-}
-
-test "SIGINT, SIGTERM and SIGHUP set the cancel flag once installed, and restore puts the old handlers back" {
-    var before: [cancel_signals.len]std.posix.Sigaction = undefined;
-    for (cancel_signals, &before) |sig, *b| std.posix.sigaction(sig, null, b);
-    for (cancel_signals) |sig| {
-        var flag = std.atomic.Value(bool).init(false);
-        installCancelSignals(&flag);
-        defer restoreCancelSignals();
-        try std.posix.raise(sig);
-        try std.testing.expect(flag.load(.acquire));
-        try std.testing.expect(cancel_requested.load(.monotonic));
-    }
-    for (cancel_signals, before) |sig, b| {
-        var after: std.posix.Sigaction = undefined;
-        std.posix.sigaction(sig, null, &after);
-        try std.testing.expectEqual(b.handler.handler, after.handler.handler);
-    }
-    try std.testing.expect(cancel_flag.load(.acquire) == null);
 }
 
 test {

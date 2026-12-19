@@ -136,6 +136,7 @@ test {
     _ = @import("auth_cmd.zig");
     _ = @import("ask_cmd.zig");
     _ = @import("sinks.zig");
+    _ = @import("signals.zig");
     _ = @import("ui_cmd.zig");
     _ = @import("agent_cmd.zig");
     _ = @import("worktree_cmd.zig");
