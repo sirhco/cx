@@ -8,6 +8,8 @@ const permissions = @import("../permissions/permissions.zig");
 const vcs = @import("../vcs/vcs.zig");
 const report = @import("report.zig");
 const steps = @import("steps.zig");
+const workflow = @import("workflow.zig");
+const plan_file = @import("plan_file.zig");
 
 pub const Options = struct {
     script: []const u8,
@@ -94,6 +96,17 @@ pub const Rig = struct {
 
     pub fn a(r: *Rig) std.mem.Allocator {
         return r.repo.arena.allocator();
+    }
+
+    /// `workflow.run` of the plan text with the stem `plan`; its exit code.
+    pub fn run(r: *Rig, engine: workflow.Engine, plan_text: []const u8) !u8 {
+        var problem: plan_file.Problem = .{};
+        const plan = try plan_file.parse(r.a(), plan_text, &problem);
+        return (try workflow.run(&r.ctx, engine, plan, .{ .stem = "plan", .no_check = r.ctx.check == null, .out = &r.out.writer })).code;
+    }
+
+    pub fn stdout(r: *Rig) []const u8 {
+        return r.out.written();
     }
 
     pub fn stderr(r: *Rig) []const u8 {

@@ -3,12 +3,15 @@
 //! (`sdd`) and merges (`sdd`). `cli` calls `run`; nothing else imports this module.
 const std = @import("std");
 const vcs = @import("../vcs/vcs.zig");
+const shared = @import("../shared/shared.zig");
 pub const plan_file = @import("plan_file.zig");
 pub const status = @import("status.zig");
 pub const check = @import("check.zig");
 pub const prompts = @import("prompts.zig");
 pub const report = @import("report.zig");
 pub const steps = @import("steps.zig");
+pub const plan_engine = @import("plan_engine.zig");
+pub const sdd_engine = @import("sdd_engine.zig");
 pub const Task = plan_file.Task;
 pub const Plan = plan_file.Plan;
 pub const Status = report.Status;
@@ -32,6 +35,77 @@ pub fn stemOf(buf: *[vcs.names.max_len]u8, file: []const u8) []const u8 {
 /// R6, R16: `wf-<stem>`, or `wf-<stem>-t<position>` for a task's tree (1-based).
 pub fn treeName(a: std.mem.Allocator, stem: []const u8, position: ?usize) error{OutOfMemory}![]const u8 {
     return if (position) |p| std.fmt.allocPrint(a, "wf-{s}-t{d}", .{ stem, p }) else std.fmt.allocPrint(a, "wf-{s}", .{stem});
+}
+
+pub const Options = struct {
+    /// R6: `stemOf` the plan file.
+    stem: []const u8,
+    /// R18: `--no-check`; the header says so.
+    no_check: bool = false,
+    /// The final table.
+    out: *std.Io.Writer,
+};
+
+pub const Outcome = struct { code: u8 };
+
+/// R6: once, when the user's checkout has changes.
+pub const dirty_text = "your checkout has changes that are not committed: they are not part of the run, which starts from HEAD";
+
+/// R6, R15–R21: makes the workflow tree `wf-<stem>` on `cx/wf-<stem>` from `HEAD`, runs the
+/// engine, and prints the table. The command has refused what R5 refuses before this.
+pub fn run(c: *steps.Ctx, engine: Engine, plan: Plan, opts: Options) error{ OutOfMemory, Canceled }!Outcome {
+    var arena = std.heap.ArenaAllocator.init(c.gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var git = c.git();
+    var w = vcs.Worktrees.open(a, &git, c.rt.root) catch |e| return setupFailed(c, &git, e);
+    const head = (vcs.repo.head(&git, a, c.rt.root) catch |e| return setupFailed(c, &git, e)) orelse {
+        c.report.print("cx: {s}\n", .{vcs.worktrees.no_commit_text});
+        return .{ .code = 1 };
+    };
+    const name = try treeName(a, opts.stem, null);
+    const made = w.createExact(name, head) catch |e| switch (e) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.Taken => {
+            c.report.print("cx: the worktree {s} or its branch cx/{s} is taken: remove it with cx worktree remove {s}\n", .{ name, name, name });
+            return .{ .code = 1 };
+        },
+        else => |x| return setupFailed(c, &git, x),
+    };
+    // R6: the branch and the path first.
+    c.report.print("workflow {s}: branch {s}; worktree {s}\n", .{ @tagName(engine), try visible(a, made.branch), try visible(a, made.path) });
+    if (made.dirty_source) c.report.warn(dirty_text);
+    const tree = try c.treeOf(a, made, head);
+    const runs = try c.gpa.alloc(report.TaskRun, plan.tasks.len);
+    defer c.gpa.free(runs);
+    for (plan.tasks, runs) |t, *r| r.* = .{ .number = t.number, .title = t.title };
+    var ending: sdd_engine.Ending = .{};
+    switch (engine) {
+        .plan => try plan_engine.run(c, plan, tree, runs),
+        .sdd => ending = try sdd_engine.run(c, a, &w, plan, tree, opts.stem, runs),
+    }
+    report.writeTable(opts.out, .{
+        .engine = @tagName(engine),
+        .branch = made.branch,
+        .path = made.path,
+        .session = c.session_id,
+        .no_check = opts.no_check,
+    }, runs, ending.merged_check_failed, ending.kept) catch {};
+    opts.out.flush() catch {};
+    return .{ .code = report.exitCode(runs, ending.merged_check_failed or ending.setup_failed) };
+}
+
+fn visible(a: std.mem.Allocator, bytes: []const u8) error{OutOfMemory}![]const u8 {
+    return shared.sanitize.visible(a, bytes);
+}
+
+fn setupFailed(c: *steps.Ctx, git: *vcs.Git, e: anyerror) error{ OutOfMemory, Canceled }!Outcome {
+    if (e == error.OutOfMemory) return error.OutOfMemory;
+    if (e == error.Canceled) return error.Canceled;
+    const why = shared.sanitize.visible(c.gpa, if (git.why.len > 0) git.why else @errorName(e)) catch return error.OutOfMemory;
+    defer c.gpa.free(why);
+    c.report.print("cx: {s}\n", .{why});
+    return .{ .code = 1 };
 }
 
 test "M4b-1 R6: the stem is the safe file name without .md, at most 33 bytes, with no trailing -" {
@@ -64,4 +138,7 @@ test {
     _ = @import("steps.zig");
     _ = @import("test_rig.zig");
     _ = @import("steps_test.zig");
+    _ = @import("plan_engine.zig");
+    _ = @import("sdd_engine.zig");
+    _ = @import("plan_test.zig");
 }
