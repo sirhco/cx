@@ -85,6 +85,8 @@ MCP servers give the model more tools, from programs you configure under `mcp`: 
 
 Agents choose the tools, rules, prompt and step limit of a turn: `build` (the default), `plan` (reads and plans, changes nothing), and your own from the config's `agent` key or `.cx/agents/<name>.md`. `cx --agent plan`, `cx ask --agent plan` and `/agent` choose one; `cx agent list` lists them. With the `task` tool an agent hands work to subagents (`explore`, `general` or yours), up to 4 at once, each in a session of its own and never with more permissions than its parent, and with `worktree: true` in a git worktree of its own. `cx worktree list`, `create` and `remove` manage those worktrees: [docs/agents.md](docs/agents.md).
 
+`cx acp` runs cx as the agent of an editor that speaks the Agent Client Protocol, such as Zed: replies, tool cards with diffs, permission buttons, mode and model pickers, `/compact` and your skills: [docs/acp.md](docs/acp.md).
+
 ## Privacy
 
 cx has no telemetry, analytics, crash reporting, or update checks. It connects only to the model providers you configure (and their sign-in endpoints), to configured MCP servers, and to URLs a `web_fetch` tool call asks for.

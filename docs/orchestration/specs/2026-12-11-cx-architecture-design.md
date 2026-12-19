@@ -214,7 +214,7 @@ tests/
 | `vcs/` | git subprocess wrapper, worktrees | `Worktrees.create/remove/list` | shared |
 | `workflow/` | tdd/sdd/plan engines driving `agent.runTurn` | `Workflow.run(kind, spec, opts)` | agent, subagent, vcs |
 | `ui/` | Inline renderer (cx's own), composer, markdown/diff, footer; implements `agent.Surface` | `ui.run(options)` | shared, config, runtime, agent, gateway, session, tools |
-| `acp/` | JSON-RPC stdio server; implements `EventSink` and the permission prompter | `Acp.serve(rt)` | agent, shared |
+| `acp/` | JSON-RPC stdio server (ACP v1); one `agent.Surface` per turn, permission questions as `session/request_permission` | `acp.serve(gpa, io, env, in, out, err, Options{model, mode, version})` | agent, config, gateway, permissions, runtime, skills, subagent, tools, shared |
 | `cli/` | Subcommand parsing and dispatch; `ask` NDJSON sink | `Cli.run(argv)` | all surfaces |
 | `runtime/` | Composition root object holding config, auth, gateway, tools, sessions, MCP, LSP | `Runtime.init/deinit` | everything above |
 
@@ -355,7 +355,7 @@ MCP (R33–R34), hooks (R25), skills (R26), agents/subagents (R35–R36), LSP (R
 | **M1a Headless core** | build/Taskfile/CI/fuzz skeleton, shared, config, credential store, gateway (gemini, anthropic_messages, openai_chat protocols; fake provider; `google-cloud`, `anthropic`, custom OpenAI-compatible providers), agent loop, core tools, sessions, `cx ask`; M1 permission default (§6) | R1–R5, R6, R7, R10, R11 (google-cloud flow), R12–R21, R31, R40, R42; R9 for `anthropic` and custom |
 | **M1b Providers + UI** | openai_responses protocol; `google-plan`, `google`, `openai`, `chatgpt`, `copilot` providers and their auth flows; inline UI | R8, R9 (remaining providers), R11 (remaining flows), R28–R30 |
 | **M2 Control** | permissions and mode switching (`/mode`, shift-tab, `--mode`), hooks, skills, compaction, project-config trust gate | R22–R27, R41 |
-| **M3 Extend** | M3a: MCP plus toolbox (`2026-12-15-cx-m3a-mcp-design.md`); M3b: agents/subagents/`task`, `vcs/` worktree service and `cx worktree` (needed by `task worktree: true`) (`2026-12-16-cx-m3b-agents-design.md`; phase 1, agents for the primary conversation, done; phase 2, the `task` tool and its children without worktrees, done; phase 3, worktrees and `cx worktree`, done); M3c: ACP | R32–R36, R38 |
+| **M3 Extend** | M3a: MCP plus toolbox (`2026-12-15-cx-m3a-mcp-design.md`); M3b: agents/subagents/`task`, `vcs/` worktree service and `cx worktree` (needed by `task worktree: true`) (`2026-12-16-cx-m3b-agents-design.md`; phase 1, agents for the primary conversation, done; phase 2, the `task` tool and its children without worktrees, done; phase 3, worktrees and `cx worktree`, done); M3c: ACP, `cx acp` (`2026-12-18-cx-m3c-acp-design.md`), done | R32–R36, R38 |
 | **M4 Power** | LSP diagnostics, workflows | R37, R39 |
 
 M1a and M1b are separate milestone specs and plans. M1a is fully usable headless before any UI work starts.
