@@ -608,3 +608,21 @@ test "M3c R7, R12, R14: the reader answers during a permission wait; a cancel th
     };
     try T.expect(answered);
 }
+
+test "M3c R1, R14: EOF while the model streams cancels the turn, answers it, and exits 0" {
+    const p = try H.Project.init("{\"sleep_ms\":30000,\"text\":\"never\"}\n");
+    defer p.deinit();
+    const c = try Client.open(p, &.{});
+    defer c.deinit();
+    const sid = try c.newSession(null);
+    const running = try c.prompt(sid, "stream");
+    try waitRequestFor(p, "stream");
+    const t0 = std.Io.Timestamp.now(p.io, .awake).toMilliseconds();
+    try T.expectEqual(@as(u8, 0), try c.finish());
+    try T.expect(std.Io.Timestamp.now(p.io, .awake).toMilliseconds() - t0 < 5_000);
+    var answered = false;
+    for (c.seen.items) |m| if (Client.isResponse(m, running)) {
+        answered = std.mem.eql(u8, stopReason(m), "cancelled");
+    };
+    try T.expect(answered);
+}
