@@ -144,18 +144,42 @@ pub const Rig = struct {
     pub fn cancelWhen(r: *Rig, names: []const []const u8) !void {
         r.canceller = try std.testing.io.concurrent(cancelLater, .{ r.repo.tmp.dir, names, &r.rt.cancel });
     }
+
+    /// Returns once every file of `names` is there; fails after 30 s.
+    pub fn waitFor(r: *Rig, names: []const []const u8) !void {
+        if (!waitAll(r.repo.tmp.dir, names)) return error.Timeout;
+    }
 };
 
-fn cancelLater(dir: std.Io.Dir, names: []const []const u8, flag: *std.atomic.Value(bool)) void {
+/// A writer onto `to` whose every write is a `std.Io` cancellation point, as a write to stderr
+/// is: a pending cancel is taken by it, and the write fails.
+pub const CancelPoint = struct {
+    io: std.Io,
+    to: *std.Io.Writer,
+    writer: std.Io.Writer = .{ .vtable = &.{ .drain = drain }, .buffer = &.{} },
+
+    fn drain(w: *std.Io.Writer, data: []const []const u8, splat: usize) std.Io.Writer.Error!usize {
+        const p: *CancelPoint = @alignCast(@fieldParentPtr("writer", w));
+        p.io.checkCancel() catch return error.WriteFailed;
+        return p.to.writeSplat(data, splat);
+    }
+};
+
+fn waitAll(dir: std.Io.Dir, names: []const []const u8) bool {
     const io = std.testing.io;
     var waited: u32 = 0;
     while (waited < 3000) : (waited += 1) {
         const all = for (names) |n| {
             dir.access(io, n, .{}) catch break false;
         } else true;
-        if (all) break;
-        io.sleep(.fromMilliseconds(10), .awake) catch return;
+        if (all) return true;
+        io.sleep(.fromMilliseconds(10), .awake) catch return false;
     }
+    return false;
+}
+
+fn cancelLater(dir: std.Io.Dir, names: []const []const u8, flag: *std.atomic.Value(bool)) void {
+    _ = waitAll(dir, names);
     flag.store(true, .release);
 }
 

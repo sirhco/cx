@@ -91,8 +91,11 @@ pub const Report = struct {
     err: *std.Io.Writer,
     mutex: std.Io.Mutex = .init,
 
-    /// One whole line (or more) on stderr, flushed.
+    /// One whole line (or more) on stderr, flushed. A write is no cancellation point here: a
+    /// task's re-armed `std.Io` cancel stays pending, and its line is not lost (R20).
     pub fn print(r: *Report, comptime fmt: []const u8, args: anytype) void {
+        const was = r.io.swapCancelProtection(.blocked);
+        defer _ = r.io.swapCancelProtection(was);
         r.mutex.lockUncancelable(r.io);
         defer r.mutex.unlock(r.io);
         r.err.print(fmt, args) catch {};
@@ -104,8 +107,10 @@ pub const Report = struct {
         r.print("task {d}: " ++ fmt ++ "\n", .{number} ++ args);
     }
 
-    /// `cx: warning: <text>`, made safe.
+    /// `cx: warning: <text>`, made safe; as `print`, no cancellation point.
     pub fn warn(r: *Report, text: []const u8) void {
+        const was = r.io.swapCancelProtection(.blocked);
+        defer _ = r.io.swapCancelProtection(was);
         r.mutex.lockUncancelable(r.io);
         defer r.mutex.unlock(r.io);
         r.err.writeAll("cx: warning: ") catch {};
@@ -268,4 +273,23 @@ test "M4b-1 R18, R22, R24: progress lines; the surface denies every question and
     try testing.expectEqual(agent.Decision.deny_noninteractive, s.askPermission(.{ .call = .{ .id = "1", .name = "write", .args_json = "{}" } }));
     s.onNotice("task 2: a hook said \x1b[2Jhi");
     try testing.expectEqualStrings("task 2: fixing (1/2)\ntask 2: committed abc1234\ncx: warning: task 2: a hook said ?[2Jhi\n", err.written());
+}
+
+fn stepWhileCancelled(rep: *Report) bool {
+    // An `std.Io` cancel reaches the task, which re-arms it and reports, as `steps` does.
+    rep.io.sleep(.fromSeconds(60), .awake) catch rep.io.recancel();
+    rep.step(1, "CANCELLED", .{});
+    rep.warn("still here");
+    rep.io.checkCancel() catch return true;
+    return false;
+}
+
+test "M4b-1 R20: a write of the report neither takes a pending std.Io cancel nor is lost to it" {
+    var err: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer err.deinit();
+    var point: @import("test_rig.zig").CancelPoint = .{ .io = testing.io, .to = &err.writer };
+    var rep: Report = .{ .io = testing.io, .err = &point.writer };
+    var f = try testing.io.concurrent(stepWhileCancelled, .{&rep});
+    try testing.expect(f.cancel(testing.io));
+    try testing.expectEqualStrings("task 1: CANCELLED\ncx: warning: still here\n", err.written());
 }

@@ -141,4 +141,5 @@ test {
     _ = @import("plan_engine.zig");
     _ = @import("sdd_engine.zig");
     _ = @import("plan_test.zig");
+    _ = @import("sdd_test.zig");
 }
