@@ -5,6 +5,7 @@ const std = @import("std");
 const shared = @import("../shared/shared.zig");
 const jsonrpc = shared.jsonrpc;
 const tools = @import("../tools/tools.zig");
+const permissions = @import("../permissions/permissions.zig");
 const commands = @import("commands.zig");
 
 pub const protocol_version: i64 = 1;
@@ -224,6 +225,14 @@ pub const modes = [_]ModeInfo{
     .{ .id = "auto", .name = "Auto", .description = "Also runs commands that only read without asking" },
     .{ .id = "full-access", .name = "Full access", .description = "Runs everything but what a deny rule covers" },
 };
+
+comptime {
+    // R8: the pickers' ids are the modes cx parses, in their order.
+    if (modes.len != permissions.Mode.names.len) @compileError("wire.modes must list permissions.Mode.names");
+    for (modes, permissions.Mode.names) |m, n| {
+        if (!std.mem.eql(u8, m.id, n)) @compileError("wire.modes must follow permissions.Mode.names");
+    }
+}
 
 /// What the mode and model pickers show (R8, R9).
 pub const Choices = struct { mode: []const u8, model: []const u8, models: []const []const u8 };

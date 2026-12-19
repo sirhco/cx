@@ -14,8 +14,8 @@ pub const replay = @import("replay.zig");
 const dispatch = @import("dispatch.zig");
 
 pub const Options = dispatch.Options;
-/// R13: the stdin reader's buffer: one 4 MiB line and its newline.
-pub const line_buffer_bytes = shared.jsonrpc.max_message_bytes + 1;
+/// R13: the stdin reader's buffer: one 4 MiB line and its `\r\n`.
+pub const line_buffer_bytes = shared.jsonrpc.max_message_bytes + 2;
 
 /// R1: serves ACP on `in` and `out` until `in` ends; warnings go to `err`. 0, or 1 when `out`
 /// failed. No I/O happens before the `initialize` reply but reading `in`.
@@ -32,4 +32,17 @@ test {
     _ = @import("sessions.zig");
     _ = @import("replay.zig");
     _ = @import("dispatch.zig");
+}
+
+test "M3c R13 (M5): the reader's buffer holds a 4 MiB line that ends in \\r\\n" {
+    const max = shared.jsonrpc.max_message_bytes;
+    const data = try std.testing.allocator.alloc(u8, max + 2);
+    defer std.testing.allocator.free(data);
+    @memset(data, 'x');
+    data[max] = '\r';
+    data[max + 1] = '\n';
+    const buf = try std.testing.allocator.alloc(u8, line_buffer_bytes);
+    defer std.testing.allocator.free(buf);
+    var in: std.testing.Reader = .init(buf, &.{.{ .buffer = data }});
+    try std.testing.expectEqual(max + 1, (try in.interface.takeDelimiter('\n')).?.len);
 }
