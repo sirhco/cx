@@ -1,7 +1,8 @@
 //! Runs a child process in its own process group with a copy of the caller's
 //! environment plus `AI_AGENT=cx`. Output is stdout followed by stderr, capped
 //! at `max_output_bytes` (`runSplit`: each stream apart, cut at its own cap, which ends
-//! nothing). On timeout, cancel, or an over-cap stream the whole
+//! nothing). With `keep = .tail`, `run` keeps the last `max_output_bytes` instead and output
+//! ends nothing (M4b-1 R13). On timeout, cancel, or an over-cap stream the whole
 //! group gets SIGTERM, then SIGKILL after `kill_grace_ms`, so no grandchild
 //! outlives the run. When the direct child exits but a background member of its
 //! group still holds the output open (`sleep 100 & echo hi`), the run waits
@@ -20,6 +21,15 @@ const posix = std.posix;
 const Io = std.Io;
 const File = Io.File;
 const Child = std.process.Child;
+const Tail = @import("tail.zig").Tail;
+
+/// Which bytes `run` keeps of an output longer than `max_output_bytes` (M4b-1 R13).
+pub const Keep = enum {
+    /// The first bytes; past the cap the group is ended.
+    head,
+    /// The last bytes of stdout, then of stderr; output never ends the group.
+    tail,
+};
 
 pub const RunOptions = struct {
     argv: []const []const u8,
@@ -28,6 +38,8 @@ pub const RunOptions = struct {
     timeout_ms: u64 = 120_000,
     cancel: ?*const std.atomic.Value(bool) = null,
     max_output_bytes: usize = 1 << 20,
+    /// `run` only; `runSplit` keeps heads.
+    keep: Keep = .head,
     kill_grace_ms: u64 = 300,
     /// How long output may stay open after the direct child exits before the
     /// rest of its process group is killed.
@@ -300,10 +312,12 @@ const Limits = union(enum) {
     combined: usize,
     /// Each stream on its own; past it the stream is cut and the rest read and dropped.
     split: SplitCaps,
+    /// Each stream's last bytes, in a `Tail`; nothing is ended for output.
+    tail: usize,
 
     fn of(l: Limits, stream: usize) usize {
         return switch (l) {
-            .combined => |n| n,
+            .combined, .tail => |n| n,
             .split => |c| if (stream == 0) c.stdout_bytes else c.stderr_bytes,
         };
     }
@@ -317,6 +331,8 @@ const Pump = struct {
     eof: bool = false,
     /// `split`: the first bytes of a stream that passed its cap, owned. What comes after is dropped.
     kept: [2]?[]u8 = .{ null, null },
+    /// `tail`: the last bytes of each stream, owned by `runLimited`.
+    tails: [2]?Tail = .{ null, null },
 
     fn finished(p: *const Pump) bool {
         return p.eof and p.waiter.done.load(.acquire);
@@ -330,16 +346,25 @@ const Pump = struct {
 
     /// `split`: keeps the first bytes of a stream that passed its cap and drops what it holds
     /// beyond, so that its buffer stays small and the child never waits for a full pipe.
+    /// `tail`: moves what each stream holds into its `Tail`.
     fn cut(p: *Pump) error{OutOfMemory}!void {
-        if (p.limits != .split) return;
-        for (0..2) |i| {
-            const r = p.mr.reader(i);
-            if (p.kept[i] == null) {
-                const cap = p.limits.of(i);
-                if (r.bufferedLen() <= cap) continue;
-                p.kept[i] = try p.gpa.dupe(u8, r.buffered()[0..cap]);
-            }
-            r.tossBuffered();
+        switch (p.limits) {
+            .combined => return,
+            .split => for (0..2) |i| {
+                const r = p.mr.reader(i);
+                if (p.kept[i] == null) {
+                    const cap = p.limits.of(i);
+                    if (r.bufferedLen() <= cap) continue;
+                    p.kept[i] = try p.gpa.dupe(u8, r.buffered()[0..cap]);
+                }
+                r.tossBuffered();
+            },
+            .tail => for (0..2) |i| {
+                const r = p.mr.reader(i);
+                if (r.bufferedLen() == 0) continue;
+                p.tails[i].?.write(r.buffered());
+                r.tossBuffered();
+            },
         }
     }
 
@@ -374,13 +399,21 @@ const Raw = struct {
 
 pub fn run(gpa: std.mem.Allocator, io: Io, opts: RunOptions) !RunResult {
     if (opts.stdin_bytes) |b| std.debug.assert(b.len <= max_stdin_bytes);
-    const raw = try runLimited(gpa, io, opts, .{ .combined = opts.max_output_bytes });
+    const limits: Limits = switch (opts.keep) {
+        .head => .{ .combined = opts.max_output_bytes },
+        .tail => .{ .tail = opts.max_output_bytes },
+    };
+    const raw = try runLimited(gpa, io, opts, limits);
     defer gpa.free(raw.streams[0]);
     defer gpa.free(raw.streams[1]);
     var all = try std.mem.concat(gpa, u8, &raw.streams);
-    var truncated = raw.stop == .truncated;
+    var truncated = raw.stop == .truncated or raw.cut[0] or raw.cut[1];
     if (all.len > opts.max_output_bytes) {
         truncated = true;
+        if (opts.keep == .tail) {
+            const from = all.len - opts.max_output_bytes;
+            std.mem.copyForwards(u8, all[0..opts.max_output_bytes], all[from..]);
+        }
         all = try gpa.realloc(all, opts.max_output_bytes);
     }
     return .{
@@ -480,6 +513,11 @@ fn runLimited(gpa: std.mem.Allocator, io: Io, opts: RunOptions, limits: Limits) 
 
     var pump: Pump = .{ .gpa = gpa, .mr = &mr, .waiter = &waiter, .limits = limits };
     defer for (pump.kept) |k| if (k) |b| gpa.free(b);
+    // Before the inits: a failed second init frees the first (the unset one is null).
+    defer for (&pump.tails) |*t| if (t.*) |*x| x.deinit(gpa);
+    if (limits == .tail) for (&pump.tails) |*t| {
+        t.* = try Tail.init(gpa, limits.tail);
+    };
     const start = nowMs(io);
     var stop: Stop = .none;
     var canceled = false;
@@ -532,7 +570,13 @@ fn runLimited(gpa: std.mem.Allocator, io: Io, opts: RunOptions, limits: Limits) 
     try pump.cut();
     var raw: Raw = .{ .term = term, .stop = stop, .streams = undefined, .cut = .{ pump.kept[0] != null, pump.kept[1] != null } };
     for (0..2) |i| {
-        if (pump.kept[i]) |k| {
+        if (pump.tails[i]) |*t| {
+            raw.cut[i] = t.dropped > 0;
+            raw.streams[i] = t.toOwned(gpa) catch |e| {
+                if (i == 1) gpa.free(raw.streams[0]);
+                return e;
+            };
+        } else if (pump.kept[i]) |k| {
             raw.streams[i] = k;
             pump.kept[i] = null;
         } else raw.streams[i] = mr.toOwnedSlice(i) catch |e| {
@@ -671,6 +715,34 @@ test "output is capped and flagged" {
     defer gpa.free(r.output);
     try std.testing.expectEqual(@as(usize, 1000), r.output.len);
     try std.testing.expect(r.truncated);
+}
+
+test "M4b-1 R13: keep = .tail keeps the last bytes, ends nothing for output, and keeps the exit code" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var env: std.process.Environ.Map = .init(gpa);
+    defer env.deinit();
+    try env.put("PATH", "/usr/bin:/bin");
+    // 3 MiB of output, then the last line, then a clean exit.
+    const r = try run(gpa, io, .{
+        .argv = &.{ "/bin/sh", "-c", "head -c 3145728 /dev/zero | tr '\\0' x; echo; echo last-line" },
+        .env = &env,
+        .max_output_bytes = 64 * 1024,
+        .keep = .tail,
+        .timeout_ms = 60_000,
+    });
+    defer gpa.free(r.output);
+    try std.testing.expectEqual(@as(?u8, 0), r.exit_code);
+    try std.testing.expect(!r.signaled and !r.timed_out and !r.cancelled);
+    try std.testing.expect(r.truncated);
+    try std.testing.expectEqual(@as(usize, 64 * 1024), r.output.len);
+    try std.testing.expect(std.mem.endsWith(u8, r.output, "xxx\nlast-line\n"));
+    // Short output: all of it, nothing dropped.
+    const s = try run(gpa, io, .{ .argv = &.{ "/bin/sh", "-c", "echo one; echo two >&2; exit 3" }, .env = &env, .keep = .tail, .max_output_bytes = 1024 });
+    defer gpa.free(s.output);
+    try std.testing.expectEqual(@as(?u8, 3), s.exit_code);
+    try std.testing.expectEqualStrings("one\ntwo\n", s.output);
+    try std.testing.expect(!s.truncated);
 }
 
 test "timeout leaves no grandchild behind" {
