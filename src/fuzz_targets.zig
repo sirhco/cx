@@ -2,6 +2,7 @@
 //! `test "fuzz: <name>"` listed in tests/fuzz/targets.json.
 test {
     _ = @import("fuzz_seed");
+    _ = @import("acp/wire.zig");
     _ = @import("auth/store.zig");
     _ = @import("auth/oauth.zig");
     _ = @import("auth/google_cloud.zig");
