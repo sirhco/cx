@@ -274,3 +274,194 @@ test "M4a R17: a crash and a missing program: one warning each, the text unchang
         try testing.expect(std.mem.endsWith(u8, lines[0], "); edits go on without its diagnostics until cx restarts"));
     }
 }
+
+// The fake as a built-in-like server for `.zig` whose root is the nearest `m.txt`.
+fn rooted(r: *Run, script_text: []const u8) ![]const servers.Listed {
+    return r.server(script_text, .{ .name = "fake", .command = &.{}, .extensions = &.{".zig"}, .markers = &.{"m.txt"}, .builtin = true });
+}
+
+/// The pid of the server started in `proj/<root>`.
+fn pidIn(r: *Run, root: []const u8) !std.posix.pid_t {
+    const want = try r.p.path(try std.fs.path.join(r.p.arena.allocator(), &.{ "proj", root }));
+    var pid: ?std.posix.pid_t = null;
+    for (try r.p.received("")) |v| if (v.object.get("event")) |e| if (std.mem.eql(u8, e.string, "start") and std.mem.eql(u8, v.object.get("cwd").?.string, want)) {
+        pid = @intCast(v.object.get("pid").?.integer);
+    };
+    return pid orelse error.NotStarted;
+}
+
+fn roots(r: *Run, n: usize) !void {
+    var buf: [32]u8 = undefined;
+    for (1..n + 1) |i| _ = try r.p.file(try std.fmt.bufPrint(&buf, "proj/r{d}/m.txt", .{i}), "");
+}
+
+test "M4a R16: a fifth root shuts down the least recently given idle server, then starts" {
+    const r = try Run.create();
+    defer r.deinit();
+    try roots(r, 5);
+    r.start(try rooted(r, "{\"log\":\"LOG\"}"), true, .{});
+    for ([_][]const u8{ "r1/a.zig", "r2/a.zig", "r3/a.zig", "r4/a.zig", "r1/b.zig" }) |f| _ = try r.write(f, "x");
+    try testing.expectEqual(@as(usize, 4), (try r.starts()).len);
+    _ = try r.write("r5/a.zig", "x");
+    try testing.expectEqual(@as(usize, 5), (try r.starts()).len);
+    try testing.expect(try rig.groupGone(try pidIn(r, "r2"), 1500));
+    try testing.expect(!try rig.groupGone(try pidIn(r, "r1"), 50));
+    try testing.expect(!try rig.groupGone(try pidIn(r, "r5"), 50));
+    try testing.expectEqual(@as(usize, 0), (try r.events()).len);
+}
+
+test "M4a R16: with four waits in progress, a fifth root gets no diagnostics at once" {
+    const r = try Run.create();
+    defer r.deinit();
+    try roots(r, 5);
+    r.start(try rooted(r, "{\"log\":\"LOG\",\"rules\":[{\"contains\":\"slow\",\"delay_ms\":1500}]}"), true, .{});
+    var waits: [4]Pending = undefined;
+    var futures: [4]std.Io.Future(error{ OutOfMemory, Canceled }![]const u8) = undefined;
+    var buf: [32]u8 = undefined;
+    for (&waits, &futures, 1..) |*p, *f, i| {
+        p.* = .{ .r = r, .arena = .init(gpa) };
+        p.files[0] = .{ .abs = try r.p.file(try std.fmt.bufPrint(&buf, "proj/r{d}/a.zig", .{i}), "slow"), .text = "slow" };
+        f.* = try io.concurrent(Pending.run, .{p});
+    }
+    defer for (&waits) |*p| p.arena.deinit();
+    _ = try r.p.waitLog("\"slow\"", 2000);
+    while ((try r.p.received("textDocument/didOpen")).len < 4) try io.sleep(.fromMilliseconds(10), .awake);
+    const t0 = rig.nowMs();
+    try testing.expectEqualStrings("", try r.write("r5/a.zig", "slow"));
+    try testing.expect(rig.nowMs() - t0 < 200);
+    for (&futures) |*f| try testing.expect(std.mem.indexOf(u8, try f.await(io), "<diagnostics file=") != null);
+    try testing.expectEqual(@as(usize, 4), (try r.starts()).len);
+}
+
+test "M4a R17: a broken server frees its place without stopping the others" {
+    const r = try Run.create();
+    defer r.deinit();
+    const a = r.p.arena.allocator();
+    try roots(r, 5);
+    const good = (try rooted(r, "{\"log\":\"LOG\"}"))[0];
+    const crash_argv = try r.p.argv("crash.json", "{\"log\":\"LOG\",\"exit_after\":3}");
+    const listed = try a.dupe(servers.Listed, &.{ good, .{ .server = .{ .name = "crash", .command = crash_argv, .extensions = &.{".rs"} }, .argv = crash_argv, .line = "LSP crash" } });
+    r.start(listed, true, .{});
+    for ([_][]const u8{ "r1/a.zig", "r2/a.zig", "r3/a.zig", "r4/x.rs" }) |f| _ = try r.write(f, "x");
+    while ((try r.events()).len == 0) try io.sleep(.fromMilliseconds(10), .awake);
+    try io.sleep(.fromMilliseconds(200), .awake); // the broken place's shutdown ends
+    _ = try r.write("r5/a.zig", "x");
+    try testing.expectEqual(@as(usize, 5), (try r.starts()).len);
+    for ([_][]const u8{ "r1", "r2", "r3", "r5" }) |root| try testing.expect(!try rig.groupGone(try pidIn(r, root), 50));
+}
+
+test "M4a R11: Don't trust stops every server at once and quietly; Trust starts them again on the next edit" {
+    const r = try Run.create();
+    defer r.deinit();
+    try roots(r, 2);
+    r.start(try rooted(r, "{\"log\":\"LOG\"}"), true, .{});
+    _ = try r.write("r1/a.zig", "x");
+    _ = try r.write("r2/a.zig", "x");
+    const p1 = try pidIn(r, "r1");
+    const p2 = try pidIn(r, "r2");
+    r.m.?.setTrusted(false);
+    try testing.expect(try rig.groupGone(p1, 1500));
+    try testing.expect(try rig.groupGone(p2, 1500));
+    try testing.expectEqual(@as(usize, 0), (try r.events()).len);
+    r.m.?.setTrusted(true);
+    _ = try r.write("r1/a.zig", "x");
+    try testing.expectEqual(@as(usize, 3), (try r.starts()).len);
+}
+
+test "M4a R20: shutdown ends every server at once, in about 1 s for servers that ignore it" {
+    const r = try Run.create();
+    defer r.deinit();
+    try roots(r, 3);
+    r.start(try rooted(r, "{\"log\":\"LOG\",\"ignore_shutdown\":true,\"linger_ms\":30000}"), true, .{});
+    for ([_][]const u8{ "r1/a.zig", "r2/a.zig", "r3/a.zig" }) |f| _ = try r.write(f, "x");
+    const pids = try r.starts();
+    try testing.expectEqual(@as(usize, 3), pids.len);
+    const t0 = rig.nowMs();
+    r.m.?.shutdown();
+    const took = rig.nowMs() - t0;
+    try testing.expect(took >= 900 and took < 1500);
+    for (pids) |pid| try testing.expect(try rig.groupGone(pid, 200));
+    try testing.expectEqualStrings("", try r.write("r1/b.zig", "x")); // closed: nothing starts
+    try testing.expectEqual(@as(usize, 3), (try r.starts()).len);
+}
+
+test "M4a R18: a server that stops reading cannot hold an edit past the deadline" {
+    const r = try Run.create();
+    defer r.deinit();
+    const a = r.p.arena.allocator();
+    // The fake reads nothing after `initialized`: the 4 MiB `didOpen` fills the pipe.
+    r.start(try r.fake("{\"log\":\"LOG\",\"stall\":true}"), true, .{});
+    const big = try a.alloc(u8, 4 << 20);
+    @memset(big, 'x');
+    const t0 = rig.nowMs();
+    try testing.expectEqualStrings("", try r.write("big.zig", big));
+    try testing.expect(rig.nowMs() - t0 < 3500);
+    const lines = try r.events();
+    try testing.expectEqual(@as(usize, 1), lines.len);
+    try testing.expectEqualStrings("language server fake stopped: it did not read its input before the deadline; edits go on without its diagnostics until cx restarts", lines[0]);
+}
+
+/// Takes (`by` 1) or lets go of (`by` -1) a call's reference to the one place, as `Call` does.
+fn hold(m: *Manager, by: i2) ?*@import("client.zig").Client {
+    m.mutex.lockUncancelable(io);
+    defer m.mutex.unlock(io);
+    for (&m.slots) |*s| if (s.*) |*slot| {
+        if (by > 0) slot.refs += 1 else slot.refs -= 1;
+        return slot.client;
+    };
+    return null;
+}
+
+fn places(m: *Manager) usize {
+    m.mutex.lockUncancelable(io);
+    defer m.mutex.unlock(io);
+    var n: usize = 0;
+    for (m.slots) |s| n += @intFromBool(s != null);
+    return n;
+}
+
+fn shutdownTask(m: *Manager) void {
+    m.shutdown();
+}
+
+test "M4a R11, R20: Don't trust and shutdown end a server a call still uses, and free it only after the call lets go" {
+    const r = try Run.create();
+    defer r.deinit();
+    r.start(try r.fake("{\"log\":\"LOG\",\"rules\":[{\"contains\":\"slow\",\"delay_ms\":1500}]}"), true, .{});
+    _ = try r.write("warm.zig", "fine");
+    const m = &r.m.?;
+    // A call in its wait while Don't trust ends the server: it returns, nothing is freed under it.
+    var p: Pending = .{ .r = r, .arena = .init(gpa) };
+    defer p.arena.deinit();
+    p.files[0] = .{ .abs = try r.p.file("proj/a.zig", "slow"), .text = "slow" };
+    var f = try io.concurrent(Pending.run, .{&p});
+    _ = try r.p.waitLog("\"slow\"", 2000);
+    m.setTrusted(false);
+    try testing.expectEqualStrings("", try f.await(io));
+    try testing.expect(try rig.groupGone((try r.starts())[0], 1500));
+    // A reference held past the server's end keeps its place and client.
+    m.setTrusted(true);
+    _ = try r.write("b.zig", "fine");
+    const c = hold(m, 1).?;
+    m.setTrusted(false);
+    try testing.expect(try rig.groupGone((try r.starts())[1], 1500));
+    try io.sleep(.fromMilliseconds(100), .awake);
+    try testing.expectEqual(@as(usize, 1), places(m));
+    try testing.expectEqual(.stopped, c.stateNow()); // still valid memory
+    _ = hold(m, -1);
+    const t0 = rig.nowMs();
+    while (places(m) > 0 and rig.nowMs() - t0 < 1000) try io.sleep(.fromMilliseconds(10), .awake);
+    try testing.expectEqual(@as(usize, 0), places(m));
+    // The same for shutdown: it returns only once the call has let go.
+    m.setTrusted(true);
+    _ = try r.write("c.zig", "fine");
+    const c2 = hold(m, 1).?;
+    var s = try io.concurrent(shutdownTask, .{m});
+    try testing.expect(try rig.groupGone((try r.starts())[2], 1500));
+    try io.sleep(.fromMilliseconds(100), .awake);
+    try testing.expectEqual(@as(usize, 1), places(m));
+    try testing.expectEqual(.stopped, c2.stateNow());
+    _ = hold(m, -1);
+    s.await(io);
+    try testing.expectEqual(@as(usize, 0), places(m));
+}

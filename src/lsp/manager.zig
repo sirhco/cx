@@ -58,6 +58,10 @@ const Slot = struct {
     refs: u32 = 0,
     /// `Manager.tick` when a call last took it.
     used: u64 = 0,
+    /// Being shut down; still counted until that ends (R16, R27).
+    retired: bool = false,
+    /// Its shutdown runs on `chores`.
+    on_task: bool = false,
 };
 
 /// A place a call uses, with its reference.
@@ -80,6 +84,8 @@ pub const Manager = struct {
     next_id: u32 = 0,
     /// Numbers every push of every client (R24's "most recently pushed").
     seq: std.atomic.Value(u64) = .init(0),
+    /// The shutdowns of retired places.
+    chores: Io.Group = .init,
     closed: bool = false,
 
     /// `listed`: what `servers.detect` gave, alive as long as the manager. `trusted`: the
@@ -96,11 +102,14 @@ pub const Manager = struct {
         m.events.deinit(m.gpa);
     }
 
-    /// R9, R11: whether this project's servers may start.
+    /// R9, R11: whether this project's servers may start. On false, every server shuts down at
+    /// once, without warnings.
     pub fn setTrusted(m: *Manager, yes: bool) void {
         m.mutex.lockUncancelable(m.io);
         defer m.mutex.unlock(m.io);
         m.trusted = yes;
+        if (yes) return;
+        for (&m.slots) |*s| if (s.*) |*slot| m.retireLocked(slot);
     }
 
     /// R19: the waiting lines, in order, copied into `a`; the list is then empty.
@@ -114,22 +123,43 @@ pub const Manager = struct {
         return out;
     }
 
-    /// R20: every server shut down; later calls of `afterWrite` start nothing.
+    /// R20: every server shut down at once, each on a task of `chores`; returns when all are
+    /// done. Later calls of `afterWrite` start nothing. A second call does nothing.
     pub fn shutdown(m: *Manager) void {
         const was = m.io.swapCancelProtection(.blocked);
         defer _ = m.io.swapCancelProtection(was);
-        var ending: [max_servers]?Slot = @splat(null);
         {
             m.mutex.lockUncancelable(m.io);
             defer m.mutex.unlock(m.io);
+            if (m.closed) return;
+            for (&m.slots) |*s| if (s.*) |*slot| m.retireLocked(slot);
+            // From here on `retireLocked` adds no task: `await` must not race `concurrent`.
             m.closed = true;
-            ending = m.slots;
-            m.slots = @splat(null);
         }
-        for (&ending) |*s| if (s.*) |slot| {
-            if (slot.client) |c| c.destroy();
-            m.gpa.free(slot.root);
-        };
+        m.chores.await(m.io) catch {};
+        // Places whose shutdown found no task (their groups were killed), and places that a
+        // call was still starting (`started` ends those itself). A client is freed only once
+        // no call uses it.
+        var left: [max_servers]?*Client = @splat(null);
+        while (true) {
+            var busy = false;
+            {
+                m.mutex.lockUncancelable(m.io);
+                defer m.mutex.unlock(m.io);
+                for (&m.slots, &left) |*s, *l| if (s.*) |slot| {
+                    if (slot.client == null or slot.refs > 0) {
+                        busy = true;
+                        continue;
+                    }
+                    l.* = slot.client;
+                    m.gpa.free(slot.root);
+                    s.* = null;
+                };
+            }
+            if (!busy) break;
+            m.io.sleep(.fromMilliseconds(poll_ms), .awake) catch {};
+        }
+        for (left) |l| if (l) |c| c.destroy();
     }
 
     /// R21–R25: the text to append to a tool's result after its writes; "" for none. Out of
@@ -167,14 +197,51 @@ pub const Manager = struct {
         return .{ .ctx = m, .broken = onBroken };
     }
 
-    /// R17: the server's name is broken for this runtime, and its warning waits for the front
-    /// ends. Its place stays taken until `shutdown`.
+    /// R17: the server's name is broken for this runtime, its warning waits for the front ends,
+    /// and its place frees once its shutdown ends.
     fn onBroken(ctx: *anyopaque, id: u32, line: []const u8) void {
         const m: *Manager = @ptrCast(@alignCast(ctx));
         m.mutex.lockUncancelable(m.io);
         defer m.mutex.unlock(m.io);
-        if (m.slotById(id)) |slot| m.broken.set(slot.server);
+        if (m.slotById(id)) |slot| {
+            m.broken.set(slot.server);
+            m.retireLocked(slot);
+        }
         m.pushEventLocked(line);
+    }
+
+    /// Starts `slot`'s shutdown on `chores`. The place stays taken until it ends, so that at
+    /// most 4 groups are ever alive (R16, R27).
+    fn retireLocked(m: *Manager, slot: *Slot) void {
+        slot.retired = true;
+        if (slot.on_task) return;
+        const c = slot.client orelse return; // `started` retires it once it is spawned
+        if (!m.closed) {
+            slot.on_task = true;
+            m.chores.concurrent(m.io, retire, .{ m, slot.id, c }) catch {
+                slot.on_task = false;
+            };
+            if (slot.on_task) return;
+        }
+        // No task to run it on: its group ends now, and `shutdown` frees it.
+        c.cmd.signal(.KILL);
+    }
+
+    /// A retired place's shutdown (R20); once no call uses it, the place frees and its client
+    /// with it. A call that still holds it keeps the client's memory valid until it lets go.
+    fn retire(m: *Manager, id: u32, c: *Client) void {
+        const was = m.io.swapCancelProtection(.blocked);
+        defer _ = m.io.swapCancelProtection(was);
+        c.shutdown();
+        while (true) {
+            m.mutex.lockUncancelable(m.io);
+            const free = if (m.slotById(id)) |slot| slot.refs == 0 else true;
+            if (free) m.freeSlotLocked(id);
+            m.mutex.unlock(m.io);
+            if (free) break;
+            m.io.sleep(.fromMilliseconds(poll_ms), .awake) catch {};
+        }
+        c.destroy();
     }
 
     fn slotById(m: *Manager, id: u32) ?*Slot {
@@ -182,10 +249,17 @@ pub const Manager = struct {
         return null;
     }
 
-    /// R16: no free place. Task 8 evicts the least recently used idle server here.
+    /// R16: with no free place, the place that no call uses and that was taken least recently
+    /// is retired. `.coming` while a place is being freed; `.none` when all 4 are in waits.
     fn makeRoomLocked(m: *Manager) Room {
-        _ = m;
-        return .none;
+        var pick: ?*Slot = null;
+        for (&m.slots) |*s| if (s.*) |*slot| {
+            if (slot.retired) return .coming;
+            if (slot.refs > 0 or slot.client == null) continue;
+            if (pick == null or slot.used < pick.?.used) pick = slot;
+        };
+        m.retireLocked(pick orelse return .none);
+        return .coming;
     }
 
     /// The spawned client for a reserved place, or why there is none: a refused spawn marks the
@@ -216,6 +290,13 @@ pub const Manager = struct {
         // `shutdown` may have taken the place meanwhile.
         if (!m.closed) if (m.slotById(id)) |slot| {
             slot.client = c;
+            if (slot.retired) {
+                // Don't trust came while it started: this call lets it go.
+                slot.refs -= 1;
+                m.retireLocked(slot);
+                m.mutex.unlock(m.io);
+                return null;
+            }
             m.mutex.unlock(m.io);
             return .{ .id = id, .client = c };
         };
@@ -281,6 +362,7 @@ const Call = struct {
             defer m.mutex.unlock(m.io);
             try c.uses.ensureUnusedCapacity(c.a, max_servers);
             for (&m.slots) |*s| if (s.*) |*slot| if (slot.client) |client| {
+                if (slot.retired) continue;
                 slot.refs += 1;
                 c.uses.appendAssumeCapacity(.{ .id = slot.id, .client = client });
             };
@@ -304,7 +386,7 @@ const Call = struct {
                 if (m.closed or m.broken.isSet(si)) return null;
                 m.tick += 1;
                 for (&m.slots) |*s| if (s.*) |*slot| {
-                    if (slot.server != si or !std.mem.eql(u8, slot.root, root)) continue;
+                    if (slot.retired or slot.server != si or !std.mem.eql(u8, slot.root, root)) continue;
                     const client = slot.client orelse return null; // another call is starting it
                     for (c.uses.items, 0..) |u, i| if (u.id == slot.id) return i;
                     try c.uses.ensureUnusedCapacity(c.a, 1);
