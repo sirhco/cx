@@ -1,0 +1,15 @@
+//! Language-server front door (M4a): after `edit`, `write` or `apply_patch`, the errors that the
+//! file's language server reports, appended to the tool's result. Depends on `shared` and
+//! `config` only; `runtime` holds the `Manager` and hands it to the tools as a `Diagnoser`.
+const std = @import("std");
+pub const servers = @import("servers.zig");
+pub const Server = servers.Server;
+pub const Listed = servers.Listed;
+pub const builtins = servers.builtins;
+pub const resolve = servers.resolve;
+pub const detect = servers.detect;
+
+test {
+    std.testing.refAllDecls(@This());
+    _ = @import("servers.zig");
+}

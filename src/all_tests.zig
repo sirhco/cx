@@ -7,6 +7,7 @@ test {
     _ = @import("config/config.zig");
     _ = @import("gateway/gateway.zig");
     _ = @import("hooks/hooks.zig");
+    _ = @import("lsp/lsp.zig");
     _ = @import("mcp/mcp.zig");
     _ = @import("permissions/permissions.zig");
     _ = @import("runtime/runtime.zig");
