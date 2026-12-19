@@ -4,6 +4,8 @@
 const std = @import("std");
 pub const servers = @import("servers.zig");
 pub const frame = @import("frame.zig");
+pub const report = @import("report.zig");
+pub const docs = @import("docs.zig");
 pub const Server = servers.Server;
 pub const Listed = servers.Listed;
 pub const builtins = servers.builtins;
@@ -14,4 +16,7 @@ test {
     std.testing.refAllDecls(@This());
     _ = @import("servers.zig");
     _ = @import("frame.zig");
+    _ = @import("report.zig");
+    _ = @import("docs.zig");
+    _ = @import("fuzz.zig");
 }
