@@ -22,8 +22,8 @@ Then open the Agent panel and start a new thread with cx. `cx` must be on the `P
 
 Options:
 
-- `--model provider/model` is the model of new sessions. Without it, a stored session keeps its own model. Otherwise cx uses the agent's model, then `"model"` in the config, then `CX_MODEL`.
-- `--mode ask|accept-edits|auto|full-access` is the mode of new sessions. Without it, a stored session keeps its own mode. Otherwise cx uses `"permission_mode"` from the config, then `ask`.
+- `--model provider/model` is the model of new sessions, and of stored sessions you open: it wins over their stored model. Without it, a stored session keeps its own model. Otherwise cx uses the agent's model, then `"model"` in the config, then `CX_MODEL`.
+- `--mode ask|accept-edits|auto|full-access` is the mode of new sessions, and of stored sessions that have no recorded mode. A stored session keeps its own mode. Without the flag, cx uses `"permission_mode"` from the config, then `ask`.
 
 Sign in to providers first with `cx auth login <provider>`, or set their API key variables in `env`. cx offers the editor no sign-in of its own.
 
