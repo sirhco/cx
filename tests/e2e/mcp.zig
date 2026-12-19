@@ -304,7 +304,7 @@ test "M3a R8, R13: /mcp says not trusted; Trust starts the server, which the ope
     try p.writeFile("cx.jsonc", try std.fmt.allocPrint(a, "{{\"mcp\":{{{s}}}}}", .{try entry(p, "fake", script, "")}));
     const t = try Term.start(p, &.{ "--mode", "full-access" });
     defer t.deinit();
-    try t.see("Trust this project's hooks and MCP servers?");
+    try t.see("Trust this project's hooks, MCP servers and language servers?");
     try t.send("\x1b");
     try t.see("no answer: ");
     try t.send("one\r");

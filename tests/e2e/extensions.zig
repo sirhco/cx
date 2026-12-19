@@ -71,7 +71,7 @@ test "R7, R8, R9, R10: a project hook runs only once it is trusted; both answers
     {
         const t = try Term.start(p, &.{});
         defer t.deinit();
-        try t.see("Trust this project's hooks and MCP servers?");
+        try t.see("Trust this project's hooks, MCP servers and language servers?");
         try t.see("UserPromptSubmit *: echo x >> ran.txt");
         // "Don't trust" is chosen at first, so a stray Enter cannot trust. Enter takes only a row
         // that a frame showed as the chosen one, and only a while after the question came.
@@ -97,7 +97,7 @@ test "R7, R8, R9, R10: a project hook runs only once it is trusted; both answers
         try t.send("again\r");
         try t.see("reply-two");
         try ui.idle(t);
-        try t.count("Trust this project's hooks and MCP servers?", 0);
+        try t.count("Trust this project's hooks, MCP servers and language servers?", 0);
         try expect(!try p.fileExists("ran.txt"));
         // R9: /hooks opens the question at the current answer, and Trust counts from the next hook.
         try t.send("/hooks\r");
@@ -126,7 +126,7 @@ test "R7, R8, R9, R10: a project hook runs only once it is trusted; both answers
     );
     const t = try Term.start(p, &.{});
     defer t.deinit();
-    try t.see("Trust this project's hooks and MCP servers?");
+    try t.see("Trust this project's hooks, MCP servers and language servers?");
     try t.send("\x1b");
     try t.see("no answer: this project's hooks do not run");
     try ui.quit(t);

@@ -390,7 +390,7 @@ pub const Ui = struct {
         }
         ui.app.mode = rt.permissions.getMode();
         // R7: before anything that was typed is sent.
-        if (rt.hooks.hasProject() and rt.trust_answer == null) try ui.app.askTrust(rt.hooks.project, rt.hooks.servers);
+        if (rt.hooks.hasProject() and rt.trust_answer == null) try ui.app.askTrust(rt.hooks.project, rt.hooks.servers, rt.hooks.lsp_lines);
         try ui.app.loaded(l.model, ui.now());
         ui.startWalk();
     }
@@ -525,7 +525,7 @@ pub const Ui = struct {
             .trust => |yes| try ui.trust(yes),
             .list_hooks => {
                 const rt = ui.rt.?;
-                try ui.app.showHooks(.{ .user = rt.hooks.user, .project = rt.hooks.project, .runs_project = rt.hooks.projectRuns(ui.o.io), .has_servers = rt.hooks.projectServers() > 0 });
+                try ui.app.showHooks(.{ .user = rt.hooks.user, .project = rt.hooks.project, .runs_project = rt.hooks.projectRuns(ui.o.io), .has_servers = rt.hooks.projectServers() > 0, .lsp_lines = rt.hooks.lsp_lines });
             },
             .list_skills => try ui.app.showSkills(&ui.skills),
             .list_mcp => try ui.showMcp(),
@@ -625,13 +625,11 @@ pub const Ui = struct {
         rt.trust_answer = yes;
         // M3a R8: Trust starts the project's servers; Don't trust stops them. The only caller.
         rt.mcp.setProjectTrusted(yes);
-        const servers = rt.hooks.projectServers() > 0;
-        const what = if (yes)
-            (if (servers) "this project's hooks run, and its MCP servers start" else "this project's hooks run")
-        else
-            (if (servers) "this project's hooks do not run, and its MCP servers stop" else "this project's hooks do not run");
+        // M4a R11: language servers start from the next edit; Don't trust stops them at once.
+        rt.lsp.setTrusted(yes);
         var arena = std.heap.ArenaAllocator.init(ui.o.gpa);
         defer arena.deinit();
+        const what = try extension_commands.trustNote(arena.allocator(), yes, rt.hooks.projectServers() > 0, rt.hooks.projectLanguageServers() > 0);
         const now_ms = std.Io.Timestamp.now(ui.o.io, .real).toMilliseconds();
         hooks_mod.trust.store(arena.allocator(), ui.o.io, rt.home, rt.permissions.places.real_root, &rt.hooks.print, yes, now_ms) catch |e| {
             if (e == error.Canceled) return e;
@@ -658,12 +656,14 @@ pub const Ui = struct {
             return ui.app.showMcpServer(try mcp_commands.detailText(a, v), name, mcp_commands.canReconnect(v));
     }
 
-    /// M3a R29: the servers' lines since the last look, dim.
+    /// M3a R29, M4a R19: the MCP servers' and the language servers' lines since the last look,
+    /// dim.
     pub fn takeMcpEvents(ui: *Ui) !void {
         const rt = ui.rt orelse return;
         var arena = std.heap.ArenaAllocator.init(ui.o.gpa);
         defer arena.deinit();
         for (try rt.mcp.takeEvents(arena.allocator())) |line| try ui.app.note(line, .{ .fg = .gray });
+        for (try rt.lsp.takeEvents(arena.allocator())) |line| try ui.app.note(line, .{ .fg = .gray });
     }
 
     fn listSessions(ui: *Ui) !void {
@@ -869,6 +869,8 @@ pub const Ui = struct {
             .hooks = &rt.hooks,
             .hook_session = &conv.hook_session,
             .skills = conv.skills,
+            // M4a R26.
+            .diagnoser = rt.diagnoser(),
         };
     }
 
@@ -942,7 +944,8 @@ pub const Ui = struct {
         // M3a R17: the servers end before `closeTty` closes the wake pipe that `rt.mcp.wake`
         // writes to; `shutdown` clears `wake` under the manager's lock, so a connect or reader
         // task that still runs never writes to a closed or reused descriptor. About 600 ms.
-        if (ui.rt) |rt| rt.mcp.shutdown();
+        // M4a R20: the language servers end alongside, within the same bound.
+        if (ui.rt) |rt| rt.shutdownServers();
         // A transport left a task stuck where no cancel reaches it: std's exit would wait for it.
         const mcp_leaked = if (ui.rt) |rt| rt.mcp.leaked() else false;
         // It may hang on the disk, and uses the runtime.

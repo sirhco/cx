@@ -9,9 +9,9 @@ const picker = @import("picker.zig");
 
 pub const SkillItem = complete.SkillItem;
 
-pub const trust_title = "Trust this project's hooks and MCP servers?";
+pub const trust_title = "Trust this project's hooks, MCP servers and language servers?";
 pub const trust_items = [_]picker.Item{ .{ .label = "Trust" }, .{ .label = "Don't trust" } };
-pub const trust_intro = "This project's config has hooks or MCP servers: commands that cx runs by itself.";
+pub const trust_intro = "This project has hooks, MCP servers or language servers: programs that cx runs by itself.";
 pub const no_answer_text = "no answer: this project's hooks do not run; cx asks again next time, and /hooks changes it";
 pub const no_hooks_text = "no hooks; docs/hooks.md says how to add them";
 pub const no_skills_text = "no skills; a skill is <folder>/<name>/SKILL.md in ~/.cx/skills, .cx/skills, .claude/skills or .agents/skills";
@@ -29,11 +29,18 @@ pub const HookView = struct {
     runs_project: bool,
     /// The project has enabled MCP servers: `/hooks` offers the trust choice for them too.
     has_servers: bool = false,
+    /// M4a R8: the listed language servers' lines; `/hooks` lists them and offers the choice.
+    lsp_lines: []const []const u8 = &.{},
 };
 
-/// R7 (M3a R7): what the trust question lists above its choices: hooks, then enabled servers,
-/// at most `max_listed` in all.
+/// R7 (M3a R7): `trustTextWith` without language servers.
 pub fn trustText(a: std.mem.Allocator, project: []const config.Hook, servers: []const config.McpServer) error{OutOfMemory}![]const u8 {
+    return trustTextWith(a, project, servers, &.{});
+}
+
+/// R7 (M3a R7, M4a R8): what the trust question lists above its choices: hooks, then enabled
+/// servers, then the language servers' lines, at most `max_listed` in all.
+pub fn trustTextWith(a: std.mem.Allocator, project: []const config.Hook, servers: []const config.McpServer, lsp_lines: []const []const u8) error{OutOfMemory}![]const u8 {
     var out: std.ArrayList(u8) = .empty;
     try out.appendSlice(a, trust_intro);
     var listed: usize = 0;
@@ -51,6 +58,13 @@ pub fn trustText(a: std.mem.Allocator, project: []const config.Hook, servers: []
         try writeServer(a, &out, s);
         listed += 1;
     };
+    for (lsp_lines) |l| {
+        total += 1;
+        if (listed == max_listed) continue;
+        try out.append(a, '\n');
+        try appendLine(a, &out, try shown(a, l), false);
+        listed += 1;
+    }
     if (total > listed) try out.print(a, "\n+{d} more", .{total - listed});
     try out.appendSlice(a, "\n" ++ full_commands_text);
     return out.items;
@@ -85,9 +99,30 @@ fn writeServer(a: std.mem.Allocator, out: *std.ArrayList(u8), s: config.McpServe
     }
 }
 
-/// R9: every hook, by list, and whether the list runs.
+/// R7, R9 (M3a R8, M4a R8, R11): the gray line after an answer: what runs, starts or stops.
+pub fn trustNote(a: std.mem.Allocator, yes: bool, servers: bool, language: bool) error{OutOfMemory}![]const u8 {
+    var parts: [3][]const u8 = undefined;
+    var n: usize = 0;
+    parts[n] = if (yes) "this project's hooks run" else "this project's hooks do not run";
+    n += 1;
+    if (servers) {
+        parts[n] = if (yes) "its MCP servers start" else "its MCP servers stop";
+        n += 1;
+    }
+    if (language) {
+        parts[n] = if (yes) "its language servers start on edits" else "its language servers stop";
+        n += 1;
+    }
+    return switch (n) {
+        1 => parts[0],
+        2 => std.mem.concat(a, u8, &.{ parts[0], ", and ", parts[1] }),
+        else => std.mem.concat(a, u8, &.{ parts[0], ", ", parts[1], ", and ", parts[2] }),
+    };
+}
+
+/// R9: every hook, by list, and whether the list runs; then the language servers (M4a R8).
 pub fn hooksText(a: std.mem.Allocator, v: HookView) error{OutOfMemory}![]const u8 {
-    if (v.user.len == 0 and v.project.len == 0) return no_hooks_text;
+    if (v.user.len == 0 and v.project.len == 0 and v.lsp_lines.len == 0) return no_hooks_text;
     var out: std.ArrayList(u8) = .empty;
     if (v.user.len > 0) {
         try out.appendSlice(a, "user hooks (they run):");
@@ -103,6 +138,11 @@ pub fn hooksText(a: std.mem.Allocator, v: HookView) error{OutOfMemory}![]const u
             try out.appendSlice(a, "\n  ");
             try writeHook(a, &out, h, "  ", true);
         }
+    }
+    if (v.lsp_lines.len > 0) {
+        if (out.items.len > 0) try out.append(a, '\n');
+        try out.appendSlice(a, if (v.runs_project) "language servers (they start on edits):" else "language servers (not trusted: they do not start):");
+        for (v.lsp_lines) |l| try out.print(a, "\n  {s}", .{try shown(a, l)});
     }
     return out.items;
 }
@@ -334,5 +374,48 @@ test "M3a R7: the question lists servers with controls written out, two lines ea
     try std.testing.expect(std.mem.indexOf(u8, text, "\nMCP gh (local)") != null);
     try std.testing.expect(std.mem.indexOf(u8, text, "MCP web") == null);
     try std.testing.expect(std.mem.endsWith(u8, text, "\n+1 more\n" ++ full_commands_text));
-    try std.testing.expectEqualStrings("Trust this project's hooks and MCP servers?", trust_title);
+    try std.testing.expectEqualStrings("Trust this project's hooks, MCP servers and language servers?", trust_title);
+}
+
+test "M4a R8: the question lists the language servers after the servers, within the 10 items" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try std.testing.expectEqualStrings("This project has hooks, MCP servers or language servers: programs that cx runs by itself.", trust_intro);
+    const hook: config.Hook = .{ .event = .Stop, .command = "true", .source = "/p/cx.jsonc" };
+    const lines = [_][]const u8{ "LSP zls: /usr/bin/zls", "LSP bad: /x/\x1b[2Jy --stdio" };
+    try std.testing.expectEqualStrings(trust_intro ++ "\n" ++
+        "Stop *: true\n" ++
+        "LSP zls: /usr/bin/zls\n" ++
+        "LSP bad: /x/\\x1b[2Jy --stdio\n" ++
+        full_commands_text, try trustTextWith(a, &.{hook}, &.{}, &lines));
+    const nine: [9]config.Hook = @splat(hook);
+    const text = try trustTextWith(a, &nine, &.{}, &lines);
+    try std.testing.expect(std.mem.indexOf(u8, text, "LSP zls") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "LSP bad") == null);
+    try std.testing.expect(std.mem.endsWith(u8, text, "\n+1 more\n" ++ full_commands_text));
+    // Only language servers.
+    try std.testing.expectEqualStrings(trust_intro ++ "\nLSP zls: /usr/bin/zls\n" ++ full_commands_text, try trustTextWith(a, &.{}, &.{}, lines[0..1]));
+}
+
+test "M4a R8: /hooks lists the language servers and whether they start" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const lines = [_][]const u8{"LSP zls: /usr/bin/zls"};
+    try std.testing.expectEqualStrings("language servers (not trusted: they do not start):\n  LSP zls: /usr/bin/zls", try hooksText(a, .{ .user = &.{}, .project = &.{}, .runs_project = false, .lsp_lines = &lines }));
+    const hook: config.Hook = .{ .event = .Stop, .command = "true", .source = "/p/cx.jsonc" };
+    const both = try hooksText(a, .{ .user = &.{}, .project = &.{hook}, .runs_project = true, .lsp_lines = &lines });
+    try std.testing.expect(std.mem.endsWith(u8, both, "\nlanguage servers (they start on edits):\n  LSP zls: /usr/bin/zls"));
+}
+
+test "M4a R8, R11: the note after an answer names what starts and stops" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try std.testing.expectEqualStrings("this project's hooks run", try trustNote(a, true, false, false));
+    try std.testing.expectEqualStrings("this project's hooks run, and its MCP servers start", try trustNote(a, true, true, false));
+    try std.testing.expectEqualStrings("this project's hooks run, its MCP servers start, and its language servers start on edits", try trustNote(a, true, true, true));
+    try std.testing.expectEqualStrings("this project's hooks do not run, and its language servers stop", try trustNote(a, false, false, true));
+    try std.testing.expectEqualStrings("this project's hooks do not run, its MCP servers stop, and its language servers stop", try trustNote(a, false, true, true));
 }

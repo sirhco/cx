@@ -705,10 +705,10 @@ pub const App = struct {
     }
 
     /// R7: lists the project's hooks and asks whether they may run.
-    pub fn askTrust(app: *App, project: []const config.Hook, servers: []const config.McpServer) !void {
+    pub fn askTrust(app: *App, project: []const config.Hook, servers: []const config.McpServer, lsp_lines: []const []const u8) !void {
         var arena = std.heap.ArenaAllocator.init(app.gpa);
         defer arena.deinit();
-        try app.note(try extension_commands.trustText(arena.allocator(), project, servers), .{});
+        try app.note(try extension_commands.trustTextWith(arena.allocator(), project, servers, lsp_lines), .{});
         try app.openTrust(1); // "Don't trust": a stray Enter must not trust
         app.trusting = true;
     }
@@ -726,7 +726,7 @@ pub const App = struct {
         var arena = std.heap.ArenaAllocator.init(app.gpa);
         defer arena.deinit();
         try app.note(try extension_commands.hooksText(arena.allocator(), v), .{});
-        if (v.project.len > 0 or v.has_servers) try app.openTrust(if (v.runs_project) 0 else 1);
+        if (v.project.len > 0 or v.has_servers or v.lsp_lines.len > 0) try app.openTrust(if (v.runs_project) 0 else 1);
     }
 
     /// R31.
