@@ -4,6 +4,7 @@
 const std = @import("std");
 const shared = @import("../shared/shared.zig");
 const jsonrpc = shared.jsonrpc;
+const commands = @import("commands.zig");
 
 pub const protocol_version: i64 = 1;
 pub const Error = error{OutOfMemory};
@@ -311,7 +312,8 @@ pub fn drive(a: std.mem.Allocator, bytes: []const u8) error{OutOfMemory}!void {
             _ = decodeSetMode(r.params, &why) catch {};
             _ = decodeSetConfig(r.params, &why) catch {};
             if (decodePrompt(a, r.params, &why)) |p| {
-                std.debug.assert(p.session_id.len <= bytes.len);
+                const text = try commands.promptText(a, p.blocks);
+                _ = commands.call(text, null);
             } else |e| if (e == error.OutOfMemory) return error.OutOfMemory;
         },
         .notification => |n| _ = decodeCancel(n.params, &why) catch {},

@@ -3,8 +3,12 @@
 //! `permissions`, `runtime`, `skills`, `subagent` and `tools`.
 const std = @import("std");
 pub const wire = @import("wire.zig");
+pub const kinds = @import("kinds.zig");
+pub const commands = @import("commands.zig");
 
 test {
     std.testing.refAllDecls(@This());
     _ = @import("wire.zig");
+    _ = @import("kinds.zig");
+    _ = @import("commands.zig");
 }
