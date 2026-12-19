@@ -8,6 +8,7 @@ pub const status = @import("status.zig");
 pub const check = @import("check.zig");
 pub const prompts = @import("prompts.zig");
 pub const report = @import("report.zig");
+pub const steps = @import("steps.zig");
 pub const Task = plan_file.Task;
 pub const Plan = plan_file.Plan;
 pub const Status = report.Status;
@@ -60,4 +61,7 @@ test {
     _ = @import("prompts.zig");
     _ = @import("report.zig");
     _ = @import("fuzz.zig");
+    _ = @import("steps.zig");
+    _ = @import("test_rig.zig");
+    _ = @import("steps_test.zig");
 }
