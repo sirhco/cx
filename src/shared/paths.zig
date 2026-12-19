@@ -136,6 +136,76 @@ pub fn projectHash(root: []const u8) [16]u8 {
     std.crypto.hash.sha2.Sha256.hash(root, &digest, .{});
     return std.fmt.bytesToHex(digest[0..8].*, .lower);
 }
+/// MCP R14, M4a R6: `name` with a `/` resolves against `dir` (when relative); a bare name is looked up in
+/// `path_value`, relative entries against `dir`, as the child's own lookup would. Only a
+/// regular file that may be run counts. Null: not found.
+pub fn resolveCommand(a: std.mem.Allocator, io: std.Io, name: []const u8, dir: []const u8, path_value: ?[]const u8) error{ OutOfMemory, Canceled }!?[]const u8 {
+    if (std.mem.indexOfScalar(u8, name, '/') != null) {
+        const full = if (std.fs.path.isAbsolute(name)) name else try joinClean(a, dir, name);
+        return if (try runnable(io, full)) full else null;
+    }
+    var it = std.mem.splitScalar(u8, path_value orelse return null, ':');
+    while (it.next()) |entry| {
+        if (entry.len == 0) continue;
+        const full = if (std.fs.path.isAbsolute(entry)) try std.fs.path.join(a, &.{ entry, name }) else try joinClean(a, dir, try std.fs.path.join(a, &.{ entry, name }));
+        if (try runnable(io, full)) return full;
+    }
+    return null;
+}
+
+/// `dir` and the relative `rel` joined, without the `.` parts of `rel` (`./run.sh`). `..` is
+/// kept: the system resolves it after any link, which text cannot.
+fn joinClean(a: std.mem.Allocator, dir: []const u8, rel: []const u8) error{OutOfMemory}![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    try out.appendSlice(a, std.mem.trimEnd(u8, dir, "/"));
+    var it = std.mem.tokenizeScalar(u8, rel, '/');
+    while (it.next()) |part| {
+        if (std.mem.eql(u8, part, ".")) continue;
+        try out.append(a, '/');
+        try out.appendSlice(a, part);
+    }
+    return out.toOwnedSlice(a);
+}
+
+fn runnable(io: std.Io, path: []const u8) error{Canceled}!bool {
+    const st = std.Io.Dir.cwd().statFile(io, path, .{}) catch |e| return if (e == error.Canceled) error.Canceled else false;
+    if (st.kind != .file) return false;
+    std.Io.Dir.cwd().access(io, path, .{ .execute = true }) catch |e| return if (e == error.Canceled) error.Canceled else false;
+    return true;
+}
+
+test "R14: command[0] with a / resolves against the folder; a bare name through PATH; only runnable files" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const tio = std.testing.io;
+    try tmp.dir.createDirPath(tio, "srv/bin");
+    try tmp.dir.createDirPath(tio, "other");
+    try tmp.dir.createDirPath(tio, "srv/dir-tool");
+    (try tmp.dir.createFile(tio, "srv/run.sh", .{ .permissions = .executable_file })).close(tio);
+    (try tmp.dir.createFile(tio, "srv/bin/tool", .{ .permissions = .executable_file })).close(tio);
+    (try tmp.dir.createFile(tio, "other/tool", .{ .permissions = .executable_file })).close(tio);
+    (try tmp.dir.createFile(tio, "srv/plain", .{})).close(tio);
+    const base = try tmp.dir.realPathFileAlloc(tio, ".", a);
+    const srv = try std.fs.path.join(a, &.{ base, "srv" });
+    const bin = try std.fs.path.join(a, &.{ base, "srv/bin" });
+    const other = try std.fs.path.join(a, &.{ base, "other" });
+    const path_value = try std.mem.join(a, ":", &.{ "", bin, other });
+    try std.testing.expectEqualStrings(try std.fs.path.join(a, &.{ srv, "run.sh" }), (try resolveCommand(a, tio, "./run.sh", srv, null)).?);
+    try std.testing.expectEqualStrings(try std.fs.path.join(a, &.{ srv, "bin/tool" }), (try resolveCommand(a, tio, "bin/tool", srv, null)).?);
+    try std.testing.expectEqualStrings(try std.fs.path.join(a, &.{ bin, "tool" }), (try resolveCommand(a, tio, "tool", "/", path_value)).?);
+    try std.testing.expectEqualStrings(try std.fs.path.join(a, &.{ bin, "tool" }), (try resolveCommand(a, tio, "tool", srv, "bin:/usr/bin")).?);
+    try std.testing.expectEqual(@as(?[]const u8, null), try resolveCommand(a, tio, "run.sh", srv, path_value));
+    try std.testing.expectEqual(@as(?[]const u8, null), try resolveCommand(a, tio, "./plain", srv, null));
+    try std.testing.expectEqual(@as(?[]const u8, null), try resolveCommand(a, tio, "./dir-tool", srv, null));
+    try std.testing.expectEqual(@as(?[]const u8, null), try resolveCommand(a, tio, "tool", srv, null));
+    try std.testing.expectEqual(@as(?[]const u8, null), try resolveCommand(a, tio, "tool", srv, "/dev/null"));
+    // M4a R6: an absolute name is used as it is, when it may be run.
+    try std.testing.expectEqualStrings(try std.fs.path.join(a, &.{ other, "tool" }), (try resolveCommand(a, tio, try std.fs.path.join(a, &.{ other, "tool" }), "/", null)).?);
+}
+
 test "cxHome prefers CX_HOME then HOME/.cx" {
     const gpa = std.testing.allocator;
     var env: std.process.Environ.Map = .init(gpa);

@@ -39,7 +39,12 @@ pub const Message = union(enum) {
 /// One message. `error.TooLarge` past 4 MiB; `error.Invalid` for anything that is not a JSON-RPC
 /// 2.0 request, notification or response, or that is nested past 128 levels.
 pub fn parse(a: std.mem.Allocator, bytes: []const u8) error{ OutOfMemory, TooLarge, Invalid }!Message {
-    if (bytes.len > max_message_bytes) return error.TooLarge;
+    return parseWithin(a, bytes, max_message_bytes);
+}
+
+/// `parse` with another size limit: a language server's message may be up to 16 MiB (M4a R14).
+pub fn parseWithin(a: std.mem.Allocator, bytes: []const u8, max_bytes: usize) error{ OutOfMemory, TooLarge, Invalid }!Message {
+    if (bytes.len > max_bytes) return error.TooLarge;
     // `std.json.Stringify` recurses per level (the id below, schemas and results later).
     if (nestedOver(bytes, max_message_depth)) return error.Invalid;
     const v = std.json.parseFromSliceLeaky(std.json.Value, a, bytes, .{ .duplicate_field_behavior = .use_last }) catch |e|
@@ -170,4 +175,20 @@ test "M3c R15: parse and the writers round-trip a request, a result and an error
     try testing.expectEqual(invalid_request, err.failure.code);
     const note = try parse(a, try notification(a, "session/update", "{}"));
     try testing.expectEqualStrings("session/update", note.notification.method);
+}
+
+test "M4a R14: parseWithin takes its own limit, and parse keeps 4 MiB" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const head = "{\"jsonrpc\":\"2.0\",\"method\":\"m\",\"params\":\"";
+    const msg = try a.alloc(u8, max_message_bytes + 64);
+    @memset(msg, 'x');
+    @memcpy(msg[0..head.len], head);
+    @memcpy(msg[msg.len - 2 ..], "\"}");
+    try testing.expectError(error.TooLarge, parse(a, msg));
+    const got = try parseWithin(a, msg, 16 << 20);
+    try testing.expectEqualStrings("m", got.notification.method);
+    try testing.expectError(error.TooLarge, parseWithin(a, msg, msg.len - 1));
+    try testing.expectError(error.Invalid, parseWithin(a, "{}", 16 << 20));
 }
