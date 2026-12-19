@@ -71,6 +71,8 @@ pub const Config = struct {
     hooks: Hooks = .{},
     /// For the schema only (M3a R1). Always empty after loading: the servers are in `Loaded`.
     mcp: std.json.ArrayHashMap(McpEntry) = .{},
+    /// For the schema only (M4a R1, R5). Never set after loading: the rules are in `Loaded.lsp`.
+    lsp: LspSetting = .{},
     /// For the schema only (M3b R1, R3). Always empty after loading: the entries are in
     /// `Loaded.user_agents`; a project's are dropped.
     agent: std.json.ArrayHashMap(AgentEntry) = .{},
@@ -189,5 +191,24 @@ pub const McpEntry = struct {
         pub const headers = "\"maxProperties\":32";
         pub const bearer_env = "\"pattern\":\"^[A-Za-z_][A-Za-z0-9_]*$\",\"maxLength\":256";
         pub const timeout_ms = "\"minimum\":1,\"maximum\":60000";
+    };
+};
+
+/// `lsp` (M4a R1), for the schema only: `false`, `true`, or an object of `LspEntry`.
+pub const LspSetting = struct {
+    /// `schema.zig` writes `anyOf` boolean or an object of at most `schema_max_entries` of these.
+    pub const schema_bool_or_map = LspEntry;
+    pub const schema_max_entries = 32;
+};
+
+/// One language server (M4a R1), for the schema only: `config/lsp_rules.zig` reads the entries.
+pub const LspEntry = struct {
+    disabled: ?bool = null,
+    command: ?[]const []const u8 = null,
+    extensions: ?[]const []const u8 = null,
+
+    pub const schema_more = struct {
+        pub const command = "\"minItems\":1,\"maxItems\":64";
+        pub const extensions = "\"minItems\":1,\"maxItems\":32";
     };
 };

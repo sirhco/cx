@@ -19,6 +19,7 @@ pub const HookEvent = hook_rules.Event;
 pub const mcp_rules = @import("mcp_rules.zig");
 pub const McpServer = mcp_rules.Server;
 pub const agent_rules = @import("agent_rules.zig");
+pub const lsp_rules = @import("lsp_rules.zig");
 
 test {
     std.testing.refAllDecls(@This());
@@ -29,6 +30,7 @@ test {
     _ = @import("hook_rules.zig");
     _ = @import("mcp_rules.zig");
     _ = @import("agent_rules.zig");
+    _ = @import("lsp_rules.zig");
     _ = @import("keys.zig");
     _ = @import("schema.zig");
 }

@@ -12,6 +12,7 @@ test {
     _ = @import("config/permission_rules.zig");
     _ = @import("config/hook_rules.zig");
     _ = @import("config/mcp_rules.zig");
+    _ = @import("config/lsp_rules.zig");
     _ = @import("mcp/jsonrpc.zig");
     _ = @import("mcp/content.zig");
     _ = @import("mcp/sse.zig");

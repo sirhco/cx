@@ -29,6 +29,12 @@ fn writeTypeBody(w: *std.Io.Writer, comptime T: type) !void {
             try w.writeByte('}');
         },
         .@"struct" => |s| {
+            if (@hasDecl(T, "schema_bool_or_map")) { // M4a R5: `false`, `true` or an object of entries
+                try w.writeAll("\"anyOf\":[{\"type\":\"boolean\"},{\"type\":\"object\",\"additionalProperties\":{");
+                try writeTypeBody(w, T.schema_bool_or_map);
+                try w.print("}},\"maxProperties\":{d},\"propertyNames\":{{\"pattern\":\"^[a-z0-9][a-z0-9-]{{0,31}}$\"}}}}]", .{T.schema_max_entries});
+                return;
+            }
             if (@hasField(T, "map")) { // std.json.ArrayHashMap(V)
                 try w.writeAll("\"type\":\"object\",\"additionalProperties\":{");
                 try writeTypeBody(w, MapValue(T));
@@ -165,4 +171,19 @@ test "M3b R1, R37: the schema has agent, default_agent and an agent's fields wit
         errdefer std.debug.print("{s}\n", .{part});
         try std.testing.expect(std.mem.indexOf(u8, s, part) != null);
     }
+}
+
+test "M4a R5: the schema has lsp as a boolean or an object of at most 32 entries, with their limits" {
+    const s = try generate(std.testing.allocator);
+    defer std.testing.allocator.free(s);
+    const want = "\"lsp\":{\"anyOf\":[{\"type\":\"boolean\"},{\"type\":\"object\",\"additionalProperties\":{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{" ++
+        "\"disabled\":{\"type\":\"boolean\"}," ++
+        "\"command\":{\"type\":\"array\",\"items\":{\"type\":\"string\"},\"minItems\":1,\"maxItems\":64}," ++
+        "\"extensions\":{\"type\":\"array\",\"items\":{\"type\":\"string\"},\"minItems\":1,\"maxItems\":32}}}," ++
+        "\"maxProperties\":32,\"propertyNames\":{\"pattern\":\"^[a-z0-9][a-z0-9-]{0,31}$\"}}]}";
+    errdefer std.debug.print("{s}\n", .{s});
+    try std.testing.expect(std.mem.indexOf(u8, s, want) != null);
+    // It parses, and lsp has no "required": every key of an entry is optional.
+    const v = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, s, .{});
+    defer v.deinit();
 }

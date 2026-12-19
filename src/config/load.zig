@@ -5,6 +5,7 @@ const keys = @import("keys.zig");
 const permission_rules = @import("permission_rules.zig");
 const hook_rules = @import("hook_rules.zig");
 const mcp_rules = @import("mcp_rules.zig");
+const lsp_rules = @import("lsp_rules.zig");
 const agent_rules = @import("agent_rules.zig");
 const permissions = @import("../permissions/permissions.zig");
 const shared = @import("../shared/shared.zig");
@@ -34,6 +35,8 @@ pub const Loaded = struct {
     project_mcp: []const mcp_rules.Server,
     /// `agent` of the user's layers (M3b R3); a project's is dropped with a warning.
     user_agents: agent_rules.UserAgents = .{},
+    /// `lsp` of every layer (M4a R1–R3).
+    lsp: lsp_rules.Rules = .{},
     warnings: []const []const u8,
     pub fn deinit(self: *Loaded) void {
         self.arena.deinit();
@@ -83,6 +86,14 @@ pub fn load(gpa: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.
             return error.ConfigInvalid;
         },
     };
+    var lsp_problem: lsp_rules.Problem = .{};
+    const lsp = lsp_rules.finish(a, &rules.lsp, &warnings, &lsp_problem) catch |e| switch (e) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.Invalid => {
+            setError("{s}", .{lsp_problem.text});
+            return error.ConfigInvalid;
+        },
+    };
     try keys.warn(a, &.{ rules.user_unknown.items, rules.project_unknown.items }, &warnings);
     try permission_rules.warnOfStars(a, &.{ rules.user.items, rules.project.items }, &warnings);
 
@@ -100,6 +111,7 @@ pub fn load(gpa: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.
         .user_mcp = rules.user_mcp.items.items,
         .project_mcp = rules.project_mcp.items.items,
         .user_agents = .{ .entries = rules.user_agents.entries.items, .bad = rules.user_agents.bad.items, .left_out = rules.user_agents.left_out },
+        .lsp = lsp,
         .warnings = warnings.items,
     };
 }
@@ -119,6 +131,7 @@ const Rules = struct {
     user_mcp: mcp_rules.List = .{},
     project_mcp: mcp_rules.List = .{},
     user_agents: agent_rules.List = .{},
+    lsp: lsp_rules.List = .{},
 };
 
 /// The path of a regular file without links in it, or null when there is none to open.
@@ -185,6 +198,7 @@ fn mergeText(a: std.mem.Allocator, merged: *std.json.Value, path: []const u8, te
             try hook_rules.takeProject(a, &v, path, &rules.project_hooks, warnings);
             try mcp_rules.takeProject(a, &v, path, &rules.project_mcp, warnings);
             try agent_rules.takeProject(a, &v, path, warnings);
+            try lsp_rules.takeProject(a, &v, path, &rules.lsp, warnings);
         },
         .user => {
             var problem: permission_rules.Problem = .{};
@@ -209,6 +223,13 @@ fn mergeText(a: std.mem.Allocator, merged: *std.json.Value, path: []const u8, te
                 return error.ConfigInvalid;
             };
             try agent_rules.takeUser(a, &v, path, &rules.user_agents);
+            var lsp_problem: lsp_rules.Problem = .{};
+            lsp_rules.takeUser(a, &v, path, &rules.lsp, &lsp_problem) catch |e| {
+                if (e == error.OutOfMemory) return error.OutOfMemory;
+                const pos = keyPosition(json, lsp_problem.key);
+                setError("{s}:{d}:{d} {s}: {s}", .{ path, pos.line, pos.col, lsp_problem.key, lsp_problem.text });
+                return error.ConfigInvalid;
+            };
         },
     }
     try validateTypes(a, path, json, v);
