@@ -613,15 +613,15 @@ test "M3a R33: the docs name the mcp config, trust, the folder and PATH, toolbox
     const Doc = struct { path: []const u8, words: []const []const u8 };
     const docs = [_]Doc{
         .{ .path = "docs/mcp.md", .words = &.{
-            "`\"type\": \"local\"`",                       "`\"type\": \"remote\"`",                    "`command`",                                      "`env`",                 "`cwd`",               "`timeout_ms`",
-            "`enabled`",                                   "`headers`",                                 "`bearer_env`",                                   "mcp__<server>__<tool>", "`toolbox`",           "/mcp",
-            "--trust-project",                             "`PATH`",                                    "`${VAR}`",                                       "`AI_AGENT=cx`",         "PreToolUse",          "readOnlyHint",
-            "Trust this project's hooks and MCP servers?", "MCP: going on without",                     "40",                                             "16 KiB",                "can steer the model", "inherits them once you trust the project",
-            "`npx some-package` can fetch other code",     "reads a file with such an entry as broken", "not `Authorization` together with `bearer_env`",
+            "`\"type\": \"local\"`",                                         "`\"type\": \"remote\"`",                    "`command`",                                      "`env`",                 "`cwd`",               "`timeout_ms`",
+            "`enabled`",                                                     "`headers`",                                 "`bearer_env`",                                   "mcp__<server>__<tool>", "`toolbox`",           "/mcp",
+            "--trust-project",                                               "`PATH`",                                    "`${VAR}`",                                       "`AI_AGENT=cx`",         "PreToolUse",          "readOnlyHint",
+            "Trust this project's hooks, MCP servers and language servers?", "MCP: going on without",                     "40",                                             "16 KiB",                "can steer the model", "inherits them once you trust the project",
+            "`npx some-package` can fetch other code",                       "reads a file with such an entry as broken", "not `Authorization` together with `bearer_env`",
         } },
         .{ .path = "docs/permissions.md", .words = &.{ "| `mcp` |", "{ \"tool\": \"mcp\", \"pattern\": \"mcp__github__*\", \"action\": \"allow\" }", "{\"tool\": \"<name>\"}" } },
-        .{ .path = "docs/ui.md", .words = &.{ "| `/mcp` |", "mcp.md)", "Trust this project's hooks and MCP servers?" } },
-        .{ .path = "docs/hooks.md", .words = &.{ "mcp__github__.*", "Trust this project's hooks and MCP servers?", "1 project hook skipped: this project is not trusted" } },
+        .{ .path = "docs/ui.md", .words = &.{ "| `/mcp` |", "mcp.md)", "Trust this project's hooks, MCP servers and language servers?" } },
+        .{ .path = "docs/hooks.md", .words = &.{ "mcp__github__.*", "Trust this project's hooks, MCP servers and language servers?", "1 project hook skipped: this project is not trusted" } },
         .{ .path = "README.md", .words = &.{ "docs/mcp.md", "configured MCP servers" } },
     };
     for (docs) |d| {

@@ -44,9 +44,9 @@ Your servers (`~/.cx/config.jsonc`, then `CX_CONFIG_CONTENT`) and the project's 
 
 ## Trust
 
-A project's servers are commands from the repository, so they start only once you trust the project. cx asks "Trust this project's hooks and MCP servers?" after it starts, when the project has hooks or enabled servers and no answer is stored for them. The question lists each server as `MCP <name> (local): <command>` with its `cwd` and `env`, with control characters written out, and ends with "Full list: /hooks and /mcp". "Trust" starts the project's servers at once; "Don't trust", here, in `/hooks` or in `/mcp`, stops them, and their tools then fail as unavailable. The answer is stored in `~/.cx/trusted.json` with a fingerprint of the project's hooks and servers (name, type, command, `env`, `cwd`, `url`): any change asks again.
+A project's servers are commands from the repository, so they start only once you trust the project. cx asks "Trust this project's hooks, MCP servers and language servers?" after it starts, when the project has hooks or enabled servers and no answer is stored for them. The question lists each server as `MCP <name> (local): <command>` with its `cwd` and `env`, with control characters written out, and ends with "Full list: /hooks and /mcp". "Trust" starts the project's servers at once; "Don't trust", here, in `/hooks` or in `/mcp`, stops them, and their tools then fail as unavailable. The answer is stored in `~/.cx/trusted.json` with a fingerprint of the project's hooks and servers (name, type, command, `env`, `cwd`, `url`): any change asks again.
 
-`cx ask` never asks. It starts the project's servers when the stored answer is "Trust", or with `--trust-project`, which stores nothing. Otherwise it prints one line, such as `cx: warning: 1 project MCP server skipped: this project is not trusted; answer the question in cx, or pass --trust-project`.
+`cx ask` never asks. It starts the project's servers when the stored answer is "Trust", or with `--trust-project`, which stores nothing. Otherwise it prints one line, such as `cx: warning: 1 project MCP server skipped: this project is not trusted; answer the question in cx, or pass --trust-project`. The same answer starts the project's [language servers](lsp.md).
 
 ## Where a server runs
 

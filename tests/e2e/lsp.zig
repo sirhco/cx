@@ -85,3 +85,38 @@ test "M4a R6: a zls inside the project is not used, and nothing is skipped" {
     try expect(!contains(try p.fakeLog(), "<diagnostics"));
     try std.testing.expectEqualStrings("", try zlsLog(p, log));
 }
+
+test "M4a R30: the docs name the servers, detection, trust, the config key, the result and the limits" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const title = "Trust this project's hooks, MCP servers and language servers?";
+    const Doc = struct { path: []const u8, words: []const []const u8 };
+    const docs = [_]Doc{
+        .{ .path = "docs/lsp.md", .words = &.{
+            "rust-analyzer",      "gopls",             "typescript-language-server --stdio",            "pyright-langserver --stdio",
+            "zls",                "clangd",            "services/api/go.mod",                           "`\"lsp\": false`",
+            "`disabled`",         "`command`",         "`extensions`",                                  "a project can only turn a language server off",
+            title,                "--trust-project",   "LSP errors detected in this file, please fix:", "LSP errors detected in other files:",
+            "<diagnostics file=", "3 s",               "4 servers",                                     "256",
+            "could not start",    "until cx restarts", "`AI_AGENT=cx`",                                 "/dev/null",
+        } },
+        .{ .path = "docs/hooks.md", .words = &.{ title, "lsp.md" } },
+        .{ .path = "docs/mcp.md", .words = &.{ title, "lsp.md" } },
+        .{ .path = "docs/ui.md", .words = &.{ title, "language servers" } },
+        .{ .path = "README.md", .words = &.{"docs/lsp.md"} },
+        .{ .path = "docs/orchestration/specs/2026-12-11-cx-architecture-design.md", .words = &.{
+            "2026-12-19-cx-m4a-lsp-design.md",
+            "| `lsp/` | LSP clients per (server, root), full-text sync, diagnostics wait | `Manager.afterWrite` | shared, config |",
+            "`lsp_frames`",
+            "`lsp_config`",
+        } },
+    };
+    for (docs) |d| {
+        const text = try std.Io.Dir.cwd().readFileAlloc(io, d.path, a, .limited(1 << 20));
+        for (d.words) |w| {
+            errdefer std.debug.print("{s} lacks {s}\n", .{ d.path, w });
+            try expect(contains(text, w));
+        }
+    }
+}
