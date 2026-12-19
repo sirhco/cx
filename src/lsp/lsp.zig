@@ -3,6 +3,7 @@
 //! `config` only; `runtime` holds the `Manager` and hands it to the tools as a `Diagnoser`.
 const std = @import("std");
 pub const servers = @import("servers.zig");
+pub const frame = @import("frame.zig");
 pub const Server = servers.Server;
 pub const Listed = servers.Listed;
 pub const builtins = servers.builtins;
@@ -12,4 +13,5 @@ pub const detect = servers.detect;
 test {
     std.testing.refAllDecls(@This());
     _ = @import("servers.zig");
+    _ = @import("frame.zig");
 }
