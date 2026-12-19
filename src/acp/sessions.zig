@@ -342,9 +342,11 @@ pub const Sessions = struct {
         return s;
     }
 
+    /// R4, R9: a stored session's recorded model (`""` for a new one), then `--model`, the
+    /// agent's model, config `model`, `CX_MODEL`.
     fn defaultModel(x: *Sessions, rt: *runtime.Runtime, recorded: []const u8, agent: *const subagent.Agent) ?[]const u8 {
-        if (x.o.model) |m| return m;
         if (recorded.len > 0) return recorded;
+        if (x.o.model) |m| return m;
         if (agent.model) |m| return m;
         if (rt.cfg.model) |m| return m;
         const env = x.o.env.get("CX_MODEL") orelse return null;
@@ -623,6 +625,24 @@ test "M3c R4: load restores the model, mode and turn count; an open one is reuse
     try T.expectError(error.Busy, h.s.load(id, p0));
     try T.expectError(error.NotFound, h.s.load("ffffffffffffffffffff", p0));
     try T.expectError(error.NotFound, h.s.load("../../etc", p0));
+}
+
+test "M3c R4 (I2): a loaded session keeps its recorded model over --model; a new one takes --model" {
+    var h: Home = undefined;
+    try h.init("{\"model\":\"fake/m\"}", .{ .model = "fake/flag" });
+    defer h.deinit();
+    var arena = std.heap.ArenaAllocator.init(T.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const p0 = try h.dir(a, "p0");
+    const s = try h.s.create(p0);
+    try T.expectEqualStrings("fake/flag", s.model);
+    const id = try a.dupe(u8, s.id());
+    try s.conv.recordChoice("fake/n", null);
+    h.s.close(s);
+    try T.expectEqualStrings("fake/n", (try h.s.load(id, p0)).model);
+    h.s.close(h.s.find(id).?);
+    try T.expectEqualStrings("fake/n", (try h.s.reopen(id)).?.model);
 }
 
 test "M3c R4: turn numbers count user messages that are not a compaction summary" {

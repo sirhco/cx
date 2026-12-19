@@ -426,7 +426,7 @@ test "M3c R9: the model list has the config's models; a chosen model runs the ne
     try T.expectEqual(@as(i64, -32602), errorCode(bad));
 }
 
-test "M3c R4: load in a new process replays the history and restores the mode; unknown ids are -32002" {
+test "M3c R4: load in a new process replays the history and restores the mode and model; unknown ids are -32002" {
     const p = try H.Project.init("{\"tool_calls\":[{\"name\":\"read\",\"args\":{\"path\":\"a.txt\"}}]}\n{\"text\":\"one\"}\n");
     defer p.deinit();
     try p.writeFile("a.txt", "alpha\n");
@@ -439,11 +439,13 @@ test "M3c R4: load in a new process replays the history and restores the mode; u
         try T.expectEqual(@as(u8, 0), try c.finish());
         break :sid sid;
     };
-    const c = try Client.open(p, &.{});
+    // R4 (D1): the recorded model wins over --model, which only picks new sessions' model.
+    const c = try Client.open(p, &.{ "--model", "fake/flag" });
     defer c.deinit();
     const id = try c.request("session/load", try std.fmt.allocPrint(p.arena.allocator(), "{{\"sessionId\":\"{s}\",\"cwd\":\"{s}\",\"mcpServers\":[]}}", .{ sid, p.repo }));
     const r = try c.response(id);
     try T.expectEqualStrings("auto", r.get("result").?.object.get("modes").?.object.get("currentModeId").?.string);
+    try T.expectEqualStrings("fake/m", r.get("result").?.object.get("configOptions").?.array.items[1].object.get("currentValue").?.string);
     var arena = std.heap.ArenaAllocator.init(T.allocator);
     defer arena.deinit();
     try T.expectEqualStrings("first", chunkText((try c.updates(arena.allocator(), "user_message_chunk"))[0]));
