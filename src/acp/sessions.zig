@@ -1,0 +1,661 @@
+//! `cx acp`'s sessions (M3c R3, R4, R13): a runtime for each project root, at most 4, and at
+//! most 16 open sessions over them. Each session has its own permission state, tool state,
+//! cancel flag, `cwd`, model and mode. Not locked: the server calls it under its mutex.
+const std = @import("std");
+const shared = @import("../shared/shared.zig");
+const config = @import("../config/config.zig");
+const gateway = @import("../gateway/gateway.zig");
+const permissions = @import("../permissions/permissions.zig");
+const runtime = @import("../runtime/runtime.zig");
+const skills = @import("../skills/skills.zig");
+const subagent = @import("../subagent/subagent.zig");
+const tools = @import("../tools/tools.zig");
+const server = @import("server.zig");
+const chat = shared.chat;
+
+pub const max_sessions = 16;
+pub const max_projects = runtime.max_runtimes;
+/// Closed sessions whose ids still reopen (R13).
+pub const max_remembered = 256;
+pub const no_model_text = "no model configured: start cx acp with --model provider/model or set \"model\" in ~/.cx/config.jsonc";
+
+pub const Error = error{ OutOfMemory, Canceled, InvalidCwd, NotFound, Busy, TooManySessions, TooManyProjects, NoModel, StartFailed };
+
+/// `waiting`: a prompt of the session is in line; `running`: its turn runs. Only `idle`
+/// sessions close to make room.
+pub const State = enum { idle, waiting, running };
+
+pub const Project = struct {
+    rt: *runtime.Runtime,
+    /// R10: found once, when the runtime starts.
+    skills: skills.Set,
+    /// Open sessions over `rt`.
+    sessions: usize = 0,
+
+    fn close(p: *Project, gpa: std.mem.Allocator) void {
+        p.skills.deinit();
+        p.rt.mcp.shutdown();
+        p.rt.deinit();
+        gpa.destroy(p);
+    }
+};
+
+pub const AcpSession = struct {
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    project: *Project,
+    conv: *runtime.Conversation,
+    /// Absolute; the session's tools work in it.
+    cwd: []u8,
+    permissions: permissions.State,
+    tool_state: tools.State,
+    /// `session/cancel` sets it; the next turn clears it.
+    cancel: std.atomic.Value(bool) = .init(false),
+    /// The model of the session's next turn.
+    model: []u8,
+    agent: *const subagent.Agent,
+    /// The last turn's number: the first part of a `toolCallId` (R6). It only grows.
+    turn_no: u32 = 0,
+    state: State = .idle,
+    last_used: u64 = 0,
+    /// A model or mode chosen while a turn ran: the turn's end records it (R8, R9).
+    meta_dirty: bool = false,
+
+    pub fn id(s: *const AcpSession) []const u8 {
+        return s.conv.sess.id;
+    }
+    pub fn rt(s: *const AcpSession) *runtime.Runtime {
+        return s.project.rt;
+    }
+    pub fn modeName(s: *AcpSession) []const u8 {
+        return s.permissions.getMode().name();
+    }
+    pub fn setMode(s: *AcpSession, mode: permissions.Mode) void {
+        s.permissions.setMode(mode);
+    }
+    pub fn setModel(s: *AcpSession, model: []const u8) error{OutOfMemory}!void {
+        const copy = try s.gpa.dupe(u8, model);
+        s.gpa.free(s.model);
+        s.model = copy;
+    }
+
+    fn destroy(s: *AcpSession) void {
+        s.tool_state.deinit(s.io);
+        s.permissions.deinit();
+        s.conv.close();
+        s.gpa.free(s.cwd);
+        s.gpa.free(s.model);
+        s.project.sessions -= 1;
+        s.gpa.destroy(s);
+    }
+};
+
+/// A closed session whose id still reopens, in the folder it had.
+const Remembered = struct { id: [20]u8, cwd: []u8 };
+
+pub const Options = struct {
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    env: *const std.process.Environ.Map,
+    /// stderr.
+    diag: *server.Out,
+    /// `--model` and `--mode`.
+    model: ?[]const u8 = null,
+    mode: ?permissions.Mode = null,
+};
+
+/// R4: user messages that are not a compaction summary.
+pub fn userTurns(history: []const chat.Message) u32 {
+    var n: u32 = 0;
+    for (history) |m| n += @intFromBool(m.role == .user and m.compacted == null);
+    return n;
+}
+
+/// M3a R29: what the servers did since the last look, as `cx: warning:` lines.
+pub fn mcpEvents(rt: *runtime.Runtime, diag: *server.Out) void {
+    var arena = std.heap.ArenaAllocator.init(rt.gpa);
+    defer arena.deinit();
+    const lines = rt.mcp.takeEvents(arena.allocator()) catch return;
+    for (lines) |l| diag.warning(rt.gpa, l);
+}
+
+fn validId(id: []const u8) bool {
+    if (id.len != 20) return false;
+    for (id) |c| switch (c) {
+        '0'...'9', 'a'...'f' => {},
+        else => return false,
+    };
+    return true;
+}
+
+pub const Sessions = struct {
+    o: Options,
+    projects: [max_projects]?*Project = @splat(null),
+    open: std.ArrayList(*AcpSession) = .empty,
+    remembered: std.ArrayList(Remembered) = .empty,
+    clock: u64 = 0,
+    why_buf: [256]u8 = undefined,
+    /// Why the last call failed, for the error reply.
+    why: []const u8 = "",
+
+    pub fn init(o: Options) Sessions {
+        return .{ .o = o };
+    }
+
+    /// R1: every session and runtime closes; MCP servers end.
+    pub fn deinit(x: *Sessions) void {
+        for (x.open.items) |s| s.destroy();
+        x.open.deinit(x.o.gpa);
+        for (x.remembered.items) |r| x.o.gpa.free(r.cwd);
+        x.remembered.deinit(x.o.gpa);
+        for (&x.projects) |*p| if (p.*) |proj| {
+            proj.close(x.o.gpa);
+            p.* = null;
+        };
+    }
+
+    fn fail(x: *Sessions, e: Error, comptime fmt: []const u8, args: anytype) Error {
+        x.why = std.fmt.bufPrint(&x.why_buf, fmt, args) catch "the session could not start";
+        return e;
+    }
+
+    fn touch(x: *Sessions, s: *AcpSession) void {
+        x.clock += 1;
+        s.last_used = x.clock;
+    }
+
+    pub fn find(x: *Sessions, id: []const u8) ?*AcpSession {
+        for (x.open.items) |s| if (std.mem.eql(u8, s.id(), id)) {
+            x.touch(s);
+            return s;
+        };
+        return null;
+    }
+
+    /// R13: a remembered id opens again in its folder; null when it is not remembered.
+    pub fn reopen(x: *Sessions, id: []const u8) Error!?*AcpSession {
+        const r = for (x.remembered.items) |r| {
+            if (std.mem.eql(u8, &r.id, id)) break r;
+        } else return null;
+        // A copy: `load` may close a session to make room, and that can drop `r` from the list.
+        const cwd = try x.o.gpa.dupe(u8, r.cwd);
+        defer x.o.gpa.free(cwd);
+        return try x.load(id, cwd);
+    }
+
+    /// Closes `s` (idle) and remembers its id.
+    pub fn close(x: *Sessions, s: *AcpSession) void {
+        std.debug.assert(s.state == .idle);
+        for (x.open.items, 0..) |o, i| if (o == s) {
+            _ = x.open.orderedRemove(i);
+            break;
+        };
+        x.remember(s.id(), s.cwd);
+        s.destroy();
+    }
+
+    fn remember(x: *Sessions, id: []const u8, cwd: []const u8) void {
+        if (id.len != 20) return;
+        for (x.remembered.items) |r| if (std.mem.eql(u8, &r.id, id)) return;
+        if (x.remembered.items.len == max_remembered) {
+            x.o.gpa.free(x.remembered.orderedRemove(0).cwd);
+        }
+        var r: Remembered = .{ .id = undefined, .cwd = x.o.gpa.dupe(u8, cwd) catch return };
+        @memcpy(&r.id, id);
+        x.remembered.append(x.o.gpa, r) catch x.o.gpa.free(r.cwd);
+    }
+
+    fn forget(x: *Sessions, id: []const u8) void {
+        for (x.remembered.items, 0..) |r, i| if (std.mem.eql(u8, &r.id, id)) {
+            x.o.gpa.free(x.remembered.orderedRemove(i).cwd);
+            return;
+        };
+    }
+
+    /// R13: room for one more session: the least recently used idle one closes.
+    fn makeRoom(x: *Sessions) Error!void {
+        if (x.open.items.len < max_sessions) return;
+        var oldest: ?*AcpSession = null;
+        for (x.open.items) |s| if (s.state == .idle and (oldest == null or s.last_used < oldest.?.last_used)) {
+            oldest = s;
+        };
+        x.close(oldest orelse return x.fail(error.TooManySessions, "too many sessions at work", .{}));
+    }
+
+    fn checkCwd(x: *Sessions, cwd: []const u8) Error!void {
+        if (!std.fs.path.isAbsolute(cwd)) return x.fail(error.InvalidCwd, "cwd must be an absolute path", .{});
+        // R3: it must be a folder: a file would pass `access`, and `projectRoot` would walk up.
+        var dir = std.Io.Dir.cwd().openDir(x.o.io, cwd, .{}) catch |e| switch (e) {
+            error.Canceled => return error.Canceled,
+            else => return x.fail(error.InvalidCwd, "cwd is not a folder cx can open", .{}),
+        };
+        dir.close(x.o.io);
+    }
+
+    /// R3, R13: the runtime of `cwd`'s project root, started when there is none.
+    fn projectFor(x: *Sessions, cwd: []const u8) Error!*Project {
+        const root = shared.paths.projectRoot(x.o.gpa, x.o.io, cwd) catch return error.OutOfMemory;
+        defer x.o.gpa.free(root);
+        for (x.projects) |p| if (p) |proj| if (std.mem.eql(u8, proj.rt.root, root)) return proj;
+        const slot = for (&x.projects) |*p| {
+            if (p.* == null) break p;
+        } else for (&x.projects) |*p| {
+            if (p.*.?.sessions == 0) {
+                p.*.?.close(x.o.gpa);
+                p.* = null;
+                break p;
+            }
+        } else return x.fail(error.TooManyProjects, "too many projects open", .{});
+        slot.* = try x.startProject(cwd);
+        return slot.*.?;
+    }
+
+    /// R3: as `cx ask` starts: config, trust (never asked here), MCP servers, agents, skills.
+    fn startProject(x: *Sessions, cwd: []const u8) Error!*Project {
+        const gpa = x.o.gpa;
+        var warn: std.Io.Writer.Allocating = .init(gpa);
+        defer warn.deinit();
+        const rt = runtime.Runtime.initWith(gpa, x.o.io, x.o.env, cwd, &warn.writer) catch |e| {
+            x.o.diag.text(warn.written());
+            return switch (e) {
+                error.OutOfMemory => error.OutOfMemory,
+                error.Canceled => error.Canceled,
+                error.ConfigInvalid => x.fail(error.StartFailed, "{s}", .{config.lastError()}),
+                else => x.fail(error.StartFailed, "could not start: {t}", .{e}),
+            };
+        };
+        x.o.diag.text(warn.written());
+        errdefer {
+            rt.mcp.shutdown();
+            rt.deinit();
+        }
+        // R3: an editor cannot answer the trust question: only a stored "yes" runs the project's
+        // hooks and servers.
+        rt.hooks.setProjectRuns(x.o.io, rt.trust_answer == true);
+        if (rt.hooks.hasProject() and !rt.hooks.projectRuns(x.o.io)) {
+            var buf: [256]u8 = undefined;
+            x.o.diag.warning(gpa, runtime.skippedLine(&buf, rt.hooks.project.len, rt.hooks.projectServers()));
+        }
+        try rt.startMcp();
+        mcpEvents(rt, x.o.diag);
+        try rt.findAgents();
+        var lines = std.heap.ArenaAllocator.init(gpa);
+        defer lines.deinit();
+        for (try rt.agents.startLines(lines.allocator())) |l| x.o.diag.warning(gpa, l);
+        var set = try skills.find(gpa, x.o.io, rt.home, rt.root);
+        errdefer set.deinit();
+        const p = try gpa.create(Project);
+        p.* = .{ .rt = rt, .skills = set };
+        return p;
+    }
+
+    /// The session's own state over `conv`. Takes `conv` and `model`, also on errors.
+    fn adopt(x: *Sessions, project: *Project, conv: *runtime.Conversation, cwd: []const u8, model: []const u8, mode: permissions.Mode) Error!*AcpSession {
+        const gpa = x.o.gpa;
+        const rt = project.rt;
+        errdefer conv.close();
+        const s = try gpa.create(AcpSession);
+        errdefer gpa.destroy(s);
+        const cwd_copy = try gpa.dupe(u8, cwd);
+        errdefer gpa.free(cwd_copy);
+        const model_copy = try gpa.dupe(u8, model);
+        errdefer gpa.free(model_copy);
+        s.* = .{
+            .gpa = gpa,
+            .io = x.o.io,
+            .project = project,
+            .conv = conv,
+            .cwd = cwd_copy,
+            // R3, R7: rules and places are the runtime's; approvals and mode are the session's.
+            .permissions = .init(gpa, x.o.io, .{
+                .mode = mode,
+                .user_rules = rt.loaded.user_rules,
+                .project_rules = rt.loaded.project_rules,
+                .places = rt.permissions.places,
+                .home = rt.home,
+            }),
+            .tool_state = .init(gpa),
+            .model = model_copy,
+            .agent = subagent.choose(&rt.agents, null, conv.recorded_agent, rt.cfg.default_agent).agent,
+            .turn_no = userTurns(conv.history.items),
+        };
+        // Its warning was printed when the runtime started; a turn loads again (R7).
+        s.permissions.load() catch |e| switch (e) {
+            error.Canceled, error.OutOfMemory => |y| {
+                s.permissions.deinit();
+                s.tool_state.deinit(x.o.io);
+                return y;
+            },
+            else => {},
+        };
+        conv.skills = &project.skills;
+        project.sessions += 1;
+        x.open.append(gpa, s) catch |e| {
+            project.sessions -= 1;
+            s.permissions.deinit();
+            s.tool_state.deinit(x.o.io);
+            return e;
+        };
+        x.touch(s);
+        return s;
+    }
+
+    fn defaultModel(x: *Sessions, rt: *runtime.Runtime, recorded: []const u8, agent: *const subagent.Agent) ?[]const u8 {
+        if (x.o.model) |m| return m;
+        if (recorded.len > 0) return recorded;
+        if (agent.model) |m| return m;
+        if (rt.cfg.model) |m| return m;
+        const env = x.o.env.get("CX_MODEL") orelse return null;
+        return if (env.len > 0) env else null;
+    }
+
+    fn defaultMode(x: *Sessions, rt: *runtime.Runtime) permissions.Mode {
+        return x.o.mode orelse rt.permissions.getMode();
+    }
+
+    /// R3: a new session in `cwd`.
+    pub fn create(x: *Sessions, cwd: []const u8) Error!*AcpSession {
+        try x.checkCwd(cwd);
+        try x.makeRoom();
+        const project = try x.projectFor(cwd);
+        const rt = project.rt;
+        const first = subagent.choose(&rt.agents, null, "", rt.cfg.default_agent).agent;
+        const model = x.defaultModel(rt, "", first) orelse return x.fail(error.NoModel, "{s}", .{no_model_text});
+        var diag: runtime.conversation.Diag = .{};
+        const conv = runtime.Conversation.open(&rt.store, rt.root, .{ .new = model }, &diag) catch |e| switch (e) {
+            error.Reported => return x.fail(error.StartFailed, "{s}", .{diag.text}),
+            error.OutOfMemory, error.Canceled => |y| return y,
+        };
+        return x.adopt(project, conv, cwd, model, x.defaultMode(rt));
+    }
+
+    /// R4: the open session `id`, or the stored one of `cwd`'s project, loaded.
+    pub fn load(x: *Sessions, id: []const u8, cwd: []const u8) Error!*AcpSession {
+        if (x.find(id)) |s| {
+            if (s.state != .idle) return x.fail(error.Busy, "a prompt is running in this session", .{});
+            return s;
+        }
+        if (!validId(id)) return x.fail(error.NotFound, "session not found", .{});
+        try x.checkCwd(cwd);
+        try x.makeRoom();
+        const project = try x.projectFor(cwd);
+        const rt = project.rt;
+        var diag: runtime.conversation.Diag = .{};
+        const conv = runtime.Conversation.open(&rt.store, rt.root, .{ .id = id }, &diag) catch |e| switch (e) {
+            // R4: unknown here, a task's session, or in use by another cx: not loadable.
+            error.Reported => return x.fail(error.NotFound, "{s}", .{diag.text}),
+            error.OutOfMemory, error.Canceled => |y| return y,
+        };
+        conv.load(&diag) catch |e| {
+            conv.close();
+            return switch (e) {
+                error.Reported => x.fail(error.StartFailed, "{s}", .{diag.text}),
+                error.OutOfMemory, error.Canceled => |y| y,
+            };
+        };
+        const agent = subagent.choose(&rt.agents, null, conv.recorded_agent, rt.cfg.default_agent).agent;
+        const model = x.defaultModel(rt, conv.recorded_model, agent) orelse {
+            conv.close();
+            return x.fail(error.NoModel, "{s}", .{no_model_text});
+        };
+        // R4, R8: the recorded mode, else the default.
+        const mode = permissions.Mode.parse(conv.recorded_mode) orelse x.defaultMode(rt);
+        const s = try x.adopt(project, conv, cwd, model, mode);
+        x.forget(id);
+        return s;
+    }
+
+    /// R9: the current model, then the built-in models of providers with a credential, then the
+    /// models of the providers the config names. Each once. Credential checks may read the
+    /// Keychain: once per provider.
+    pub fn models(x: *Sessions, a: std.mem.Allocator, s: *AcpSession) error{ OutOfMemory, Canceled }![]const []const u8 {
+        _ = x;
+        const rt = s.rt();
+        var out: std.ArrayList([]const u8) = .empty;
+        try out.append(a, s.model);
+        var checked: std.StringHashMapUnmanaged(bool) = .empty;
+        for (gateway.models.table) |m| {
+            const ref = try std.fmt.allocPrint(a, "{s}/{s}", .{ m.provider, m.id });
+            const got = try checked.getOrPut(a, m.provider);
+            if (!got.found_existing) got.value_ptr.* = try gateway.secrets.hasCredential(&rt.gw, ref);
+            if (got.value_ptr.*) try appendNew(a, &out, ref);
+        }
+        var it = rt.cfg.provider.map.iterator();
+        while (it.next()) |e| for (e.value_ptr.models orelse &.{}) |m| {
+            try appendNew(a, &out, try std.fmt.allocPrint(a, "{s}/{s}", .{ e.key_ptr.*, m }));
+        };
+        return out.items;
+    }
+
+    fn appendNew(a: std.mem.Allocator, out: *std.ArrayList([]const u8), ref: []const u8) error{OutOfMemory}!void {
+        for (out.items) |m| if (std.mem.eql(u8, m, ref)) return;
+        try out.append(a, ref);
+    }
+};
+
+const T = std.testing;
+
+/// A temporary home with `~/.cx/config.jsonc`, and project folders `p0`…`p5`, each a git root.
+const Home = struct {
+    tmp: std.testing.TmpDir,
+    base: [:0]u8,
+    env: std.process.Environ.Map,
+    err: std.Io.Writer.Allocating,
+    diag: server.Out = undefined,
+    s: Sessions = undefined,
+
+    fn init(h: *Home, user_config: []const u8, o: struct { model: ?[]const u8 = null, mode: ?permissions.Mode = null }) !void {
+        const io = T.io;
+        h.* = .{ .tmp = std.testing.tmpDir(.{}), .base = undefined, .env = .init(T.allocator), .err = .init(T.allocator) };
+        try h.tmp.dir.createDirPath(io, "home/.cx");
+        for (0..6) |i| {
+            var b: [32]u8 = undefined;
+            try h.tmp.dir.createDirPath(io, try std.fmt.bufPrint(&b, "p{d}/.git", .{i}));
+        }
+        try h.tmp.dir.createDirPath(io, "p0/sub");
+        try h.tmp.dir.writeFile(io, .{ .sub_path = "home/.cx/config.jsonc", .data = user_config });
+        h.base = try h.tmp.dir.realPathFileAlloc(io, ".", T.allocator);
+        var buf: [4096]u8 = undefined;
+        try h.env.put("HOME", try std.fmt.bufPrint(&buf, "{s}/home", .{h.base}));
+        try h.env.put("CX_HOME", try std.fmt.bufPrint(&buf, "{s}/home/.cx", .{h.base}));
+        try h.env.put("CX_NO_KEYCHAIN", "1");
+        try h.env.put("PATH", "/usr/bin:/bin");
+        h.diag = .init(io, &h.err.writer);
+        h.s = .init(.{ .gpa = T.allocator, .io = io, .env = &h.env, .diag = &h.diag, .model = o.model, .mode = o.mode });
+    }
+    fn deinit(h: *Home) void {
+        h.s.deinit();
+        h.err.deinit();
+        h.env.deinit();
+        T.allocator.free(h.base);
+        h.tmp.cleanup();
+    }
+    fn dir(h: *Home, a: std.mem.Allocator, sub: []const u8) ![]const u8 {
+        return std.fmt.allocPrint(a, "{s}/{s}", .{ h.base, sub });
+    }
+};
+
+test "M3c R3: a new session has its own state, cwd and cancel flag over its project's runtime" {
+    var h: Home = undefined;
+    try h.init("{\"model\":\"fake/m\"}", .{});
+    defer h.deinit();
+    var arena = std.heap.ArenaAllocator.init(T.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const one = try h.s.create(try h.dir(a, "p0"));
+    const two = try h.s.create(try h.dir(a, "p0/sub"));
+    try T.expect(one.project == two.project);
+    try T.expectEqual(@as(usize, 2), one.project.sessions);
+    try T.expect(&one.permissions != &two.permissions);
+    try T.expect(&one.tool_state != &two.tool_state);
+    try T.expect(!std.mem.eql(u8, one.id(), two.id()));
+    try T.expectEqualStrings(try h.dir(a, "p0/sub"), two.cwd);
+    try T.expectEqualStrings("fake/m", one.model);
+    try T.expectEqualStrings("ask", one.modeName());
+    try T.expectEqualStrings("build", one.agent.name);
+    one.setMode(.auto);
+    try T.expectEqualStrings("auto", one.modeName());
+    try T.expectEqualStrings("ask", two.modeName());
+    one.cancel.store(true, .release);
+    try T.expect(!two.cancel.load(.acquire));
+    try T.expect(h.s.find(one.id()) == one);
+    try T.expect(h.s.find("00000000000000000000") == null);
+}
+
+test "M3c R3, R8: a bad cwd is refused; no model is refused; --model and --mode come first" {
+    {
+        var h: Home = undefined;
+        try h.init("{}", .{});
+        defer h.deinit();
+        var arena = std.heap.ArenaAllocator.init(T.allocator);
+        defer arena.deinit();
+        try T.expectError(error.InvalidCwd, h.s.create("relative/path"));
+        try T.expectEqualStrings("cwd must be an absolute path", h.s.why);
+        try T.expectError(error.InvalidCwd, h.s.create(try h.dir(arena.allocator(), "missing")));
+        try h.tmp.dir.writeFile(T.io, .{ .sub_path = "p0/afile", .data = "x" });
+        try T.expectError(error.InvalidCwd, h.s.create(try h.dir(arena.allocator(), "p0/afile")));
+        try T.expectEqualStrings("cwd is not a folder cx can open", h.s.why);
+        try T.expectError(error.NoModel, h.s.create(try h.dir(arena.allocator(), "p0")));
+    }
+    {
+        var h: Home = undefined;
+        try h.init("{\"model\":\"fake/m\",\"permission_mode\":\"accept-edits\"}", .{ .model = "fake/n" });
+        defer h.deinit();
+        var arena = std.heap.ArenaAllocator.init(T.allocator);
+        defer arena.deinit();
+        const s = try h.s.create(try h.dir(arena.allocator(), "p0"));
+        try T.expectEqualStrings("fake/n", s.model);
+        try T.expectEqualStrings("accept-edits", s.modeName());
+    }
+    {
+        var h: Home = undefined;
+        try h.init("{\"model\":\"fake/m\",\"permission_mode\":\"accept-edits\"}", .{ .mode = .full_access });
+        defer h.deinit();
+        var arena = std.heap.ArenaAllocator.init(T.allocator);
+        defer arena.deinit();
+        try T.expectEqualStrings("full-access", (try h.s.create(try h.dir(arena.allocator(), "p0"))).modeName());
+    }
+}
+
+test "M3c R13: past 16 sessions the least recently used idle one closes, and its id reopens" {
+    var h: Home = undefined;
+    try h.init("{\"model\":\"fake/m\"}", .{});
+    defer h.deinit();
+    var arena = std.heap.ArenaAllocator.init(T.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const p0 = try h.dir(a, "p0");
+    var ids: [max_sessions][]const u8 = undefined;
+    for (&ids) |*id| id.* = try a.dupe(u8, (try h.s.create(p0)).id());
+    // Used now: the oldest idle one is ids[1].
+    _ = h.s.find(ids[0]);
+    _ = try h.s.create(p0);
+    try T.expect(h.s.find(ids[1]) == null);
+    try T.expect(h.s.find(ids[0]) != null);
+    const back = (try h.s.reopen(ids[1])).?;
+    try T.expectEqualStrings(ids[1], back.id());
+    try T.expectEqualStrings(p0, back.cwd);
+    try T.expectEqual(@as(?*AcpSession, null), try h.s.reopen("ffffffffffffffffffff"));
+}
+
+test "M3c R13: when every session is busy, a new one is refused" {
+    var h: Home = undefined;
+    try h.init("{\"model\":\"fake/m\"}", .{});
+    defer h.deinit();
+    var arena = std.heap.ArenaAllocator.init(T.allocator);
+    defer arena.deinit();
+    const p0 = try h.dir(arena.allocator(), "p0");
+    for (0..max_sessions) |_| (try h.s.create(p0)).state = .running;
+    try T.expectError(error.TooManySessions, h.s.create(p0));
+    try T.expectEqualStrings("too many sessions at work", h.s.why);
+}
+
+test "M3c R13: a fifth project replaces one with no open session, else it is refused" {
+    var h: Home = undefined;
+    try h.init("{\"model\":\"fake/m\"}", .{});
+    defer h.deinit();
+    var arena = std.heap.ArenaAllocator.init(T.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var held: [max_projects]*AcpSession = undefined;
+    for (&held, 0..) |*s, i| s.* = try h.s.create(try h.dir(a, try std.fmt.allocPrint(a, "p{d}", .{i})));
+    for (held) |s| s.state = .running;
+    try T.expectError(error.TooManyProjects, h.s.create(try h.dir(a, "p4")));
+    try T.expectEqualStrings("too many projects open", h.s.why);
+    held[2].state = .idle;
+    h.s.close(held[2]);
+    const fifth = try h.s.create(try h.dir(a, "p4"));
+    try T.expectEqualStrings(try h.dir(a, "p4"), fifth.project.rt.root);
+}
+
+test "M3c R4: load restores the model, mode and turn count; an open one is reused; unknown ids are NotFound" {
+    var h: Home = undefined;
+    try h.init("{\"model\":\"fake/m\"}", .{});
+    defer h.deinit();
+    var arena = std.heap.ArenaAllocator.init(T.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const p0 = try h.dir(a, "p0");
+    const s = try h.s.create(p0);
+    const id = try a.dupe(u8, s.id());
+    try s.conv.recordChoice("fake/n", "auto");
+    try T.expect(try h.s.load(id, p0) == s);
+    h.s.close(s);
+    const back = try h.s.load(id, p0);
+    try T.expectEqualStrings("fake/n", back.model);
+    try T.expectEqualStrings("auto", back.modeName());
+    try T.expectEqual(@as(u32, 0), back.turn_no);
+    back.state = .running;
+    try T.expectError(error.Busy, h.s.load(id, p0));
+    try T.expectError(error.NotFound, h.s.load("ffffffffffffffffffff", p0));
+    try T.expectError(error.NotFound, h.s.load("../../etc", p0));
+}
+
+test "M3c R4: turn numbers count user messages that are not a compaction summary" {
+    const msgs = [_]chat.Message{
+        .{ .role = .user, .text = "a" },
+        .{ .role = .assistant, .text = "b" },
+        .{ .role = .user, .text = "summary", .compacted = .{} },
+        .{ .role = .user, .text = "c" },
+    };
+    try T.expectEqual(@as(u32, 2), userTurns(&msgs));
+}
+
+test "M3c R9: the model list: the current model, providers with a credential, and config providers' models" {
+    var h: Home = undefined;
+    try h.init("{\"model\":\"fake/m\",\"provider\":{\"fake\":{\"models\":[\"m\",\"n\"]}}}", .{});
+    defer h.deinit();
+    try h.env.put("ANTHROPIC_API_KEY", "sk-ant-test-secret-1234567890");
+    var arena = std.heap.ArenaAllocator.init(T.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const s = try h.s.create(try h.dir(a, "p0"));
+    const list = try h.s.models(a, s);
+    try T.expectEqualStrings("fake/m", list[0]);
+    var anthropic: usize = 0;
+    var openai: usize = 0;
+    var fake_n = false;
+    for (list) |m| {
+        if (std.mem.startsWith(u8, m, "anthropic/")) anthropic += 1;
+        if (std.mem.startsWith(u8, m, "openai/")) openai += 1;
+        if (std.mem.eql(u8, m, "fake/n")) fake_n = true;
+    }
+    try T.expect(anthropic >= 3);
+    try T.expectEqual(@as(usize, 0), openai);
+    try T.expect(fake_n);
+    // Listed once.
+    var seen: usize = 0;
+    for (list) |m| seen += @intFromBool(std.mem.eql(u8, m, "fake/m"));
+    try T.expectEqual(@as(usize, 1), seen);
+}
+
+test "M3c R3: an untrusted project with hooks gets the skipped line on stderr" {
+    var h: Home = undefined;
+    try h.init("{\"model\":\"fake/m\"}", .{});
+    defer h.deinit();
+    try h.tmp.dir.writeFile(T.io, .{ .sub_path = "p0/cx.jsonc", .data = "{\"hooks\":{\"Stop\":[{\"hooks\":[{\"type\":\"command\",\"command\":\"true\"}]}]}}" });
+    var arena = std.heap.ArenaAllocator.init(T.allocator);
+    defer arena.deinit();
+    _ = try h.s.create(try h.dir(arena.allocator(), "p0"));
+    try T.expect(std.mem.indexOf(u8, h.err.written(), "cx: warning: 1 project hook skipped: this project is not trusted") != null);
+}
