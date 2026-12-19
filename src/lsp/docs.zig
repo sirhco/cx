@@ -30,8 +30,8 @@ pub const Stored = struct {
 /// room (in the caller's allocator).
 pub const Given = struct { version: i64, opened: bool, closed: ?[]const u8 = null };
 
-/// What a writer noted once its `didOpen` or `didChange` was written: the version, and the
-/// client's read count then (R22).
+/// What a writer noted for its `didOpen` or `didChange`: the version, and the client's read
+/// count just before the write began (R22).
 pub const Sent = struct { version: i64, after: u64 };
 
 /// A stored file for R24's "other files", with its push number.
@@ -126,9 +126,9 @@ pub const Book = struct {
         try b.store.put(b.gpa, key, value);
     }
 
-    /// R22: the last push for `path` was read after `s`'s write, with no `version` or one at
-    /// least the version sent. A push with such a version cannot be older than the write, even
-    /// when it was read before the writer noted `after`.
+    /// R22: the last push for `path` has a `version` at least the version sent, or has none and
+    /// was read after the writer noted `after`, just before its write began (a push read while
+    /// the write was still returning counts).
     pub fn fresh(b: *const Book, path: []const u8, s: Sent) bool {
         const i = b.find(path) orelse return false;
         const d = b.docs.items[i];

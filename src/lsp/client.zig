@@ -197,11 +197,13 @@ pub const Client = struct {
         if (!std.unicode.utf8ValidateSlice(text)) return null;
         c.write_mutex.lock(c.io) catch return error.Canceled;
         defer c.unlockWrite();
-        const g = given: {
+        // R22: the pushes read so far, noted before the write under the lock the reader counts
+        // them under. A push read while the write is still returning then counts as fresh.
+        const g, const after = given: {
             c.mutex.lockUncancelable(c.io);
             defer c.mutex.unlock(c.io);
             if (c.state != .ready) return null;
-            break :given try c.book.give(a, path);
+            break :given .{ try c.book.give(a, path), c.reads };
         };
         const uri = try frame.fileUri(a, path);
         if (g.closed) |old| c.sendLocked(try docBody(a, "textDocument/didClose", .{ .textDocument = .{ .uri = try frame.fileUri(a, old) } }), deadline) catch |e| return lost(e);
@@ -219,11 +221,6 @@ pub const Client = struct {
                 return null;
             },
             else => return lost(e),
-        };
-        const after = read: {
-            c.mutex.lockUncancelable(c.io);
-            defer c.mutex.unlock(c.io);
-            break :read c.reads;
         };
         c.sendLocked(try docBody(a, "textDocument/didSave", .{ .textDocument = .{ .uri = uri } }), deadline) catch |e| return lost(e);
         return .{ .version = g.version, .after = after };
@@ -271,8 +268,9 @@ pub const Client = struct {
 
     /// R20: `shutdown`, up to 500 ms for its reply, `exit`, stdin closed, up to 500 ms for the
     /// exit, then the group is killed; the tasks are awaited. Not interrupted by a cancel; a
-    /// second call does nothing. A server that is not ready, or whose input a send holds, is
-    /// not asked: its stdin is closed (after the kill, for a held one).
+    /// second call does nothing. A send in progress is waited for out of the reply's 500 ms.
+    /// A server that is not ready, or whose input a send still holds when they are up, is not
+    /// asked: its stdin is closed (after the kill, for a held one).
     pub fn shutdown(c: *Client) void {
         const io = c.io;
         if (c.done) return;
@@ -287,9 +285,12 @@ pub const Client = struct {
             if (c.state != .broken) c.state = .stopped;
             break :polite ready;
         };
-        if (c.write_mutex.tryLock()) {
+        // The reply's budget covers the wait for a send in progress (the writer task's flush,
+        // a giver's frame), so the polite path adds no time to R20's limits.
+        const until = nowMs(io) + reply_wait_ms;
+        if (if (polite) c.lockWithin(reply_wait_ms) else c.write_mutex.tryLock()) {
             defer c.unlockWrite();
-            if (polite) c.askToEnd();
+            if (polite) c.askToEnd(until);
             c.closeStdinLocked();
         } else {
             // A send holds the lock and may be stuck on a full pipe. Ending the group closes the
@@ -314,15 +315,14 @@ pub const Client = struct {
         c.stdout.close(io);
     }
 
-    /// `shutdown` and its reply, then `exit`. Under `write_mutex`; the watch ends a server
-    /// that blocks either send.
-    fn askToEnd(c: *Client) void {
+    /// `shutdown` and its reply by `until`, then `exit`. Under `write_mutex`; the watch ends a
+    /// server that blocks either send.
+    fn askToEnd(c: *Client, until: i64) void {
         var arena = std.heap.ArenaAllocator.init(c.gpa);
         defer arena.deinit();
         const a = arena.allocator();
         const ask = jsonrpc.request(a, shutdown_id, "shutdown", null) catch return;
         c.sendLocked(ask, nowMs(c.io) + reply_wait_ms) catch return;
-        const until = nowMs(c.io) + reply_wait_ms;
         while (!c.shutdown_replied.load(.acquire) and nowMs(c.io) < until) {
             if (c.exited.isSet()) return;
             c.io.sleep(.fromMilliseconds(5), .awake) catch {};

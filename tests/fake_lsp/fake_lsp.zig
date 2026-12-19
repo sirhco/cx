@@ -54,6 +54,10 @@ const Script = struct {
     /// Right after its `initialize` reply: this many pushes, each with a 1 KiB message, for
     /// `<rootUri>/p<i % 10>.zig`, written without reading stdin in between.
     init_pushes: u32 = 0,
+    /// When a frame over 60,000 bytes starts: one push (without `version`, message "early")
+    /// for this path, sent after its header and before its body is read, so that cx reads the
+    /// push while its write is still blocked. Once.
+    early_push: []const u8 = "",
 };
 
 const Pos = struct { line: u32, character: u32 };
@@ -67,6 +71,7 @@ const Fake = struct {
     log_fd: ?posix.fd_t = null,
     received: u32 = 0,
     garbage_sent: bool = false,
+    early_sent: bool = false,
 
     fn logLine(f: *Fake, bytes: []const u8) void {
         const fd = f.log_fd orelse return;
@@ -147,6 +152,16 @@ const Fake = struct {
         }
     }
 
+    /// `early_push`, for a frame of `length` bytes whose body is not read yet.
+    fn sendEarly(f: *Fake, a: std.mem.Allocator, length: usize) !void {
+        if (f.early_sent or f.s.early_push.len == 0 or length <= 60_000) return;
+        f.early_sent = true;
+        const at: Pos = .{ .line = 0, .character = 0 };
+        const one = [_]Diag{.{ .range = .{ .start = at, .end = at }, .severity = 1, .message = "early" }};
+        const p: Push = .{ .params = .{ .uri = try std.mem.concat(a, u8, &.{ "file://", f.s.early_push }), .diagnostics = &one } };
+        f.send(a, try std.json.Stringify.valueAlloc(a, p, .{ .emit_null_optional_fields = false }));
+    }
+
     fn sendGarbage(f: *Fake) void {
         if (f.garbage_sent or f.s.garbage.len == 0) return;
         f.garbage_sent = true;
@@ -190,7 +205,7 @@ const Fake = struct {
 };
 
 /// One body, or null when stdin ends.
-fn readFrame(r: *Io.Reader, a: std.mem.Allocator) !?[]u8 {
+fn readFrame(f: *Fake, r: *Io.Reader, a: std.mem.Allocator) !?[]u8 {
     var length: ?usize = null;
     while (true) {
         const raw = (try r.takeDelimiter('\n')) orelse return null;
@@ -199,7 +214,9 @@ fn readFrame(r: *Io.Reader, a: std.mem.Allocator) !?[]u8 {
         const key = "content-length:";
         if (std.ascii.startsWithIgnoreCase(line, key)) length = try std.fmt.parseInt(usize, std.mem.trim(u8, line[key.len..], " "), 10);
     }
-    return try r.readAllocAll(a, length orelse return error.NoLength);
+    const n = length orelse return error.NoLength;
+    try f.sendEarly(a, n);
+    return try r.readAllocAll(a, n);
 }
 
 fn openAppend(a: std.mem.Allocator, path: []const u8) !posix.fd_t {
@@ -231,7 +248,7 @@ pub fn main(init: std.process.Init) !void {
     while (true) {
         var arena = std.heap.ArenaAllocator.init(init.gpa);
         defer arena.deinit();
-        const body = (readFrame(&r.interface, arena.allocator()) catch null) orelse break;
+        const body = (readFrame(&f, &r.interface, arena.allocator()) catch null) orelse break;
         try f.handle(arena.allocator(), body);
     }
     f.logLine("{\"event\":\"stdin_closed\"}");

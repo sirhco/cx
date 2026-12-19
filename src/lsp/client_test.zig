@@ -268,6 +268,24 @@ test "M4a R22, R23: a push lands in the book, fresh by its version or by when it
     try testing.expectEqual(@as(u64, 3), r.seq.load(.acquire));
 }
 
+test "M4a R22: a push without version read while give's write is still blocked counts as fresh" {
+    const r = try Run.init();
+    defer r.deinit();
+    const a = r.p.arena.allocator();
+    const path = try r.p.path("root/early.zig");
+    // The fake pushes for `path` once it has read the didOpen's header, before its 4 MiB body:
+    // the push is out before `give`'s write can return.
+    const c = try r.start(try std.fmt.allocPrint(a, "{{\"log\":\"LOG\",\"quiet\":true,\"early_push\":\"{s}\"}}", .{path}), "root", 5000);
+    try testing.expectEqual(client.State.ready, try waitState(c, 5000));
+    const big = try a.alloc(u8, 4 << 20);
+    @memset(big, 'x');
+    const sent = (try c.give(a, path, big, "zig", rig.nowMs() + 5000)).?;
+    try waitFresh(c, path, sent, 2000);
+    const mine = (try c.copyOf(a, try r.p.path("root"), path)).?;
+    try testing.expectEqualStrings("early", mine.errors[0].message);
+    try testing.expectEqual(@as(usize, 0), r.got.count());
+}
+
 test "M4a R14, R15: a file over 16 MiB, or not UTF-8, is not given; the server stays ready" {
     const r = try Run.init();
     defer r.deinit();
@@ -353,9 +371,6 @@ test "M4a R20: shutdown, then exit, then stdin closed; a server that ignores the
         defer r.deinit();
         const c = try r.start("{\"log\":\"LOG\"}", "root", 5000);
         try testing.expectEqual(client.State.ready, try waitState(c, 5000));
-        // The writer task holds the write lock while it sends `initialized`; a `shutdown` then
-        // would find a send in progress and kill instead of asking.
-        _ = try r.p.waitLog("\"initialized\"", 2000);
         const t0 = rig.nowMs();
         c.shutdown();
         try testing.expect(rig.nowMs() - t0 < 400);
@@ -370,7 +385,6 @@ test "M4a R20: shutdown, then exit, then stdin closed; a server that ignores the
         defer r.deinit();
         const c = try r.start("{\"log\":\"LOG\",\"ignore_shutdown\":true,\"linger_ms\":30000}", "root", 5000);
         try testing.expectEqual(client.State.ready, try waitState(c, 5000));
-        _ = try r.p.waitLog("\"initialized\"", 2000);
         const pid = c.pid();
         const t0 = rig.nowMs();
         c.shutdown();
@@ -409,5 +423,32 @@ test "M4a R12: a command with a NUL in an argument, or that names . or .., is re
         .seq = &r.seq,
         .sink = r.got.sink(),
     }));
+    try testing.expectEqual(@as(usize, 0), r.got.count());
+}
+
+/// Holds the write lock for `ms`, as the writer task flushing `initialized` or a giver mid-frame.
+fn holdWrite(c: *Client, held: *std.atomic.Value(bool), ms: u32) void {
+    c.write_mutex.lockUncancelable(io);
+    held.store(true, .release);
+    io.sleep(.fromMilliseconds(ms), .awake) catch {};
+    c.unlockWrite();
+}
+
+test "M4a R20: shutdown waits for a send in progress, then still asks politely" {
+    const r = try Run.init();
+    defer r.deinit();
+    const c = try r.start("{\"log\":\"LOG\"}", "root", 5000);
+    try testing.expectEqual(client.State.ready, try waitState(c, 5000));
+    var held: std.atomic.Value(bool) = .init(false);
+    var holder = try io.concurrent(holdWrite, .{ c, &held, 100 });
+    defer holder.await(io);
+    while (!held.load(.acquire)) try io.sleep(.fromMilliseconds(1), .awake);
+    const t0 = rig.nowMs();
+    c.shutdown();
+    const took = rig.nowMs() - t0;
+    try testing.expect(took >= 50 and took < 500);
+    try testing.expectEqual(client.State.stopped, c.stateNow());
+    _ = try r.p.waitLog("\"exit\"", 1000);
+    try testing.expectEqual(@as(usize, 1), (try r.p.received("shutdown")).len);
     try testing.expectEqual(@as(usize, 0), r.got.count());
 }
