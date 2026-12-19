@@ -65,11 +65,15 @@ pub fn build(b: *std.Build) void {
     const fake_mcp = b.addExecutable(.{ .name = "fake_mcp", .root_module = b.createModule(.{ .root_source_file = b.path("tests/fake_mcp/fake_mcp.zig"), .target = target, .optimize = optimize }) });
     const mcp_test_opts = b.addOptions();
     mcp_test_opts.addOptionPath("fake_mcp_path", fake_mcp.getEmittedBin());
+    // The fake language server (M4a R28), the same way.
+    const fake_lsp = b.addExecutable(.{ .name = "fake_lsp", .root_module = b.createModule(.{ .root_source_file = b.path("tests/fake_lsp/fake_lsp.zig"), .target = target, .optimize = optimize }) });
+    mcp_test_opts.addOptionPath("fake_lsp_path", fake_lsp.getEmittedBin());
     const mcp_test_options = mcp_test_opts.createModule();
     // The exe never runs a test block: an empty path, so `zig build` (and a release build)
     // never compiles the fake server.
     const mcp_exe_opts = b.addOptions();
     mcp_exe_opts.addOption([]const u8, "fake_mcp_path", "");
+    mcp_exe_opts.addOption([]const u8, "fake_lsp_path", "");
     const mcp_exe_options = mcp_exe_opts.createModule();
     for ([_]*std.Build.Module{ exe_mod, test_mod }) |m| {
         m.addImport("fuzz_corpus", fuzz_corpus);

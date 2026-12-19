@@ -72,6 +72,7 @@ pub fn encode(a: std.mem.Allocator, body: []const u8) error{ OutOfMemory, TooLar
 /// R15: `file://` and the absolute path, every byte outside `A-Z a-z 0-9 - . _ ~ /` as `%XX`.
 pub fn fileUri(a: std.mem.Allocator, path: []const u8) error{OutOfMemory}![]u8 {
     var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(a);
     try out.appendSlice(a, "file://");
     for (path) |c| {
         if (std.ascii.isAlphanumeric(c) or c == '-' or c == '.' or c == '_' or c == '~' or c == '/') {
