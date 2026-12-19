@@ -18,4 +18,5 @@ test {
     _ = @import("tools/tools.zig");
     _ = @import("ui/ui.zig");
     _ = @import("vcs/vcs.zig");
+    _ = @import("workflow/workflow.zig");
 }

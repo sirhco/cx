@@ -43,5 +43,6 @@
   {"name": "git_worktree_list", "module": "cx", "test": "fuzz: git_worktree_list", "iterations": 200000},
   {"name": "jsonrpc_acp", "module": "cx", "test": "fuzz: jsonrpc_acp", "iterations": 300000},
   {"name": "lsp_config", "module": "cx", "test": "fuzz: lsp_config", "iterations": 200000},
+  {"name": "workflow_plan", "module": "cx", "test": "fuzz: workflow_plan", "iterations": 200000},
   {"name": "lsp_frames", "module": "cx", "test": "fuzz: lsp_frames", "iterations": 300000}
 ] }

@@ -40,6 +40,7 @@ test {
     _ = @import("subagent/frontmatter.zig");
     _ = @import("subagent/task_tool.zig");
     _ = @import("vcs/porcelain.zig");
+    _ = @import("workflow/fuzz.zig");
     _ = @import("ui/keys.zig");
     _ = @import("ui/markdown.zig");
 }
