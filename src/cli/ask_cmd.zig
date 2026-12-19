@@ -219,16 +219,19 @@ pub fn execute(ctx: Ctx, a: AskArgs, out: *std.Io.Writer, err: *std.Io.Writer) !
     // Before `rt.deinit` (defers run last first): the servers end here, and the caller learns
     // whether one left a stuck task behind; the old handlers come back only after that.
     defer {
-        rt.mcp.shutdown();
+        // M4a R20: the language servers end alongside MCP's.
+        rt.shutdownServers();
         if (ctx.mcp_leaked) |flag| flag.* = rt.mcp.leaked();
         if (ctx.handle_sigint) restoreCancelSignals();
     }
     if (a.mode) |m| rt.permissions.setMode(m);
     // R10: nobody can be asked, so only a stored "yes" or the flag lets the project's hooks run.
     rt.hooks.setProjectRuns(ctx.io, a.trust_project or rt.trust_answer == true);
+    // M4a R9: language servers follow the same answer; children use this runtime's.
+    rt.lsp.setTrusted(rt.hooks.projectRuns(ctx.io));
     if (rt.hooks.hasProject() and !rt.hooks.projectRuns(ctx.io)) {
         var buf: [256]u8 = undefined;
-        sinks.warning(err, skippedLine(&buf, rt.hooks.project.len, rt.hooks.projectServers())) catch {};
+        sinks.warning(err, skippedLine(&buf, rt.hooks.project.len, rt.hooks.projectServers(), rt.hooks.projectLanguageServers())) catch {};
     }
     // M3a R8, R10: the user's servers, and the project's when the answer above lets them. The
     // trust goes only through `startMcp` (`hooks.projectRuns`): never `setProjectTrusted` here.
@@ -379,13 +382,16 @@ fn nonEmpty(s: ?[]const u8) ?[]const u8 {
     return if (v.len == 0) null else v;
 }
 
-/// M3a R29: what the servers did since the last look, as `cx: warning: MCP …` lines (the
-/// manager redacted them; `sinks.warning` cleans each of terminal controls).
+/// M3a R29, M4a R19: what the MCP servers and the language servers did since the last look, as
+/// `cx: warning: …` lines (the MCP manager redacted its lines; `sinks.warning` cleans each of
+/// terminal controls).
 fn printMcpEvents(rt: *runtime.Runtime, err: *std.Io.Writer) void {
     var arena = std.heap.ArenaAllocator.init(rt.gpa);
     defer arena.deinit();
     const lines = rt.mcp.takeEvents(arena.allocator()) catch return;
     for (lines) |l| sinks.warning(err, l) catch {};
+    const more = rt.lsp.takeEvents(arena.allocator()) catch return;
+    for (more) |l| sinks.warning(err, l) catch {};
 }
 
 /// Prints `cx: <msg>` in one line, safe for a terminal: messages may quote repo text.
@@ -625,11 +631,15 @@ test "R10: --trust-project is a flag anywhere in the line" {
     try std.testing.expectEqualStrings("fix it", a.prompt_words_joined);
 }
 
-test "M3a R9: the skipped line counts hooks and servers and leaves out a part that is 0" {
+test "M3a R9, M4a R9: the skipped line counts hooks, MCP servers and language servers, and leaves out a part that is 0" {
     var buf: [256]u8 = undefined;
-    try std.testing.expectEqualStrings("2 project hooks skipped: this project is not trusted; answer the question in cx, or pass --trust-project", skippedLine(&buf, 2, 0));
-    try std.testing.expectEqualStrings("1 project MCP server skipped: this project is not trusted; answer the question in cx, or pass --trust-project", skippedLine(&buf, 0, 1));
-    try std.testing.expectEqualStrings("1 project hook and 3 project MCP servers skipped: this project is not trusted; answer the question in cx, or pass --trust-project", skippedLine(&buf, 1, 3));
+    const tail = " skipped: this project is not trusted; answer the question in cx, or pass --trust-project";
+    try std.testing.expectEqualStrings("2 project hooks" ++ tail, skippedLine(&buf, 2, 0, 0));
+    try std.testing.expectEqualStrings("1 project MCP server" ++ tail, skippedLine(&buf, 0, 1, 0));
+    try std.testing.expectEqualStrings("1 project hook and 3 project MCP servers" ++ tail, skippedLine(&buf, 1, 3, 0));
+    try std.testing.expectEqualStrings("1 language server" ++ tail, skippedLine(&buf, 0, 0, 1));
+    try std.testing.expectEqualStrings("1 project hook and 1 language server" ++ tail, skippedLine(&buf, 1, 0, 1));
+    try std.testing.expectEqualStrings("1 project hook, 2 project MCP servers and 3 language servers" ++ tail, skippedLine(&buf, 1, 2, 3));
     const most = std.math.maxInt(usize);
-    try std.testing.expect(std.mem.endsWith(u8, skippedLine(&buf, most, most), "--trust-project"));
+    try std.testing.expect(std.mem.endsWith(u8, skippedLine(&buf, most, most, most), "--trust-project"));
 }

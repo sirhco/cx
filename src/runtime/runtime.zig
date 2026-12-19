@@ -30,13 +30,25 @@ pub const McpState = mcp.manager.State;
 /// M3c R13, R14: the most runtimes (project roots) `cx acp` keeps at once.
 pub const max_runtimes = 4;
 
-/// M2c R10 (M3c R3): the stderr line for project hooks and servers that do not run, because
-/// nobody answered the trust question (`cx ask`, `cx acp`).
-pub fn skippedLine(buf: *[256]u8, hooks_: usize, servers: usize) []const u8 {
+/// M2c R10 (M3c R3, M4a R9): the stderr line for project hooks, MCP servers and language servers
+/// that do not run, because nobody answered the trust question (`cx ask`, `cx acp`). A part
+/// with a count of 0 is left out; the parts are joined by ", " and " and ".
+pub fn skippedLine(buf: *[256]u8, hooks_: usize, servers: usize, language: usize) []const u8 {
     var w: std.Io.Writer = .fixed(buf);
-    if (hooks_ > 0) w.print("{d} project hook{s}", .{ hooks_, if (hooks_ == 1) "" else "s" }) catch unreachable;
-    if (hooks_ > 0 and servers > 0) w.writeAll(" and ") catch unreachable;
-    if (servers > 0) w.print("{d} project MCP server{s}", .{ servers, if (servers == 1) "" else "s" }) catch unreachable;
+    const parts = [_]struct { n: usize, what: []const u8 }{
+        .{ .n = hooks_, .what = "project hook" },
+        .{ .n = servers, .what = "project MCP server" },
+        .{ .n = language, .what = "language server" },
+    };
+    var total: usize = 0;
+    for (parts) |p| total += @intFromBool(p.n > 0);
+    var shown: usize = 0;
+    for (parts) |p| {
+        if (p.n == 0) continue;
+        if (shown > 0) w.writeAll(if (shown == total - 1) " and " else ", ") catch unreachable;
+        w.print("{d} {s}{s}", .{ p.n, p.what, if (p.n == 1) "" else "s" }) catch unreachable;
+        shown += 1;
+    }
     w.writeAll(" skipped: this project is not trusted; answer the question in cx, or pass --trust-project") catch unreachable;
     return w.buffered();
 }
@@ -737,7 +749,7 @@ test "M3c R3: prepareToolsFor waits on the caller's cancel flag, not the runtime
 
 test "M3c R3: the trust line is cx ask's" {
     var buf: [256]u8 = undefined;
-    try std.testing.expectEqualStrings("1 project hook and 2 project MCP servers skipped: this project is not trusted; answer the question in cx, or pass --trust-project", skippedLine(&buf, 1, 2));
+    try std.testing.expectEqualStrings("1 project hook and 2 project MCP servers skipped: this project is not trusted; answer the question in cx, or pass --trust-project", skippedLine(&buf, 1, 2, 0));
 }
 
 test "M3c: TurnRig builds the turn with the caller's state and cancel, and prepare fixes the tools" {

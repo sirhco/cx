@@ -35,7 +35,8 @@ pub const Project = struct {
 
     fn close(p: *Project, gpa: std.mem.Allocator) void {
         p.skills.deinit();
-        p.rt.mcp.shutdown();
+        // M4a R20: a closing project's language servers end alongside its MCP servers.
+        p.rt.shutdownServers();
         p.rt.deinit();
         gpa.destroy(p);
     }
@@ -119,6 +120,9 @@ pub fn mcpEvents(rt: *runtime.Runtime, diag: *server.Out) void {
     defer arena.deinit();
     const lines = rt.mcp.takeEvents(arena.allocator()) catch return;
     for (lines) |l| diag.warning(rt.gpa, l);
+    // M4a R19: and the language servers'.
+    const more = rt.lsp.takeEvents(arena.allocator()) catch return;
+    for (more) |l| diag.warning(rt.gpa, l);
 }
 
 fn validId(id: []const u8) bool {
@@ -283,15 +287,16 @@ pub const Sessions = struct {
         };
         x.o.diag.text(warn.written());
         errdefer {
-            rt.mcp.shutdown();
+            rt.shutdownServers();
             rt.deinit();
         }
         // R3: an editor cannot answer the trust question: only a stored "yes" runs the project's
-        // hooks and servers.
+        // hooks and servers, its language servers included (M4a R9).
         rt.hooks.setProjectRuns(x.o.io, rt.trust_answer == true);
+        rt.lsp.setTrusted(rt.hooks.projectRuns(x.o.io));
         if (rt.hooks.hasProject() and !rt.hooks.projectRuns(x.o.io)) {
             var buf: [256]u8 = undefined;
-            x.o.diag.warning(gpa, runtime.skippedLine(&buf, rt.hooks.project.len, rt.hooks.projectServers()));
+            x.o.diag.warning(gpa, runtime.skippedLine(&buf, rt.hooks.project.len, rt.hooks.projectServers(), rt.hooks.projectLanguageServers()));
         }
         try rt.startMcp();
         mcpEvents(rt, x.o.diag);
@@ -760,4 +765,21 @@ test "M3c R3: an untrusted project with hooks gets the skipped line on stderr" {
     defer arena.deinit();
     _ = try h.s.create(try h.dir(arena.allocator(), "p0"));
     try T.expect(std.mem.indexOf(u8, h.err.written(), "cx: warning: 1 project hook skipped: this project is not trusted") != null);
+}
+
+test "M4a R9: without a stored yes, a project's language server is skipped and not trusted" {
+    var arena = std.heap.ArenaAllocator.init(T.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const fake = try std.Io.Dir.cwd().realPathFileAlloc(T.io, @import("mcp_test_options").fake_lsp_path, a);
+    var h: Home = undefined;
+    try h.init(try std.fmt.allocPrint(a, "{{\"model\":\"fake/m\",\"lsp\":{{\"fake\":{{\"command\":[{f}],\"extensions\":[\".zig\"]}}}}}}", .{std.json.fmt(fake, .{})}), .{});
+    defer h.deinit();
+    _ = try h.s.create(try h.dir(a, "p0"));
+    try T.expect(std.mem.indexOf(u8, h.err.written(), "cx: warning: 1 language server skipped: this project is not trusted") != null);
+    const p = for (h.s.projects) |x| {
+        if (x) |proj| break proj;
+    } else return error.NoProject;
+    try T.expect(!p.rt.lsp.trusted);
+    try T.expectEqual(@as(usize, 1), p.rt.hooks.projectLanguageServers());
 }
