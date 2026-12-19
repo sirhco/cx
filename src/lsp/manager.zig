@@ -25,8 +25,11 @@ pub const deadline_ms: i64 = 3_000;
 pub const quiet_ms: i64 = 150;
 const poll_ms = 10;
 /// R20: how long a retired place waits, from the start of its shutdown, for the calls that
-/// use it to let go; then it frees and its client is left to them (as `Client.leaked`).
+/// use it to let go; then it frees and its client is left to them (an orphan).
 pub const release_wait_ms: i64 = 1_500;
+/// Clients whose place freed while calls still held them; the last call to let go destroys
+/// one. Past this many, a client is left to its calls for good.
+pub const max_orphans = 2 * max_servers;
 /// The built-ins and every user server (`config.lsp_rules.max_servers`).
 const max_listed = servers.builtins.len + config.lsp_rules.max_servers;
 
@@ -51,7 +54,7 @@ pub const Options = struct {
 };
 
 const Slot = struct {
-    /// Null while `acquire` starts it, without the manager's lock.
+    /// Null while `Call.use` starts it (`started`), without the manager's lock.
     client: ?*Client,
     id: u32,
     /// An index into `Manager.listed`.
@@ -70,6 +73,9 @@ const Slot = struct {
 /// A place a call uses, with its reference.
 const Use = struct { id: u32, client: *Client };
 
+/// A client whose place freed while `refs` calls still held it (`retire`, `shutdown`).
+const Orphan = struct { id: u32, client: *Client, refs: u32 };
+
 pub const Manager = struct {
     gpa: std.mem.Allocator,
     io: Io,
@@ -79,6 +85,7 @@ pub const Manager = struct {
     mutex: Io.Mutex = .init,
     trusted: bool,
     slots: [max_servers]?Slot = @splat(null),
+    orphans: [max_orphans]?Orphan = @splat(null),
     /// R17: servers (indexes into `listed`) that broke; none of these names starts again.
     broken: std.bit_set.StaticBitSet(max_listed) = .empty,
     events: std.ArrayList([]u8) = .empty,
@@ -164,7 +171,7 @@ pub const Manager = struct {
                         busy = true;
                         continue;
                     }
-                    if (slot.refs == 0) l.* = slot.client;
+                    if (slot.refs == 0) l.* = slot.client else if (slot.client) |c| m.orphanLocked(slot.id, c, slot.refs);
                     m.gpa.free(slot.root);
                     s.* = null;
                 };
@@ -253,8 +260,9 @@ pub const Manager = struct {
 
     /// A retired place's shutdown (R20); once no call uses it, the place frees and its client
     /// with it. A call that still holds it after `release_wait_ms` (a send stuck on a pipe
-    /// that an escaped process holds open) gets the client left to it, never freed: the place
-    /// frees all the same, so neither eviction nor `shutdown` waits on it.
+    /// that an escaped process holds open, or a wait for another server) gets the client left
+    /// to it as an orphan, which the last call to let go destroys: the place frees all the
+    /// same, so neither eviction nor `shutdown` waits on it.
     fn retire(m: *Manager, id: u32, c: *Client) void {
         const was = m.io.swapCancelProtection(.blocked);
         defer _ = m.io.swapCancelProtection(was);
@@ -264,7 +272,10 @@ pub const Manager = struct {
             m.mutex.lockUncancelable(m.io);
             const refs = if (m.slotById(id)) |slot| slot.refs else 0;
             const free = refs == 0 or nowMs(m.io) >= until;
-            if (free) m.freeSlotLocked(id);
+            if (free) {
+                if (refs > 0) m.orphanLocked(id, c, refs);
+                m.freeSlotLocked(id);
+            }
             m.mutex.unlock(m.io);
             if (free) {
                 if (refs == 0) c.destroy();
@@ -272,6 +283,37 @@ pub const Manager = struct {
             }
             m.io.sleep(.fromMilliseconds(poll_ms), .awake) catch {};
         }
+    }
+
+    /// Keeps `c` for the calls that still hold it; with no room, it is left to them for good.
+    fn orphanLocked(m: *Manager, id: u32, c: *Client, refs: u32) void {
+        for (&m.orphans) |*o| if (o.* == null) {
+            o.* = .{ .id = id, .client = c, .refs = refs };
+            return;
+        };
+    }
+
+    /// One call lets go of place `id`: a retired place with no task frees with its last call,
+    /// and an orphan is destroyed by its last call. A client is destroyed here, without
+    /// `mutex`; one that `Client.shutdown` left to a stuck send stays leaked (`destroy`).
+    pub fn letGo(m: *Manager, id: u32) void {
+        const ending: ?*Client = ending: {
+            m.mutex.lockUncancelable(m.io);
+            defer m.mutex.unlock(m.io);
+            if (m.slotById(id)) |slot| {
+                slot.refs -= 1;
+                break :ending m.reclaimLocked(slot);
+            }
+            for (&m.orphans) |*o| if (o.*) |*orphan| if (orphan.id == id) {
+                orphan.refs -= 1;
+                if (orphan.refs > 0) break :ending null;
+                const c = orphan.client;
+                o.* = null;
+                break :ending c;
+            };
+            break :ending null;
+        };
+        if (ending) |c| c.destroy();
     }
 
     fn slotById(m: *Manager, id: u32) ?*Slot {
@@ -300,7 +342,8 @@ pub const Manager = struct {
 
     /// The spawned client for a reserved place, or why there is none: a refused spawn marks the
     /// server broken (R17); a manager closed meanwhile ends the client at once. A cancel frees
-    /// the place and goes on.
+    /// the place and is returned; out of memory frees the place and loses only these
+    /// diagnostics (null): the server is not marked broken and no warning waits.
     fn started(m: *Manager, id: u32, si: usize, root: []const u8) error{Canceled}!?Use {
         const l = m.listed[si];
         const c = Client.start(m.gpa, m.io, .{
@@ -317,6 +360,7 @@ pub const Manager = struct {
             defer m.mutex.unlock(m.io);
             m.freeSlotLocked(id);
             if (e == error.Canceled) return error.Canceled;
+            if (e == error.OutOfMemory) return null;
             m.broken.set(si);
             var buf: [256]u8 = undefined;
             m.pushEventLocked(std.fmt.bufPrint(&buf, "language server {s} could not start: it could not be run ({t}); edits go on without its diagnostics until cx restarts", .{ l.server.name, e }) catch "language server could not start");
@@ -540,25 +584,9 @@ const Call = struct {
         try c.check();
     }
 
-    /// Lets go of every place used; a retired place with no task frees with its last call.
+    /// Lets go of every place used (`Manager.letGo`).
     fn release(c: *Call) void {
-        const m = c.m;
-        var ending: [max_servers]?*Client = @splat(null);
-        {
-            m.mutex.lockUncancelable(m.io);
-            defer m.mutex.unlock(m.io);
-            var n: usize = 0;
-            for (c.uses.items) |u| if (m.slotById(u.id)) |slot| {
-                slot.refs -= 1;
-                // More than 4 places (evictions during this call) leave the rest to later calls.
-                if (n == ending.len) continue;
-                if (m.reclaimLocked(slot)) |e| {
-                    ending[n] = e;
-                    n += 1;
-                }
-            };
-        }
-        for (ending) |e| if (e) |client| client.destroy();
+        for (c.uses.items) |u| c.m.letGo(u.id);
     }
 };
 

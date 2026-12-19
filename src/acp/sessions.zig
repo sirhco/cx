@@ -118,10 +118,11 @@ pub fn userTurns(history: []const chat.Message) u32 {
 pub fn mcpEvents(rt: *runtime.Runtime, diag: *server.Out) void {
     var arena = std.heap.ArenaAllocator.init(rt.gpa);
     defer arena.deinit();
-    const lines = rt.mcp.takeEvents(arena.allocator()) catch return;
+    // Each source on its own: out of memory for one still drains the other.
+    const lines = rt.mcp.takeEvents(arena.allocator()) catch &.{};
     for (lines) |l| diag.warning(rt.gpa, l);
     // M4a R19: and the language servers'.
-    const more = rt.lsp.takeEvents(arena.allocator()) catch return;
+    const more = rt.lsp.takeEvents(arena.allocator()) catch &.{};
     for (more) |l| diag.warning(rt.gpa, l);
 }
 

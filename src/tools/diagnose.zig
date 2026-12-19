@@ -151,3 +151,33 @@ test "M4a R24: text with diagnostics over the output cap goes through the regist
     const raw = try t.sess.readBlob(t.ctx.arena, handle, 0, 1 << 20);
     try testing.expectEqualStrings("wrote 1 bytes to a.zig" ++ long, raw);
 }
+
+test "M4a R21: a stopped patch does not call the diagnoser" {
+    const t = try registry.TestEnv.init(32768);
+    defer t.deinit();
+    const io = std.testing.io;
+    var s: Stub = .{ .reply = lsp_text };
+    defer s.arena.deinit();
+    try t.writeProjectFile("ro/keep", "");
+    // Without `iterate` Linux opens the directory O_PATH, where fchmod fails.
+    var d = try t.tmp.dir.openDir(io, "repo/ro", .{ .iterate = true });
+    try d.setPermissions(io, .fromMode(0o555));
+    d.close(io);
+    defer if (t.tmp.dir.openDir(io, "repo/ro", .{ .iterate = true })) |dd| {
+        var dm = dd;
+        dm.setPermissions(io, .fromMode(0o755)) catch {};
+        dm.close(io);
+    } else |_| {};
+    // Running as root ignores the mode; nothing to test then.
+    if (t.tmp.dir.createFile(io, "repo/ro/probe", .{})) |f| {
+        f.close(io);
+        return;
+    } else |_| {}
+    t.ctx.diagnoser = s.diagnoser();
+    // The first file is written, the second is not: the patch stops.
+    const p = call(t, "apply_patch", "{\"patch\":\"*** Begin Patch\\n*** Add File: ok.zig\\n+ok\\n*** Add File: ro/new.zig\\n+x\\n*** End Patch\"}");
+    try testing.expectEqual(chat.ToolStatus.failed, p.status);
+    try testing.expect(std.mem.startsWith(u8, p.content, "apply_patch stopped at operation 2 (ro/new.zig): "));
+    try testing.expect(std.mem.indexOf(u8, p.content, "LSP errors") == null);
+    try testing.expectEqual(@as(usize, 0), s.calls);
+}

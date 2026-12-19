@@ -388,9 +388,10 @@ fn nonEmpty(s: ?[]const u8) ?[]const u8 {
 fn printMcpEvents(rt: *runtime.Runtime, err: *std.Io.Writer) void {
     var arena = std.heap.ArenaAllocator.init(rt.gpa);
     defer arena.deinit();
-    const lines = rt.mcp.takeEvents(arena.allocator()) catch return;
+    // Each source on its own: out of memory for one still drains the other.
+    const lines = rt.mcp.takeEvents(arena.allocator()) catch &.{};
     for (lines) |l| sinks.warning(err, l) catch {};
-    const more = rt.lsp.takeEvents(arena.allocator()) catch return;
+    const more = rt.lsp.takeEvents(arena.allocator()) catch &.{};
     for (more) |l| sinks.warning(err, l) catch {};
 }
 

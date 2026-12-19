@@ -427,6 +427,15 @@ test "M4a R12: a command with a NUL in an argument, or that names . or .., is re
 }
 
 /// Holds the write lock for `ms`, as the writer task flushing `initialized` or a giver mid-frame.
+/// `since`: when the lock was taken (awake ms), for a test that measures from there.
+fn holdWriteSince(c: *Client, held: *std.atomic.Value(bool), since: *std.atomic.Value(i64), ms: u32) void {
+    c.write_mutex.lockUncancelable(io);
+    since.store(rig.nowMs(), .release);
+    held.store(true, .release);
+    io.sleep(.fromMilliseconds(ms), .awake) catch {};
+    c.unlockWrite();
+}
+
 fn holdWrite(c: *Client, held: *std.atomic.Value(bool), ms: u32) void {
     c.write_mutex.lockUncancelable(io);
     held.store(true, .release);
@@ -440,15 +449,45 @@ test "M4a R20: shutdown waits for a send in progress, then still asks politely" 
     const c = try r.start("{\"log\":\"LOG\"}", "root", 5000);
     try testing.expectEqual(client.State.ready, try waitState(c, 5000));
     var held: std.atomic.Value(bool) = .init(false);
-    var holder = try io.concurrent(holdWrite, .{ c, &held, 100 });
+    var since: std.atomic.Value(i64) = .init(0);
+    var holder = try io.concurrent(holdWriteSince, .{ c, &held, &since, 100 });
     defer holder.await(io);
     while (!held.load(.acquire)) try io.sleep(.fromMilliseconds(1), .awake);
-    const t0 = rig.nowMs();
     c.shutdown();
-    const took = rig.nowMs() - t0;
-    try testing.expect(took >= 50 and took < 500);
+    // From when the holder took the lock: shutdown waited for its 100 ms, within the reply's
+    // 500 ms budget (with room for the polite exit).
+    const took = rig.nowMs() - since.load(.acquire);
+    try testing.expect(took >= 100 and took < 1000);
     try testing.expectEqual(client.State.stopped, c.stateNow());
     _ = try r.p.waitLog("\"exit\"", 1000);
     try testing.expectEqual(@as(usize, 1), (try r.p.received("shutdown")).len);
     try testing.expectEqual(@as(usize, 0), r.got.count());
+}
+
+test "M4a R18: a give whose deadline passes while another send holds the write lock sends nothing and leaves the server ready" {
+    const r = try Run.init();
+    defer r.deinit();
+    const a = r.p.arena.allocator();
+    const c = try r.start("{\"log\":\"LOG\"}", "root", 5000);
+    try testing.expectEqual(client.State.ready, try waitState(c, 5000));
+    const path = try r.p.path("root/a.zig");
+    _ = (try c.give(a, path, "one", "zig", rig.nowMs() + 3000)).?;
+    var held: std.atomic.Value(bool) = .init(false);
+    var holder = try io.concurrent(holdWrite, .{ c, &held, 300 });
+    defer holder.await(io);
+    while (!held.load(.acquire)) try io.sleep(.fromMilliseconds(1), .awake);
+    // The lock comes free about 200 ms after this deadline.
+    try testing.expectEqual(@as(?@import("docs.zig").Sent, null), try c.give(a, path, "two", "zig", rig.nowMs() + 100));
+    c.close(a, path, rig.nowMs() - 1) catch unreachable;
+    // A few of the watch's 50 ms rounds: nothing it could end.
+    try io.sleep(.fromMilliseconds(200), .awake);
+    try testing.expectEqual(client.State.ready, c.stateNow());
+    try testing.expectEqual(@as(usize, 0), r.got.count());
+    try testing.expectEqual(@as(usize, 0), (try r.p.received("textDocument/didChange")).len);
+    try testing.expectEqual(@as(usize, 0), (try r.p.received("textDocument/didClose")).len);
+    // The book still has the file open at version 1: the next give is didChange v2.
+    _ = (try c.give(a, path, "three", "zig", rig.nowMs() + 3000)).?;
+    _ = try r.p.waitLog("\"three\"", 2000);
+    const change = (try r.p.received("textDocument/didChange"))[0];
+    try testing.expectEqual(@as(i64, 2), int(change, &.{ "params", "textDocument", "version" }));
 }

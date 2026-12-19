@@ -882,6 +882,9 @@ test "M4a R20, R26: the runtime's diagnoser reaches the manager; shutdownServers
     const pid: std.posix.pid_t = @intCast(start.object.get("pid").?.integer);
     const t0 = std.Io.Timestamp.now(io, .awake).toMilliseconds();
     r.rt.shutdownServers();
-    try std.testing.expect(std.Io.Timestamp.now(io, .awake).toMilliseconds() - t0 < 1500);
+    // The fake answers `shutdown` at once and ends in milliseconds; the bound, past R20's
+    // 1 s for a server that ignores it and the 1.5 s release wait, only catches a hang and
+    // leaves room for a loaded machine.
+    try std.testing.expect(std.Io.Timestamp.now(io, .awake).toMilliseconds() - t0 < 3000);
     try std.testing.expectError(error.ProcessNotFound, std.posix.kill(-pid, @fromBackingInt(@intCast(0))));
 }

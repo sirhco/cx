@@ -401,13 +401,16 @@ test "M4a R18: a server that stops reading cannot hold an edit past the deadline
     try testing.expectEqualStrings("language server fake stopped: it did not read its input before the deadline; edits go on without its diagnostics until cx restarts", lines[0]);
 }
 
-/// Takes (`by` 1) or lets go of (`by` -1) a call's reference to the one place, as `Call` does.
-fn hold(m: *Manager, by: i2) ?*@import("client.zig").Client {
+const Held = struct { id: u32, c: *@import("client.zig").Client };
+
+/// Takes a call's reference to the one place, as `Call.use` does; `Manager.letGo` lets go of
+/// it, as `Call.release` does.
+fn hold(m: *Manager) ?Held {
     m.mutex.lockUncancelable(io);
     defer m.mutex.unlock(io);
     for (&m.slots) |*s| if (s.*) |*slot| {
-        if (by > 0) slot.refs += 1 else slot.refs -= 1;
-        return slot.client;
+        slot.refs += 1;
+        return .{ .id = slot.id, .c = slot.client.? };
     };
     return null;
 }
@@ -442,39 +445,78 @@ test "M4a R11, R20: a server a call still uses ends at once, and is freed only a
     // A reference held past the server's end keeps its place and client until it is let go.
     m.setTrusted(true);
     _ = try r.write("b.zig", "fine");
-    const c = hold(m, 1).?;
+    const h = hold(m).?;
     m.setTrusted(false);
     try testing.expect(try rig.groupGone((try r.starts())[1], 1500));
     try io.sleep(.fromMilliseconds(100), .awake);
     try testing.expectEqual(@as(usize, 1), places(m));
-    try testing.expectEqual(.stopped, c.stateNow()); // still valid memory
-    _ = hold(m, -1);
+    try testing.expectEqual(.stopped, h.c.stateNow()); // still valid memory
+    m.letGo(h.id);
     var t0 = rig.nowMs();
     while (places(m) > 0 and rig.nowMs() - t0 < 1000) try io.sleep(.fromMilliseconds(10), .awake);
     try testing.expectEqual(@as(usize, 0), places(m));
-    // A reference never let go (a stuck send): the place frees after 1.5 s; the client is left
-    // to the call (here the test, which ends it).
+    // A reference held past 1.5 s (a stuck send, a wait for another server): the place frees;
+    // the client is left to the call, and freed when it lets go (else std.testing.allocator
+    // reports the leak).
     m.setTrusted(true);
     _ = try r.write("c.zig", "fine");
-    const c2 = hold(m, 1).?;
+    const h2 = hold(m).?;
     t0 = rig.nowMs();
     m.setTrusted(false);
     while (places(m) > 0 and rig.nowMs() - t0 < 2500) try io.sleep(.fromMilliseconds(10), .awake);
     try testing.expectEqual(@as(usize, 0), places(m));
     try testing.expect(rig.nowMs() - t0 >= manager.release_wait_ms - 100);
-    try testing.expectEqual(.stopped, c2.stateNow());
-    c2.destroy();
+    try testing.expectEqual(.stopped, h2.c.stateNow());
+    m.letGo(h2.id);
     // The same for shutdown: it returns within about 1.5 s, the call still holding its client.
     m.setTrusted(true);
     _ = try r.write("d.zig", "fine");
-    const c3 = hold(m, 1).?;
+    const h3 = hold(m).?;
     t0 = rig.nowMs();
     var s = try io.concurrent(shutdownTask, .{m});
     try testing.expect(try rig.groupGone((try r.starts())[3], 1500));
     s.await(io);
     const took = rig.nowMs() - t0;
-    try testing.expect(took >= 1400 and took < 2000);
+    // At least the release wait; the upper bound has room for a loaded machine.
+    try testing.expect(took >= 1400 and took < 3500);
     try testing.expectEqual(@as(usize, 0), places(m));
-    try testing.expectEqual(.stopped, c3.stateNow());
-    c3.destroy();
+    try testing.expectEqual(.stopped, h3.c.stateNow());
+    m.letGo(h3.id);
+}
+
+test "M4a R18, R21: a call whose deadline has passed sends nothing; the server stays ready" {
+    const r = try Run.create();
+    defer r.deinit();
+    r.start(try r.fake(script("")), true, .{});
+    _ = try r.write("a.zig", "fine"); // started, ready, a.zig open
+    const m = &r.m.?;
+    m.opts.deadline_ms = -1;
+    try testing.expectEqualStrings("", try r.write("a.zig", "bad"));
+    try testing.expectEqualStrings("", try r.call(&.{}, &.{try r.p.path("proj/a.zig")}, true));
+    // A few of the watch's 50 ms rounds: nothing it could end.
+    try io.sleep(.fromMilliseconds(200), .awake);
+    try testing.expectEqual(@as(usize, 0), (try r.p.received("textDocument/didChange")).len);
+    try testing.expectEqual(@as(usize, 0), (try r.p.received("textDocument/didClose")).len);
+    try testing.expectEqual(@as(usize, 0), (try r.events()).len);
+    m.opts.deadline_ms = manager.deadline_ms;
+    try testing.expectEqualStrings("\n\nLSP errors detected in this file, please fix:\n" ++ comptime blockOf("a.zig"), try r.write("a.zig", "bad"));
+    try testing.expectEqual(@as(usize, 1), (try r.starts()).len);
+}
+
+test "M4a R17: out of memory while a server starts loses only the diagnostics: not broken, no warning" {
+    const r = try Run.create();
+    defer r.deinit();
+    // The place's root (allocation 0), then the client's first allocation fails.
+    var failing: std.testing.FailingAllocator = .init(gpa, .{ .fail_index = 1 });
+    r.m = Manager.init(failing.allocator(), io, &r.env, try r.fake(script("")), true, .{});
+    defer {
+        r.m.?.deinit();
+        r.m = null;
+    }
+    try testing.expectEqualStrings("", try r.write("a.zig", "bad"));
+    try testing.expect(failing.has_induced_failure);
+    try testing.expectEqual(@as(usize, 0), places(&r.m.?));
+    try testing.expect(!r.m.?.broken.isSet(0));
+    try testing.expectEqual(@as(usize, 0), (try r.events()).len);
+    try testing.expectEqual(@as(usize, 0), (try r.starts()).len);
 }

@@ -121,14 +121,17 @@ pub const Client = struct {
         var env = try opts.env.clone(gpa);
         defer env.deinit();
         try env.put("AI_AGENT", "cx");
+        // Set by the `shutdown` below when it left the client to a stuck send: nothing is
+        // freed then, as in `destroy`.
+        var leaked = false;
         const c = try gpa.create(Client);
-        errdefer gpa.destroy(c);
+        errdefer if (!leaked) gpa.destroy(c);
         const name = try gpa.dupe(u8, opts.name);
-        errdefer gpa.free(name);
+        errdefer if (!leaked) gpa.free(name);
         const root = try gpa.dupe(u8, opts.root);
-        errdefer gpa.free(root);
+        errdefer if (!leaked) gpa.free(root);
         const root_uri = try frame.fileUri(gpa, root);
-        errdefer gpa.free(root_uri);
+        errdefer if (!leaked) gpa.free(root_uri);
         const cmd = try shared.process.Command.spawn(io, .{
             .argv = opts.argv,
             .cwd = .{ .path = opts.root },
@@ -157,13 +160,16 @@ pub const Client = struct {
         c.cmd.child.stdin = null;
         c.cmd.child.stdout = null;
         // After the `shutdown` below: what the reader may have stored meanwhile.
-        errdefer {
+        errdefer if (!leaked) {
             for (c.outbox.items) |m| gpa.free(m);
             c.outbox.deinit(gpa);
             c.book.deinit();
-        }
+        };
         // From here on every failure ends the process and reaps it.
-        errdefer c.shutdown();
+        errdefer {
+            c.shutdown();
+            leaked = c.leaked;
+        }
         c.wait_task = try io.concurrent(waitExit, .{c});
         c.out_task = try io.concurrent(readOut, .{c});
         c.watch_task = try io.concurrent(watch, .{c});
@@ -190,13 +196,18 @@ pub const Client = struct {
 
     /// R15: `didOpen` (version 1) or `didChange` (the next version, the whole text), then
     /// `didSave`; a `didClose` first for the file that makes room. Null when the text is not
-    /// UTF-8, the server is not ready, the message would be over 16 MiB (R14), or a send failed
-    /// (the server is then broken, or being stopped). The sends must be done by `deadline` (awake ms, R18).
+    /// UTF-8, the server is not ready, the message would be over 16 MiB (R14), a send failed
+    /// (the server is then broken, or being stopped), or the deadline passed before a send.
+    /// The sends must be done by `deadline` (awake ms, R18).
     pub fn give(c: *Client, a: std.mem.Allocator, path: []const u8, text: []const u8, language_id: []const u8, deadline: i64) error{ OutOfMemory, Canceled }!?docs.Sent {
         // `std.json` would write the bytes of invalid UTF-8 as they are: not JSON (Decisions, R15).
         if (!std.unicode.utf8ValidateSlice(text)) return null;
         c.write_mutex.lock(c.io) catch return error.Canceled;
         defer c.unlockWrite();
+        // The lock may come free only after the deadline (another call's large send): a send
+        // with a deadline that has passed would have the watch end a healthy server. Nothing
+        // is sent and the book is left as it was.
+        if (nowMs(c.io) >= deadline) return null;
         // R22: the pushes read so far, noted before the write under the lock the reader counts
         // them under. A push read while the write is still returning then counts as fresh.
         const g, const after = given: {
@@ -222,6 +233,9 @@ pub const Client = struct {
             },
             else => return lost(e),
         };
+        // The text went: the book is right. A `didSave` too late is not sent, and the file
+        // gets no diagnostics this time.
+        if (nowMs(c.io) >= deadline) return null;
         c.sendLocked(try docBody(a, "textDocument/didSave", .{ .textDocument = .{ .uri = uri } }), deadline) catch |e| return lost(e);
         return .{ .version = g.version, .after = after };
     }
@@ -230,6 +244,8 @@ pub const Client = struct {
     pub fn close(c: *Client, a: std.mem.Allocator, path: []const u8, deadline: i64) error{ OutOfMemory, Canceled }!void {
         c.write_mutex.lock(c.io) catch return error.Canceled;
         defer c.unlockWrite();
+        // As in `give`: too late, nothing is sent and the book keeps the file.
+        if (nowMs(c.io) >= deadline) return;
         const send_it = was: {
             c.mutex.lockUncancelable(c.io);
             defer c.mutex.unlock(c.io);
