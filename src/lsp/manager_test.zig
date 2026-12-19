@@ -1,0 +1,276 @@
+//! Tests of `manager.zig` against the fake language server.
+const std = @import("std");
+const manager = @import("manager.zig");
+const servers = @import("servers.zig");
+const rig = @import("test_rig.zig");
+
+const testing = std.testing;
+const io = rig.io;
+const gpa = rig.gpa;
+const Manager = manager.Manager;
+
+/// A manager over the fake, in a temp folder whose `proj/` is the project root.
+pub const Run = struct {
+    p: rig.Place,
+    env: std.process.Environ.Map,
+    cancel: std.atomic.Value(bool) = .init(false),
+    m: ?Manager = null,
+    root: []const u8 = "",
+
+    pub fn create() !*Run {
+        const r = try gpa.create(Run);
+        r.* = .{ .p = try rig.Place.init(), .env = .init(gpa) };
+        try r.p.tmp.dir.createDirPath(io, "proj");
+        r.root = try r.p.path("proj");
+        return r;
+    }
+
+    /// The fake as a user-added server `fake` for `.zig` and `.rs`, with the script `text`.
+    pub fn fake(r: *Run, text: []const u8) ![]const servers.Listed {
+        return r.server(text, .{ .name = "fake", .command = &.{}, .extensions = &.{ ".zig", ".rs" } });
+    }
+
+    /// The fake as `s` (its command replaced), with the script `text`.
+    pub fn server(r: *Run, text: []const u8, s: servers.Server) ![]const servers.Listed {
+        const a = r.p.arena.allocator();
+        const argv = try r.p.argv("script.json", text);
+        var with = s;
+        with.command = argv;
+        return a.dupe(servers.Listed, &.{.{ .server = with, .argv = argv, .line = "LSP fake" }});
+    }
+
+    pub fn start(r: *Run, listed: []const servers.Listed, trusted: bool, opts: manager.Options) void {
+        r.m = Manager.init(gpa, io, &r.env, listed, trusted, opts);
+    }
+
+    /// `afterWrite` for `rel` (under `proj/`, written first) with `text`, as `edit` would.
+    pub fn write(r: *Run, rel: []const u8, text: []const u8) ![]const u8 {
+        const abs = try r.p.file(try std.fs.path.join(r.p.arena.allocator(), &.{ "proj", rel }), text);
+        return r.call(&.{.{ .abs = abs, .text = text }}, &.{}, false);
+    }
+
+    pub fn call(r: *Run, files: []const manager.File, gone: []const []const u8, patch: bool) ![]const u8 {
+        return r.m.?.afterWrite(r.p.arena.allocator(), .{ .root = r.root, .files = files, .gone = gone, .cancel = &r.cancel, .patch = patch });
+    }
+
+    pub fn events(r: *Run) ![]const []const u8 {
+        return r.m.?.takeEvents(r.p.arena.allocator());
+    }
+
+    /// The pids of the fake's starts, in order.
+    pub fn starts(r: *Run) ![]std.posix.pid_t {
+        const a = r.p.arena.allocator();
+        var out: std.ArrayList(std.posix.pid_t) = .empty;
+        for (try r.p.received("")) |v| {
+            const e = v.object.get("event") orelse continue;
+            if (std.mem.eql(u8, e.string, "start")) try out.append(a, @intCast(v.object.get("pid").?.integer));
+        }
+        return out.items;
+    }
+
+    pub fn deinit(r: *Run) void {
+        if (r.m) |*m| m.deinit();
+        r.env.deinit();
+        r.p.deinit();
+        gpa.destroy(r);
+    }
+};
+
+const bad_rule =
+    \\{"log":"LOG","rules":[{"contains":"bad","message":"expected type 'u32'","character":15}]
+;
+
+fn script(comptime rest: []const u8) []const u8 {
+    return bad_rule ++ rest ++ "}";
+}
+
+fn blockOf(comptime path: []const u8) []const u8 {
+    return "<diagnostics file=\"" ++ path ++ "\">\nERROR [1:16] expected type 'u32'\n</diagnostics>";
+}
+
+test "M4a R21, R22, R24: an edit with an error gets its block; a clean edit gets nothing" {
+    const r = try Run.create();
+    defer r.deinit();
+    r.start(try r.fake(script("")), true, .{});
+    const t0 = rig.nowMs();
+    // The clean edit first: after it, bad.zig's errors would be "other files" (R24).
+    try testing.expectEqualStrings("", try r.write("src/fine.zig", "const x: u32 = 1;"));
+    try testing.expectEqualStrings("\n\nLSP errors detected in this file, please fix:\n" ++ comptime blockOf("src/bad.zig"), try r.write("src/bad.zig", "const x: u32 = \"hi\"; // bad"));
+    try testing.expect(rig.nowMs() - t0 < 2500);
+    try testing.expectEqualStrings("", try r.write("notes.txt", "bad")); // no server takes it
+    try testing.expectEqual(@as(usize, 1), (try r.starts()).len);
+    try testing.expectEqual(@as(usize, 0), (try r.events()).len);
+}
+
+test "M4a R24: apply_patch headings; other files most recently pushed first; 5 others, 6 blocks" {
+    const r = try Run.create();
+    defer r.deinit();
+    const a = r.p.arena.allocator();
+    var others: std.ArrayList(u8) = .empty;
+    for (1..8) |i| try others.print(a, "{{\"path\":\"{s}/o{d}.zig\"}},", .{ r.root, i });
+    try others.print(a, "{{\"path\":\"{s}/outside.zig\"}}", .{r.p.base});
+    r.start(try r.fake(try std.fmt.allocPrint(a, "{s},\"others\":[{s}]}}", .{ bad_rule, others.items })), true, .{});
+    const files = [_]manager.File{
+        .{ .abs = try r.p.file("proj/a.zig", "bad"), .text = "bad" },
+        .{ .abs = try r.p.file("proj/ok.zig", "ok"), .text = "ok" },
+        .{ .abs = try r.p.file("proj/sub/b.zig", "bad"), .text = "bad" },
+    };
+    const got = try r.call(&files, &.{}, true);
+    const other = "<diagnostics file=\"o{d}.zig\">\nERROR [1:1] elsewhere\n</diagnostics>";
+    var want: std.ArrayList(u8) = .empty;
+    try want.appendSlice(a, "\n\nLSP errors detected in a.zig, please fix:\n" ++ comptime blockOf("a.zig"));
+    try want.appendSlice(a, "\n\nLSP errors detected in sub/b.zig, please fix:\n" ++ comptime blockOf("sub/b.zig"));
+    try want.appendSlice(a, "\n\nLSP errors detected in other files:\n");
+    for ([_]usize{ 7, 6, 5, 4 }, 0..) |n, i| {
+        if (i > 0) try want.append(a, '\n');
+        try want.print(a, other, .{n});
+    }
+    try testing.expectEqualStrings(want.items, got);
+    // `edit`: one block of its own, then the 5 most recent others.
+    const one = try r.write("a.zig", "bad again");
+    try testing.expectEqual(@as(usize, 6), std.mem.count(u8, one, "<diagnostics file="));
+    try testing.expect(std.mem.indexOf(u8, one, "outside.zig") == null);
+    try testing.expect(std.mem.indexOf(u8, one, "o3.zig") != null and std.mem.indexOf(u8, one, "o2.zig") == null);
+}
+
+test "M4a R22: a stale versioned push, or a push after the deadline, gives nothing; the tool returns within 3.5 s" {
+    const r = try Run.create();
+    defer r.deinit();
+    r.start(try r.fake(
+        \\{"log":"LOG","rules":[{"contains":"stale","version_offset":-1},{"contains":"slow","delay_ms":4000}]}
+    ), true, .{});
+    try testing.expectEqualStrings("", try r.write("a.zig", "fine"));
+    try testing.expectEqualStrings("", try r.write("a.zig", "stale"));
+    const t0 = rig.nowMs();
+    try testing.expectEqualStrings("", try r.write("b.zig", "slow"));
+    const took = rig.nowMs() - t0;
+    try testing.expect(took >= 2900 and took < 3500);
+}
+
+test "M4a R21: a slow initialize is not waited for past the deadline, and serves the next edit" {
+    const r = try Run.create();
+    defer r.deinit();
+    r.start(try r.fake(script(",\"init_delay_ms\":1200")), true, .{ .deadline_ms = 600 });
+    const t0 = rig.nowMs();
+    try testing.expectEqualStrings("", try r.write("a.zig", "bad"));
+    // The deadline, not the 1.2 s start.
+    try testing.expect(rig.nowMs() - t0 < 1100);
+    // Ready by now (1.2 s from the start, with room); the next edit gets its 600 ms.
+    try io.sleep(.fromMilliseconds(1300), .awake);
+    try testing.expectEqualStrings("\n\nLSP errors detected in this file, please fix:\n" ++ comptime blockOf("a.zig"), try r.write("a.zig", "bad"));
+    try testing.expectEqual(@as(usize, 1), (try r.starts()).len);
+}
+
+const Pending = struct {
+    r: *Run,
+    arena: std.heap.ArenaAllocator,
+    files: [1]manager.File = undefined,
+
+    fn run(p: *Pending) error{ OutOfMemory, Canceled }![]const u8 {
+        return p.r.m.?.afterWrite(p.arena.allocator(), .{ .root = p.r.root, .files = &p.files, .cancel = &p.r.cancel });
+    }
+};
+
+test "M4a R25: a cancel ends the wait at once; Io cancellation gives error.Canceled" {
+    const r = try Run.create();
+    defer r.deinit();
+    r.start(try r.fake("{\"log\":\"LOG\",\"rules\":[{\"contains\":\"slow\",\"delay_ms\":5000}]}"), true, .{});
+    _ = try r.write("warm.zig", "fine"); // started and ready
+    var p: Pending = .{ .r = r, .arena = .init(gpa) };
+    defer p.arena.deinit();
+    p.files[0] = .{ .abs = try r.p.file("proj/a.zig", "slow"), .text = "slow" };
+    var f = try io.concurrent(Pending.run, .{&p});
+    try io.sleep(.fromMilliseconds(100), .awake);
+    const t0 = rig.nowMs();
+    r.cancel.store(true, .release);
+    try testing.expectEqualStrings("", try f.await(io));
+    try testing.expect(rig.nowMs() - t0 < 1000);
+    r.cancel.store(false, .release);
+    p.files[0].text = "slow 2";
+    var g = try io.concurrent(Pending.run, .{&p});
+    try io.sleep(.fromMilliseconds(100), .awake);
+    const t1 = rig.nowMs();
+    try testing.expectError(error.Canceled, g.cancel(io));
+    try testing.expect(rig.nowMs() - t1 < 1000);
+}
+
+test "M4a R10: untrusted: one warning on the first matching write, none later or for other files; nothing starts" {
+    const r = try Run.create();
+    defer r.deinit();
+    r.start(try r.fake(script("")), false, .{});
+    try testing.expectEqualStrings("", try r.write("notes.txt", "bad"));
+    try testing.expectEqual(@as(usize, 0), (try r.events()).len);
+    try testing.expectEqualStrings("", try r.write("a.zig", "bad"));
+    try testing.expectEqualStrings("", try r.write("b.zig", "bad"));
+    const lines = try r.events();
+    try testing.expectEqual(@as(usize, 1), lines.len);
+    try testing.expectEqualStrings("language server fake not started: this project is not trusted; answer the trust question in cx (/hooks), or pass --trust-project to cx ask", lines[0]);
+    try testing.expectEqual(@as(usize, 0), (try r.events()).len);
+    try testing.expectEqualStrings("", try r.p.log());
+    // Trusted later (the UI's Trust): the next edit starts the server.
+    r.m.?.setTrusted(true);
+    try testing.expectEqualStrings("\n\nLSP errors detected in this file, please fix:\n" ++ comptime blockOf("c.zig"), try r.write("c.zig", "bad"));
+}
+
+test "M4a R12: one server per workspace; two members share it; a file outside the root starts nothing" {
+    const r = try Run.create();
+    defer r.deinit();
+    const a = r.p.arena.allocator();
+    for ([_][]const u8{ "proj/ws/Cargo.lock", "proj/ws/a/Cargo.toml", "proj/ws/b/Cargo.toml", "proj/solo/Cargo.toml", "outside/Cargo.toml" }) |f| _ = try r.p.file(f, "");
+    r.start(try r.server("{\"log\":\"LOG\"}", .{ .name = "ra", .command = &.{}, .extensions = &.{".rs"}, .workspace = &.{"Cargo.lock"}, .markers = &.{"Cargo.toml"}, .builtin = true }), true, .{});
+    _ = try r.write("ws/a/src/x.rs", "fn main() {}");
+    _ = try r.write("ws/b/y.rs", "fn main() {}");
+    const outside = try r.p.file("outside/z.rs", "x");
+    try testing.expectEqualStrings("", try r.call(&.{.{ .abs = outside, .text = "x" }}, &.{}, false));
+    _ = try r.write("solo/m.rs", "fn main() {}");
+    var cwds: std.ArrayList([]const u8) = .empty;
+    for (try r.p.received("")) |v| if (v.object.get("event")) |e| if (std.mem.eql(u8, e.string, "start")) try cwds.append(a, v.object.get("cwd").?.string);
+    try testing.expectEqual(@as(usize, 2), cwds.items.len);
+    try testing.expectEqualStrings(try r.p.path("proj/ws"), cwds.items[0]);
+    try testing.expectEqualStrings(try r.p.path("proj/solo"), cwds.items[1]);
+    const inits = try r.p.received("initialize");
+    try testing.expectEqualStrings(try r.p.path("proj/ws"), inits[0].object.get("params").?.object.get("rootPath").?.string);
+}
+
+test "M4a R15, R21: a gone path is closed and its errors are dropped" {
+    const r = try Run.create();
+    defer r.deinit();
+    r.start(try r.fake(script("")), true, .{});
+    const a_path = try r.p.path("proj/a.zig");
+    _ = try r.write("a.zig", "bad");
+    const b = try r.p.file("proj/b.zig", "fine");
+    // A move of a.zig to b.zig with fine text: a.zig's errors are not "other files".
+    try testing.expectEqualStrings("", try r.call(&.{.{ .abs = b, .text = "fine" }}, &.{a_path}, true));
+    const closes = try r.p.received("textDocument/didClose");
+    try testing.expectEqual(@as(usize, 1), closes.len);
+    try testing.expect(std.mem.endsWith(u8, closes[0].object.get("params").?.object.get("textDocument").?.object.get("uri").?.string, "/proj/a.zig"));
+}
+
+test "M4a R17: a crash and a missing program: one warning each, the text unchanged, no second start" {
+    {
+        const r = try Run.create();
+        defer r.deinit();
+        r.start(try r.fake(script(",\"exit_after\":3")), true, .{});
+        try testing.expectEqualStrings("", try r.write("a.zig", "bad"));
+        try io.sleep(.fromMilliseconds(600), .awake); // the reader reports the exit
+        const lines = try r.events();
+        try testing.expectEqual(@as(usize, 1), lines.len);
+        try testing.expectEqualStrings("language server fake stopped: it exited with code 3; edits go on without its diagnostics until cx restarts", lines[0]);
+        try testing.expectEqualStrings("", try r.write("b.zig", "bad"));
+        try testing.expectEqual(@as(usize, 1), (try r.starts()).len);
+        try testing.expectEqual(@as(usize, 0), (try r.events()).len);
+    }
+    {
+        const r = try Run.create();
+        defer r.deinit();
+        const argv: []const []const u8 = &.{"/nonexistent/cx-fake-lsp"};
+        const listed = [_]servers.Listed{.{ .server = .{ .name = "fake", .command = argv, .extensions = &.{".zig"} }, .argv = argv, .line = "LSP fake" }};
+        r.start(&listed, true, .{});
+        try testing.expectEqualStrings("", try r.write("a.zig", "bad"));
+        try testing.expectEqualStrings("", try r.write("b.zig", "bad"));
+        const lines = try r.events();
+        try testing.expectEqual(@as(usize, 1), lines.len);
+        try testing.expect(std.mem.startsWith(u8, lines[0], "language server fake could not start: it could not be run ("));
+        try testing.expect(std.mem.endsWith(u8, lines[0], "); edits go on without its diagnostics until cx restarts"));
+    }
+}

@@ -7,6 +7,15 @@ pub const frame = @import("frame.zig");
 pub const report = @import("report.zig");
 pub const docs = @import("docs.zig");
 pub const client = @import("client.zig");
+pub const manager = @import("manager.zig");
+pub const Manager = manager.Manager;
+pub const ManagerOptions = manager.Options;
+pub const Written = manager.Written;
+pub const File = manager.File;
+pub const max_servers = manager.max_servers;
+pub const max_events = manager.max_events;
+pub const deadline_ms = manager.deadline_ms;
+pub const quiet_ms = manager.quiet_ms;
 pub const Server = servers.Server;
 pub const Listed = servers.Listed;
 pub const builtins = servers.builtins;
@@ -21,4 +30,6 @@ test {
     _ = @import("docs.zig");
     _ = @import("fuzz.zig");
     _ = @import("client_test.zig");
+    _ = @import("manager.zig");
+    _ = @import("manager_test.zig");
 }
