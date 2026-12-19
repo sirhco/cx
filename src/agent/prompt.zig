@@ -167,7 +167,8 @@ fn writeLine(w: *std.Io.Writer, s: []const u8) !void {
     for (s) |c| try w.writeByte(if (c < 0x20 or c == 0x7f) '?' else c);
 }
 
-fn writeAttr(w: *std.Io.Writer, s: []const u8) !void {
+/// An attribute's value: `"`, `&`, `<` and `>` escaped, control bytes as `?`.
+pub fn writeAttr(w: *std.Io.Writer, s: []const u8) !void {
     for (s) |c| switch (c) {
         '"' => try w.writeAll("&quot;"),
         '&' => try w.writeAll("&amp;"),
@@ -184,7 +185,7 @@ fn writeContent(w: *std.Io.Writer, s: []const u8) !void {
 }
 
 /// `s`, with the `<` of every `tag` in it (any case) written as `&lt;`.
-fn writeDefused(w: *std.Io.Writer, s: []const u8, tag: []const u8) std.Io.Writer.Error!void {
+pub fn writeDefused(w: *std.Io.Writer, s: []const u8, tag: []const u8) std.Io.Writer.Error!void {
     var i: usize = 0;
     while (i < s.len) {
         if (s[i] == '<' and s.len - i >= tag.len and std.ascii.eqlIgnoreCase(s[i .. i + tag.len], tag)) {

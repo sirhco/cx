@@ -20,6 +20,9 @@ pub const Surface = surface.Surface;
 pub const Decision = surface.Decision;
 pub const Ask = surface.Ask;
 pub const storeErrorText = gate.storeErrorText;
+/// M4b-1 R25: the framing rules of prompt blocks, for `workflow`'s prompts.
+pub const writeAttr = prompt.writeAttr;
+pub const writeDefused = prompt.writeDefused;
 
 test {
     std.testing.refAllDecls(@This());
