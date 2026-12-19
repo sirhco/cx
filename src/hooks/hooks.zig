@@ -25,19 +25,26 @@ pub const Hooks = struct {
     project: []const Hook = &.{},
     /// The project's MCP servers after M3a R2/R3, disabled ones included: trust covers them too.
     servers: []const config.McpServer = &.{},
-    /// R5 (M3a R6): of `project` and the enabled `servers`.
+    /// The lines of the project's listed language servers (M4a R6): trust covers them too.
+    lsp_lines: []const []const u8 = &.{},
+    /// R5 (M3a R6, M4a R7): of `project`, the enabled `servers` and `lsp_lines`.
     print: [64]u8 = @splat('0'),
     mutex: std.Io.Mutex = .init,
     /// Under `mutex`.
     runs_project: bool = false,
 
-    pub fn init(user: []const Hook, project: []const Hook, servers: []const config.McpServer, runs_project: bool) Hooks {
-        return .{ .user = user, .project = project, .servers = servers, .print = fingerprint(project, servers), .runs_project = runs_project };
+    pub fn init(user: []const Hook, project: []const Hook, servers: []const config.McpServer, lsp_lines: []const []const u8, runs_project: bool) Hooks {
+        return .{ .user = user, .project = project, .servers = servers, .lsp_lines = lsp_lines, .print = fingerprint(project, servers, lsp_lines), .runs_project = runs_project };
     }
 
-    /// The project has something to trust: hooks, or enabled MCP servers (M3a R7).
+    /// The project has something to trust: hooks, enabled MCP servers (M3a R7) or listed
+    /// language servers (M4a R7).
     pub fn hasProject(h: *const Hooks) bool {
-        return h.project.len > 0 or h.projectServers() > 0;
+        return h.project.len > 0 or h.projectServers() > 0 or h.lsp_lines.len > 0;
+    }
+
+    pub fn projectLanguageServers(h: *const Hooks) usize {
+        return h.lsp_lines.len;
     }
 
     pub fn projectServers(h: *const Hooks) usize {
@@ -107,8 +114,8 @@ test "R8: the user's hooks always run, the project's only when they are trusted;
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    var h = Hooks.init(&user_list, &project_list, &.{}, false);
-    try std.testing.expectEqualSlices(u8, &fingerprint(&project_list, &.{}), &h.print);
+    var h = Hooks.init(&user_list, &project_list, &.{}, &.{}, false);
+    try std.testing.expectEqualSlices(u8, &fingerprint(&project_list, &.{}, &.{}), &h.print);
     try std.testing.expect(!h.projectRuns(io));
     const before = try h.select(io, a, .Stop);
     try std.testing.expectEqual(@as(usize, 1), before.len);
@@ -139,8 +146,18 @@ test "a conversation's hook state starts with a new session" {
 test "M3a R7: a project with only disabled servers and no hooks has nothing to trust" {
     const off = [_]config.McpServer{.{ .name = "a", .kind = .{ .local = .{ .command = &.{"x"} } }, .enabled = false, .source = "p", .project = true }};
     const on = [_]config.McpServer{.{ .name = "a", .kind = .{ .local = .{ .command = &.{"x"} } }, .source = "p", .project = true }};
-    try std.testing.expect(!Hooks.init(&.{}, &.{}, &off, false).hasProject());
-    try std.testing.expect(Hooks.init(&.{}, &.{}, &on, false).hasProject());
-    try std.testing.expectEqual(@as(usize, 0), Hooks.init(&.{}, &.{}, &off, false).projectServers());
-    try std.testing.expectEqual(@as(usize, 1), Hooks.init(&.{}, &.{}, &on, false).projectServers());
+    try std.testing.expect(!Hooks.init(&.{}, &.{}, &off, &.{}, false).hasProject());
+    try std.testing.expect(Hooks.init(&.{}, &.{}, &on, &.{}, false).hasProject());
+    try std.testing.expectEqual(@as(usize, 0), Hooks.init(&.{}, &.{}, &off, &.{}, false).projectServers());
+    try std.testing.expectEqual(@as(usize, 1), Hooks.init(&.{}, &.{}, &on, &.{}, false).projectServers());
+}
+
+test "M4a R7: a project with only language servers has something to trust; lines change the print" {
+    const lines = [_][]const u8{"LSP zls: /usr/bin/zls"};
+    const h = Hooks.init(&.{}, &.{}, &.{}, &lines, false);
+    try std.testing.expect(h.hasProject());
+    try std.testing.expectEqual(@as(usize, 1), h.projectLanguageServers());
+    try std.testing.expectEqualSlices(u8, &fingerprint(&.{}, &.{}, &lines), &h.print);
+    try std.testing.expect(!Hooks.init(&.{}, &.{}, &.{}, &.{}, false).hasProject());
+    try std.testing.expectEqual(@as(usize, 0), Hooks.init(&.{}, &.{}, &.{}, &.{}, false).projectLanguageServers());
 }

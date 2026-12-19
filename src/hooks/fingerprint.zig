@@ -1,4 +1,5 @@
-//! The project's hook and MCP server fingerprint (M2c R5, M3a R6): what a trust answer is stored for.
+//! The project's hook, MCP server and language server fingerprint (M2c R5, M3a R6, M4a R7): what
+//! a trust answer is stored for.
 const std = @import("std");
 const config = @import("../config/config.zig");
 const Sha256 = std.crypto.hash.sha2.Sha256;
@@ -10,8 +11,10 @@ pub const version_tag = "cx trust 2: hooks and MCP servers";
 /// each in order its event, matcher and command, each with its length before it, and its
 /// timeout; the number of enabled servers, then for each in order its name, type, command items,
 /// env entries in order, cwd as written and url. What file an entry came from, how that file was
-/// written, a server's `timeout_ms` and disabled servers do not count.
-pub fn fingerprint(list: []const config.Hook, servers: []const config.McpServer) [64]u8 {
+/// written, a server's `timeout_ms` and disabled servers do not count. Then, only when there is at
+/// least one (M4a R7), the number of listed language servers' lines and each line in order: so a
+/// project without one keeps the answer that M3a stored, under the same version tag.
+pub fn fingerprint(list: []const config.Hook, servers: []const config.McpServer, lsp_lines: []const []const u8) [64]u8 {
     var h = Sha256.init(.{});
     str(&h, version_tag);
     int(&h, list.len);
@@ -40,6 +43,10 @@ pub fn fingerprint(list: []const config.Hook, servers: []const config.McpServer)
             .remote => |r| str(&h, r.url),
         }
     };
+    if (lsp_lines.len > 0) {
+        int(&h, lsp_lines.len);
+        for (lsp_lines) |l| str(&h, l);
+    }
     var digest: [Sha256.digest_length]u8 = undefined;
     h.final(&digest);
     return std.fmt.bytesToHex(digest, .lower);
@@ -76,7 +83,7 @@ fn printOf(files: []const [2][]const u8) ![64]u8 {
     defer l.deinit();
     // Only skipped servers may be warned about (M3a R6 counts none of them).
     for (l.warnings) |w| try std.testing.expect(std.mem.indexOf(u8, w, "is skipped") != null);
-    return fingerprint(l.project_hooks, l.project_mcp);
+    return fingerprint(l.project_hooks, l.project_mcp, &.{});
 }
 
 test "R5: layout, comments, key order and the file split keep the fingerprint; any change of a hook changes it" {
@@ -101,7 +108,7 @@ test "R5: layout, comments, key order and the file split keep the fingerprint; a
         try std.testing.expect(!std.mem.eql(u8, &base, &try printOf(&.{.{ "repo/cx.jsonc", other }})));
     }
     // No hooks have a fingerprint too, and it is not that of any list.
-    try std.testing.expect(!std.mem.eql(u8, &base, &fingerprint(&.{}, &.{})));
+    try std.testing.expect(!std.mem.eql(u8, &base, &fingerprint(&.{}, &.{}, &.{})));
     for (base) |c| try std.testing.expect(std.ascii.isDigit(c) or (c >= 'a' and c <= 'f'));
 }
 
@@ -129,5 +136,30 @@ test "M3a R6: servers count by name, type, command, env, cwd and url; not by tim
     int(&old, 0);
     var digest: [Sha256.digest_length]u8 = undefined;
     old.final(&digest);
-    try std.testing.expect(!std.mem.eql(u8, &std.fmt.bytesToHex(digest, .lower), &fingerprint(&.{}, &.{})));
+    try std.testing.expect(!std.mem.eql(u8, &std.fmt.bytesToHex(digest, .lower), &fingerprint(&.{}, &.{}, &.{})));
+}
+
+test "M4a R7: without language servers the print is M3a's, byte for byte; each line counts, in order" {
+    // M3a's canonical form for no hooks and no servers.
+    var old = Sha256.init(.{});
+    str(&old, version_tag);
+    int(&old, 0);
+    int(&old, 0);
+    var digest: [Sha256.digest_length]u8 = undefined;
+    old.final(&digest);
+    try std.testing.expectEqualStrings(&std.fmt.bytesToHex(digest, .lower), &fingerprint(&.{}, &.{}, &.{}));
+    const one = [_][]const u8{"LSP zls: /usr/bin/zls"};
+    const base = fingerprint(&.{}, &.{}, &one);
+    try std.testing.expect(!std.mem.eql(u8, &base, &fingerprint(&.{}, &.{}, &.{})));
+    for ([_][]const []const u8{
+        &.{"LSP zls: /opt/bin/zls"},
+        &.{"LSP zls: /usr/bin/zls --x"},
+        &.{ "LSP zls: /usr/bin/zls", "LSP gopls: /usr/bin/gopls" },
+        &.{ "LSP gopls: /usr/bin/gopls", "LSP zls: /usr/bin/zls" },
+    }) |lines| try std.testing.expect(!std.mem.eql(u8, &base, &fingerprint(&.{}, &.{}, lines)));
+    const two_a = fingerprint(&.{}, &.{}, &.{ "LSP a: /x", "LSP b: /y" });
+    const two_b = fingerprint(&.{}, &.{}, &.{ "LSP b: /y", "LSP a: /x" });
+    try std.testing.expect(!std.mem.eql(u8, &two_a, &two_b));
+    // Length prefixes: moving text between lines changes the print.
+    try std.testing.expect(!std.mem.eql(u8, &fingerprint(&.{}, &.{}, &.{ "ab", "c" }), &fingerprint(&.{}, &.{}, &.{ "a", "bc" })));
 }
