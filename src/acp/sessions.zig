@@ -137,6 +137,8 @@ pub const Sessions = struct {
     why_buf: [256]u8 = undefined,
     /// Why the last call failed, for the error reply.
     why: []const u8 = "",
+    /// How many `catalog` sweeps ran: a test counts them (I1).
+    sweeps: u32 = 0,
 
     pub fn init(o: Options) Sessions {
         return .{ .o = o };
@@ -405,14 +407,13 @@ pub const Sessions = struct {
         return s;
     }
 
-    /// R9: the current model, then the built-in models of providers with a credential, then the
-    /// models of the providers the config names. Each once. Credential checks may read the
-    /// Keychain: once per provider.
-    pub fn models(x: *Sessions, a: std.mem.Allocator, s: *AcpSession) error{ OutOfMemory, Canceled }![]const []const u8 {
-        _ = x;
+    /// R9: the built-in models of providers with a credential, then the models of the providers
+    /// the config names. Each once. Credential checks may read the Keychain (a `security`
+    /// process on macOS): once per provider, so a handler sweeps once and reuses the list.
+    pub fn catalog(x: *Sessions, a: std.mem.Allocator, s: *AcpSession) error{ OutOfMemory, Canceled }![]const []const u8 {
+        x.sweeps += 1;
         const rt = s.rt();
         var out: std.ArrayList([]const u8) = .empty;
-        try out.append(a, s.model);
         var checked: std.StringHashMapUnmanaged(bool) = .empty;
         for (gateway.models.table) |m| {
             const ref = try std.fmt.allocPrint(a, "{s}/{s}", .{ m.provider, m.id });
@@ -425,6 +426,19 @@ pub const Sessions = struct {
             try appendNew(a, &out, try std.fmt.allocPrint(a, "{s}/{s}", .{ e.key_ptr.*, m }));
         };
         return out.items;
+    }
+
+    /// R9: the model list: `current`, then `cat` (from `catalog`) without it.
+    pub fn withCurrent(a: std.mem.Allocator, current: []const u8, cat: []const []const u8) error{OutOfMemory}![]const []const u8 {
+        var out: std.ArrayList([]const u8) = .empty;
+        try out.append(a, current);
+        for (cat) |m| try appendNew(a, &out, m);
+        return out.items;
+    }
+
+    /// R9: `s`'s model list, with a sweep of its own.
+    pub fn models(x: *Sessions, a: std.mem.Allocator, s: *AcpSession) error{ OutOfMemory, Canceled }![]const []const u8 {
+        return withCurrent(a, s.model, try x.catalog(a, s));
     }
 
     fn appendNew(a: std.mem.Allocator, out: *std.ArrayList([]const u8), ref: []const u8) error{OutOfMemory}!void {

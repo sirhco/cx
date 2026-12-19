@@ -205,8 +205,10 @@ pub const Server = struct {
         try x.out.failure(a, id_json, c, text);
     }
 
-    fn choices(x: *Server, a: std.mem.Allocator, s: *sessions.AcpSession) HandleError!wire.Choices {
-        return .{ .mode = s.modeName(), .model = s.model, .models = try x.sessions.models(a, s) };
+    /// R9: `cat` is the handler's one `catalog` sweep: credential checks may read the Keychain,
+    /// and the server mutex is held.
+    fn choices(a: std.mem.Allocator, s: *sessions.AcpSession, cat: []const []const u8) HandleError!wire.Choices {
+        return .{ .mode = s.modeName(), .model = s.model, .models = try sessions.Sessions.withCurrent(a, s.model, cat) };
     }
 
     fn sendUpdate(x: *Server, a: std.mem.Allocator, s: *sessions.AcpSession, u: anytype) HandleError!void {
@@ -230,7 +232,7 @@ pub const Server = struct {
         defer x.mutex.unlock(x.io);
         const s = x.sessions.create(p.cwd) catch |e| return x.sessionFailure(a, r.id_json, e);
         x.warnServers(p.mcp_servers);
-        try x.out.result(a, r.id_json, try wire.newResult(a, s.id(), try x.choices(a, s)));
+        try x.out.result(a, r.id_json, try wire.newResult(a, s.id(), try choices(a, s, try x.sessions.catalog(a, s))));
         try x.sendCommands(a, s);
     }
 
@@ -242,7 +244,7 @@ pub const Server = struct {
         const s = x.sessions.load(p.session_id, p.cwd) catch |e| return x.sessionFailure(a, r.id_json, e);
         x.warnServers(p.mcp_servers);
         try replay.send(&x.out, a, s.id(), s.conv.history.items, s.cwd);
-        try x.out.result(a, r.id_json, try wire.loadResult(a, try x.choices(a, s)));
+        try x.out.result(a, r.id_json, try wire.loadResult(a, try choices(a, s, try x.sessions.catalog(a, s))));
         try x.sendCommands(a, s);
     }
 
@@ -317,11 +319,11 @@ pub const Server = struct {
     }
 
     /// R8: the mode, its updates, and the meta (now, or at the turn's end).
-    fn applyMode(x: *Server, a: std.mem.Allocator, s: *sessions.AcpSession, mode: permissions.Mode) HandleError!void {
+    fn applyMode(x: *Server, a: std.mem.Allocator, s: *sessions.AcpSession, mode: permissions.Mode, cat: []const []const u8) HandleError!void {
         s.setMode(mode);
         x.record(s, null, mode.name());
         try x.sendUpdate(a, s, wire.ModeUpdate{ .currentModeId = mode.name() });
-        try x.sendUpdate(a, s, wire.ConfigUpdate{ .configOptions = try wire.configOptions(a, try x.choices(a, s)) });
+        try x.sendUpdate(a, s, wire.ConfigUpdate{ .configOptions = try wire.configOptions(a, try choices(a, s, cat)) });
     }
 
     /// R8, R9: an idle session's meta is written now; a busy one's at its turn's end.
@@ -343,7 +345,7 @@ pub const Server = struct {
         x.mutex.lockUncancelable(x.io);
         defer x.mutex.unlock(x.io);
         const s = x.sessions.find(p.session_id) orelse return x.out.failure(a, r.id_json, jsonrpc.resource_not_found, "session not found");
-        try x.applyMode(a, s, mode);
+        try x.applyMode(a, s, mode, try x.sessions.catalog(a, s));
         try x.out.result(a, r.id_json, "{}");
     }
 
@@ -353,19 +355,22 @@ pub const Server = struct {
         x.mutex.lockUncancelable(x.io);
         defer x.mutex.unlock(x.io);
         const s = x.sessions.find(p.session_id) orelse return x.out.failure(a, r.id_json, jsonrpc.resource_not_found, "session not found");
-        if (std.mem.eql(u8, p.config_id, "mode")) {
-            const mode = permissions.Mode.parse(p.value) orelse return x.out.failure(a, r.id_json, jsonrpc.invalid_params, "unknown mode");
-            try x.applyMode(a, s, mode);
-        } else if (std.mem.eql(u8, p.config_id, "model")) {
-            const list = try x.sessions.models(a, s);
-            for (list) |m| {
+        const is_mode = std.mem.eql(u8, p.config_id, "mode");
+        if (!is_mode and !std.mem.eql(u8, p.config_id, "model")) return x.out.failure(a, r.id_json, jsonrpc.invalid_params, "unknown config option");
+        const mode = if (is_mode) permissions.Mode.parse(p.value) orelse return x.out.failure(a, r.id_json, jsonrpc.invalid_params, "unknown mode") else null;
+        // I1: one sweep for the check, the update and the reply.
+        const cat = try x.sessions.catalog(a, s);
+        if (mode) |m| {
+            try x.applyMode(a, s, m, cat);
+        } else {
+            for (try sessions.Sessions.withCurrent(a, s.model, cat)) |m| {
                 if (std.mem.eql(u8, m, p.value)) break;
             } else return x.out.failure(a, r.id_json, jsonrpc.invalid_params, "unknown model");
             try s.setModel(p.value);
             x.record(s, s.model, null);
-            try x.sendUpdate(a, s, wire.ConfigUpdate{ .configOptions = try wire.configOptions(a, try x.choices(a, s)) });
-        } else return x.out.failure(a, r.id_json, jsonrpc.invalid_params, "unknown config option");
-        try x.out.result(a, r.id_json, try wire.configResult(a, try x.choices(a, s)));
+            try x.sendUpdate(a, s, wire.ConfigUpdate{ .configOptions = try wire.configOptions(a, try choices(a, s, cat)) });
+        }
+        try x.out.result(a, r.id_json, try wire.configResult(a, try choices(a, s, cat)));
     }
 
     // ------------------------------------------------------------ the drain task
@@ -703,4 +708,82 @@ test "M3c R14: when stdout fails, serve ends with 1" {
     defer err.deinit();
     var in: std.Io.Reader = .fixed("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}\n{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"initialize\",\"params\":{}}\n");
     try T.expectEqual(@as(u8, 1), serve(T.allocator, T.io, &env, &in, &out, &err.writer, .{ .version = "1" }));
+}
+
+/// A server over a temporary home and a project `p` (a git root), fed lines by hand.
+const Live = struct {
+    tmp: std.testing.TmpDir,
+    base: [:0]u8,
+    env: std.process.Environ.Map,
+    out: std.Io.Writer.Allocating,
+    err: std.Io.Writer.Allocating,
+    x: *Server,
+
+    fn init(l: *Live) !void {
+        l.tmp = std.testing.tmpDir(.{});
+        try l.tmp.dir.createDirPath(T.io, "home/.cx");
+        try l.tmp.dir.createDirPath(T.io, "p/.git");
+        try l.tmp.dir.writeFile(T.io, .{ .sub_path = "home/.cx/config.jsonc", .data = "{\"model\":\"fake/m\",\"provider\":{\"fake\":{\"models\":[\"m\",\"n\"]}}}" });
+        l.base = try l.tmp.dir.realPathFileAlloc(T.io, ".", T.allocator);
+        l.env = .init(T.allocator);
+        var buf: [4096]u8 = undefined;
+        try l.env.put("HOME", try std.fmt.bufPrint(&buf, "{s}/home", .{l.base}));
+        try l.env.put("CX_HOME", try std.fmt.bufPrint(&buf, "{s}/home/.cx", .{l.base}));
+        try l.env.put("CX_NO_KEYCHAIN", "1");
+        try l.env.put("PATH", "/usr/bin:/bin");
+        l.out = .init(T.allocator);
+        l.err = .init(T.allocator);
+        l.x = try T.allocator.create(Server);
+        l.x.init(T.allocator, T.io, &l.env, &l.out.writer, &l.err.writer, .{ .version = "1" });
+        try l.x.handleLine("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":1}}");
+    }
+    fn deinit(l: *Live) void {
+        l.x.deinit();
+        T.allocator.destroy(l.x);
+        l.out.deinit();
+        l.err.deinit();
+        l.env.deinit();
+        T.allocator.free(l.base);
+        l.tmp.cleanup();
+    }
+    fn send(l: *Live, comptime fmt: []const u8, args: anytype) !void {
+        var buf: [1024]u8 = undefined;
+        try l.x.handleLine(try std.fmt.bufPrint(&buf, fmt, args));
+    }
+    /// A new session in `p`.
+    fn open(l: *Live) !*sessions.AcpSession {
+        try l.send("{{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"session/new\",\"params\":{{\"cwd\":\"{s}/p\",\"mcpServers\":[]}}}}", .{l.base});
+        return l.x.sessions.open.items[l.x.sessions.open.items.len - 1];
+    }
+    /// The last line written, parsed.
+    fn last(l: *Live, a: std.mem.Allocator) !std.json.ObjectMap {
+        const all = std.mem.trimEnd(u8, l.out.written(), "\n");
+        const at = if (std.mem.lastIndexOfScalar(u8, all, '\n')) |i| i + 1 else 0;
+        return (try std.json.parseFromSliceLeaky(std.json.Value, a, all[at..], .{})).object;
+    }
+};
+
+test "M3c R9 (I1): new, set_mode and set_config_option each check the credentials once" {
+    var l: Live = undefined;
+    try l.init();
+    defer l.deinit();
+    var arena = std.heap.ArenaAllocator.init(T.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const s = try l.open();
+    try T.expectEqual(@as(u32, 1), l.x.sessions.sweeps);
+    try l.send("{{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"session/set_config_option\",\"params\":{{\"sessionId\":\"{s}\",\"configId\":\"model\",\"value\":\"fake/n\"}}}}", .{s.id()});
+    try T.expectEqual(@as(u32, 2), l.x.sessions.sweeps);
+    const got = (try l.last(a)).get("result").?.object.get("configOptions").?.array.items[1].object;
+    try T.expectEqualStrings("fake/n", got.get("currentValue").?.string);
+    try T.expectEqualStrings("fake/n", got.get("options").?.array.items[0].object.get("value").?.string);
+    try l.send("{{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"session/set_mode\",\"params\":{{\"sessionId\":\"{s}\",\"modeId\":\"auto\"}}}}", .{s.id()});
+    try T.expectEqual(@as(u32, 3), l.x.sessions.sweeps);
+    try l.send("{{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"session/set_config_option\",\"params\":{{\"sessionId\":\"{s}\",\"configId\":\"mode\",\"value\":\"ask\"}}}}", .{s.id()});
+    try T.expectEqual(@as(u32, 4), l.x.sessions.sweeps);
+    // Refused before any sweep.
+    try l.send("{{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"session/set_config_option\",\"params\":{{\"sessionId\":\"{s}\",\"configId\":\"color\",\"value\":\"red\"}}}}", .{s.id()});
+    try l.send("{{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"session/set_config_option\",\"params\":{{\"sessionId\":\"{s}\",\"configId\":\"mode\",\"value\":\"yolo\"}}}}", .{s.id()});
+    try T.expectEqual(@as(u32, 4), l.x.sessions.sweeps);
+    try T.expectEqual(jsonrpc.invalid_params, code(try l.last(a)));
 }
