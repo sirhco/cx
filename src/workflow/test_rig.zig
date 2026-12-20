@@ -100,10 +100,11 @@ pub const Rig = struct {
         return r.repo.arena.allocator();
     }
 
-    /// `workflow.run` of the plan text with the stem `plan`; its exit code.
+    /// `workflow.run` of the plan text with the stem `plan`; its exit code. `tdd` reads the plan
+    /// as the command does, a file without headings as one task (M4b-2 R2).
     pub fn run(r: *Rig, engine: workflow.Engine, plan_text: []const u8) !u8 {
         var problem: plan_file.Problem = .{};
-        const plan = try plan_file.parse(r.a(), plan_text, &problem);
+        const plan = if (engine == .tdd) try plan_file.parseWhole(r.a(), plan_text, "plan", &problem) else try plan_file.parse(r.a(), plan_text, &problem);
         return (try workflow.run(&r.ctx, engine, plan, .{ .stem = "plan", .no_check = r.ctx.check == null, .out = &r.out.writer })).code;
     }
 

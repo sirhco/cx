@@ -1,6 +1,7 @@
-//! Workflows (M4b-1): `cx workflow plan|sdd <plan.md>` carries out a markdown plan task by task
-//! on a branch and worktree of its own. Agent turns do the work; cx checks, commits, reviews
-//! (`sdd`) and merges (`sdd`). `cli` calls `run`; nothing else imports this module.
+//! Workflows (M4b-1, M4b-2): `cx workflow plan|sdd|tdd <plan.md>` carries out a markdown plan
+//! task by task on a branch and worktree of its own. Agent turns do the work; cx checks, commits,
+//! reviews (`sdd`), judges a failing test first (`tdd`) and merges (`sdd`). `cli` calls `run`;
+//! nothing else imports this module.
 const std = @import("std");
 const vcs = @import("../vcs/vcs.zig");
 const shared = @import("../shared/shared.zig");
@@ -14,11 +15,12 @@ pub const plan_engine = @import("plan_engine.zig");
 pub const sdd_engine = @import("sdd_engine.zig");
 pub const red_diff = @import("red_diff.zig");
 pub const tdd_steps = @import("tdd_steps.zig");
+pub const tdd_engine = @import("tdd_engine.zig");
 pub const Task = plan_file.Task;
 pub const Plan = plan_file.Plan;
 pub const Status = report.Status;
 
-pub const Engine = enum { plan, sdd };
+pub const Engine = enum { plan, sdd, tdd };
 
 /// R6: so that `wf-<stem>-t64` fits in a worktree name's 40 bytes.
 pub const max_stem_bytes = 33;
@@ -53,8 +55,8 @@ pub const Outcome = struct { code: u8 };
 /// R6: once, when the user's checkout has changes.
 pub const dirty_text = "your checkout has changes that are not committed: they are not part of the run, which starts from HEAD";
 
-/// R6, R15–R21: makes the workflow tree `wf-<stem>` on `cx/wf-<stem>` from `HEAD`, runs the
-/// engine, and prints the table. The command has refused what R5 refuses before this.
+/// R6, R15–R21 and M4b-2 R5: makes the workflow tree `wf-<stem>` on `cx/wf-<stem>` from `HEAD`,
+/// runs the engine, and prints the table. The command has refused what R5 refuses before this.
 pub fn run(c: *steps.Ctx, engine: Engine, plan: Plan, opts: Options) error{ OutOfMemory, Canceled }!Outcome {
     var arena = std.heap.ArenaAllocator.init(c.gpa);
     defer arena.deinit();
@@ -85,9 +87,11 @@ pub fn run(c: *steps.Ctx, engine: Engine, plan: Plan, opts: Options) error{ OutO
     defer c.gpa.free(runs);
     for (plan.tasks, runs) |t, *r| r.* = .{ .number = t.number, .title = t.title };
     var ending: sdd_engine.Ending = .{};
+    var baseline_failed = false;
     switch (engine) {
         .plan => try plan_engine.run(c, plan, tree, runs),
         .sdd => ending = try sdd_engine.run(c, a, &w, plan, tree, opts.stem, runs),
+        .tdd => baseline_failed = (try tdd_engine.run(c, plan, tree, runs)).baseline_failed,
     }
     report.writeTable(opts.out, .{
         .engine = @tagName(engine),
@@ -95,10 +99,11 @@ pub fn run(c: *steps.Ctx, engine: Engine, plan: Plan, opts: Options) error{ OutO
         .path = made.path,
         .session = c.session_id,
         .no_check = opts.no_check,
+        .baseline_failed = baseline_failed,
     }, runs, ending.merged_check_failed, ending.kept) catch {};
     opts.out.flush() catch {};
     // R20: a cancel after the last task or merge still exits 1.
-    return .{ .code = report.exitCode(runs, ending.merged_check_failed or ending.setup_failed or c.cancelled()) };
+    return .{ .code = report.exitCode(runs, ending.merged_check_failed or ending.setup_failed or baseline_failed or c.cancelled()) };
 }
 
 fn visible(a: std.mem.Allocator, bytes: []const u8) error{OutOfMemory}![]const u8 {
@@ -151,4 +156,6 @@ test {
     _ = @import("red_diff.zig");
     _ = @import("tdd_steps.zig");
     _ = @import("tdd_test.zig");
+    _ = @import("tdd_engine.zig");
+    _ = @import("tdd_run_test.zig");
 }
