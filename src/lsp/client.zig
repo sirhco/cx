@@ -140,7 +140,7 @@ pub const Client = struct {
             .stdout = .pipe,
             .stderr = .ignore,
             .pgid = 0,
-        });
+        }, .{});
         const now = nowMs(io);
         c.* = .{
             .gpa = gpa,

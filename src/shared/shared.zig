@@ -27,6 +27,8 @@ test {
     _ = @import("net_test.zig");
     _ = @import("deadlines.zig");
     _ = @import("process.zig");
+    _ = @import("spawn.zig");
+    _ = @import("spawn_test.zig");
     _ = @import("sanitize.zig");
     _ = @import("regular_file.zig");
     _ = @import("wildmatch.zig");

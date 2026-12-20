@@ -22,6 +22,7 @@ const Io = std.Io;
 const File = Io.File;
 const Child = std.process.Child;
 const Tail = @import("tail.zig").Tail;
+const session = @import("spawn.zig");
 
 /// Which bytes `run` keeps of an output longer than `max_output_bytes` (M4b-1 R13).
 pub const Keep = enum {
@@ -46,6 +47,9 @@ pub const RunOptions = struct {
     linger_ms: u64 = 200,
     /// Written to the child's stdin, which is then closed. Max 64 KiB.
     stdin_bytes: ?[]const u8 = null,
+    /// C1 R6: start the command in a session of its own, with no controlling terminal
+    /// (`Command.Extra.new_session`). For the commands the model runs.
+    new_session: bool = false,
 };
 
 pub const RunResult = struct {
@@ -155,8 +159,15 @@ pub const Command = struct {
     pid: posix.pid_t,
     group: *std.atomic.Value(posix.pid_t),
 
+    /// C1 R6: how a command starts, beyond `std.process.SpawnOptions`.
+    pub const Extra = struct {
+        /// In a session of its own (`setsid`, `spawn.zig`): it has no controlling terminal, and
+        /// its pid is its group's and its session's id. Else `std.process.spawn` starts it.
+        new_session: bool = false,
+    };
+
     /// `options.pgid` must be 0.
-    pub fn spawn(io: Io, options: std.process.SpawnOptions) !Command {
+    pub fn spawn(io: Io, options: std.process.SpawnOptions, extra: Extra) !Command {
         std.debug.assert(options.pgid.? == 0);
         const group = for (groups[0..@min(table_limit, max_groups)]) |*g| {
             if (g.cmpxchgStrong(free, reserved, .seq_cst, .monotonic) == null) break g;
@@ -165,7 +176,7 @@ pub const Command = struct {
         _ = starting.fetchAdd(1, .seq_cst);
         defer started();
         if (closing.load(.seq_cst)) return error.Closing;
-        const child = try std.process.spawn(io, options);
+        const child = if (extra.new_session) try session.spawn(io, options) else try std.process.spawn(io, options);
         if (builtin.is_test) if (test_started) |f| f(child.id.?);
         group.store(child.id.?, .seq_cst);
         return .{ .child = child, .pid = child.id.?, .group = group };
@@ -464,7 +475,7 @@ fn runLimited(gpa: std.mem.Allocator, io: Io, opts: RunOptions, limits: Limits) 
         .stdout = .pipe,
         .stderr = .pipe,
         .pgid = 0,
-    });
+    }, .{ .new_session = opts.new_session });
     const child = &cmd.child;
     // Own the pipe ends: `wait` would close them under in-flight reads.
     const stdin_file = child.stdin;
@@ -1125,7 +1136,7 @@ const EndTest = struct {
         ended.set(ended.load() + 1);
     }
     fn begin(io: Io) !Command {
-        const c = try Command.spawn(io, .{ .argv = &.{ "/bin/sh", "-c", "trap '' TERM HUP INT; sleep 30 & wait" }, .pgid = 0 });
+        const c = try Command.spawn(io, .{ .argv = &.{ "/bin/sh", "-c", "trap '' TERM HUP INT; sleep 30 & wait" }, .pgid = 0 }, .{});
         group.set(@intCast(c.pid));
         return c;
     }
@@ -1173,7 +1184,7 @@ const EndTest = struct {
         const S = struct {
             fn go(io: Io) void {
                 while (true) {
-                    const c = Command.spawn(io, .{ .argv = &.{ "/bin/sleep", "30" }, .pgid = 0 }) catch continue;
+                    const c = Command.spawn(io, .{ .argv = &.{ "/bin/sleep", "30" }, .pgid = 0 }, .{}) catch continue;
                     group.set(@intCast(c.pid));
                 }
             }
@@ -1229,7 +1240,7 @@ test "SIGKILL to a group that forks all the time leaves none of its processes be
     const io = std.testing.io;
     // On macOS one SIGKILL missed a child now and then that was being forked at that moment.
     for (0..60) |_| {
-        var c = try Command.spawn(io, .{ .argv = &.{ "/bin/sh", "-c", "while :; do sleep 60 & done" }, .pgid = 0 });
+        var c = try Command.spawn(io, .{ .argv = &.{ "/bin/sh", "-c", "while :; do sleep 60 & done" }, .pgid = 0 }, .{});
         try io.sleep(.fromMilliseconds(5), .awake);
         c.signal(.KILL);
         try std.testing.expectEqual(Child.Term{ .signal = .KILL }, c.waitExit());
@@ -1250,21 +1261,21 @@ test "a full table refuses a command, and a reaped one leaves it without its gro
         c.signal(.KILL);
         c.reap(io);
     };
-    while (n < limit) : (n += 1) cmds[n] = try Command.spawn(io, .{ .argv = &.{ "/bin/sleep", "30" }, .pgid = 0 });
+    while (n < limit) : (n += 1) cmds[n] = try Command.spawn(io, .{ .argv = &.{ "/bin/sleep", "30" }, .pgid = 0 }, .{});
     const more: std.process.SpawnOptions = .{ .argv = &.{ "/bin/sh", "-c", "exit 7" }, .pgid = 0 };
-    try std.testing.expectError(error.TooManyCommands, Command.spawn(io, more));
+    try std.testing.expectError(error.TooManyCommands, Command.spawn(io, more, .{}));
     n -= 1;
     cmds[n].signal(.KILL);
     try std.testing.expectEqual(Child.Term{ .signal = .KILL }, cmds[n].waitExit());
     cmds[n].reap(io);
-    var c = try Command.spawn(io, more);
+    var c = try Command.spawn(io, more, .{});
     try std.testing.expectEqual(Child.Term{ .exited = 7 }, c.waitExit());
     // It has exited, but its id is not free yet.
     try posix.kill(c.pid, @fromBackingInt(@intCast(0)));
     c.reap(io);
     try std.testing.expectError(error.ProcessNotFound, posix.kill(c.pid, @fromBackingInt(@intCast(0))));
     // Its place in the table may have another group by now.
-    var next = try Command.spawn(io, .{ .argv = &.{ "/bin/sleep", "30" }, .pgid = 0 });
+    var next = try Command.spawn(io, .{ .argv = &.{ "/bin/sleep", "30" }, .pgid = 0 }, .{});
     c.signal(.KILL);
     try io.sleep(.fromMilliseconds(50), .awake);
     try posix.kill(next.pid, @fromBackingInt(@intCast(0)));

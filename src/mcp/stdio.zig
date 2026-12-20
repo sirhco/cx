@@ -80,7 +80,7 @@ pub const Stdio = struct {
             .stdout = .pipe,
             .stderr = .pipe,
             .pgid = 0,
-        });
+        }, .{});
         self.* = .{ .gpa = gpa, .io = io, .cmd = cmd, .stdin = cmd.child.stdin.?, .stdout = cmd.child.stdout.?, .stderr = cmd.child.stderr.?, .sink = sink, .deadline = opts.deadline };
         self.cmd.child.stdin = null;
         self.cmd.child.stdout = null;

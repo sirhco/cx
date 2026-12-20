@@ -264,7 +264,7 @@ pub const ShellJobs = struct {
             .stdout = .{ .file = pipe_w },
             .stderr = .{ .file = pipe_w },
             .pgid = 0,
-        });
+        }, .{});
         pipe_w.close(io);
         var cmd = try spawned;
 
