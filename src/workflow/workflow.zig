@@ -13,6 +13,7 @@ pub const steps = @import("steps.zig");
 pub const plan_engine = @import("plan_engine.zig");
 pub const sdd_engine = @import("sdd_engine.zig");
 pub const red_diff = @import("red_diff.zig");
+pub const tdd_steps = @import("tdd_steps.zig");
 pub const Task = plan_file.Task;
 pub const Plan = plan_file.Plan;
 pub const Status = report.Status;
@@ -148,4 +149,6 @@ test {
     _ = @import("plan_test.zig");
     _ = @import("sdd_test.zig");
     _ = @import("red_diff.zig");
+    _ = @import("tdd_steps.zig");
+    _ = @import("tdd_test.zig");
 }

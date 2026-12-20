@@ -36,6 +36,8 @@ pub const Rig = struct {
     ctx: steps.Ctx,
     tools_arena: std.heap.ArenaAllocator,
     canceller: ?std.Io.Future(void) = null,
+    /// `cancelAt`'s writer under the report.
+    cancel_on: CancelOn = undefined,
 
     pub fn init(o: Options) !*Rig {
         const gpa = std.testing.allocator;
@@ -149,6 +151,36 @@ pub const Rig = struct {
     pub fn waitFor(r: *Rig, names: []const []const u8) !void {
         if (!waitAll(r.repo.tmp.dir, names)) return error.Timeout;
     }
+
+    /// Sets the runtime's cancel flag, as SIGINT would, the moment stderr holds `line`: the
+    /// cancel lands right after that progress line, before the next step (M4b-2 R13, R18).
+    pub fn cancelAt(r: *Rig, line: []const u8) void {
+        r.cancel_on = .{ .to = &r.err, .line = line, .flag = &r.rt.cancel };
+        r.rep.err = &r.cancel_on.writer;
+    }
+
+    /// M4b-2: the run's check: a script whose k-th run is `pattern[k-1]`: `p` passes, `f` fails
+    /// with `FAIL: run k: greet is not defined`, `t` sleeps 30 s (for a timeout), `c` makes
+    /// `checking` in the temp folder and sleeps 30 s (for a cancel); past the end it fails. Its
+    /// counter is in the temp folder, outside the repository, so `git add -A` never stages it.
+    pub fn checkSequence(r: *Rig, pattern: []const u8) !void {
+        const ar = r.a();
+        const base = r.repo.base;
+        const script = try std.fmt.allocPrint(ar,
+            \\n=$(cat '{s}/check.count' 2>/dev/null || echo 0)
+            \\n=$((n + 1))
+            \\echo "$n" > '{s}/check.count'
+            \\case "$(printf '%s' '{s}' | cut -c "$n")" in
+            \\p) echo "run $n: ok"; exit 0 ;;
+            \\t) sleep 30; exit 1 ;;
+            \\c) touch '{s}/checking'; sleep 30; exit 1 ;;
+            \\*) echo "FAIL: run $n: greet is not defined"; exit 1 ;;
+            \\esac
+            \\
+        , .{ base, base, pattern, base });
+        try r.repo.tmp.dir.writeFile(std.testing.io, .{ .sub_path = "check.sh", .data = script });
+        r.ctx.check = try std.fmt.allocPrint(ar, "/bin/sh '{s}/check.sh'", .{base});
+    }
 };
 
 /// A writer onto `to` whose every write is a `std.Io` cancellation point, as a write to stderr
@@ -162,6 +194,21 @@ pub const CancelPoint = struct {
         const p: *CancelPoint = @alignCast(@fieldParentPtr("writer", w));
         p.io.checkCancel() catch return error.WriteFailed;
         return p.to.writeSplat(data, splat);
+    }
+};
+
+/// A writer onto `to` that sets `flag` once `to` holds `line` (`Rig.cancelAt`).
+pub const CancelOn = struct {
+    to: *std.Io.Writer.Allocating,
+    line: []const u8,
+    flag: *std.atomic.Value(bool),
+    writer: std.Io.Writer = .{ .vtable = &.{ .drain = drain }, .buffer = &.{} },
+
+    fn drain(w: *std.Io.Writer, data: []const []const u8, splat: usize) std.Io.Writer.Error!usize {
+        const p: *CancelOn = @alignCast(@fieldParentPtr("writer", w));
+        const n = try p.to.writer.writeSplat(data, splat);
+        if (std.mem.indexOf(u8, p.to.written(), p.line) != null) p.flag.store(true, .release);
+        return n;
     }
 };
 
