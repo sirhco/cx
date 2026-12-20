@@ -307,4 +307,5 @@ test {
     _ = @import("worktrees.zig");
     _ = @import("acp.zig");
     _ = @import("lsp.zig");
+    _ = @import("workflows.zig");
 }

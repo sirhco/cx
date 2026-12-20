@@ -1,0 +1,156 @@
+//! M4b-1 on the built binary: `cx workflow` in a real temp repository with the fake provider.
+//! Git's settings are isolated (`gitRepo`), and the repository has its own identity, because
+//! cx's git never sees `GIT_AUTHOR_*`.
+const std = @import("std");
+const H = @import("harness.zig");
+const worktrees = @import("worktrees.zig");
+const mcp = @import("mcp.zig");
+
+const expect = std.testing.expect;
+const io = std.testing.io;
+
+fn contains(hay: []const u8, needle: []const u8) bool {
+    return std.mem.indexOf(u8, hay, needle) != null;
+}
+
+/// `gitRepo`, and the identity in the repository's config.
+fn repo(p: *H.Project) !void {
+    try worktrees.gitRepo(p);
+    const r = try p.runRaw(&.{ "/bin/sh", "-c", "git config user.name a && git config user.email a@example.invalid" });
+    try std.testing.expectEqual(@as(u8, 0), r.code);
+}
+
+fn sh(p: *H.Project, line: []const u8) ![]const u8 {
+    const r = try p.runRaw(&.{ "/bin/sh", "-c", line });
+    if (r.code != 0) std.debug.print("{s}\n{s}{s}", .{ line, r.stdout, r.stderr });
+    try std.testing.expectEqual(@as(u8, 0), r.code);
+    return r.stdout;
+}
+
+const three = "# Fixture\n### Task 1: One\nWrite one.\n### Task 2: Two\nWrite two.\n### Task 3: Three\nWrite three.\n";
+
+test "M4b-1 R1, R4: cx workflow sdd fixture.md --dry-run lists 3 tasks; no model, session or worktree" {
+    const p = try H.Project.init("");
+    defer p.deinit();
+    try repo(p);
+    try p.writeFile("fixture.md", three);
+    const r = try p.run(&.{ "workflow", "sdd", "fixture.md", "--dry-run", "--check", "true" }, null);
+    try std.testing.expectEqual(@as(u8, 0), r.code);
+    try std.testing.expectEqualStrings(
+        "task 1: One (1 line): Write one.\ntask 2: Two (1 line): Write two.\ntask 3: Three (1 line): Write three.\ncheck: true (from --check)\n",
+        r.stdout,
+    );
+    try std.testing.expectEqualStrings("", r.stderr);
+    try expect(!try p.fileExists(".worktrees"));
+    try std.testing.expectError(error.FileNotFound, p.tmp.dir.access(io, "fake.log", .{}));
+    try std.testing.expectError(error.FileNotFound, p.tmp.dir.access(io, "home/sessions", .{}));
+}
+
+test "M4b-1 R1: tdd is not available yet; --help lists cx workflow" {
+    const p = try H.Project.init("");
+    defer p.deinit();
+    const r = try p.run(&.{ "workflow", "tdd", "x.md" }, null);
+    try std.testing.expectEqual(@as(u8, 2), r.code);
+    try std.testing.expectEqualStrings("cx: cx workflow tdd is not available yet\n", r.stderr);
+    const u = try p.run(&.{ "workflow", "plan", "x.md", "--check", "a", "--no-check" }, null);
+    try std.testing.expectEqual(@as(u8, 2), u.code);
+    try expect(contains(u.stderr, "usage: cx workflow plan|sdd <file>"));
+    try expect(contains((try p.run(&.{"--help"}, null)).stdout, "cx workflow plan|sdd <file>"));
+}
+
+test "M4b-1 R5: outside a repository the run is refused with exit 2" {
+    const p = try H.Project.init("");
+    defer p.deinit();
+    const a = p.arena.allocator();
+    // The test's temporary folder is inside this repository's checkout, so this one is in /tmp.
+    var rnd: [8]u8 = undefined;
+    io.random(&rnd);
+    const name = try std.fmt.allocPrint(a, "cx-workflow-e2e-{x}", .{rnd});
+    var sys_tmp = std.Io.Dir.openDirAbsolute(io, "/tmp", .{}) catch return error.SkipZigTest;
+    defer sys_tmp.close(io);
+    try sys_tmp.createDirPath(io, name);
+    defer sys_tmp.deleteTree(io, name) catch {};
+    const dir = try sys_tmp.realPathFileAlloc(io, name, a);
+    var probe: []const u8 = dir;
+    while (std.fs.path.dirname(probe)) |up| : (probe = up) {
+        if (std.Io.Dir.cwd().access(io, try std.fs.path.join(a, &.{ up, ".git" }), .{})) |_| return error.SkipZigTest else |_| {}
+    }
+    try sys_tmp.writeFile(io, .{ .sub_path = try std.fmt.allocPrint(a, "{s}/p.md", .{name}), .data = three });
+    const r = try p.runIn(dir, &.{ "workflow", "plan", "p.md", "--no-check" }, null);
+    try std.testing.expectEqual(@as(u8, 2), r.code);
+    try std.testing.expectEqualStrings("cx: not in a git repository\n", r.stderr);
+}
+
+test "M4b-1 R12: a detected check is refused without trust; with --trust-project it runs" {
+    const p = try H.Project.init("{\"match\":\"Implement task 1 of\",\"tool_calls\":[{\"name\":\"write\",\"args\":{\"path\":\"one.txt\",\"content\":\"1\"}}]}\n" ++
+        "{\"match\":\"Implement task 1 of\",\"text\":\"{\\\"status\\\": \\\"DONE\\\"}\"}\n");
+    defer p.deinit();
+    try repo(p);
+    // A `go` of our own: the detected `go test ./...` runs it, not a real toolchain.
+    const bin = try std.fs.path.join(p.arena.allocator(), &.{ p.base, "bin" });
+    try p.tmp.dir.createDirPath(io, "bin");
+    try p.tmp.dir.writeFile(io, .{ .sub_path = "bin/go", .data = "#!/bin/sh\necho \"fake go $*\"\ntest -f one.txt\n" });
+    _ = try sh(p, try std.fmt.allocPrint(p.arena.allocator(), "chmod +x {s}/go", .{bin}));
+    try p.env.put("PATH", try std.fmt.allocPrint(p.arena.allocator(), "{s}:{s}", .{ bin, p.env.get("PATH") orelse "/usr/bin:/bin" }));
+    try p.writeFile("go.mod", "module x\n");
+    _ = try sh(p, "git add go.mod && git commit -qm go");
+    try p.writeFile("plan.md", "### Task 1: One\nWrite one.txt.\n");
+    const refused = try p.run(&.{ "workflow", "plan", "plan.md", "--yes" }, null);
+    try std.testing.expectEqual(@as(u8, 2), refused.code);
+    try std.testing.expectEqualStrings("cx: the check `go test ./...` was detected from the project's files and runs its code: pass --check \"go test ./...\" to run it, or --trust-project\n", refused.stderr);
+    try expect(!try p.fileExists(".worktrees"));
+    const ran = try p.run(&.{ "workflow", "plan", "plan.md", "--yes", "--trust-project" }, null);
+    try std.testing.expectEqual(@as(u8, 0), ran.code);
+    try expect(contains(ran.stderr, "task 1: checking\ntask 1: check passed\n"));
+    try expect(contains(ran.stdout, " 1  DONE                1 commit(s)  One\n"));
+    try std.testing.expectEqualStrings("task 1: One\n", try sh(p, "git -C .worktrees/wf-plan log -1 --format=%s"));
+}
+
+test "M4b-1 R17, R19: a conflicting fixture stops with CONFLICT; the branches are kept; exit 1" {
+    const p = try H.Project.init(
+        "{\"match\":\"Implement task 1 of\",\"tool_calls\":[{\"name\":\"write\",\"args\":{\"path\":\"same.txt\",\"content\":\"one\"}}]}\n" ++
+            "{\"match\":\"Implement task 1 of\",\"text\":\"{\\\"status\\\": \\\"DONE\\\"}\"}\n" ++
+            "{\"match\":\"Implement task 2 of\",\"tool_calls\":[{\"name\":\"write\",\"args\":{\"path\":\"same.txt\",\"content\":\"two\"}}]}\n" ++
+            "{\"match\":\"Implement task 2 of\",\"text\":\"{\\\"status\\\": \\\"DONE\\\"}\"}\n" ++
+            "{\"match\":\"Review task 1 of\",\"text\":\"{\\\"approved\\\": true, \\\"findings\\\": []}\"}\n" ++
+            "{\"match\":\"Review task 2 of\",\"text\":\"{\\\"approved\\\": true, \\\"findings\\\": []}\"}\n",
+    );
+    defer p.deinit();
+    try repo(p);
+    try p.writeFile("conflict.md", "### Task 1: One\nWrite same.txt with one.\n### Task 2: Two\nWrite same.txt with two.\n");
+    _ = try sh(p, "git add conflict.md && git commit -qm plan");
+    const r = try p.run(&.{ "workflow", "sdd", "conflict.md", "--yes", "--check", "test -f same.txt" }, null);
+    try std.testing.expectEqual(@as(u8, 1), r.code);
+    const wf = try std.fs.path.join(p.arena.allocator(), &.{ p.repo, ".worktrees", "wf-conflict" });
+    const t2 = try std.fs.path.join(p.arena.allocator(), &.{ p.repo, ".worktrees", "wf-conflict-t2" });
+    try expect(contains(r.stdout, " 1  DONE                1 commit(s)  One\n"));
+    try expect(contains(r.stdout, " 2  CONFLICT            1 commit(s)  Two — its branch conflicts with the tasks merged before it\n"));
+    try expect(contains(r.stdout, try std.fmt.allocPrint(p.arena.allocator(), "kept: cx/wf-conflict ({s})\nkept: cx/wf-conflict-t2 ({s})\n", .{ wf, t2 })));
+    try std.testing.expectEqualStrings("cx/wf-conflict\ncx/wf-conflict-t2\n", try sh(p, "git for-each-ref --format='%(refname:short)' refs/heads/cx/"));
+    try expect(!try p.fileExists(".worktrees/wf-conflict-t1"));
+    try std.testing.expectEqualStrings("one", try p.readFile(".worktrees/wf-conflict/same.txt"));
+    try std.testing.expectEqualStrings("", try sh(p, "git -C .worktrees/wf-conflict status --porcelain"));
+    // The user's checkout is where it was.
+    try std.testing.expectEqualStrings("main\n", try sh(p, "git branch --show-current"));
+}
+
+test "M4b-1 R23: a user MCP server's tool is offered to the implementer" {
+    const p = try H.Project.init("{\"match\":\"Implement task 1 of\",\"text\":\"{\\\"status\\\": \\\"DONE\\\"}\"}\n");
+    defer p.deinit();
+    try repo(p);
+    const a = p.arena.allocator();
+    const script = try std.fmt.allocPrint(a, "{{\"log\":{f}}}", .{std.json.fmt(try mcp.basePath(p, "mcp.log"), .{})});
+    try p.tmp.dir.writeFile(io, .{ .sub_path = "home/config.jsonc", .data = try std.fmt.allocPrint(a, "{{\"mcp\":{{{s}}}}}", .{try mcp.entry(p, "fake", script, "")}) });
+    try p.writeFile("plan.md", "### Task 1: One\nLook.\n");
+    const r = try p.run(&.{ "workflow", "plan", "plan.md", "--yes", "--no-check" }, null);
+    try std.testing.expectEqual(@as(u8, 0), r.code);
+    const Request = struct { tools: []const []const u8 = &.{}, last_user: []const u8 = "" };
+    var lines = std.mem.tokenizeScalar(u8, try p.fakeLog(), '\n');
+    var offered = false;
+    while (lines.next()) |l| {
+        const q = try std.json.parseFromSliceLeaky(Request, a, l, .{ .ignore_unknown_fields = true });
+        if (!contains(q.last_user, "Implement task 1 of")) continue;
+        for (q.tools) |t| offered = offered or std.mem.eql(u8, t, "mcp__fake__echo");
+    }
+    try expect(offered);
+}

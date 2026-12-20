@@ -21,19 +21,19 @@ fn expectHas(hay: []const u8, needle: []const u8) !void {
 }
 
 /// A file in `<base>`, outside the repository.
-fn basePath(p: *H.Project, name: []const u8) ![]const u8 {
+pub fn basePath(p: *H.Project, name: []const u8) ![]const u8 {
     return std.fs.path.join(p.arena.allocator(), &.{ p.base, name });
 }
 
 /// The fake server's absolute path: the build hands it relative to the build root, where the
 /// e2e tests run, but cx starts it from the repository.
-fn fakePath(p: *H.Project) ![]const u8 {
+pub fn fakePath(p: *H.Project) ![]const u8 {
     return std.Io.Dir.cwd().realPathFileAlloc(io, fake_path, p.arena.allocator());
 }
 
 /// `"<name>":{"type":"local","command":[<fake>,<base>/<name>.json]<extra>}`, with the script
 /// written to `<base>/<name>.json`.
-fn entry(p: *H.Project, name: []const u8, script: []const u8, extra: []const u8) ![]const u8 {
+pub fn entry(p: *H.Project, name: []const u8, script: []const u8, extra: []const u8) ![]const u8 {
     const a = p.arena.allocator();
     const fake = try fakePath(p);
     const file = try std.fmt.allocPrint(a, "{s}.json", .{name});
