@@ -212,7 +212,7 @@ tests/
 | `mcp/` | MCP client (stdio, streamable HTTP, HTTP+SSE), the server manager | `Manager.start()`, `Manager.ready()`, `Manager.call()` | shared, config |
 | `lsp/` | LSP clients per (server, root), full-text sync, diagnostics wait | `Manager.afterWrite` | shared, config |
 | `vcs/` | git subprocess wrapper, worktrees | `Worktrees.create/remove/list` | shared |
-| `workflow/` | `plan` and `sdd` engines (M4b-1; `tdd` in M4b-2): agent turns through `subagent.child.runChild`, checks, commits, reviews and merges | `workflow.run(ctx, engine, plan, opts)` | shared, config, agent, gateway, permissions, session, tools, subagent, vcs, runtime |
+| `workflow/` | `plan` and `sdd` engines (M4b-1; `tdd` in M4b-2): agent turns through `subagent.child.runChild`, checks, commits, reviews and merges | `workflow.run(ctx, engine, plan, opts)` | shared, agent, gateway, permissions, skills, tools, subagent, vcs, runtime |
 | `ui/` | Inline renderer (cx's own), composer, markdown/diff, footer; implements `agent.Surface` | `ui.run(options)` | shared, config, runtime, agent, gateway, session, tools |
 | `acp/` | JSON-RPC stdio server (ACP v1); one `agent.Surface` per turn, permission questions as `session/request_permission` | `acp.serve(gpa, io, env, in, out, err, Options{model, mode, version})` | agent, config, gateway, permissions, runtime, skills, subagent, tools, shared |
 | `cli/` | Subcommand parsing and dispatch; `ask` NDJSON sink | `Cli.run(argv)` | all surfaces |

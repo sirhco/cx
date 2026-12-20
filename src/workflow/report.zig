@@ -60,14 +60,16 @@ pub const TaskRun = struct {
     note_lens: [max_notes]u16 = @splat(0),
     note_bufs: [max_notes][max_note_bytes]u8 = undefined,
 
-    /// One line, at most 2 KiB at a character boundary, control bytes as spaces; past 8, none.
+    /// One line, at most 2 KiB at a character boundary; control and reordering characters and
+    /// bytes that are not UTF-8 as spaces (`shared.sanitize.writeLine`); past 8, none.
     pub fn note(t: *TaskRun, text: []const u8) void {
         if (t.notes_len == max_notes) return;
         var n = @min(text.len, max_note_bytes);
         while (n > 0 and n < text.len and text[n] & 0xC0 == 0x80) n -= 1;
-        const buf = &t.note_bufs[t.notes_len];
-        for (text[0..n], buf[0..n]) |c, *d| d.* = if (c < 0x20 or c == 0x7f) ' ' else c;
-        t.note_lens[t.notes_len] = @intCast(n);
+        var w: std.Io.Writer = .fixed(&t.note_bufs[t.notes_len]);
+        // Never longer than its input, so it fits.
+        shared.sanitize.writeLine(&w, text[0..n], ' ') catch unreachable;
+        t.note_lens[t.notes_len] = @intCast(w.end);
         t.notes_len += 1;
     }
 
@@ -154,9 +156,10 @@ pub const Report = struct {
     }
 };
 
-/// Control bytes as `?`, so the plan's or a model's text cannot move the terminal.
+/// Control and reordering characters (C1 too) and bytes that are not UTF-8 as `?`, so the
+/// plan's or a model's text cannot move the terminal; the rules of the rest of cx.
 fn writeClean(w: *std.Io.Writer, text: []const u8) std.Io.Writer.Error!void {
-    for (text) |c| try w.writeByte(if (c < 0x20 or c == 0x7f) '?' else c);
+    return shared.sanitize.writeLine(w, text, '?');
 }
 
 pub const Header = struct {
@@ -201,8 +204,8 @@ pub fn writeTable(w: *std.Io.Writer, h: Header, runs: []const TaskRun, merged_ch
     }
 }
 
-/// R19: 0 when every task went well and nothing else failed (`failed`: the merged check, or
-/// the trees could not be made); else 1. The refusals' 2 is the command's.
+/// R19, R20: 0 when every task went well and nothing else failed (`failed`: the merged check,
+/// the trees could not be made, or the run was cancelled); else 1. The refusals' 2 is the command's.
 pub fn exitCode(runs: []const TaskRun, failed: bool) u8 {
     if (failed) return 1;
     for (runs) |r| if (!r.status.good()) return 1;
@@ -215,11 +218,11 @@ test "M4b-1 R18: the table: header, aligned task lines with their first note, th
     var runs = [_]TaskRun{
         .{ .number = 1, .title = "Add the parser", .status = .done, .commits = 1 },
         .{ .number = 12, .title = "Wire \x1b[31mit", .status = .done_with_concerns, .commits = 2 },
-        .{ .number = 3, .title = "Last", .status = .conflict },
+        .{ .number = 3, .title = "Last \xc2\x9b31mred \xe2\x80\xaeevil \xffbad", .status = .conflict },
     };
     runs[1].note("not approved after 3 reviews");
     runs[1].note("finding: x");
-    runs[2].note("git merge stopped on a conflict");
+    runs[2].note("git merge stopped on a conflict \xc2\x9b2J \xe2\x81\xa6x \xfe");
     var out: std.Io.Writer.Allocating = .init(testing.allocator);
     defer out.deinit();
     try writeTable(&out.writer, .{ .engine = "sdd", .branch = "cx/wf-plan", .path = "/r/.worktrees/wf-plan", .session = "0123456789abcdef0123", .no_check = true }, &runs, true, &.{
@@ -230,7 +233,7 @@ test "M4b-1 R18: the table: header, aligned task lines with their first note, th
         "workflow sdd: 2 of 3 tasks done; branch cx/wf-plan; worktree /r/.worktrees/wf-plan; session 0123456789abcdef0123; no check\n" ++
             " 1  DONE                1 commit(s)  Add the parser\n" ++
             "12  DONE_WITH_CONCERNS  2 commit(s)  Wire ?[31mit — not approved after 3 reviews\n" ++
-            " 3  CONFLICT            0 commit(s)  Last — git merge stopped on a conflict\n" ++
+            " 3  CONFLICT            0 commit(s)  Last ?31mred ?evil ?bad — git merge stopped on a conflict  2J  x  \n" ++
             "check failed after merging\n" ++
             "kept: cx/wf-plan (/r/.worktrees/wf-plan)\n" ++
             "kept: cx/wf-plan-t3 (/r/.worktrees/wf-plan-t3)\n",
@@ -271,8 +274,8 @@ test "M4b-1 R18, R22, R24: progress lines; the surface denies every question and
     const s = rep.surface();
     try testing.expect(!s.interactive and !s.wants_previews and s.asker == null);
     try testing.expectEqual(agent.Decision.deny_noninteractive, s.askPermission(.{ .call = .{ .id = "1", .name = "write", .args_json = "{}" } }));
-    s.onNotice("task 2: a hook said \x1b[2Jhi");
-    try testing.expectEqualStrings("task 2: fixing (1/2)\ntask 2: committed abc1234\ncx: warning: task 2: a hook said ?[2Jhi\n", err.written());
+    s.onNotice("task 2: a hook said \x1b[2Jhi \xc2\x9b2J\xe2\x80\xae\xc3");
+    try testing.expectEqualStrings("task 2: fixing (1/2)\ntask 2: committed abc1234\ncx: warning: task 2: a hook said ?[2Jhi ?2J??\n", err.written());
 }
 
 fn stepWhileCancelled(rep: *Report) bool {

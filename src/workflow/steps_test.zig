@@ -175,6 +175,28 @@ test "M4b-1 R16: findings, a fix, then approval is DONE; not approved after 3 re
     try testing.expect(tr.hasNote("finding: still wrong"));
 }
 
+test "M4b-1 R16: a review that does not approve and gives no findings still gives the fix turn a finding" {
+    const rejects_bare = "{\"match\":\"Review task 1 of\",\"text\":\"No.\\n{\\\"approved\\\": false, \\\"findings\\\": []}\"}\n";
+    const r = try Rig.init(.{ .script = writes("Implement task 1 of", "one.txt", "1") ++ says("Implement task 1 of", "DONE") ++
+        rejects_bare ++ writes("Fix task 1 of", "two.txt", "2") ++ says("Fix task 1 of", "DONE") ++ approves("Review task 1 of") });
+    defer r.deinit();
+    const tr = try run(r, try r.tree("wf-plan-t1"), true);
+    try testing.expectEqual(report.Status.done, tr.status);
+    try testing.expect(has(r.stderr(), "task 1: review: 0 findings\ntask 1: fixing (1/2)\n"));
+    try testing.expect(has((try r.requests("Fix task 1 of"))[0].last_user, "<findings>\n- " ++ steps.no_findings_text ++ "\n</findings>"));
+}
+
+test "M4b-1: git's failure text in a task's note is redacted with every credential cx knows of" {
+    const secret = "sk-ant-workflow-secret-0123456789";
+    const r = try Rig.init(.{ .script = "", .env = &.{.{ "ANTHROPIC_API_KEY", secret }} });
+    defer r.deinit();
+    try r.ctx.loadSecrets(r.a());
+    var g = r.ctx.git();
+    try testing.expectError(error.Failed, g.run(r.a(), r.rt.root, &.{ "rev-parse", secret }, .read));
+    try testing.expect(has(g.why, "[REDACTED]"));
+    try testing.expect(!has(g.why, secret));
+}
+
 /// Three reviews that do not approve, with the two fixes between them.
 const rejects3 = rig_mod.rejects("Review task 1 of", "still wrong") ++ says("Fix task 1 of", "DONE") ++
     rig_mod.rejects("Review task 1 of", "still wrong") ++ says("Fix task 1 of", "DONE") ++

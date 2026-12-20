@@ -175,7 +175,7 @@ test "M4b-1 R28: the docs name every flag, every status, the trust notes, the li
         .{ .path = "README.md", .words = &.{ "cx workflow plan", "docs/workflows.md" } },
         .{ .path = "docs/orchestration/specs/2026-12-11-cx-architecture-design.md", .words = &.{
             "2026-12-19-cx-m4b1-workflows-design.md",
-            "| `workflow/` | `plan` and `sdd` engines (M4b-1; `tdd` in M4b-2): agent turns through `subagent.child.runChild`, checks, commits, reviews and merges | `workflow.run(ctx, engine, plan, opts)` | shared, config, agent, gateway, permissions, session, tools, subagent, vcs, runtime |",
+            "| `workflow/` | `plan` and `sdd` engines (M4b-1; `tdd` in M4b-2): agent turns through `subagent.child.runChild`, checks, commits, reviews and merges | `workflow.run(ctx, engine, plan, opts)` | shared, agent, gateway, permissions, skills, tools, subagent, vcs, runtime |",
             "`workflow_plan` and `workflow_status` (M4b-1)",
             "M4b-1: workflows",
         } },

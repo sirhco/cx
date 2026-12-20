@@ -159,6 +159,34 @@ pub fn line(gpa: std.mem.Allocator, bytes: []const u8) ![]u8 {
     return out;
 }
 
+/// `bytes` as one line on `w`, as it is: every control character (line breaks and tabs too),
+/// every character that reorders text, and every byte that is not part of valid UTF-8 becomes
+/// `replacement`, one for each. Never longer than `bytes`.
+pub fn writeLine(w: *std.Io.Writer, bytes: []const u8, replacement: u8) std.Io.Writer.Error!void {
+    var start: usize = 0;
+    var i: usize = 0;
+    while (i < bytes.len) {
+        const b = bytes[i];
+        if (b >= 0x20 and b < 0x7f) {
+            i += 1;
+            continue;
+        }
+        const n = std.unicode.utf8ByteSequenceLength(b) catch 0;
+        const cp: ?u21 = if (n == 0 or i + n > bytes.len) null else std.unicode.utf8Decode(bytes[i..][0..n]) catch null;
+        if (cp) |c| {
+            if (!isControl(c) and !isReordering(c)) {
+                i += n;
+                continue;
+            }
+        }
+        try w.writeAll(bytes[start..i]);
+        try w.writeByte(replacement);
+        i += if (cp != null) n else 1;
+        start = i;
+    }
+    try w.writeAll(bytes[start..]);
+}
+
 /// `bytes` with control and reordering characters written out (`\x1b`, `\u{202e}`), and bytes
 /// that are not UTF-8 as `\xff`. Line breaks and tabs stay: cx lays them out itself, and code
 /// is full of them. Nothing is left out. Caller owns it.
@@ -307,6 +335,11 @@ test "fuzz: sanitize_terminal" {
             defer gpa.free(shown);
             it = (try std.unicode.Utf8View.init(shown)).iterator();
             while (it.nextCodepoint()) |cp| if (isRemoved(cp)) return error.ControlCharacterLeft;
+            var one_buf: [buf.len]u8 = undefined;
+            var one: std.Io.Writer = .fixed(&one_buf);
+            try writeLine(&one, in, '?');
+            it = (try std.unicode.Utf8View.init(one.buffered())).iterator();
+            while (it.nextCodepoint()) |cp| if (isControl(cp) or isReordering(cp)) return error.ControlCharacterLeft;
         }
     };
     try std.testing.fuzz({}, Probe.run, .{ .corpus = &(@import("fuzz_seed").slices(.{
@@ -321,4 +354,15 @@ test "a line has no line breaks, tabs, controls or reordering" {
     const got = try line(std.testing.allocator, "a\nb\tc\r\u{9b}2Jd\u{202e}e\x1b[1mf\x7fé");
     defer std.testing.allocator.free(got);
     try std.testing.expectEqualStrings("a b cdefé", got);
+}
+
+test "writeLine: C0, C1 and reordering characters and bytes that are not UTF-8 become the replacement" {
+    var buf: [64]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    try writeLine(&w, "a\nb\tc\x1b[1m\xc2\x9b31m\u{85}d\u{202e}e\u{2066}f\xff\xc3g\x7fé日", '?');
+    try std.testing.expectEqualStrings("a?b?c?[1m?31m?d?e?f??g?é日", w.buffered());
+    // A character cut off at the end.
+    w = .fixed(&buf);
+    try writeLine(&w, "ok\xe6\x97", ' ');
+    try std.testing.expectEqualStrings("ok  ", w.buffered());
 }

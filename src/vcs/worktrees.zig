@@ -94,19 +94,8 @@ pub const Worktrees = struct {
         const head = try w.git.exec(a, w.here, &.{ "rev-parse", "--verify", "-q", "HEAD" }, .read, &.{ 0, 1 });
         if (head.code != 0) return w.git.fail(no_commit_text);
         const base = std.mem.trimEnd(u8, head.stdout, "\r\n");
-        try w.exclude();
-        const dirty = (try w.git.run(a, w.here, &.{ "status", "--porcelain=v1" }, .read)).len > 0;
-        const name = try w.freeName(requested);
-        const path = try std.fs.path.join(a, &.{ w.main, folder, name });
-        const branch = try std.fmt.allocPrint(a, "cx/{s}", .{name});
-        // From here on, a failure (a cancel, the time running out, a signal) removes what this
-        // call made, and nothing else.
-        var made: Progress = .{};
-        const id = w.add(path, branch, base, &made) catch |e| {
-            w.undo(path, branch, made);
-            return e;
-        };
-        return .{ .name = name, .path = path, .branch = branch, .dirty_source = dirty, .id = id };
+        const dirty = try w.excludeAndDirty();
+        return w.makeAt(try w.freeName(requested), base, dirty);
     }
 
     /// M4b-1 R5, R6, R16: nothing is in the way of a worktree `name`: no folder
@@ -122,17 +111,29 @@ pub const Worktrees = struct {
         const a = w.arena;
         try w.ownFolder();
         if (!try w.isFree(name)) return error.Taken;
+        const dirty = try w.excludeAndDirty();
+        return w.makeAt(try a.dupe(u8, name), commit, dirty);
+    }
+
+    /// `.worktrees/` excluded; then whether the folder cx runs in has changes (`dirty_source`).
+    fn excludeAndDirty(w: *Worktrees) Error!bool {
         try w.exclude();
-        const dirty = (try w.git.run(a, w.here, &.{ "status", "--porcelain=v1" }, .read)).len > 0;
+        return (try w.git.run(w.arena, w.here, &.{ "status", "--porcelain=v1" }, .read)).len > 0;
+    }
+
+    /// `create` and `createExact`: the worktree `name` (in the arena) on `cx/<name>` from
+    /// `base`. From here on, a failure (a cancel, the time running out, a signal) removes what
+    /// this call made, and nothing else.
+    fn makeAt(w: *Worktrees, name: []const u8, base: []const u8, dirty: bool) Error!Made {
+        const a = w.arena;
         const path = try std.fs.path.join(a, &.{ w.main, folder, name });
         const branch = try std.fmt.allocPrint(a, "cx/{s}", .{name});
-        // From here on, a failure removes what this call made, and nothing else.
         var made: Progress = .{};
-        const id = w.add(path, branch, commit, &made) catch |e| {
+        const id = w.add(path, branch, base, &made) catch |e| {
             w.undo(path, branch, made);
             return e;
         };
-        return .{ .name = try a.dupe(u8, name), .path = path, .branch = branch, .dirty_source = dirty, .id = id };
+        return .{ .name = name, .path = path, .branch = branch, .dirty_source = dirty, .id = id };
     }
 
     /// R32: a worktree, folder or branch that is there already is refused, never used or

@@ -57,6 +57,9 @@ pub fn run(c: *steps.Ctx, engine: Engine, plan: Plan, opts: Options) error{ OutO
     var arena = std.heap.ArenaAllocator.init(c.gpa);
     defer arena.deinit();
     const a = arena.allocator();
+    // Every git failure text of the run hides them.
+    try c.loadSecrets(a);
+    defer c.secrets = &.{};
     var git = c.git();
     var w = vcs.Worktrees.open(a, &git, c.rt.root) catch |e| return setupFailed(c, &git, e);
     const head = (vcs.repo.head(&git, a, c.rt.root) catch |e| return setupFailed(c, &git, e)) orelse {
@@ -92,7 +95,8 @@ pub fn run(c: *steps.Ctx, engine: Engine, plan: Plan, opts: Options) error{ OutO
         .no_check = opts.no_check,
     }, runs, ending.merged_check_failed, ending.kept) catch {};
     opts.out.flush() catch {};
-    return .{ .code = report.exitCode(runs, ending.merged_check_failed or ending.setup_failed) };
+    // R20: a cancel after the last task or merge still exits 1.
+    return .{ .code = report.exitCode(runs, ending.merged_check_failed or ending.setup_failed or c.cancelled()) };
 }
 
 fn visible(a: std.mem.Allocator, bytes: []const u8) error{OutOfMemory}![]const u8 {

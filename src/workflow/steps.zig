@@ -6,6 +6,7 @@
 const std = @import("std");
 const permissions = @import("../permissions/permissions.zig");
 const runtime = @import("../runtime/runtime.zig");
+const gateway = @import("../gateway/gateway.zig");
 const skills = @import("../skills/skills.zig");
 const subagent = @import("../subagent/subagent.zig");
 const tools = @import("../tools/tools.zig");
@@ -21,6 +22,9 @@ const ChildResult = subagent.child.ChildResult;
 
 /// R15, R16: fix turns per task; so at most 3 reviews.
 pub const max_fixes = 2;
+
+/// R16: the finding a fix turn gets when the review did not approve and gave none.
+pub const no_findings_text = "the review did not approve the task but gave no findings";
 
 pub const Tree = struct {
     made: vcs.Made,
@@ -59,6 +63,8 @@ pub const Ctx = struct {
     explore: *const subagent.Agent,
     /// Over `createChildIn`: concurrent tasks make sessions in one store.
     store_mutex: std.Io.Mutex = .init,
+    /// What git's failure texts hide (`loadSecrets`): every credential cx knows of.
+    secrets: []const []const u8 = &.{},
 
     /// `shared_state` is the locked surface of the run's turns, over `s.report`.
     pub fn init(c: *Ctx, shared_state: *subagent.child_surface.Shared, s: Setup) error{NoAgent}!void {
@@ -104,9 +110,16 @@ pub const Ctx = struct {
         return c.parts.cancel.load(.acquire);
     }
 
-    /// A git runner for one task or phase. Its arguments hold no secret.
+    /// The secrets of `gateway.secrets.known` for the run's models, in `a`, for `git`: once
+    /// per run, as M3b's runner does.
+    pub fn loadSecrets(c: *Ctx, a: std.mem.Allocator) error{ OutOfMemory, Canceled }!void {
+        c.secrets = try gateway.secrets.known(&c.rt.gw, a, &.{ c.model, c.general.model orelse c.model, c.explore.model orelse c.model });
+    }
+
+    /// A git runner for one task or phase. Its arguments hold no secret; its failure texts hide
+    /// `secrets`.
     pub fn git(c: *const Ctx) vcs.Git {
-        return .{ .gpa = c.gpa, .io = c.io, .env = c.rt.env, .safe = tools.git_files.checkAt };
+        return .{ .gpa = c.gpa, .io = c.io, .env = c.rt.env, .safe = tools.git_files.checkAt, .secrets = c.secrets };
     }
 
     /// A made worktree with its permission places (the turn's `places`).
@@ -181,7 +194,7 @@ fn stepsOf(c: *Ctx, a: std.mem.Allocator, task: Task, tree: Tree, with_review: b
         }
         fixes += 1;
         if (c.cancelled()) return .cancelled;
-        const findings: []const []const u8 = if (v.note.len > 0) &.{"the review gave no verdict"} else v.findings;
+        const findings: []const []const u8 = if (v.note.len > 0) &.{"the review gave no verdict"} else if (v.findings.len == 0) &.{no_findings_text} else v.findings;
         c.report.step(n, "fixing ({d}/2)", .{fixes});
         said = try say(c, a, task, tree, .fix, try prompts.fix(a, task, path, null, findings), run);
     }

@@ -74,7 +74,7 @@ The check is a shell command that says whether a task's work is good: exit 0 is 
 
 A detected check runs the project's own code, so it runs only in a trusted project: one you said yes to in cx, or with `--trust-project`. Otherwise cx refuses and says how to run the check with `--check` instead. A check from `--check` or your config runs without trust. Two things to know: a stored yes exists only for projects that have hooks, MCP servers or language servers, so a project without them needs `--trust-project` (or `--check`) every time; and the trust fingerprint does not cover the marker files or the check, so a trusted project's `Taskfile.yml` can change what runs without asking again (see [hooks.md](hooks.md)).
 
-The check runs as `/bin/sh -c` (always `/bin/sh`, whatever your `SHELL` is) in the task's worktree, in a process group of its own, with `AI_AGENT=cx` and standard error mixed into its output. It may run up to `workflow.check_timeout_s` seconds (default 1200, from 1 to 86400); then it is stopped and fails. cx keeps the last 64 KiB of its output, however much it prints. A fix turn gets the last 16 KiB of that, with control characters removed and the secrets of the model's provider hidden.
+The check runs as `/bin/sh -c` (always `/bin/sh`, whatever your `SHELL` is) in the task's worktree, in a process group of its own, with `AI_AGENT=cx` and standard error mixed into its output. It may run up to `workflow.check_timeout_s` seconds (default 1200, from 1 to 86400); then it is stopped and fails. cx keeps the last 64 KiB of its output, however much it prints. A fix turn gets the last 16 KiB of that, with control characters removed and every credential cx knows of (all built-in and configured providers) hidden, as in tool output.
 
 ```json
 {"workflow": {"check": "make test", "check_timeout_s": 600}}
@@ -106,7 +106,7 @@ A turn ends its final message with a status line, such as `{"status": "DONE"}`:
 | `CHECK_FAILED` | The check still failed after 2 fix turns. |
 | `NOT_RUN` | The task never started. |
 | `CONFLICT` | `sdd`: the task's branch conflicted with the tasks merged before it. |
-| `NOT_MERGED` | `sdd`: the task was done, but an earlier conflict or a cancel kept it from being merged. |
+| `NOT_MERGED` | `sdd`: the task was done, but an earlier conflict, a failed merge or a cancel kept it from being merged. |
 
 A reviewer ends with a verdict, such as `{"approved": true, "findings": []}`; no verdict counts as not approved. cx reads the last 64 KiB of a turn's text, and at most 50 findings of 2 KiB each.
 
@@ -145,7 +145,7 @@ A task that does not end `DONE` or `DONE_WITH_CONCERNS` stops the run; the tasks
 | fix | `DONE` / `DONE_WITH_CONCERNS` | check (or commit, then review, when there is no check) |
 | fix | `NEEDS_CONTEXT`, `BLOCKED`, `FAILED`, `CANCELLED` | the task ends so; earlier commits stay |
 
-When every task has ended, cx merges the branches of the `DONE` and `DONE_WITH_CONCERNS` tasks into `cx/wf-<stem>`, in task order, with `git merge --no-ff` and the message `merge task N: Title`. A conflict aborts that merge, marks the task `CONFLICT` and the later good ones `NOT_MERGED`, and stops the merging: nothing is thrown away. The merged tasks' worktrees and branches are removed. When every merge went in and there is a check, it runs once more on the merged branch; a failure there is `check failed after merging`.
+When every task has ended, cx merges the branches of the `DONE` and `DONE_WITH_CONCERNS` tasks into `cx/wf-<stem>`, in task order, with `git merge --no-ff` and the message `merge task N: Title`. A conflict aborts that merge, marks the task `CONFLICT` and the later good ones `NOT_MERGED`, and stops the merging: nothing is thrown away. A merge that fails without a conflict marks its task `FAILED` with git's reason, the later good ones `NOT_MERGED`, and stops the merging too. The merged tasks' worktrees and branches are removed. When every merge went in and there is a check, it runs once more on the merged branch; a failure there is `check failed after merging`; a cancel there is no failure, but the run still exits 1.
 
 Write `sdd` plans whose tasks touch different files, or they conflict. Heavy checks run up to 4 times at once; consider `plan` or a cheaper `--check`. Each worktree is its own project root, so [language servers](lsp.md) may be started and stopped more often.
 
@@ -170,7 +170,7 @@ kept: cx/wf-parser-t3 (/src/app/.worktrees/wf-parser-t3)
 
 A task's line has its first note after a dash. The `kept:` lines name the branches and worktrees that stay after an `sdd` run, the workflow's first; look at them, merge what you want, and remove them with `cx worktree remove <name>`. Kept branches and worktrees stay until you remove them. After `plan`, the workflow branch and worktree stay too, named in the header.
 
-The exit code is 0 when every task is `DONE` or `DONE_WITH_CONCERNS` and every merge and the final check passed, 2 when cx refused to start, and 1 otherwise.
+The exit code is 0 when every task is `DONE` or `DONE_WITH_CONCERNS` and every merge and the final check passed, 2 for a usage error, a refused plan file, or one of the refusals in *Before a run*, and 1 otherwise (other failures to start included). A cancel exits 1, also when it came after the last task or merge.
 
 Ctrl-C (or SIGTERM, SIGHUP) cancels the running turns and checks and starts nothing new: running tasks end `CANCELLED` (also when it came during a commit, a review diff or the making of a turn's session), the others `NOT_RUN`, no merge starts, and the table is printed with every worktree kept. A second Ctrl-C ends cx at once.
 

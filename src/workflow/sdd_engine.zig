@@ -18,7 +18,7 @@ pub const max_at_once = subagent.max_children;
 
 /// What the engine leaves for the table and the exit code.
 pub const Ending = struct {
-    /// R17: the check after the merges failed (or was cancelled).
+    /// R17: the check after the merges failed (a cancel of it is the run's cancel, R20).
     merged_check_failed: bool = false,
     /// The task trees could not all be made.
     setup_failed: bool = false,
@@ -159,6 +159,8 @@ fn finish(c: *steps.Ctx, a: std.mem.Allocator, w: *vcs.Worktrees, wf: steps.Tree
         const r = try check.run(c.gpa, c.io, a, .{ .cmd = cmd, .cwd = wf.made.path, .env = c.rt.env, .timeout_s = c.check_timeout_s, .cancel = c.parts.cancel });
         if (r.passed) {
             c.report.print("workflow: check passed\n", .{});
+        } else if (r.cancelled or c.cancelled()) {
+            c.report.print("workflow: the check after merging was cancelled\n", .{});
         } else {
             ending.merged_check_failed = true;
             c.report.print("workflow: check failed after merging\n", .{});

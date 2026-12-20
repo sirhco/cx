@@ -173,3 +173,18 @@ test "M4b-1 R20: a std.Io cancel of the run: each running task still says CANCEL
     try testing.expectEqualStrings("", try r.repo.shOut(try r.repo.path("repo/.worktrees/wf-plan"), "git log --merges --format=%s"));
     try testing.expectEqualStrings("cx/wf-plan\ncx/wf-plan-t1\ncx/wf-plan-t2\ncx/wf-plan-t3\ncx/wf-plan-t4\ncx/wf-plan-t5\n", try branches(r));
 }
+
+test "M4b-1 R17, R19, R20: a cancel during the check after merging is a cancel, not a failed check, and exits 1" {
+    const r = try Rig.init(.{
+        .script = writes("Implement task 1 of", "one.txt", "1") ++ says("Implement task 1 of", "DONE") ++ approves("Review task 1 of"),
+        .check = "case $(pwd -P) in */wf-plan) touch merged-check; sleep 30;; esac",
+    });
+    defer r.deinit();
+    try r.cancelWhen(&.{"repo/.worktrees/wf-plan/merged-check"});
+    try testing.expectEqual(@as(u8, 1), try r.run(.sdd, "### Task 1: One\nWrite one.txt.\n"));
+    errdefer std.debug.print("{s}\n{s}\n", .{ r.stdout(), r.stderr() });
+    try testing.expect(has(r.stderr(), "task 1: merged\nworkflow: checking the merged branch\nworkflow: the check after merging was cancelled\n"));
+    try testing.expect(!has(r.stderr(), "check failed"));
+    try testing.expect(has(r.stdout(), " 1  DONE "));
+    try testing.expect(!has(r.stdout(), "check failed after merging"));
+}
