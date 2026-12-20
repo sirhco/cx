@@ -167,6 +167,19 @@ Patterns count from the root of the project, also in a `cx.jsonc` in a subfolder
 - `--mode full-access` runs everything except what a "deny" rule covers or might cover, and what a rule asks for; with `--yes`, the last is run too. The file tools still refuse cx's own files.
 - The file tools never open cx's own sign-ins, sessions and config, in any mode.
 
+## Commands have no terminal
+
+The commands that the model runs, with the `shell` tool and as background jobs, start in a session of their own, with no terminal. They cannot read what you type or write to your screen: a program that opens `/dev/tty` gets an error at once ("Device not configured" on macOS, "No such device or address" on Linux) instead of waiting for input that would never come. So `sudo` without `-S` or `-A`, an `ssh` password or passphrase prompt, a `git` credential prompt and editors such as `vim` fail fast.
+
+To do such a thing:
+
+- run the command yourself, in another terminal;
+- load your keys into `ssh-agent`;
+- use `sudo -A` with an askpass program;
+- set up a git credential helper.
+
+Hooks and workflow checks are your own commands, not the model's: they keep cx's terminal as before.
+
 ## Web pages
 
 When a page sends cx to another site, or from `https` to `http`, cx does not follow. The model gets the new address and has to ask for it.

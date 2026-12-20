@@ -96,6 +96,8 @@ fn run(ctx: *Context, args: std.json.Value) anyerror!Output {
         .timeout_ms = timeout,
         .cancel = ctx.cancel,
         .max_output_bytes = max_output_bytes,
+        // C1 R7 (D4): the model's command cannot reach the terminal (`/dev/tty`).
+        .new_session = true,
     });
     defer ctx.gpa.free(r.output);
     const tail = if (r.cancelled)

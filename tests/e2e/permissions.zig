@@ -274,3 +274,71 @@ test "R10: the UI tells that the project's AGENTS.md leads to a secret file" {
     try t.see("Finished.");
     try ui.quit(t);
 }
+
+/// C1 R7: prints `opened` when `/dev/tty` opens, else `no-tty`. The quotes keep both words out
+/// of the command's own text on the card. A failed redirection ends only the subshell, so it
+/// prints one word in dash too (`exec 3</dev/tty` would end dash).
+const tty_probe = "( : </dev/tty ) 2>/dev/null && echo op''ened || echo no''-tty";
+
+/// A user hook that runs the probe into `hook-tty.txt` before each message.
+const hook_probe =
+    \\{"model":"fake/m","hooks":{"UserPromptSubmit":[{"hooks":[{"type":"command","command":"( : </dev/tty ) 2>/dev/null && echo opened > hook-tty.txt || echo no-tty > hook-tty.txt"}]}]}}
+;
+
+/// Until the log of background job 1 holds `want`.
+fn waitJobLog(p: *H.Project, want: []const u8) !void {
+    const path = try std.fs.path.join(p.arena.allocator(), &.{ try p.sessionDir(), "blobs", "job-1.log" });
+    const end = term.nowMs() + term.wait_ms;
+    var text: []const u8 = "";
+    while (term.nowMs() < end) {
+        if (std.Io.Dir.cwd().readFileAlloc(p.io, path, p.arena.allocator(), .limited(1 << 16))) |got| {
+            text = got;
+            if (contains(text, want)) return;
+        } else |_| {}
+        try p.io.sleep(.fromMilliseconds(50), .awake);
+    }
+    std.debug.print("job log lacks {s}: {s}\n", .{ want, text });
+    return error.Timeout;
+}
+
+test "C1 R7: the shell tool and background jobs have no terminal; a hook still has cx's" {
+    const p = try H.Project.init(call("shell", "{\"command\":\"" ++ tty_probe ++ "\"}") ++ done ++
+        call("shell", "{\"command\":\"" ++ tty_probe ++ "\",\"background\":true}") ++ "{\"text\":\"Started.\"}\n");
+    defer p.deinit();
+    try p.env.put("CX_CONFIG_CONTENT", hook_probe);
+    const t = try term.Term.startControlling(p, &.{});
+    defer t.deinit();
+    try t.see("fake/m · build · ask");
+    try t.send("go\r");
+    try t.see("Allow shell?");
+    try ui.quiet();
+    try t.send("y");
+    try t.see("Finished.");
+    try t.see("no-tty");
+    try t.count("opened", 0);
+    // The hook ran before the turn, in cx's session: the terminal opens for it.
+    try std.testing.expectEqualStrings("opened\n", try p.readFile("hook-tty.txt"));
+    try ui.idle(t);
+    try ui.settle();
+    try t.send("again\r");
+    try t.see("Allow shell?");
+    try ui.quiet();
+    try t.send("y");
+    try t.see("Started.");
+    try waitJobLog(p, "no-tty");
+    // `ui.quit` without its look at the terminal's settings: the terminal is revoked when cx,
+    // its session's leader, ends (macOS), so they cannot be read after.
+    try ui.idle(t);
+    try t.send("\x04");
+    try expectEqual(@as(u8, 0), try t.exit());
+    try expect(t.vt.cursor_shown and !t.vt.paste_mode and !t.vt.in_update);
+}
+
+test "C1 R7: the docs say the model's commands have no terminal, and what to do instead" {
+    const text = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, "docs/permissions.md", std.testing.allocator, .limited(1 << 20));
+    defer std.testing.allocator.free(text);
+    for ([_][]const u8{ "## Commands have no terminal", "`shell` tool", "background jobs", "/dev/tty", "`sudo`", "`ssh-agent`", "`sudo -A`", "credential helper", "Hooks and workflow checks" }) |w| {
+        errdefer std.debug.print("docs/permissions.md lacks {s}\n", .{w});
+        try expect(contains(text, w));
+    }
+}
