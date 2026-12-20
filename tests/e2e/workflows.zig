@@ -46,16 +46,25 @@ test "M4b-1 R1, R4: cx workflow sdd fixture.md --dry-run lists 3 tasks; no model
     try std.testing.expectError(error.FileNotFound, p.tmp.dir.access(io, "home/sessions", .{}));
 }
 
-test "M4b-1 R1: tdd is not available yet; --help lists cx workflow" {
+test "M4b-2 R1, R4: cx workflow tdd fixture.md --dry-run: the task, the check, the steps; no model, session or worktree; --help lists tdd" {
     const p = try H.Project.init("");
     defer p.deinit();
-    const r = try p.run(&.{ "workflow", "tdd", "x.md" }, null);
-    try std.testing.expectEqual(@as(u8, 2), r.code);
-    try std.testing.expectEqualStrings("cx: cx workflow tdd is not available yet\n", r.stderr);
-    const u = try p.run(&.{ "workflow", "plan", "x.md", "--check", "a", "--no-check" }, null);
+    try repo(p);
+    try p.writeFile("fixture.md", "# Add a greeting\nWrite greet.txt with hello.\n");
+    const r = try p.run(&.{ "workflow", "tdd", "fixture.md", "--dry-run", "--check", "true" }, null);
+    try std.testing.expectEqual(@as(u8, 0), r.code);
+    try std.testing.expectEqualStrings(
+        "task 1: Add a greeting (2 lines): # Add a greeting\ncheck: true (from --check)\neach task: test, red check, judge, commit, implement, green check and test guard, commit\n",
+        r.stdout,
+    );
+    try std.testing.expectEqualStrings("", r.stderr);
+    try expect(!try p.fileExists(".worktrees"));
+    try std.testing.expectError(error.FileNotFound, p.tmp.dir.access(io, "fake.log", .{}));
+    try std.testing.expectError(error.FileNotFound, p.tmp.dir.access(io, "home/sessions", .{}));
+    const u = try p.run(&.{ "workflow", "tdd", "fixture.md", "--no-check" }, null);
     try std.testing.expectEqual(@as(u8, 2), u.code);
-    try expect(contains(u.stderr, "usage: cx workflow plan|sdd <file>"));
-    try expect(contains((try p.run(&.{"--help"}, null)).stdout, "cx workflow plan|sdd <file>"));
+    try expect(contains(u.stderr, "cx: cx workflow tdd needs a check: --no-check is not allowed\nusage: cx workflow plan|sdd|tdd <file>"));
+    try expect(contains((try p.run(&.{"--help"}, null)).stdout, "cx workflow plan|sdd|tdd <file>"));
 }
 
 test "M4b-1 R5: outside a repository the run is refused with exit 2" {

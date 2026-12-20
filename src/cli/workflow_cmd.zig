@@ -1,4 +1,4 @@
-//! `cx workflow plan|sdd <file>` (M4b-1): reads and checks the plan, refuses what R5 refuses
+//! `cx workflow plan|sdd|tdd <file>` (M4b-1, M4b-2): reads and checks the plan, refuses what R5
 //! before any worktree exists, sets the runtime up as `cx ask` does (R23), opens the workflow
 //! session (R21) and hands over to `workflow.run`. Exit codes (R19): 0 all done, 1 a task or
 //! the run failed, 2 the command was refused.
@@ -18,12 +18,17 @@ const sinks = @import("sinks.zig");
 const plan_file = workflow.plan_file;
 const check = workflow.check;
 
-pub const usage_text = "usage: cx workflow plan|sdd <file> [--dry-run] [--check \"<cmd>\" | --no-check] [--mode <mode>] [--yes | --auto] [--trust-project] [--model <p/m>]";
-pub const tdd_text = "cx workflow tdd is not available yet";
+pub const usage_text = "usage: cx workflow plan|sdd|tdd <file> [--dry-run] [--check \"<cmd>\" | --no-check] [--mode <mode>] [--yes | --auto] [--trust-project] [--model <p/m>]";
 pub const no_check_text = "no check command: pass --check \"<cmd>\", set workflow.check in ~/.cx/config.jsonc, or pass --no-check";
 pub const no_identity_text = "git has no author or committer identity: set user.name and user.email with git config";
 pub const mode_ask_text = "the mode is ask and --yes was not given: the agents cannot edit files or run commands that would ask; pass --yes or another --mode";
-pub const no_agents_text = "the agents general and explore are needed for a workflow; one of them is turned off in your config";
+/// M4b-2 R1.
+pub const tdd_no_check_text = "cx workflow tdd needs a check: --no-check is not allowed";
+/// M4b-2 R3.
+pub const tdd_needs_check_text = "cx workflow tdd needs a check: pass --check \"<cmd>\" or set workflow.check";
+/// M4b-2 R4.
+pub const tdd_dry_check_text = "cx workflow tdd needs a check: a real run is refused";
+pub const tdd_steps_text = "each task: test, red check, judge, commit, implement, green check and test guard, commit";
 
 pub const Args = struct {
     engine: workflow.Engine = .plan,
@@ -39,14 +44,14 @@ pub const Args = struct {
     help: bool = false,
 };
 
-pub const ParseError = error{ MissingValue, UnknownFlag, ConflictingFlags, EmptyCheck, UnknownMode, MissingFile, ExtraArgument, UnknownEngine, NotYet };
+pub const ParseError = error{ MissingValue, UnknownFlag, ConflictingFlags, EmptyCheck, UnknownMode, MissingFile, ExtraArgument, UnknownEngine, TddNoCheck };
 
 /// R1: argv after `workflow`.
 pub fn parse(args: []const []const u8) ParseError!Args {
     var out: Args = .{};
     if (args.len > 0 and (eql(args[0], "--help") or eql(args[0], "-h"))) return .{ .help = true };
     if (args.len == 0) return error.UnknownEngine;
-    out.engine = if (eql(args[0], "plan")) .plan else if (eql(args[0], "sdd")) .sdd else if (eql(args[0], "tdd")) return error.NotYet else return error.UnknownEngine;
+    out.engine = if (eql(args[0], "plan")) .plan else if (eql(args[0], "sdd")) .sdd else if (eql(args[0], "tdd")) .tdd else return error.UnknownEngine;
     var file: ?[]const u8 = null;
     var i: usize = 1;
     while (i < args.len) : (i += 1) {
@@ -79,6 +84,8 @@ pub fn parse(args: []const []const u8) ParseError!Args {
     }
     if (out.check != null and out.no_check) return error.ConflictingFlags;
     if (out.help) return out;
+    // M4b-2 R1.
+    if (out.engine == .tdd and out.no_check) return error.TddNoCheck;
     out.file = file orelse return error.MissingFile;
     return out;
 }
@@ -98,6 +105,9 @@ pub const Ctx = struct {
     handle_signals: bool,
     /// As in `ask_cmd.Ctx`: an MCP server left a stuck task.
     mcp_leaked: ?*bool = null,
+    /// Never set outside tests (M4b-2 R16): an agent the command takes as not defined, since no
+    /// config can remove `general` or `explore`. `run` leaves it null.
+    hide_agent: ?[]const u8 = null,
 };
 
 /// argv after `workflow`. Returns the exit code.
@@ -121,7 +131,6 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer
 pub fn runArgs(ctx: Ctx, args: []const []const u8, out: *std.Io.Writer, err: *std.Io.Writer) !u8 {
     const a = parse(args) catch |e| {
         try err.writeAll(switch (e) {
-            error.NotYet => "cx: " ++ tdd_text ++ "\n",
             error.MissingValue => "cx: --check, --mode and --model need a value\n",
             error.UnknownFlag => "cx: unknown flag\n",
             error.ConflictingFlags => "cx: use --check or --no-check, not both\n",
@@ -129,9 +138,10 @@ pub fn runArgs(ctx: Ctx, args: []const []const u8, out: *std.Io.Writer, err: *st
             error.UnknownMode => "cx: --mode must be ask, accept-edits, auto or full-access\n",
             error.MissingFile => "cx: the plan file is missing\n",
             error.ExtraArgument => "cx: one plan file only\n",
-            error.UnknownEngine => "cx: the engine is plan or sdd\n",
+            error.UnknownEngine => "cx: the engine is plan, sdd or tdd\n",
+            error.TddNoCheck => "cx: " ++ tdd_no_check_text ++ "\n",
         });
-        if (e != error.NotYet) try err.print("{s}\n", .{usage_text});
+        try err.print("{s}\n", .{usage_text});
         return 2;
     };
     if (a.help) {
@@ -141,10 +151,11 @@ pub fn runArgs(ctx: Ctx, args: []const []const u8, out: *std.Io.Writer, err: *st
     return execute(ctx, a, out, err);
 }
 
-/// R3: the plan file, read and parsed, or the refusal printed (null).
-fn readPlan(ctx: Ctx, ar: std.mem.Allocator, file: []const u8, err: *std.Io.Writer) !?workflow.Plan {
-    const shown = try shared.sanitize.line(ar, file);
-    const path = try std.fs.path.resolve(ar, &.{ ctx.cwd, file });
+/// R3: the plan file, read and parsed, or the refusal printed (null). M4b-2 R2: for `tdd`, a
+/// file without task headings is one task.
+fn readPlan(ctx: Ctx, ar: std.mem.Allocator, args: Args, err: *std.Io.Writer) !?workflow.Plan {
+    const shown = try shared.sanitize.line(ar, args.file);
+    const path = try std.fs.path.resolve(ar, &.{ ctx.cwd, args.file });
     const bytes = shared.regular_file.readAlloc(ctx.io, path, ar, plan_file.max_file_bytes + 1) catch |e| switch (e) {
         error.OutOfMemory, error.Canceled => |x| return x,
         error.StreamTooLong => {
@@ -157,13 +168,20 @@ fn readPlan(ctx: Ctx, ar: std.mem.Allocator, file: []const u8, err: *std.Io.Writ
         },
     };
     var problem: plan_file.Problem = .{};
-    return plan_file.parse(ar, bytes, &problem) catch |e| switch (e) {
+    const parsed = if (args.engine == .tdd) plan_file.parseWhole(ar, bytes, try stemAlloc(ar, args.file), &problem) else plan_file.parse(ar, bytes, &problem);
+    return parsed catch |e| switch (e) {
         error.OutOfMemory => error.OutOfMemory,
         else => |x| {
             try err.print("cx: {s}: {s}\n", .{ shown, try plan_file.reasonText(ar, x, problem) });
             return null;
         },
     };
+}
+
+/// R6: the plan file's stem, in `ar` (a one-task plan's title points at it).
+fn stemAlloc(ar: std.mem.Allocator, file: []const u8) error{OutOfMemory}![]const u8 {
+    var buf: [vcs.names.max_len]u8 = undefined;
+    return ar.dupe(u8, workflow.stemOf(&buf, file));
 }
 
 /// Prints `cx: <text>` made safe; R5's exit code.
@@ -176,7 +194,7 @@ pub fn execute(ctx: Ctx, a: Args, out: *std.Io.Writer, err: *std.Io.Writer) !u8 
     var arena = std.heap.ArenaAllocator.init(ctx.gpa);
     defer arena.deinit();
     const ar = arena.allocator();
-    const plan = try readPlan(ctx, ar, a.file, err) orelse return 2;
+    const plan = try readPlan(ctx, ar, a, err) orelse return 2;
     if (a.dry_run) return dryRun(ctx, ar, a, plan, out, err);
     var stem_buf: [vcs.names.max_len]u8 = undefined;
     const stem = workflow.stemOf(&stem_buf, a.file);
@@ -212,7 +230,7 @@ pub fn execute(ctx: Ctx, a: Args, out: *std.Io.Writer, err: *std.Io.Writer) !u8 
         const choice = check.choose(&git, ar, rt.root, a.check, rt.cfg.workflow.check) catch |e| switch (e) {
             error.OutOfMemory, error.Canceled => |x| return x,
             else => |x| return refuse(ar, err, whyOf(&git, x)),
-        } orelse return refuse(ar, err, no_check_text);
+        } orelse return refuse(ar, err, if (a.engine == .tdd) tdd_needs_check_text else no_check_text);
         if (!check.allowed(choice, trusted)) return refuse(ar, err, try check.untrustedText(ar, choice.cmd));
         check_cmd = choice.cmd;
     }
@@ -259,6 +277,8 @@ pub fn execute(ctx: Ctx, a: Args, out: *std.Io.Writer, err: *std.Io.Writer) !u8 
     };
     if (rt.cancel.load(.acquire)) return cancelledStarting(err);
 
+    // M4b-2 R16: before the session, so that a refusal leaves none.
+    if (missingAgent(ctx, rt)) |name| return refuse(ar, err, try std.fmt.allocPrint(ar, "the agent {s} is not defined: workflows need general and explore", .{name}));
     // R21: the workflow session.
     var diag: runtime.conversation.Diag = .{};
     const conv = runtime.Conversation.open(&rt.store, rt.root, .{ .new = model }, &diag) catch |e| switch (e) {
@@ -287,10 +307,8 @@ pub fn execute(ctx: Ctx, a: Args, out: *std.Io.Writer, err: *std.Io.Writer) !u8 
     var report: workflow.report.Report = .{ .io = ctx.io, .err = err };
     var shared_state: subagent.child_surface.Shared = undefined;
     var c: workflow.steps.Ctx = undefined;
-    c.init(&shared_state, .{ .rt = rt, .conv = conv, .skills = &skill_set, .yes = a.yes, .model = model, .check = check_cmd, .report = &report }) catch {
-        try err.print("cx: {s}\n", .{no_agents_text});
-        return 1;
-    };
+    // `missingAgent` found both agents, so this cannot fail.
+    c.init(&shared_state, .{ .rt = rt, .conv = conv, .skills = &skill_set, .yes = a.yes, .model = model, .check = check_cmd, .report = &report }) catch unreachable;
     const outcome = try workflow.run(&c, a.engine, plan, .{ .stem = stem, .no_check = a.no_check, .out = out });
     // The tasks are over: their background jobs end now.
     rt.tool_state.shells.killRunning(ctx.io);
@@ -298,16 +316,32 @@ pub fn execute(ctx: Ctx, a: Args, out: *std.Io.Writer, err: *std.Io.Writer) !u8 
     return outcome.code;
 }
 
-/// R4: the tasks and the check line; only `git ls-tree` runs, and no runtime is made.
+/// R4: the tasks and the check line; M4b-2 R4: for `tdd`, the needs-a-check line when there is
+/// no check, and the steps line. Only `git ls-tree` runs, and no runtime is made.
 fn dryRun(ctx: Ctx, ar: std.mem.Allocator, a: Args, plan: workflow.Plan, out: *std.Io.Writer, err: *std.Io.Writer) !u8 {
     for (plan.tasks) |t| try out.print("{s}\n", .{try plan_file.preview(ar, t)});
+    switch (try dryCheck(ctx, ar, a, out, err)) {
+        .refused => return 2,
+        .none => if (a.engine == .tdd) try out.print("{s}\n", .{tdd_dry_check_text}),
+        .found => {},
+    }
+    if (a.engine == .tdd) try out.print("{s}\n", .{tdd_steps_text});
+    return 0;
+}
+
+const DryCheck = enum { found, none, refused };
+
+/// R4: the check line, and whether a check was found; `refused`: the config is not valid, and
+/// the refusal is printed.
+fn dryCheck(ctx: Ctx, ar: std.mem.Allocator, a: Args, out: *std.Io.Writer, err: *std.Io.Writer) !DryCheck {
     if (a.no_check) {
         try out.print("{s}\n", .{check.no_check_line});
-        return 0;
+        return .none;
     }
     var loaded = config.load(ctx.gpa, ctx.io, ctx.env, ctx.cwd) catch |e| {
-        if (e == error.ConfigInvalid) return refuse(ar, err, config.lastError());
-        return e;
+        if (e != error.ConfigInvalid) return e;
+        _ = try refuse(ar, err, config.lastError());
+        return .refused;
     };
     defer loaded.deinit();
     const configured = loaded.value.workflow.check;
@@ -317,7 +351,7 @@ fn dryRun(ctx: Ctx, ar: std.mem.Allocator, a: Args, plan: workflow.Plan, out: *s
         const dot_git = try std.fs.path.join(ar, &.{ root, ".git" });
         std.Io.Dir.cwd().access(ctx.io, dot_git, .{}) catch {
             try out.print("{s}\n", .{try check.lineText(ar, null, vcs.not_a_repository_text)});
-            return 0;
+            return .none;
         };
     }
     var git: vcs.Git = .{ .gpa = ctx.gpa, .io = ctx.io, .env = ctx.env, .safe = tools.git_files.checkAt };
@@ -325,11 +359,20 @@ fn dryRun(ctx: Ctx, ar: std.mem.Allocator, a: Args, plan: workflow.Plan, out: *s
         error.OutOfMemory, error.Canceled => |x| return x,
         else => |x| {
             try out.print("{s}\n", .{try check.lineText(ar, null, whyOf(&git, x))});
-            return 0;
+            return .none;
         },
     };
     try out.print("{s}\n", .{try check.lineText(ar, choice, check.none_text)});
-    return 0;
+    return if (choice == null) .none else .found;
+}
+
+/// M4b-2 R16: the first of `general` and `explore` that is not defined, or null.
+fn missingAgent(ctx: Ctx, rt: *runtime.Runtime) ?[]const u8 {
+    for ([_][]const u8{ "general", "explore" }) |name| {
+        const hidden = if (ctx.hide_agent) |h| std.mem.eql(u8, h, name) else false;
+        if (hidden or rt.agents.get(name) == null) return name;
+    }
+    return null;
 }
 
 /// What git said, or the error's name when it said nothing.

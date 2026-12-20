@@ -6,6 +6,7 @@ const shared = @import("../shared/shared.zig");
 const workflow = @import("../workflow/workflow.zig");
 const cmd = @import("workflow_cmd.zig");
 const ask_cmd = @import("ask_cmd.zig");
+const session = @import("../session/session.zig");
 
 const testing = std.testing;
 const repeat = @import("fuzz_seed").repeat;
@@ -18,6 +19,8 @@ const H = struct {
     repo: *vcs.testing.TestRepo,
     out: std.Io.Writer.Allocating,
     err: std.Io.Writer.Allocating,
+    /// M4b-2 R16: an agent the command takes as not defined.
+    hide: ?[]const u8,
 
     fn init(with_commit: bool, config_json: []const u8, script: []const u8) !*H {
         const h = try testing.allocator.create(H);
@@ -36,6 +39,7 @@ const H = struct {
         try env.put("CX_CONFIG_CONTENT", config_json);
         h.out = .init(testing.allocator);
         h.err = .init(testing.allocator);
+        h.hide = null;
         return h;
     }
 
@@ -54,7 +58,7 @@ const H = struct {
     fn runIn(h: *H, cwd: []const u8, args: []const []const u8) !u8 {
         h.out.clearRetainingCapacity();
         h.err.clearRetainingCapacity();
-        return cmd.runArgs(.{ .gpa = testing.allocator, .io = testing.io, .env = &h.repo.env, .cwd = cwd, .handle_signals = false }, args, &h.out.writer, &h.err.writer);
+        return cmd.runArgs(.{ .gpa = testing.allocator, .io = testing.io, .env = &h.repo.env, .cwd = cwd, .handle_signals = false, .hide_agent = h.hide }, args, &h.out.writer, &h.err.writer);
     }
 
     fn plan(h: *H, text: []const u8) !void {
@@ -64,6 +68,19 @@ const H = struct {
     fn noTrees(h: *H) !void {
         try testing.expect(!h.repo.exists("repo/.worktrees"));
         try testing.expect(!h.repo.exists("fake.log"));
+    }
+
+    /// The workflow sessions of the repository (children left out).
+    fn sessions(h: *H) ![]const session.Summary {
+        const ar = h.repo.arena.allocator();
+        var store = session.Store.init(testing.allocator, testing.io, try h.repo.path("home"));
+        return store.list(ar, try shared.paths.projectRoot(ar, testing.io, h.repo.root), 10);
+    }
+
+    fn meta(h: *H, id: []const u8) !session.Meta {
+        const ar = h.repo.arena.allocator();
+        var store = session.Store.init(testing.allocator, testing.io, try h.repo.path("home"));
+        return (try store.childMeta(ar, try shared.paths.projectRoot(ar, testing.io, h.repo.root), id)).?;
     }
 };
 
@@ -120,19 +137,16 @@ test "M4b-1 R1: each flag parses; usage errors" {
         .{ .args = &.{ "plan", "a.md", "b.md" }, .err = error.ExtraArgument },
         .{ .args = &.{ "make", "p.md" }, .err = error.UnknownEngine },
         .{ .args = &.{}, .err = error.UnknownEngine },
-        .{ .args = &.{ "tdd", "p.md" }, .err = error.NotYet },
     }) |c| try testing.expectError(c.err, cmd.parse(c.args));
 }
 
-test "M4b-1 R1, R19: usage errors and tdd exit 2" {
+test "M4b-1 R1, R19: usage errors exit 2" {
     const h = try H.init(true, "{\"model\":\"fake/m\"}", "");
     defer h.deinit();
     try testing.expectEqual(@as(u8, 2), try h.run(&.{ "plan", "plan.md", "--check", "x", "--no-check" }));
     try testing.expectEqualStrings("cx: use --check or --no-check, not both\n" ++ cmd.usage_text ++ "\n", h.err.written());
     try testing.expectEqual(@as(u8, 2), try h.run(&.{ "plan", "plan.md", "--check", "" }));
     try testing.expectEqualStrings("cx: --check needs a command\n" ++ cmd.usage_text ++ "\n", h.err.written());
-    try testing.expectEqual(@as(u8, 2), try h.run(&.{ "tdd", "plan.md" }));
-    try testing.expectEqualStrings("cx: " ++ cmd.tdd_text ++ "\n", h.err.written());
     try testing.expectEqual(@as(u8, 0), try h.run(&.{"--help"}));
     try testing.expectEqualStrings(cmd.usage_text ++ "\n", h.out.written());
     try h.noTrees();
@@ -257,4 +271,94 @@ test "M4b-1 R22: with --yes there is no warning" {
     try h.plan(one_task);
     try testing.expectEqual(@as(u8, 0), try h.run(&.{ "plan", "plan.md", "--no-check", "--yes" }));
     try testing.expect(!has(h.err.written(), cmd.mode_ask_text));
+}
+
+test "M4b-2 R1: tdd takes every flag but --no-check; the usage errors and their texts" {
+    const a = try cmd.parse(&.{ "tdd", "p.md", "--dry-run", "--check", "make t", "--mode", "auto", "--auto", "--trust-project", "--model", "fake/x" });
+    try testing.expectEqual(workflow.Engine.tdd, a.engine);
+    try testing.expectEqualStrings("p.md", a.file);
+    try testing.expect(a.dry_run and a.yes and a.trust_project);
+    try testing.expectEqualStrings("make t", a.check.?);
+    try testing.expectEqualStrings("fake/x", a.model.?);
+    try testing.expectEqual(workflow.Engine.tdd, (try cmd.parse(&.{ "tdd", "--yes", "p.md" })).engine);
+    try testing.expectError(error.TddNoCheck, cmd.parse(&.{ "tdd", "p.md", "--no-check" }));
+    try testing.expect((try cmd.parse(&.{ "tdd", "--no-check", "--help" })).help);
+    try testing.expectError(error.ConflictingFlags, cmd.parse(&.{ "tdd", "p.md", "--check", "x", "--no-check" }));
+    const h = try H.init(true, "{\"model\":\"fake/m\"}", "");
+    defer h.deinit();
+    try testing.expectEqual(@as(u8, 2), try h.run(&.{ "tdd", "plan.md", "--no-check" }));
+    try testing.expectEqualStrings("cx: " ++ cmd.tdd_no_check_text ++ "\n" ++ cmd.usage_text ++ "\n", h.err.written());
+    try testing.expectEqual(@as(u8, 2), try h.run(&.{ "bdd", "plan.md" }));
+    try testing.expectEqualStrings("cx: the engine is plan, sdd or tdd\n" ++ cmd.usage_text ++ "\n", h.err.written());
+    try testing.expect(std.mem.startsWith(u8, cmd.usage_text, "usage: cx workflow plan|sdd|tdd <file> "));
+    try h.noTrees();
+}
+
+test "M4b-2 R3: tdd with no check is refused with exit 2 and no worktree; a detected check needs trust" {
+    const h = try H.init(true, "{\"model\":\"fake/m\"}", "");
+    defer h.deinit();
+    try h.plan(one_task);
+    try testing.expectEqual(@as(u8, 2), try h.run(&.{ "tdd", "plan.md", "--yes" }));
+    try testing.expectEqualStrings("cx: " ++ cmd.tdd_needs_check_text ++ "\n", h.err.written());
+    try h.noTrees();
+    try h.repo.sh(h.repo.root, "echo > go.mod && git add go.mod && git commit -qm g");
+    try testing.expectEqual(@as(u8, 2), try h.run(&.{ "tdd", "plan.md", "--yes" }));
+    try testing.expectEqualStrings("cx: the check `go test ./...` was detected from the project's files and runs its code: pass --check \"go test ./...\" to run it, or --trust-project\n", h.err.written());
+    try h.noTrees();
+}
+
+test "M4b-2 R2, R4: tdd --dry-run: the task, the check, the needs-a-check line when there is none, the steps line; exit 0" {
+    const h = try H.init(true, "{\"model\":\"fake/m\"}", "");
+    defer h.deinit();
+    try h.plan(one_task);
+    try testing.expectEqual(@as(u8, 0), try h.run(&.{ "tdd", "plan.md", "--dry-run" }));
+    try testing.expectEqualStrings("task 1: Look (1 line): Look around.\ncheck: none: " ++ workflow.check.none_text ++ "\n" ++ cmd.tdd_dry_check_text ++ "\n" ++ cmd.tdd_steps_text ++ "\n", h.out.written());
+    // R2: a file without headings is one task for tdd, and no task for plan.
+    try h.plan("# Greet\nSay hello.\n");
+    try testing.expectEqual(@as(u8, 0), try h.run(&.{ "tdd", "plan.md", "--dry-run", "--check", "true" }));
+    try testing.expectEqualStrings("task 1: Greet (2 lines): # Greet\ncheck: true (from --check)\n" ++ cmd.tdd_steps_text ++ "\n", h.out.written());
+    try testing.expectEqual(@as(u8, 2), try h.run(&.{ "plan", "plan.md", "--dry-run", "--check", "true" }));
+    try testing.expectEqualStrings("cx: plan.md: the plan has no task: a task starts with a line `### Task N: Title`\n", h.err.written());
+    // Without a `# ` line, the title is the stem.
+    try h.plan("Say hello.\n");
+    try testing.expectEqual(@as(u8, 0), try h.run(&.{ "tdd", "plan.md", "--dry-run", "--check", "true" }));
+    try testing.expect(std.mem.startsWith(u8, h.out.written(), "task 1: plan (1 line): Say hello.\n"));
+    try h.noTrees();
+    try testing.expect(!h.repo.exists("home/sessions"));
+}
+
+const tdd_script =
+    "{\"match\":\"Test task 1 of\",\"tool_calls\":[{\"name\":\"write\",\"args\":{\"path\":\"greet_test.txt\",\"content\":\"expects hello\"}}]}\n" ++
+    "{\"match\":\"Test task 1 of\",\"text\":\"{\\\"status\\\": \\\"DONE\\\"}\"}\n" ++
+    "{\"match\":\"Judge task 1 of\",\"text\":\"{\\\"approved\\\": true, \\\"findings\\\": []}\"}\n" ++
+    "{\"match\":\"Implement task 1 of\",\"tool_calls\":[{\"name\":\"write\",\"args\":{\"path\":\"greet.txt\",\"content\":\"hello\"}}]}\n" ++
+    "{\"match\":\"Implement task 1 of\",\"text\":\"{\\\"status\\\": \\\"DONE\\\"}\"}\n";
+
+/// Passes before the test exists, fails once it does, passes once the greeting exists.
+const tdd_check = "test ! -f greet_test.txt || test -f greet.txt";
+
+test "M4b-2 R12, R14: a tdd run exits 0; its session is titled workflow tdd <file> and runs the agent workflow" {
+    const h = try H.init(true, "{\"model\":\"fake/m\"}", tdd_script);
+    defer h.deinit();
+    try h.plan("# Greet\nWrite greet.txt with hello.\n");
+    try testing.expectEqual(@as(u8, 0), try h.run(&.{ "tdd", "plan.md", "--yes", "--check", tdd_check }));
+    try testing.expect(std.mem.startsWith(u8, h.out.written(), "workflow tdd: 1 of 1 tasks done; branch cx/wf-plan; worktree "));
+    try testing.expect(has(h.out.written(), " 1  DONE                2 commit(s)  Greet\n"));
+    const listed = try h.sessions();
+    try testing.expectEqual(@as(usize, 1), listed.len);
+    try testing.expectEqualStrings("workflow tdd plan.md", listed[0].title);
+    try testing.expectEqualStrings("workflow", (try h.meta(listed[0].id)).agent);
+}
+
+test "M4b-2 R16: a workflow without general or explore is refused before its session, with exit 2" {
+    for ([_][]const u8{ "general", "explore" }) |name| {
+        const h = try H.init(true, "{\"model\":\"fake/m\"}", "");
+        defer h.deinit();
+        try h.plan(one_task);
+        h.hide = name;
+        try testing.expectEqual(@as(u8, 2), try h.run(&.{ "plan", "plan.md", "--no-check", "--yes" }));
+        try testing.expectEqualStrings(try std.fmt.allocPrint(h.repo.arena.allocator(), "cx: the agent {s} is not defined: workflows need general and explore\n", .{name}), h.err.written());
+        try testing.expectEqual(@as(usize, 0), (try h.sessions()).len);
+        try h.noTrees();
+    }
 }

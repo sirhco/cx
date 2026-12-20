@@ -22,7 +22,7 @@ pub const text =
     \\  cx worktree create [name]     Make a worktree on a new branch cx/<name>
     \\  cx worktree remove <name> [--force]
     \\                                Remove a worktree and its branch
-    \\  cx workflow plan|sdd <file> [--dry-run] [--check "<cmd>" | --no-check]
+    \\  cx workflow plan|sdd|tdd <file> [--dry-run] [--check "<cmd>" | --no-check]
     \\                                Carry out a plan's tasks on a branch of
     \\                                their own; see docs/workflows.md
     \\  cx --version                  Print the version
@@ -46,7 +46,7 @@ pub const text =
 ;
 
 test "help names every M1a subcommand" {
-    for ([_][]const u8{ "cx ask", "cx acp", "cx auth login", "cx auth list", "cx auth logout", "cx agent list", "cx worktree list", "cx worktree create [name]", "cx worktree remove <name> [--force]", "cx workflow plan|sdd <file>", "--dry-run", "--yes", "--mode", "/mode", "/permissions", "--json", "--continue", "--resume" }) |needle| {
+    for ([_][]const u8{ "cx ask", "cx acp", "cx auth login", "cx auth list", "cx auth logout", "cx agent list", "cx worktree list", "cx worktree create [name]", "cx worktree remove <name> [--force]", "cx workflow plan|sdd|tdd <file>", "--dry-run", "--yes", "--mode", "/mode", "/permissions", "--json", "--continue", "--resume" }) |needle| {
         try std.testing.expect(std.mem.indexOf(u8, text, needle) != null);
     }
 }
