@@ -312,6 +312,22 @@ pub const Project = struct {
         return error.Timeout;
     }
 
+    /// Polls the session log until it holds `needle` exactly `n` times, and returns that log
+    /// (C1 R3). A turn's end is written after its cards are painted.
+    pub fn waitForSessionLogCount(p: *Project, needle: []const u8, n: usize, timeout_ms: i64) ![]u8 {
+        const t0 = std.Io.Timestamp.now(p.io, .awake).toMilliseconds();
+        var last: usize = 0;
+        while (std.Io.Timestamp.now(p.io, .awake).toMilliseconds() - t0 < timeout_ms) {
+            if (p.sessionLog()) |log| {
+                last = std.mem.count(u8, log, needle);
+                if (last == n) return log;
+            } else |_| {}
+            try p.io.sleep(.fromMilliseconds(50), .awake);
+        }
+        std.debug.print("the session log has {d} times, not {d}: {s}\n", .{ last, n, needle });
+        return error.Timeout;
+    }
+
     /// Waits until `rel` (relative to the repo) exists and is not empty.
     pub fn waitForFile(p: *Project, rel: []const u8, timeout_ms: i64) !void {
         const full = try std.fs.path.join(p.arena.allocator(), &.{ "repo", rel });

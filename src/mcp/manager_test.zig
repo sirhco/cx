@@ -295,7 +295,7 @@ test "R31: tool schemas are redacted; a tool whose name holds a secret, or whose
     try std.testing.expectEqualStrings("tool echo is left out: its inputSchema holds a secret, and with it hidden it is not an object of type \"object\" of at most 64 KiB", vc.notes[0]);
 }
 
-test "R17: shutdown ends every server at once, closing stdin first" {
+test "R17: shutdown ends every server at once (C1 R1)" {
     const r = try Rig.init();
     defer r.deinit();
     const s = "{\"log\":\"LOG\",\"linger_ms\":30000}";
@@ -305,17 +305,10 @@ test "R17: shutdown ends every server at once, closing stdin first" {
     r.m.shutdown();
     // Three servers that never exit by themselves: 500 ms each at once, plus the kills.
     try std.testing.expect(Io.Timestamp.now(io, .awake).toMilliseconds() - t0 < 3000);
-    const log = try r.p.log();
-    try std.testing.expectEqual(@as(usize, 3), std.mem.count(u8, log, "\"event\":\"stdin_closed\""));
-    var it = std.mem.splitScalar(u8, log, '\n');
-    var groups: usize = 0;
-    while (it.next()) |line| if (std.mem.indexOf(u8, line, "\"event\":\"start\",\"pid\":")) |at| {
-        const rest = line[at + "\"event\":\"start\",\"pid\":".len ..];
-        const pid = try std.fmt.parseInt(std.posix.pid_t, rest[0..std.mem.indexOfScalar(u8, rest, ',').?], 10);
-        try std.testing.expect(try support.groupGone(pid, 5000));
-        groups += 1;
-    };
-    try std.testing.expectEqual(@as(usize, 3), groups);
+    // C1 R1: every server ended, whether it saw its stdin close in time or was killed at the
+    // deadline. Not by the log's `stdin_closed`: a fake that was not scheduled within the grace
+    // never writes it. That stdin closes first is `stdio_test.zig`'s R17 test, with `waitLog`.
+    try std.testing.expectEqual(@as(usize, 3), try startedGroupsGone(r));
 }
 
 test "R17: shutdown ends by one deadline even when the retirements run one after another" {

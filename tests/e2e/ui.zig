@@ -598,10 +598,11 @@ test "R11: Esc stops a running command and a permission prompt in time" {
     try t.send("\x1b");
     try t.gone("Allow shell?");
     try t.see("– read");
-    try t.count("(cancelled, ", 3);
     try expect(term.nowMs() - second < 500);
-    const log = try p.sessionLog();
-    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, log, "{\"turn_end\":{\"status\":\"cancelled\"}}"));
+    // C1 R3: the second turn ends, and logs its end, after its cards are painted.
+    try t.waitCount("\ncancelled\n", 2);
+    try t.waitCount("(cancelled, ", 3);
+    const log = try p.waitForSessionLogCount(cancelled_turn, 2, term.wait_ms);
     try expect(!contains(log, "\"denied\""));
     try quit(t);
 }
@@ -793,6 +794,9 @@ test "R27: /clear forgets what was read, stops jobs and starts a new session" {
     try t.send("/clear\r");
     try t.see("1 background job stopped");
     try t.see("new session");
+    // C1 R2: as before /clear, the UI is idle before the next message.
+    try idle(t);
+    try settle(); // Enter does nothing right after an answer
     try expect(H.groupGoneWithin(try p.readPidFile("pid"), 3000));
     try t.send("change it\r");
     try t.see("Allow edit?");

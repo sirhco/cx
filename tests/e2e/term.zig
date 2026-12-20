@@ -172,4 +172,42 @@ pub const Term = struct {
         std.debug.print("want {d} times: {s}\n----\n{s}\n----\n", .{ n, text, s });
         return error.WrongCount;
     }
+
+    /// Until `text` appears exactly `n` times in scrollback and screen, up to `wait_ms` (C1 R3).
+    pub fn waitCount(t: *Term, text: []const u8, n: usize) !void {
+        return t.waitCountWithin(text, n, wait_ms);
+    }
+
+    /// `waitCount` with its own limit in milliseconds.
+    pub fn waitCountWithin(t: *Term, text: []const u8, n: usize, ms: i64) !void {
+        const end = nowMs() + ms;
+        while (true) {
+            const s = try t.all();
+            defer gpa.free(s);
+            if (!t.vt.in_update and std.mem.count(u8, s, text) == n) return;
+            if (nowMs() > end) {
+                std.debug.print("want {d} times: {s}\n----\n{s}\n----\n", .{ n, text, s });
+                return error.WrongCount;
+            }
+            _ = try t.pump();
+        }
+    }
 };
+
+test "C1 R3: waitCount returns once the count is reached, and fails with a dump after its time" {
+    const p = try H.Project.init("{\"text\":\"Finished.\"}\n");
+    defer p.deinit();
+    const t = try Term.start(p, &.{});
+    defer t.deinit();
+    // Keys sent before cx is in raw mode would be echoed and turned into a line.
+    try t.see("fake/m · build · ask");
+    try t.send("go\r");
+    try t.waitCount("Finished.", 1);
+    // Never twice: the wait ends after its own limit, not `wait_ms`.
+    const began = nowMs();
+    try std.testing.expectError(error.WrongCount, t.waitCountWithin("Finished.", 2, 300));
+    try std.testing.expect(nowMs() - began < 2000);
+    // The session log: once the turn has ended there, and never twice.
+    _ = try p.waitForSessionLogCount("{\"turn_end\":", 1, wait_ms);
+    try std.testing.expectError(error.Timeout, p.waitForSessionLogCount("{\"turn_end\":", 2, 300));
+}

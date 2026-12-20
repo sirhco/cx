@@ -308,4 +308,5 @@ test {
     _ = @import("acp.zig");
     _ = @import("lsp.zig");
     _ = @import("workflows.zig");
+    _ = @import("term.zig");
 }
