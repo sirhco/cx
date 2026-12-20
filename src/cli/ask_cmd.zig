@@ -386,7 +386,7 @@ fn nonEmpty(s: ?[]const u8) ?[]const u8 {
 /// M3a R29, M4a R19: what the MCP servers and the language servers did since the last look, as
 /// `cx: warning: …` lines (the MCP manager redacted its lines; `sinks.warning` cleans each of
 /// terminal controls).
-fn printMcpEvents(rt: *runtime.Runtime, err: *std.Io.Writer) void {
+pub fn printMcpEvents(rt: *runtime.Runtime, err: *std.Io.Writer) void {
     var arena = std.heap.ArenaAllocator.init(rt.gpa);
     defer arena.deinit();
     // Each source on its own: out of memory for one still drains the other.
