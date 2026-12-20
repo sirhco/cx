@@ -1,5 +1,6 @@
 //! M4b-1: the git steps of `cx workflow` on `Git`: what R5 refuses on, R9's commits, R11's
-//! top-level files, R17's merges and R26's diff. Each runs one git command at a time in `dir`.
+//! top-level files, R17's merges and R26's diff; M4b-2: `tdd`'s staging, staged diff and red
+//! diff. Each runs one git command at a time in `dir`.
 //! Commits and merges get R9's settings: unsigned (`vcs.Git` points the signing programs at
 //! /dev/null, so a signed commit would fail), and no automatic gc, maintenance or rerere.
 const std = @import("std");
@@ -51,8 +52,20 @@ pub fn topFiles(g: *Git, a: std.mem.Allocator, dir: []const u8) Error![]const []
 
 /// R9: `task N: Title` on one line, cut to 72 characters; `task N` without a title.
 pub fn message(a: std.mem.Allocator, number: u32, title: []const u8) error{OutOfMemory}![]const u8 {
+    return messageWith(a, number, "", title);
+}
+
+/// M4b-2 R7: the red commit's message, `task N: failing test: Title`, as `message` makes one.
+pub fn redMessage(a: std.mem.Allocator, number: u32, title: []const u8) error{OutOfMemory}![]const u8 {
+    return messageWith(a, number, "failing test", title);
+}
+
+/// `task N`, then `: <kind>` when `kind` is not empty, then `: <title>` when the title is not;
+/// one line, cut to 72 characters.
+fn messageWith(a: std.mem.Allocator, number: u32, kind: []const u8, title: []const u8) error{OutOfMemory}![]const u8 {
     const one = try shared.sanitize.line(a, std.mem.trim(u8, title, " \t"));
-    const full = if (one.len == 0) try std.fmt.allocPrint(a, "task {d}", .{number}) else try std.fmt.allocPrint(a, "task {d}: {s}", .{ number, one });
+    const head_text = if (kind.len == 0) try std.fmt.allocPrint(a, "task {d}", .{number}) else try std.fmt.allocPrint(a, "task {d}: {s}", .{ number, kind });
+    const full = if (one.len == 0) head_text else try std.fmt.allocPrint(a, "{s}: {s}", .{ head_text, one });
     var i: usize = 0;
     var chars: usize = 0;
     while (i < full.len and chars < max_message_chars) : (chars += 1) {
@@ -65,10 +78,15 @@ fn withSettings(a: std.mem.Allocator, args: []const []const u8) error{OutOfMemor
     return std.mem.concat(a, []const u8, &.{ &commit_settings, args });
 }
 
+/// M4b-2 R7: `git add -A` in `dir`, with R9's settings.
+pub fn stage(g: *Git, a: std.mem.Allocator, dir: []const u8) Error!void {
+    _ = try g.run(a, dir, try withSettings(a, &.{ "add", "-A" }), .write);
+}
+
 /// R9: `git add -A` and `git commit` in `dir`. The short hash of the new commit, or null when
 /// there was nothing to commit.
 pub fn commitAll(g: *Git, a: std.mem.Allocator, dir: []const u8, msg: []const u8) Error!?[]const u8 {
-    _ = try g.run(a, dir, try withSettings(a, &.{ "add", "-A" }), .write);
+    try stage(g, a, dir);
     const staged = try g.exec(a, dir, &.{ "diff", "--cached", "--quiet" }, .read, &.{ 0, 1 });
     if (staged.code == 0) return null;
     _ = try g.run(a, dir, try withSettings(a, &.{ "commit", "-q", "--no-verify", "-m", msg }), .write);
@@ -103,13 +121,26 @@ pub const Diff = struct {
     note: []const u8 = "",
 };
 
+const diff_flags = [_][]const u8{ "diff", "--no-ext-diff", "--no-textconv", "--no-color" };
+const stat_flag = [_][]const u8{"--stat"};
+
 /// R26: `git diff <base>..HEAD` in `dir`, cut to `cap` bytes at a character boundary with a
 /// note; past `vcs.Git`'s 1 MiB, `git diff --stat` with a note.
 pub fn diff(g: *Git, a: std.mem.Allocator, dir: []const u8, base: []const u8, cap: usize) Error!Diff {
-    const range = try std.fmt.allocPrint(a, "{s}..HEAD", .{base});
-    const full = g.run(a, dir, &.{ "diff", "--no-ext-diff", "--no-textconv", "--no-color", range }, .read) catch |e| {
-        if (e == error.Failed and !g.exited and std.mem.endsWith(u8, g.why, "wrote more than 1 MiB")) {
-            const stat = try g.run(a, dir, &.{ "diff", "--no-ext-diff", "--no-color", "--stat", range }, .read);
+    return diffOf(g, a, dir, &.{try std.fmt.allocPrint(a, "{s}..HEAD", .{base})}, cap);
+}
+
+/// M4b-2 R8: `git diff --cached <base>` in `dir`: what is staged, from `base`; cut and noted as
+/// `diff` is.
+pub fn diffCached(g: *Git, a: std.mem.Allocator, dir: []const u8, base: []const u8, cap: usize) Error!Diff {
+    return diffOf(g, a, dir, &.{ "--cached", base }, cap);
+}
+
+/// `git diff` with `diff_flags` and `what`; the cut and the `--stat` fallback of R26.
+fn diffOf(g: *Git, a: std.mem.Allocator, dir: []const u8, what: []const []const u8, cap: usize) Error!Diff {
+    const full = g.run(a, dir, try std.mem.concat(a, []const u8, &.{ &diff_flags, what }), .read) catch |e| {
+        if (e == error.Failed and tooLarge(g)) {
+            const stat = try g.run(a, dir, try std.mem.concat(a, []const u8, &.{ &diff_flags, &stat_flag, what }), .read);
             return .{ .text = stat, .note = "the full diff is over 1 MiB, so this is `git diff --stat`" };
         }
         return e;
@@ -118,4 +149,20 @@ pub fn diff(g: *Git, a: std.mem.Allocator, dir: []const u8, base: []const u8, ca
     var n = cap;
     while (n > 0 and full[n] & 0xC0 == 0x80) n -= 1;
     return .{ .text = full[0..n], .note = try std.fmt.allocPrint(a, "the diff is cut: {d} of its {d} bytes are left out", .{ full.len - n, full.len }) };
+}
+
+/// M4b-2 R9: the red commit's added lines for the test guard: `git diff -U0 <base>..<red>` with
+/// fixed `a/` and `b/` prefixes (over a user's `diff.noprefix` or `diff.mnemonicPrefix`) and no
+/// rename detection. Null when git wrote more than `vcs.Git`'s 1 MiB.
+pub fn redDiff(g: *Git, a: std.mem.Allocator, dir: []const u8, base: []const u8, red: []const u8) Error!?[]const u8 {
+    const span = try std.fmt.allocPrint(a, "{s}..{s}", .{ base, red });
+    return g.run(a, dir, &.{ "diff", "--no-ext-diff", "--no-textconv", "--no-color", "--no-renames", "--src-prefix=a/", "--dst-prefix=b/", "-U0", span }, .read) catch |e| {
+        if (e == error.Failed and tooLarge(g)) return null;
+        return e;
+    };
+}
+
+/// The last command failed because git wrote more than `vcs.Git`'s 1 MiB.
+fn tooLarge(g: *const Git) bool {
+    return !g.exited and std.mem.endsWith(u8, g.why, "wrote more than 1 MiB");
 }

@@ -158,3 +158,63 @@ test "M4b-1 R5, R6, R16: createExact makes exactly the name from a commit; a tak
     const second = try w.createExact("wf-plan-t1", base);
     try std.testing.expect(second.dirty_source);
 }
+
+test "M4b-2 R7: the red commit's message is one line of at most 72 characters" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try std.testing.expectEqualStrings("task 3: failing test: Add the parser", try repo.redMessage(a, 3, "  Add the parser "));
+    try std.testing.expectEqualStrings("task 3: failing test: a b", try repo.redMessage(a, 3, "a\nb"));
+    try std.testing.expectEqualStrings("task 4: failing test", try repo.redMessage(a, 4, ""));
+    const long = try repo.redMessage(a, 5, repeat("é", 100));
+    try std.testing.expectEqual(@as(usize, 72), try std.unicode.utf8CountCodepoints(long));
+    try std.testing.expect(std.mem.startsWith(u8, long, "task 5: failing test: é"));
+    // The green commit's message is unchanged.
+    try std.testing.expectEqualStrings("task 3: Add the parser", try repo.message(a, 3, "Add the parser"));
+    try std.testing.expectEqualStrings("task 12", try repo.message(a, 12, ""));
+}
+
+test "M4b-2 R7, R8: stage takes untracked files; diffCached shows what is staged from the base, cut with a note" {
+    const t = try withIdentity();
+    defer t.deinit();
+    const a = t.arena.allocator();
+    var g = t.git();
+    const base = (try repo.head(&g, a, t.root)).?;
+    try std.testing.expectEqualStrings("", (try repo.diffCached(&g, a, t.root, base, repo.max_diff_bytes)).text);
+    try t.sh(t.root, "echo 'test \"x\" {}' > new_test.zig");
+    try repo.stage(&g, a, t.root);
+    try std.testing.expectEqualStrings("A  new_test.zig\n", try t.shOut(t.root, "git status --porcelain"));
+    const staged = try repo.diffCached(&g, a, t.root, base, repo.max_diff_bytes);
+    try std.testing.expect(has(staged.text, "+++ b/new_test.zig"));
+    try std.testing.expect(has(staged.text, "+test \"x\" {}"));
+    try std.testing.expectEqualStrings("", staged.note);
+    // About 100 KiB staged: cut, with `diff`'s note.
+    try t.sh(t.root, "awk 'BEGIN { for (i = 0; i < 2000; i++) printf \"line %05d of a long file, long enough to matter\\n\", i }' > big && git add big");
+    const cut = try repo.diffCached(&g, a, t.root, base, repo.max_diff_bytes);
+    try std.testing.expect(cut.text.len <= repo.max_diff_bytes);
+    try std.testing.expect(has(cut.note, "the diff is cut: "));
+    // Over git's 1 MiB: the stat.
+    try t.sh(t.root, "awk 'BEGIN { for (i = 0; i < 30000; i++) printf \"line %06d of a file that makes the diff pass one mebibyte\\n\", i }' > huge && git add huge");
+    const stat = try repo.diffCached(&g, a, t.root, base, repo.max_diff_bytes);
+    try std.testing.expect(has(stat.text, "huge"));
+    try std.testing.expectEqualStrings("the full diff is over 1 MiB, so this is `git diff --stat`", stat.note);
+}
+
+test "M4b-2 R9: redDiff is -U0 with a/ and b/ whatever diff.noprefix says; null past 1 MiB" {
+    const t = try withIdentity();
+    defer t.deinit();
+    const a = t.arena.allocator();
+    var g = t.git();
+    try t.sh(t.root, "git config diff.noprefix true && git config diff.mnemonicPrefix true");
+    const base = (try repo.head(&g, a, t.root)).?;
+    try t.sh(t.root, "printf 'one\\ntwo\\n' > a && printf 'x\\n' > t.txt && git add . && " ++ testing.commit ++ " -m red");
+    const red = (try repo.head(&g, a, t.root)).?;
+    const text = (try repo.redDiff(&g, a, t.root, base, red)).?;
+    // git adds the function context after `@@` (here `one`), so the header is matched up to it.
+    try std.testing.expect(has(text, "+++ b/a\n@@ -1,0 +2 @@"));
+    try std.testing.expect(has(text, "\n+two\n"));
+    try std.testing.expect(has(text, "+++ b/t.txt\n@@ -0,0 +1 @@\n+x\n"));
+    try t.sh(t.root, "awk 'BEGIN { for (i = 0; i < 30000; i++) printf \"line %06d of a file that makes the diff pass one mebibyte\\n\", i }' > huge && git add huge && " ++ testing.commit ++ " -m huge");
+    const huge = (try repo.head(&g, a, t.root)).?;
+    try std.testing.expect(try repo.redDiff(&g, a, t.root, base, huge) == null);
+}
