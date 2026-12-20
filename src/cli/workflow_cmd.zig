@@ -278,7 +278,7 @@ pub fn execute(ctx: Ctx, a: Args, out: *std.Io.Writer, err: *std.Io.Writer) !u8 
     if (rt.cancel.load(.acquire)) return cancelledStarting(err);
 
     // M4b-2 R16: before the session, so that a refusal leaves none.
-    if (missingAgent(ctx, rt)) |name| return refuse(ar, err, try std.fmt.allocPrint(ar, "the agent {s} is not defined: workflows need general and explore", .{name}));
+    if (missingAgent(ctx, rt)) |name| return refuseAgent(ar, err, name);
     // R21: the workflow session.
     var diag: runtime.conversation.Diag = .{};
     const conv = runtime.Conversation.open(&rt.store, rt.root, .{ .new = model }, &diag) catch |e| switch (e) {
@@ -307,8 +307,10 @@ pub fn execute(ctx: Ctx, a: Args, out: *std.Io.Writer, err: *std.Io.Writer) !u8 
     var report: workflow.report.Report = .{ .io = ctx.io, .err = err };
     var shared_state: subagent.child_surface.Shared = undefined;
     var c: workflow.steps.Ctx = undefined;
-    // `missingAgent` found both agents, so this cannot fail.
-    c.init(&shared_state, .{ .rt = rt, .conv = conv, .skills = &skill_set, .yes = a.yes, .model = model, .check = check_cmd, .report = &report }) catch unreachable;
+    // `missingAgent` found both agents, so this should not fail; if it does, it refuses as R16 does.
+    c.init(&shared_state, .{ .rt = rt, .conv = conv, .skills = &skill_set, .yes = a.yes, .model = model, .check = check_cmd, .report = &report }) catch |e| switch (e) {
+        error.NoAgent => return refuseAgent(ar, err, if (rt.agents.get("general") == null) "general" else "explore"),
+    };
     const outcome = try workflow.run(&c, a.engine, plan, .{ .stem = stem, .no_check = a.no_check, .out = out });
     // The tasks are over: their background jobs end now.
     rt.tool_state.shells.killRunning(ctx.io);
@@ -364,6 +366,11 @@ fn dryCheck(ctx: Ctx, ar: std.mem.Allocator, a: Args, out: *std.Io.Writer, err: 
     };
     try out.print("{s}\n", .{try check.lineText(ar, choice, check.none_text)});
     return if (choice == null) .none else .found;
+}
+
+/// M4b-2 R16: the refusal when the agent `name` is not defined.
+fn refuseAgent(ar: std.mem.Allocator, err: *std.Io.Writer, name: []const u8) !u8 {
+    return refuse(ar, err, try std.fmt.allocPrint(ar, "the agent {s} is not defined: workflows need general and explore", .{name}));
 }
 
 /// M4b-2 R16: the first of `general` and `explore` that is not defined, or null.

@@ -185,13 +185,15 @@ Each task:
 | fix | `DONE` / `DONE_WITH_CONCERNS` | green check |
 | fix | `NEEDS_CONTEXT`, `BLOCKED`, `FAILED`, `CANCELLED` | the task ends so; the red commit stays |
 
-A test turn that did not count leaves its changes for the next try. A task that does not end `DONE` or `DONE_WITH_CONCERNS` stops the run; the tasks after it are `NOT_RUN`. A done task has 2 commits: `task N: failing test: Title` and `task N: Title`.
+A test turn that did not count leaves its changes for the next try. A task that does not end `DONE` or `DONE_WITH_CONCERNS` stops the run; the tasks after it are `NOT_RUN`. A done task normally has 2 commits: `task N: failing test: Title` and `task N: Title`; when the implementation changed nothing, the green commit is not made and it has 1.
 
 **The judge** runs the `explore` agent, which reads but changes nothing. It sees the task, the staged test (`git diff --cached` from where the task started, cut to 64 KiB) and the end of the failing check's output (16 KiB, credentials hidden). It approves when the check fails because the task's feature is missing. A build or compile error counts when its only cause is the missing feature, such as an undefined function, type or field the task adds; a typo, a wrong import, a syntax error or a test of the wrong thing does not. The judge is a model's opinion: a lenient one lets a weak test through, which the green check and the test guard then keep.
 
 **The test guard.** cx reads the lines the red commit added (`git diff -U0`, with fixed `a/` and `b/` prefixes whatever your `diff.noprefix` says) as blocks: runs of added lines in one file, blank-only runs left out. After a passing green check, each block must still be in its file in the worktree as whole lines, byte for byte, though it may have moved. A file that is gone, is not a regular file, is reached through a symlink, is over 4 MiB, or whose path leaves the worktree counts as changed. When a block is missing, the fix turn is told `these test lines were changed or removed: put them back: <files>` (at most 20 names). A red diff with more than 4,096 blocks, or over 1 MiB, ends the task `FAILED` before the implement turn.
 
-What the guard does not catch: a test weakened by changing the code it calls (a helper, a fixture, the code under test), a new test that is never run, and lines the red commit changed or removed rather than added. The red commit is in the branch's history for your review. Whitespace counts, so run formatters in the check, not in the turns.
+Since every line the red commit adds is guarded, the test turn may not add stubs, placeholders or any other code outside the tests: the implementation could never fill them in, so the judge refuses such a diff. A test that fails to build because the feature does not exist yet is a valid red test.
+
+What the guard does not catch: a test weakened by changing the code it calls (a helper, a fixture, the code under test), a new test that is never run, lines the red commit changed or removed rather than added, and files that give no blocks: binary files, symlinks, deleted files, and files that `.gitattributes` marks `-diff` or `binary`. The red commit is in the branch's history for your review. Whitespace counts, so run formatters in the check, not in the turns. Gitignore the files your check writes (reports, logs, coverage): an untracked file that is not ignored goes into the red commit, and when its content changes between runs the guard fails.
 
 | | `plan` | `sdd` | `tdd` |
 |---|---|---|---|
@@ -200,7 +202,7 @@ What the guard does not catch: a test weakened by changing the code it calls (a 
 | A plan file without task lines | refused | refused | one task |
 | Check | optional | optional | required, and run once before the first task |
 | Turns per task | implement, fixes | implement, fixes, reviews | tests, judge, implement, fixes |
-| Commits per done task | 1 | 1 or more, then a merge | 2: the failing test, then the code |
+| Commits per done task | 1 | 1 or more, then a merge | normally 2: the failing test, then the code (1 if the code changed nothing) |
 | A bad task | stops the run | stops no other task | stops the run |
 
 ## Commits
