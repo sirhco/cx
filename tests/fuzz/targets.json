@@ -45,5 +45,6 @@
   {"name": "lsp_config", "module": "cx", "test": "fuzz: lsp_config", "iterations": 200000},
   {"name": "workflow_plan", "module": "cx", "test": "fuzz: workflow_plan", "iterations": 200000},
   {"name": "workflow_status", "module": "cx", "test": "fuzz: workflow_status", "iterations": 200000},
+  {"name": "workflow_red_diff", "module": "cx", "test": "fuzz: workflow_red_diff", "iterations": 200000},
   {"name": "lsp_frames", "module": "cx", "test": "fuzz: lsp_frames", "iterations": 300000}
 ] }
