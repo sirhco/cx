@@ -89,6 +89,8 @@ Agents choose the tools, rules, prompt and step limit of a turn: `build` (the de
 
 `cx acp` runs cx as the agent of an editor that speaks the Agent Client Protocol, such as Zed: replies, tool cards with diffs, permission buttons, mode and model pickers, `/compact` and your skills: [docs/acp.md](docs/acp.md).
 
+`cx workflow plan <plan.md>` carries out a plan's `### Task N: Title` sections one by one on a branch and worktree of its own, with a check command and a commit after each task; `cx workflow sdd <plan.md>` runs them up to 4 at once in worktrees of their own, reviews each and merges them back. You review and merge the branch: [docs/workflows.md](docs/workflows.md).
+
 ## Privacy
 
 cx has no telemetry, analytics, crash reporting, or update checks. It connects only to the model providers you configure (and their sign-in endpoints), to configured MCP servers, and to URLs a `web_fetch` tool call asks for.

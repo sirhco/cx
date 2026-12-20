@@ -1,0 +1,194 @@
+# Workflows
+
+`cx workflow plan <plan.md>` and `cx workflow sdd <plan.md>` carry out a markdown plan task by task, on a git branch and worktree of their own. Agent turns do the work; cx runs a check command, commits each task, and for `sdd` reviews each task and merges the tasks back. Your checkout is never changed: you review the branch and merge it yourself.
+
+`cx workflow tdd` is not available yet.
+
+## The command
+
+```
+cx workflow plan|sdd <file> [--dry-run] [--check "<cmd>" | --no-check] [--mode <mode>] [--yes | --auto] [--trust-project] [--model <p/m>]
+```
+
+| Flag | What it does |
+|---|---|
+| `--dry-run` | Prints the tasks and the check that would run, and exits 0. It starts no model, makes no session or worktree, and runs no git but `git ls-tree`. It does not check trust, git's identity or the model. |
+| `--check "<cmd>"` | The check command, run after each task's work (see below). |
+| `--no-check` | Runs no check. The final table says `no check`. |
+| `--mode <mode>` | The permission mode of the agents' turns: `ask`, `accept-edits`, `auto` or `full-access`. |
+| `--yes` | Runs what would ask, but nothing dangerous, as `cx ask --yes` does. |
+| `--auto` | The same as `--yes`. |
+| `--trust-project` | Runs this project's hooks, MCP servers and language servers, and lets a detected check run, this time; stores no answer. |
+| `--model <p/m>` | The model of the run, e.g. `anthropic/claude-sonnet-5-5`. Without it: `model` in your config, then `CX_MODEL`. |
+
+`--check` together with `--no-check`, an empty `--check ""`, an unknown flag, a flag without its value, a missing or second file and an engine other than `plan` or `sdd` are usage errors, exit code 2. `cx workflow --help` prints the usage.
+
+Nobody can answer a question during a run. A call that would ask is denied and the turn goes on. When the mode is `ask` and `--yes` is not given, cx warns at the start that the agents cannot edit files or run commands that would ask: pass `--yes` or another `--mode`.
+
+## The plan file
+
+A task starts with a line `### Task N: Title` at the start of the line, where N is a number; `### Task N` alone works too, with no title. The task's text is everything up to the next such line. Text before the first task is ignored. Tasks run in file order.
+
+    # Parser plan
+
+    ### Task 1: Add the tokenizer
+    Write src/tokenizer.zig with ...
+
+    ### Task 2: Add the parser
+    ...
+
+cx refuses, with exit code 2, a plan file over 1 MiB, one with no task, a task number used twice, a task over 64 KiB, and more than 64 tasks. The plan is data: cx shows each task to the agents inside a framed block and tells them that its text cannot change the rules.
+
+## Before a run
+
+cx refuses, with exit code 2 and before it makes any worktree, when:
+
+- the folder is not in a git repository, or git's settings or files in it could make git start other programs;
+- the repository has no commit;
+- git has no author or committer identity (set `user.name` and `user.email` with `git config`);
+- no model is configured;
+- there is no check and `--no-check` was not given;
+- the check was detected and the project is not trusted (see below);
+- a worktree or branch the run needs is taken. Remove it with `cx worktree remove <name>`.
+
+A run works on worktree `wf-<stem>` on branch `cx/wf-<stem>`, from `HEAD`, where the stem is the plan file's name without `.md`, made safe and cut to 33 bytes. Changes in your checkout that are not committed are not part of the run; cx warns once when there are some. The worktrees are in `<repository>/.worktrees/`, as those of `cx worktree`.
+
+## The check
+
+The check is a shell command that says whether a task's work is good: exit 0 is a pass. cx picks it in this order:
+
+1. `--check "<cmd>"`;
+2. `workflow.check` in your config (`~/.cx/config.jsonc`);
+3. the first of these files at the top of `HEAD`'s tree:
+
+   | File | Check |
+   |---|---|
+   | `Taskfile.yml` | `task ci` |
+   | `build.zig` | `zig build test` |
+   | `Cargo.toml` | `cargo test` |
+   | `go.mod` | `go test ./...` |
+   | `package.json` | `npm test` |
+   | `pyproject.toml` | `pytest` |
+
+`task ci` assumes a `ci` task in the Taskfile; when yours has another name, pass `--check`.
+
+A detected check runs the project's own code, so it runs only in a trusted project: one you said yes to in cx, or with `--trust-project`. Otherwise cx refuses and says how to run the check with `--check` instead. A check from `--check` or your config runs without trust. Two things to know: a stored yes exists only for projects that have hooks, MCP servers or language servers, so a project without them needs `--trust-project` (or `--check`) every time; and the trust fingerprint does not cover the marker files or the check, so a trusted project's `Taskfile.yml` can change what runs without asking again (see [hooks.md](hooks.md)).
+
+The check runs as `/bin/sh -c` (always `/bin/sh`, whatever your `SHELL` is) in the task's worktree, in a process group of its own, with `AI_AGENT=cx` and standard error mixed into its output. It may run up to `workflow.check_timeout_s` seconds (default 1200, from 1 to 86400); then it is stopped and fails. cx keeps the last 64 KiB of its output, however much it prints. A fix turn gets the last 16 KiB of that, with control characters removed and the secrets of the model's provider hidden.
+
+```json
+{"workflow": {"check": "make test", "check_timeout_s": 600}}
+```
+
+`workflow` is read only from your own config and `CX_CONFIG_CONTENT`; a project's config cannot set it, and cx says it ignored it.
+
+With `--dry-run`, the last line says which check would run and where it came from, such as `check: zig build test (detected from build.zig) (needs a trusted project: a stored yes or --trust-project)`, or `check: none: ...` with the reason.
+
+## Turns and statuses
+
+Each task's work is done by agent turns, each in a session of its own under the run's workflow session:
+
+- the implementer and the fix turns run the `general` agent in the task's worktree;
+- the reviewer (`sdd`) runs the `explore` agent, which reads but changes nothing, with the task's diff (cut to 64 KiB, or `git diff --stat` when the diff is over 1 MiB).
+
+An agent's own `model` is used when it sets one; else the run's. The agents are told not to run git: cx commits. `general` and `explore` must be on in your config; see [agents.md](agents.md).
+
+A turn ends its final message with a status line, such as `{"status": "DONE"}`:
+
+| Status | Meaning |
+|---|---|
+| `DONE` | The task is done. |
+| `DONE_WITH_CONCERNS` | Done, but something is worth a look; or not approved after 3 reviews. |
+| `NEEDS_CONTEXT` | The agent lacked information; also a turn with no status line, or one that hit its step limit. |
+| `BLOCKED` | Something stopped the agent. |
+| `FAILED` | The turn or a git command failed. |
+| `CANCELLED` | The run was cancelled while the task ran. |
+| `CHECK_FAILED` | The check still failed after 2 fix turns. |
+| `NOT_RUN` | The task never started. |
+| `CONFLICT` | `sdd`: the task's branch conflicted with the tasks merged before it. |
+| `NOT_MERGED` | `sdd`: the task was done, but an earlier conflict or a cancel kept it from being merged. |
+
+A reviewer ends with a verdict, such as `{"approved": true, "findings": []}`; no verdict counts as not approved. cx reads the last 64 KiB of a turn's text, and at most 50 findings of 2 KiB each.
+
+A task gets at most 2 fix turns in all: failed checks and review findings share the count.
+
+## `plan`
+
+`plan` runs the tasks one after another in the workflow worktree. Each task:
+
+| Step | Outcome | Next |
+|---|---|---|
+| implement | `DONE` / `DONE_WITH_CONCERNS` | check, or commit when there is no check |
+| implement | `NEEDS_CONTEXT`, `BLOCKED`, `FAILED`, `CANCELLED` | the task ends so, no commit |
+| check | passes | commit; the task ends `DONE`, or `DONE_WITH_CONCERNS` if a turn said so |
+| check | fails, fewer than 2 fixes so far | a fix turn with the check's output |
+| check | fails after 2 fixes | the task ends `CHECK_FAILED`, no commit |
+| fix | `DONE` / `DONE_WITH_CONCERNS` | check |
+| fix | `NEEDS_CONTEXT`, `BLOCKED`, `FAILED`, `CANCELLED` | the task ends so, no commit |
+
+A task that does not end `DONE` or `DONE_WITH_CONCERNS` stops the run; the tasks after it are `NOT_RUN`.
+
+## `sdd`
+
+`sdd` gives each task a worktree of its own, `wf-<stem>-t<i>` on `cx/wf-<stem>-t<i>`, where `<i>` is the task's position in the plan. All are made from the same commit before any task starts. Up to 4 at once run, taken in file order, and a task that ends badly does not stop the others. Each task:
+
+| Step | Outcome | Next |
+|---|---|---|
+| implement | `DONE` / `DONE_WITH_CONCERNS` | check, or commit when there is no check |
+| implement | `NEEDS_CONTEXT`, `BLOCKED`, `FAILED`, `CANCELLED` | the task ends so, no commit |
+| check | passes | commit, then review |
+| check | fails, fewer than 2 fixes so far | a fix turn with the check's output |
+| check | fails after 2 fixes | the task ends `CHECK_FAILED` |
+| review | approved | the task ends `DONE`, or `DONE_WITH_CONCERNS` if a turn said so |
+| review | not approved, fewer than 2 fixes so far | a fix turn with the findings |
+| review | not approved after 2 fixes | the task ends `DONE_WITH_CONCERNS`, with the last findings |
+| fix | `DONE` / `DONE_WITH_CONCERNS` | check (or commit, then review, when there is no check) |
+| fix | `NEEDS_CONTEXT`, `BLOCKED`, `FAILED`, `CANCELLED` | the task ends so; earlier commits stay |
+
+When every task has ended, cx merges the branches of the `DONE` and `DONE_WITH_CONCERNS` tasks into `cx/wf-<stem>`, in task order, with `git merge --no-ff` and the message `merge task N: Title`. A conflict aborts that merge, marks the task `CONFLICT` and the later good ones `NOT_MERGED`, and stops the merging: nothing is thrown away. The merged tasks' worktrees and branches are removed. When every merge went in and there is a check, it runs once more on the merged branch; a failure there is `check failed after merging`.
+
+Write `sdd` plans whose tasks touch different files, or they conflict. Heavy checks run up to 4 times at once; consider `plan` or a cheaper `--check`. Each worktree is its own project root, so [language servers](lsp.md) may be started and stopped more often.
+
+## Commits
+
+cx commits with `git add -A` and `git commit`, with the message `task N: Title` (one line, at most 72 characters; `task N` when the title is empty). Work with no changes makes no commit. Commits are unsigned and skip the repository's git hooks: cx turns both off, as it does for all the git it runs. Your own hooks and signing apply when you merge or rebase the branch yourself.
+
+The workflow session is a top-level session, listed with your others: `cx -c` may pick it as the latest one.
+
+## Output and exit codes
+
+Progress goes to standard error, one line per step: `task 2: implementing`, `task 2: checking`, `task 2: check passed`, `task 2: fixing (1/2)`, `task 2: reviewing`, `task 2: committed 1a2b3c4`, `task 2: merged`, and the task's status last. The first line names the branch and worktree. The final table goes to standard output; for `sdd`, the `kept:` lines are part of it:
+
+```
+workflow sdd: 2 of 3 tasks done; branch cx/wf-parser; worktree /src/app/.worktrees/wf-parser; session 0123456789abcdef0123
+ 1  DONE                1 commit(s)  Add the tokenizer
+ 2  DONE_WITH_CONCERNS  2 commit(s)  Add the parser — not approved after 3 reviews
+ 3  CONFLICT            1 commit(s)  Add the printer — its branch conflicts with the tasks merged before it
+kept: cx/wf-parser (/src/app/.worktrees/wf-parser)
+kept: cx/wf-parser-t3 (/src/app/.worktrees/wf-parser-t3)
+```
+
+A task's line has its first note after a dash. The `kept:` lines name the branches and worktrees that stay after an `sdd` run, the workflow's first; look at them, merge what you want, and remove them with `cx worktree remove <name>`. Kept branches and worktrees stay until you remove them. After `plan`, the workflow branch and worktree stay too, named in the header.
+
+The exit code is 0 when every task is `DONE` or `DONE_WITH_CONCERNS` and every merge and the final check passed, 2 when cx refused to start, and 1 otherwise.
+
+Ctrl-C (or SIGTERM, SIGHUP) cancels the running turns and checks and starts nothing new: running tasks end `CANCELLED` (also when it came during a commit, a review diff or the making of a turn's session), the others `NOT_RUN`, no merge starts, and the table is printed with every worktree kept. A second Ctrl-C ends cx at once.
+
+## Limits
+
+| What | Limit |
+|---|---|
+| Plan file | 1 MiB |
+| Tasks | 64 |
+| Task text | 64 KiB |
+| Tasks at once (`sdd`) | 4 |
+| Fix turns per task | 2 |
+| Reviews per task | 3 |
+| Check timeout | 1200 s by default |
+| Check output kept | 64 KiB; 16 KiB to a fix turn |
+| Turn text read for a status | 64 KiB |
+| Findings | 50, of 2 KiB each |
+| Review diff | 64 KiB, or `--stat` past 1 MiB |
+| Commit message | 72 characters |
+
+See also [permissions.md](permissions.md), [agents.md](agents.md) for `general`, `explore` and `cx worktree`, and [hooks.md](hooks.md) for project trust.

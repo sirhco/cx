@@ -154,3 +154,37 @@ test "M4b-1 R23: a user MCP server's tool is offered to the implementer" {
     }
     try expect(offered);
 }
+
+test "M4b-1 R28: the docs name every flag, every status, the trust notes, the limits and the spec rows" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const Doc = struct { path: []const u8, words: []const []const u8 };
+    const docs = [_]Doc{
+        .{ .path = "docs/workflows.md", .words = &.{
+            "cx workflow plan",                                                                       "cx workflow sdd",                                                    "`--dry-run`",          "`--check \"<cmd>\"`",             "`--no-check`",
+            "`--mode <mode>`",                                                                        "`--yes`",                                                            "`--auto`",             "`--trust-project`",               "`--model <p/m>`",
+            "`### Task N: Title`",                                                                    "`DONE`",                                                             "`DONE_WITH_CONCERNS`", "`NEEDS_CONTEXT`",                 "`BLOCKED`",
+            "`FAILED`",                                                                               "`CANCELLED`",                                                        "`CHECK_FAILED`",       "`NOT_RUN`",                       "`CONFLICT`",
+            "`NOT_MERGED`",                                                                           "`task ci`",                                                          "`zig build test`",     "`cargo test`",                    "`go test ./...`",
+            "`npm test`",                                                                             "`pytest`",                                                           "`workflow.check`",     "`workflow.check_timeout_s`",      "1200",
+            "a stored yes exists only for projects that have hooks, MCP servers or language servers", "the trust fingerprint does not cover the marker files or the check", "unsigned",             "skip the repository's git hooks", "kept:",
+            "cx worktree remove",                                                                     "64 KiB",                                                             "1 MiB",                "4 at once",                       "16 KiB",
+            "exit code",                                                                              "`{\"status\": \"DONE\"}`",
+        } },
+        .{ .path = "README.md", .words = &.{ "cx workflow plan", "docs/workflows.md" } },
+        .{ .path = "docs/orchestration/specs/2026-12-11-cx-architecture-design.md", .words = &.{
+            "2026-12-19-cx-m4b1-workflows-design.md",
+            "| `workflow/` | `plan` and `sdd` engines (M4b-1; `tdd` in M4b-2): agent turns through `subagent.child.runChild`, checks, commits, reviews and merges | `workflow.run(ctx, engine, plan, opts)` | shared, config, agent, gateway, permissions, session, tools, subagent, vcs, runtime |",
+            "`workflow_plan` and `workflow_status` (M4b-1)",
+            "M4b-1: workflows",
+        } },
+    };
+    for (docs) |d| {
+        const text = try std.Io.Dir.cwd().readFileAlloc(io, d.path, a, .limited(1 << 20));
+        for (d.words) |w| {
+            errdefer std.debug.print("{s} lacks {s}\n", .{ d.path, w });
+            try expect(contains(text, w));
+        }
+    }
+}

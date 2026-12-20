@@ -161,7 +161,7 @@ This is the umbrella architecture spec. Each milestone (M1–M4, see Design §11
 - R36. The `task` tool spawns a child session running a named agent. Its rules are the intersection of the parent's and the agent's, so it can never get a permission the parent lacks. Up to 4 children run in parallel. `worktree: true` runs the child in a fresh git worktree. `task_id` resumes a prior child. Details: `2026-12-16-cx-m3b-agents-design.md`.
 - R37. After `edit`, `write`, or `apply_patch` on a file whose language server (rust-analyzer, gopls, typescript-language-server, pyright, zls, clangd) is on PATH, cx waits up to 3 s for diagnostics and appends any errors to the tool result. Details, where servers start only in a trusted project and are found by marker files in the project root: `2026-12-19-cx-m4a-lsp-design.md`.
 - R38. `cx worktree list|create|remove` manages git worktrees on branches `cx/<name>`. Details: `2026-12-16-cx-m3b-agents-design.md`.
-- R39. `cx workflow tdd|sdd|plan <spec.md> [--dry-run] [--auto]` runs otto-equivalent engines.
+- R39. `cx workflow tdd|sdd|plan <spec.md> [--dry-run] [--auto]` runs otto-equivalent engines. `plan` and `sdd` are M4b-1 (`2026-12-19-cx-m4b1-workflows-design.md`); `tdd` is M4b-2.
   - `sdd` parses `### Task N` sections and runs tasks in parallel, each in its own worktree.
   - On a merge conflict, `sdd` stops, keeps the task branch, and reports the conflict. It never discards work.
 
@@ -212,7 +212,7 @@ tests/
 | `mcp/` | MCP client (stdio, streamable HTTP, HTTP+SSE), the server manager | `Manager.start()`, `Manager.ready()`, `Manager.call()` | shared, config |
 | `lsp/` | LSP clients per (server, root), full-text sync, diagnostics wait | `Manager.afterWrite` | shared, config |
 | `vcs/` | git subprocess wrapper, worktrees | `Worktrees.create/remove/list` | shared |
-| `workflow/` | tdd/sdd/plan engines driving `agent.runTurn` | `Workflow.run(kind, spec, opts)` | agent, subagent, vcs |
+| `workflow/` | `plan` and `sdd` engines (M4b-1; `tdd` in M4b-2): agent turns through `subagent.child.runChild`, checks, commits, reviews and merges | `workflow.run(ctx, engine, plan, opts)` | shared, config, agent, gateway, permissions, session, tools, subagent, vcs, runtime |
 | `ui/` | Inline renderer (cx's own), composer, markdown/diff, footer; implements `agent.Surface` | `ui.run(options)` | shared, config, runtime, agent, gateway, session, tools |
 | `acp/` | JSON-RPC stdio server (ACP v1); one `agent.Surface` per turn, permission questions as `session/request_permission` | `acp.serve(gpa, io, env, in, out, err, Options{model, mode, version})` | agent, config, gateway, permissions, runtime, skills, subagent, tools, shared |
 | `cli/` | Subcommand parsing and dispatch; `ask` NDJSON sink | `Cli.run(argv)` | all surfaces |
@@ -340,7 +340,7 @@ MCP (R33–R34), hooks (R25), skills (R26), agents/subagents (R35–R36), LSP (R
   - `edit_apply`, `patch_apply`
   - `markdown_render`
   - `sanitize_terminal`
-- Later targets: M2 `permission_command`, `permission_patterns`, `permission_rules`, `permission_store`, `git_config`, `git_index`, `hook_output`; M3 `jsonrpc_acp`, `mcp_messages`; M4 `lsp_frames` and `lsp_config` (M4a), `sdd_spec_parse`.
+- Later targets: M2 `permission_command`, `permission_patterns`, `permission_rules`, `permission_store`, `git_config`, `git_index`, `hook_output`; M3 `jsonrpc_acp`, `mcp_messages`; M4 `lsp_frames` and `lsp_config` (M4a), `workflow_plan` and `workflow_status` (M4b-1).
 - Each target asserts properties, not just "no crash":
   - decode→encode round-trips where a codec has both directions;
   - session replay always yields valid history;
@@ -356,7 +356,7 @@ MCP (R33–R34), hooks (R25), skills (R26), agents/subagents (R35–R36), LSP (R
 | **M1b Providers + UI** | openai_responses protocol; `google-plan`, `google`, `openai`, `chatgpt`, `copilot` providers and their auth flows; inline UI | R8, R9 (remaining providers), R11 (remaining flows), R28–R30 |
 | **M2 Control** | permissions and mode switching (`/mode`, shift-tab, `--mode`), hooks, skills, compaction, project-config trust gate | R22–R27, R41 |
 | **M3 Extend** | M3a: MCP plus toolbox (`2026-12-15-cx-m3a-mcp-design.md`); M3b: agents/subagents/`task`, `vcs/` worktree service and `cx worktree` (needed by `task worktree: true`) (`2026-12-16-cx-m3b-agents-design.md`; phase 1, agents for the primary conversation, done; phase 2, the `task` tool and its children without worktrees, done; phase 3, worktrees and `cx worktree`, done); M3c: ACP, `cx acp` (`2026-12-18-cx-m3c-acp-design.md`), done | R32–R36, R38 |
-| **M4 Power** | M4a: LSP diagnostics (`2026-12-19-cx-m4a-lsp-design.md`), done; workflows | R37, R39 |
+| **M4 Power** | M4a: LSP diagnostics (`2026-12-19-cx-m4a-lsp-design.md`), done; M4b-1: workflows `plan` and `sdd` (`2026-12-19-cx-m4b1-workflows-design.md`), done; M4b-2: `tdd` | R37, R39 |
 
 M1a and M1b are separate milestone specs and plans. M1a is fully usable headless before any UI work starts.
 
