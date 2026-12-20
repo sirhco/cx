@@ -446,8 +446,11 @@ test "an unreadable index is not reported as a failed creation" {
     var t: TestHome = undefined;
     try t.init();
     defer t.deinit();
-    try t.tmp.dir.createDirPath(std.testing.io, "sessions/index.jsonl");
     var d: Diag = .{};
+    // C1 R8: `newest` reads the index (for the children) only when the project has sessions.
+    (try Conversation.start(&t.store, "/p", .{ .new = "m" }, &d)).close();
+    try t.tmp.dir.deleteFile(std.testing.io, "sessions/index.jsonl");
+    try t.tmp.dir.createDirPath(std.testing.io, "sessions/index.jsonl");
     try std.testing.expectError(error.Reported, Conversation.start(&t.store, "/p", .newest, &d));
     try std.testing.expectEqualStrings("could not read the list of sessions: IsDir", d.text);
 }
@@ -668,4 +671,26 @@ test "M3c R8: updateMeta and recordChoice write the mode; null keeps it; it is r
     // `reload` keeps what was read when the session opened.
     try std.testing.expect(try r.reload());
     try std.testing.expectEqualStrings("auto", r.recorded_mode);
+}
+
+test "C1 R8: .newest opens the session used last, not the one made last" {
+    const io = std.testing.io;
+    var t: TestHome = undefined;
+    try t.init();
+    defer t.deinit();
+    var d: Diag = .{};
+    const a = try Conversation.start(&t.store, "/p", .{ .new = "m" }, &d);
+    const a_id = a.sess.id_buf;
+    a.close();
+    try io.sleep(.fromMilliseconds(2), .awake);
+    const b = try Conversation.start(&t.store, "/p", .{ .new = "m" }, &d);
+    b.close();
+    try io.sleep(.fromMilliseconds(2), .awake);
+    // A is used again: its meta's time is now the latest.
+    const again = try Conversation.start(&t.store, "/p", .{ .id = &a_id }, &d);
+    try again.updateMeta("m", "build", null, "later");
+    again.close();
+    const c = try Conversation.start(&t.store, "/p", .newest, &d);
+    defer c.close();
+    try std.testing.expectEqualStrings(&a_id, c.sess.id);
 }

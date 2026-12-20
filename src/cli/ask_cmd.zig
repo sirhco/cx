@@ -362,6 +362,11 @@ pub fn execute(ctx: Ctx, a: AskArgs, out: *std.Io.Writer, err: *std.Io.Writer) !
     @memcpy(id_buf[0..id_len], conv.sess.id);
     conv.close();
     conv_open = false;
+    // C1 R9: a session this run made, whose first message was blocked, holds nothing: it goes.
+    if (blocked and !resumed) rt.store.discard(rt.root, id_buf[0..id_len]) catch |e| {
+        if (e == error.Canceled) return e;
+        err.print("cx: warning: could not remove the empty session: {t}\n", .{e}) catch {};
+    };
 
     const id = id_buf[0..id_len];
     switch (ui) {

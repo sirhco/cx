@@ -154,6 +154,9 @@ pub const Ui = struct {
     fresh_source: hooks_mod.Source = .startup,
     /// The turn that runs was asked for by a `/<skill>` line (R30).
     turn_skill: bool = false,
+    /// C1 R9: the turn that ran made its session, and a hook blocked its first message. Set by
+    /// the turn's task; read by the loop after it awaited the task.
+    discard_conv: bool = false,
 
     pub fn init(ui: *Ui, o: Options) !void {
         ui.* = .{
@@ -491,6 +494,7 @@ pub const Ui = struct {
         if (ended) |o| {
             try ui.app.turnEnded(o, ui.now());
             if (ui.turn_broke) try ui.reloadSession();
+            if (ui.discard_conv) try ui.discardSession();
         }
     }
 
@@ -508,6 +512,24 @@ pub const Ui = struct {
             "the session goes on from what was saved; a call without a saved result counts as interrupted"
         else
             "your message was not saved, and the model will not see it; Up brings it back", .{ .fg = .yellow });
+    }
+
+    /// C1 R9: removes the session that a blocked first message made, folder and all. No job,
+    /// tool or approval belongs to it yet. `fresh_source` stays, so the next message makes a
+    /// session with the same SessionStart source. A failed delete leaves the empty session and
+    /// says so; it is never an error of the turn.
+    fn discardSession(ui: *Ui) !void {
+        ui.discard_conv = false;
+        const conv = ui.conv orelse return;
+        const rt = ui.rt.?;
+        const id = conv.sess.id_buf;
+        ui.app.ledger = null; // it points into the conversation
+        @atomicStore(?*runtime.Conversation, &ui.conv, null, .release);
+        conv.close();
+        rt.store.discard(rt.root, &id) catch |e| {
+            if (e == error.Canceled) return e;
+            try ui.app.noteFmt("the empty session could not be removed: {t}", .{e}, .{ .fg = .gray });
+        };
     }
 
     pub fn act(ui: *Ui) !void {
@@ -796,8 +818,12 @@ pub const Ui = struct {
         defer runner.deinit();
         const r = agent.runTurnShown(&turn, text, if (ui.turn_skill) prompt else null);
         if (r) |res| {
-            // R17: nothing was logged, so the session's title and time stay.
-            if (res.status == .blocked) return .{ .status = .blocked };
+            // R17: nothing was logged, so the session's title and time stay. C1 R9: a session
+            // this turn made holds nothing; the loop removes it once the turn has ended.
+            if (res.status == .blocked) {
+                ui.discard_conv = created;
+                return .{ .status = .blocked };
+            }
         } else |_| ui.turn_broke = true;
         try updateMeta(conv, surface, model, who.name, prompt);
         const status = (try r).status;

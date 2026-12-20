@@ -129,3 +129,11 @@ test "R10: the help names --trust-project" {
 test "M4a R30: --trust-project names the language servers" {
     try std.testing.expect(std.mem.indexOf(u8, text, "  --trust-project   Run this project's hooks, MCP servers and language\n                    servers this time; stores no answer\n") != null);
 }
+
+test "C1 R8: docs/ui.md says -c continues the session used last" {
+    const gpa = std.testing.allocator;
+    const doc = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, "docs/ui.md", gpa, .limited(1 << 20));
+    defer gpa.free(doc);
+    try std.testing.expect(std.mem.indexOf(u8, doc, "`cx -c` continues the project's session that you used last") != null);
+    try std.testing.expect(std.mem.indexOf(u8, doc, "even if you have used an older one since") == null);
+}

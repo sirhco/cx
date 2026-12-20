@@ -568,3 +568,47 @@ test "R33: the documentation names every hook event, the tool names, the skill f
         };
     }
 }
+
+/// C1 R9: the session folders of every project under `home/sessions`.
+fn sessionFolders(p: *H.Project) !usize {
+    var sessions = p.tmp.dir.openDir(p.io, "home/sessions", .{ .iterate = true }) catch |e| switch (e) {
+        error.FileNotFound => return 0,
+        else => return e,
+    };
+    defer sessions.close(p.io);
+    var n: usize = 0;
+    var it = sessions.iterate();
+    while (try it.next(p.io)) |e| {
+        if (e.kind != .directory) continue;
+        var proj = try sessions.openDir(p.io, e.name, .{ .iterate = true });
+        defer proj.close(p.io);
+        var it2 = proj.iterate();
+        while (try it2.next(p.io)) |e2| n += @intFromBool(e2.kind == .directory);
+    }
+    return n;
+}
+
+test "C1 R9: a blocked first message leaves no session folder; the next message makes one that cx -c finds" {
+    const p = try H.Project.init("{\"text\":\"Made it.\"}\n{\"text\":\"Again.\"}\n");
+    defer p.deinit();
+    // Blocks while `once` is missing in the project, and makes it.
+    try p.env.put("CX_CONFIG_CONTENT",
+        \\{"model":"fake/m","hooks":{"UserPromptSubmit":[{"hooks":[{"type":"command","command":"test -e once || { touch once; echo 'not yet' >&2; exit 2; }"}]}]}}
+    );
+    const t = try ui.open(p, &.{});
+    defer t.deinit();
+    try t.send("hello\r");
+    try t.see("blocked by hook: not yet");
+    try ui.idle(t);
+    try std.testing.expectEqual(@as(usize, 0), try sessionFolders(p));
+    try ui.settle();
+    try t.send("second\r");
+    try t.see("Made it.");
+    try ui.idle(t);
+    try std.testing.expectEqual(@as(usize, 1), try sessionFolders(p));
+    try ui.quit(t);
+    const r = try p.run(&.{ "ask", "-c", "more" }, null);
+    try std.testing.expectEqual(@as(u8, 0), r.code);
+    try expect(contains(r.stdout, "Again."));
+    try std.testing.expectEqual(@as(usize, 1), try sessionFolders(p));
+}

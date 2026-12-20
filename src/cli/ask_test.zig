@@ -104,6 +104,14 @@ const Harness = struct {
         h.tmp.dir.access(h.io, sub_path, .{}) catch return false;
         return true;
     }
+
+    /// C1 R9: the folder of session `id` of the project is there.
+    fn sessionExists(h: *Harness, id: []const u8) bool {
+        const hash = shared.paths.projectHash(h.repo);
+        var buf: [128]u8 = undefined;
+        const rel = std.fmt.bufPrint(&buf, "home/sessions/{s}/{s}", .{ &hash, id }) catch return false;
+        return h.exists(rel);
+    }
 };
 
 const text_script = "{\"text\":\"hello from fake\",\"finish\":\"stop\"}\n";
@@ -451,8 +459,8 @@ test "R17: a blocked message is not logged and the session keeps no title" {
     const tag = "\"session\":\"";
     const at = std.mem.indexOf(u8, o.out, tag).? + tag.len;
     const id = try h.arena.allocator().dupe(u8, o.out[at..][0..20]);
-    try std.testing.expect(!contains(try h.sessionLog(id), "secret plan"));
-    try std.testing.expectEqualStrings("", (try h.meta(id)).title);
+    // C1 R9: the session that the blocked message made is gone, with all of it.
+    try std.testing.expect(!h.sessionExists(id));
 
     // A resumed session keeps the title it had.
     _ = h.env.swapRemove("CX_CONFIG_CONTENT");
@@ -466,6 +474,8 @@ test "R17: a blocked message is not logged and the session keeps no title" {
     const log_before = try h.tmp.dir.readFileAlloc(h.io, "fake.log", h.arena.allocator(), .limited(1 << 20));
     const r = try h.ask_(&.{ "-r", id2, "--model", "fake/m", "secret plan" }, null);
     try std.testing.expectEqual(@as(u8, 2), r.code);
+    // C1 R9: a block in an existing session keeps it.
+    try std.testing.expect(h.sessionExists(id2));
     const after = try h.meta(id2);
     try std.testing.expectEqualStrings("first prompt", after.title);
     try std.testing.expectEqual(before.updated_ms, after.updated_ms);
@@ -710,4 +720,25 @@ test "M3b R23, R26: cx ask: the parent's lines and its children's warnings come 
         if (!whole) std.debug.print("torn line: {s}\n", .{l});
         try std.testing.expect(whole);
     }
+}
+
+test "C1 R9: cx ask: a blocked first message leaves no session; -c finds none, -r refuses its id" {
+    const h = try Harness.init(text_script);
+    defer h.deinit();
+    try h.env.put("CX_CONFIG_CONTENT",
+        \\{"hooks":{"UserPromptSubmit":[{"hooks":[{"type":"command","command":"exit 2"}]}]}}
+    );
+    const o = try h.ask_(&.{ "--json", "--model", "fake/m", "secret plan" }, null);
+    try std.testing.expectEqual(@as(u8, 2), o.code);
+    const tag = "\"session\":\"";
+    const at = std.mem.indexOf(u8, o.out, tag).? + tag.len;
+    const id = try h.arena.allocator().dupe(u8, o.out[at..][0..20]);
+    try std.testing.expect(!h.sessionExists(id));
+    _ = h.env.swapRemove("CX_CONFIG_CONTENT");
+    const c = try h.ask_(&.{ "-c", "--model", "fake/m", "hi" }, null);
+    try std.testing.expectEqual(@as(u8, 1), c.code);
+    try std.testing.expectEqualStrings("cx: " ++ runtime.conversation.no_session_text ++ "\n", c.err);
+    const r = try h.ask_(&.{ "-r", id, "--model", "fake/m", "hi" }, null);
+    try std.testing.expectEqual(@as(u8, 1), r.code);
+    try std.testing.expect(contains(r.err, "not found in this project"));
 }

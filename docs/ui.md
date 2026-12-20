@@ -1,6 +1,6 @@
 # The interactive UI
 
-`cx` in a terminal opens it. It needs a model: set `model` in `~/.cx/config.jsonc`, start with `--model provider/model`, or choose one with `/model`. `cx -r <id>` continues a given session; cx prints the id when you leave. `cx -c` continues the session of the project that was started last, even if you have used an older one since.
+`cx` in a terminal opens it. It needs a model: set `model` in `~/.cx/config.jsonc`, start with `--model provider/model`, or choose one with `/model`. `cx -r <id>` continues a given session; cx prints the id when you leave. `cx -c` continues the project's session that you used last: the one `/resume` lists first.
 
 cx does not take over the screen. Finished replies and tool results are ordinary terminal output, so scrolling, searching and copying work as always. Only the last lines change: what the model does now, the text you type, and a footer with the model, the agent, the permission mode, how full the context is, and the estimated cost, or the tokens when there is no price.
 

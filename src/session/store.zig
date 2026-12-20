@@ -12,7 +12,7 @@ const record = @import("record.zig");
 pub const Record = record.Record;
 
 pub const max_log_bytes: u64 = 512 * 1024 * 1024;
-/// Cap on `index.jsonl` bytes read by `newest`.
+/// Cap on `index.jsonl` bytes read by `children` and `childIds`.
 const max_index_bytes: usize = 64 << 20;
 /// Caps on the blobs of one session. Past either, `putBlob` fails and the tool result
 /// keeps only its preview.
@@ -240,31 +240,25 @@ pub const Store = struct {
         return Session.openAt(self.gpa, self.io, dir_path, id);
     }
 
-    /// Newest session id for `project_root` per `index.jsonl`, or null. Caller owns it.
+    /// C1 R9: deletes the folder of the closed session `id`: log, meta, lock and blobs. Its line
+    /// in `index.jsonl` stays; `newest` (R8) and `list` read folders, and `open` refuses the id
+    /// as `error.SessionNotFound`. A folder that is gone already is no error.
+    pub fn discard(self: *Store, project_root: []const u8, id: []const u8) !void {
+        if (!validId(id)) return error.SessionNotFound;
+        const dir_path = try self.sessionDir(self.gpa, project_root, id);
+        defer self.gpa.free(dir_path);
+        try std.Io.Dir.cwd().deleteTree(self.io, dir_path);
+    }
+
+    /// C1 R8 (D1): the project's top-level session that was used last, as `/resume` lists them:
+    /// the greatest `updated_ms` in `meta.json`, the greater id on equal times; never a child.
+    /// Reads what `list` reads. Null when there is none. Caller owns it.
     pub fn newest(self: *Store, gpa: std.mem.Allocator, project_root: []const u8) !?[]u8 {
-        const bytes = try self.readIndex() orelse return null;
-        defer self.gpa.free(bytes);
-        var best: ?[]u8 = null;
-        errdefer if (best) |b| gpa.free(b);
-        var lines = std.mem.splitScalar(u8, bytes, '\n');
-        while (lines.next()) |line| {
-            if (line.len == 0) continue;
-            const p = std.json.parseFromSlice(IndexLine, gpa, line, .{ .ignore_unknown_fields = true }) catch |e| switch (e) {
-                error.OutOfMemory => return e,
-                else => continue,
-            };
-            defer p.deinit();
-            if (!std.mem.eql(u8, p.value.project, project_root)) continue;
-            if (!validId(p.value.id)) continue;
-            // M3b R17: `-c` never continues a child.
-            if (p.value.parent != null) continue;
-            if (best == null or std.mem.lessThan(u8, best.?, p.value.id)) {
-                const dup = try gpa.dupe(u8, p.value.id);
-                if (best) |b| gpa.free(b);
-                best = dup;
-            }
-        }
-        return best;
+        var arena = std.heap.ArenaAllocator.init(self.gpa);
+        defer arena.deinit();
+        const got = try self.list(arena.allocator(), project_root, 1);
+        if (got.len == 0) return null;
+        return try gpa.dupe(u8, got[0].id);
     }
 
     /// The project's sessions, last used first, at most `max`. Reads the metas of the newest
@@ -941,4 +935,81 @@ test "M3c R8: the meta keeps a mode, and a meta without one reads as empty" {
     const old = try std.json.parseFromSlice(Meta, gpa, "{\"id\":\"x\",\"project_root\":\"/a\",\"created_ms\":1,\"updated_ms\":1}", .{ .ignore_unknown_fields = true });
     defer old.deinit();
     try std.testing.expectEqualStrings("", old.value.mode);
+}
+
+test "C1 R8: newest is the session used last; equal times go to the greater id; a child is passed by" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(home);
+    var store = Store.init(gpa, io, home);
+    // Ids sort by their millisecond: one apart, A's id is the smaller.
+    const a = try store.create("/p", "m");
+    const a_id = a.id_buf;
+    try io.sleep(.fromMilliseconds(2), .awake);
+    const b = try store.create("/p", "m");
+    const b_id = b.id_buf;
+    try b.writeMeta(.{ .id = b.id, .project_root = "/p", .created_ms = 1, .updated_ms = 100 });
+    try a.writeMeta(.{ .id = a.id, .project_root = "/p", .created_ms = 1, .updated_ms = 200 });
+    a.close();
+    b.close();
+    {
+        const n = (try store.newest(gpa, "/p")).?;
+        defer gpa.free(n);
+        try std.testing.expectEqualStrings(&a_id, n);
+    }
+    // A child used later is never continued.
+    try io.sleep(.fromMilliseconds(2), .awake);
+    const c = try store.createChild("/p", "m", &a_id, "explore", "Find x");
+    try c.writeMeta(.{ .id = c.id, .project_root = "/p", .created_ms = 1, .updated_ms = 300, .parent = &a_id, .agent = "explore" });
+    c.close();
+    {
+        const n = (try store.newest(gpa, "/p")).?;
+        defer gpa.free(n);
+        try std.testing.expectEqualStrings(&a_id, n);
+    }
+    // Equal times: the greater id, B.
+    const b2 = try store.open("/p", &b_id);
+    try b2.writeMeta(.{ .id = b2.id, .project_root = "/p", .created_ms = 1, .updated_ms = 200 });
+    b2.close();
+    {
+        const n = (try store.newest(gpa, "/p")).?;
+        defer gpa.free(n);
+        try std.testing.expectEqualStrings(&b_id, n);
+    }
+    try std.testing.expectEqual(@as(?[]u8, null), try store.newest(gpa, "/other"));
+}
+
+test "C1 R9: discard deletes a closed session's folder; -r then finds it no more and newest passes it by" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(home);
+    var store = Store.init(gpa, io, home);
+    const a = try store.create("/p", "m");
+    const a_id = a.id_buf;
+    a.close();
+    try io.sleep(.fromMilliseconds(2), .awake);
+    const b = try store.create("/p", "m");
+    const b_id = b.id_buf;
+    const b_dir = try gpa.dupe(u8, b.dir_path);
+    defer gpa.free(b_dir);
+    b.close();
+    try store.discard("/p", &b_id);
+    try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(io, b_dir, .{}));
+    try std.testing.expectError(error.SessionNotFound, store.open("/p", &b_id));
+    // Its index line stays; `newest` reads the folders.
+    const index = try tmp.dir.readFileAlloc(io, "sessions/index.jsonl", gpa, .limited(1 << 20));
+    defer gpa.free(index);
+    try std.testing.expect(std.mem.indexOf(u8, index, &b_id) != null);
+    const n = (try store.newest(gpa, "/p")).?;
+    defer gpa.free(n);
+    try std.testing.expectEqualStrings(&a_id, n);
+    // Again: nothing is left to delete, and that is no error. A bad id names no folder.
+    try store.discard("/p", &b_id);
+    try std.testing.expectError(error.SessionNotFound, store.discard("/p", "../../x"));
 }

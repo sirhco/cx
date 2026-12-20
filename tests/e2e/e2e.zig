@@ -310,3 +310,27 @@ test {
     _ = @import("workflows.zig");
     _ = @import("term.zig");
 }
+
+/// The id in plain mode's last `session: <id>` line.
+fn sessionOf(stderr: []const u8) []const u8 {
+    const tag = "session: ";
+    const at = std.mem.lastIndexOf(u8, stderr, tag).? + tag.len;
+    return stderr[at..][0..20];
+}
+
+test "C1 R8: cx ask -c continues the session used last, not the one started last" {
+    const p = try H.Project.init("{\"text\":\"one\",\"finish\":\"stop\"}\n" ++ "{\"text\":\"two\",\"finish\":\"stop\"}\n" ++ "{\"text\":\"three\",\"finish\":\"stop\"}\n" ++ "{\"text\":\"four\",\"finish\":\"stop\"}\n");
+    defer p.deinit();
+    const first = try p.run(&.{ "ask", "first" }, null);
+    try std.testing.expectEqual(@as(u8, 0), first.code);
+    const a = try p.arena.allocator().dupe(u8, sessionOf(first.stderr));
+    const second = try p.run(&.{ "ask", "second" }, null);
+    try std.testing.expectEqual(@as(u8, 0), second.code);
+    try std.testing.expect(!std.mem.eql(u8, a, sessionOf(second.stderr)));
+    // The older session is used again: now it is the one used last.
+    const third = try p.run(&.{ "ask", "-r", a, "third" }, null);
+    try std.testing.expectEqual(@as(u8, 0), third.code);
+    const r = try p.run(&.{ "ask", "-c", "fourth" }, null);
+    try std.testing.expectEqual(@as(u8, 0), r.code);
+    try std.testing.expectEqualStrings(a, sessionOf(r.stderr));
+}

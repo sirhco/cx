@@ -417,15 +417,12 @@ test "R17: a message that a hook blocks ends the turn; its reason is shown, noth
     try ui.paint();
     const out = try t.written();
     try expect(contains(out, "no-secrets-here"));
-    const log = try ui.conv.?.sess.logBytes(gpa);
-    defer gpa.free(log);
-    try expect(!contains(log, "secret plan"));
-    // No title from a message that was not logged.
+    // C1 R9: the session that the message made is gone, so nothing of it is logged.
+    try expect(ui.conv == null and ui.app.ledger == null);
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
     const rt = ui.rt.?;
-    const all = try rt.store.list(arena.allocator(), rt.root, 10);
-    try expect(all.len == 1 and all[0].title.len == 0);
+    try expect((try rt.store.list(arena.allocator(), rt.root, 10)).len == 0);
     // The message is not lost: Up brings it back, and the next one can be sent.
     try t.typed("\x1b[A", 2);
     try std.testing.expectEqualStrings("secret plan", ui.app.editor.text.items);
@@ -782,4 +779,36 @@ test "M4a R10, R19: after Don't trust an edit starts nothing and gives one dim w
     const results = try toolResults(a, ui);
     try std.testing.expectEqualStrings("wrote 3 bytes to bad.zig", results[0]);
     try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(std.testing.io, log, .{}));
+}
+
+test "C1 R9: a blocked first message removes its new session; the next one starts with the same source; an existing session stays" {
+    // Blocks while `once` (in the project, the hook's folder) is missing, and makes it.
+    const t = try TestUi.initWith("{\"text\":\"Done.\"}\n",
+        \\{"model":"fake/m","hooks":{"UserPromptSubmit":[{"hooks":[{"type":"command","command":"test -e once || { touch once; exit 2; }"}]}]}}
+    , null);
+    defer t.deinit();
+    const ui = &t.ui;
+    const rt = ui.rt.?;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    try t.typed("/clear\r", 1);
+    try ui.act();
+    try t.typed("blocked\r", 2);
+    try runTurn(t);
+    try expect(ui.conv == null and ui.app.ledger == null);
+    try std.testing.expectEqual(hooks.Source.clear, ui.fresh_source);
+    try expect((try rt.store.list(arena.allocator(), rt.root, 10)).len == 0);
+    try t.typed("passes\r", 3);
+    try runTurn(t);
+    const id = ui.conv.?.sess.id_buf;
+    try std.testing.expectEqual(hooks.Source.clear, ui.conv.?.hook_session.source);
+    const n = (try rt.store.newest(gpa, rt.root)).?;
+    defer gpa.free(n);
+    try std.testing.expectEqualStrings(&id, n);
+    // A block in a session that is there already leaves it.
+    try t.tmp.dir.deleteFile(std.testing.io, "repo/once");
+    try t.typed("blocked again\r", 4);
+    try runTurn(t);
+    try std.testing.expectEqualStrings(&id, ui.conv.?.sess.id);
+    try expect((try rt.store.list(arena.allocator(), rt.root, 10)).len == 1);
 }
