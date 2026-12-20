@@ -1,13 +1,11 @@
 # Workflows
 
-`cx workflow plan <plan.md>` and `cx workflow sdd <plan.md>` carry out a markdown plan task by task, on a git branch and worktree of their own. Agent turns do the work; cx runs a check command, commits each task, and for `sdd` reviews each task and merges the tasks back. Your checkout is never changed: you review the branch and merge it yourself.
-
-`cx workflow tdd` is not available yet.
+`cx workflow plan <plan.md>`, `cx workflow sdd <plan.md>` and `cx workflow tdd <plan.md>` carry out a markdown plan task by task, on a git branch and worktree of their own. Agent turns do the work; cx runs a check command, commits each task, for `sdd` reviews each task and merges the tasks back, and for `tdd` has each task's failing test written, judged and committed before the task is implemented. Your checkout is never changed: you review the branch and merge it yourself.
 
 ## The command
 
 ```
-cx workflow plan|sdd <file> [--dry-run] [--check "<cmd>" | --no-check] [--mode <mode>] [--yes | --auto] [--trust-project] [--model <p/m>]
+cx workflow plan|sdd|tdd <file> [--dry-run] [--check "<cmd>" | --no-check] [--mode <mode>] [--yes | --auto] [--trust-project] [--model <p/m>]
 ```
 
 | Flag | What it does |
@@ -21,7 +19,7 @@ cx workflow plan|sdd <file> [--dry-run] [--check "<cmd>" | --no-check] [--mode <
 | `--trust-project` | Runs this project's hooks, MCP servers and language servers, and lets a detected check run, this time; stores no answer. |
 | `--model <p/m>` | The model of the run, e.g. `anthropic/claude-sonnet-5-5`. Without it: `model` in your config, then `CX_MODEL`. |
 
-`--check` together with `--no-check`, an empty `--check ""`, an unknown flag, a flag without its value, a missing or second file and an engine other than `plan` or `sdd` are usage errors, exit code 2. `cx workflow --help` prints the usage.
+`--check` together with `--no-check`, an empty `--check ""`, an unknown flag, a flag without its value, a missing or second file and an engine other than `plan`, `sdd` or `tdd`, and `--no-check` with `tdd` are usage errors, exit code 2. `cx workflow --help` prints the usage.
 
 Nobody can answer a question during a run. A call that would ask is denied and the turn goes on. When the mode is `ask` and `--yes` is not given, cx warns at the start that the agents cannot edit files or run commands that would ask: pass `--yes` or another `--mode`.
 
@@ -89,9 +87,10 @@ With `--dry-run`, the last line says which check would run and where it came fro
 Each task's work is done by agent turns, each in a session of its own under the run's workflow session:
 
 - the implementer and the fix turns run the `general` agent in the task's worktree;
-- the reviewer (`sdd`) runs the `explore` agent, which reads but changes nothing, with the task's diff (cut to 64 KiB, or `git diff --stat` when the diff is over 1 MiB).
+- the reviewer (`sdd`) runs the `explore` agent, which reads but changes nothing, with the task's diff (cut to 64 KiB, or `git diff --stat` when the diff is over 1 MiB);
+- for `tdd`, the test writer runs `general` and the judge runs `explore`, both in the workflow worktree.
 
-An agent's own `model` is used when it sets one; else the run's. The agents are told not to run git: cx commits. `general` and `explore` must be on in your config; see [agents.md](agents.md).
+An agent's own `model` is used when it sets one; else the run's. The agents are told not to run git: cx commits. `general` and `explore` must be defined: when one is not, the run is refused with exit code 2 before its session is made; see [agents.md](agents.md).
 
 A turn ends its final message with a status line, such as `{"status": "DONE"}`:
 
@@ -104,6 +103,7 @@ A turn ends its final message with a status line, such as `{"status": "DONE"}`:
 | `FAILED` | The turn or a git command failed. |
 | `CANCELLED` | The run was cancelled while the task ran. |
 | `CHECK_FAILED` | The check still failed after 2 fix turns. |
+| `NO_RED` | `tdd`: no genuine failing test after 3 tries, or the test turns changed nothing. |
 | `NOT_RUN` | The task never started. |
 | `CONFLICT` | `sdd`: the task's branch conflicted with the tasks merged before it. |
 | `NOT_MERGED` | `sdd`: the task was done, but an earlier conflict, a failed merge or a cancel kept it from being merged. |
@@ -149,6 +149,60 @@ When every task has ended, cx merges the branches of the `DONE` and `DONE_WITH_C
 
 Write `sdd` plans whose tasks touch different files, or they conflict. Heavy checks run up to 4 times at once; consider `plan` or a cheaper `--check`. Each worktree is its own project root, so [language servers](lsp.md) may be started and stopped more often.
 
+## `tdd`
+
+`tdd` runs the tasks one after another in the workflow worktree, as `plan` does, but test-first: for each task an agent writes a failing test, cx proves that it fails for the right reason and commits it, and then an agent implements the task until the check passes without changing that test.
+
+`tdd` needs a check: without one (no `--check`, no `workflow.check`, nothing detected) the run is refused with exit code 2, and `--no-check` is a usage error. With `--dry-run` and no check, cx says `cx workflow tdd needs a check: a real run is refused` and still exits 0. The dry run ends with the line `each task: test, red check, judge, commit, implement, green check and test guard, commit`.
+
+A plan file with no `### Task N: Title` line is one task for `tdd`: its title is the rest of the first line that starts with `# `, or else the file's stem, and its text is the whole file. Write a short paragraph and run it.
+
+**The baseline.** Before the first task, cx runs the check once in the worktree (`baseline: checking`). When it fails, no test could be told from an old failure: every task stays `NOT_RUN`, the table says `the check fails before any test is written: fix it first`, and the exit code is 1.
+
+Each task:
+
+| Step | Outcome | Next |
+|---|---|---|
+| test | `DONE` / `DONE_WITH_CONCERNS` | red check |
+| test | `NEEDS_CONTEXT`, `BLOCKED`, `FAILED`, `CANCELLED` | the task ends so, no commit |
+| red check | passes, fewer than 3 tries | another test turn: the test does not fail, so it tests nothing missing |
+| red check | runs too long, fewer than 3 tries | another test turn, told so |
+| red check | fails | the changes are staged; judge |
+| red check | cannot start | the task ends `FAILED` |
+| judge | approved | the red commit |
+| judge | not approved, fewer than 3 tries | another test turn with the judge's findings |
+| red check or judge | did not count on the 3rd try | the task ends `NO_RED`, no commit |
+| judge | `FAILED`, `CANCELLED` | the task ends so, no commit |
+| red commit | committed | implement |
+| red commit | no changes | the task ends `NO_RED` |
+| implement | `DONE` / `DONE_WITH_CONCERNS` | green check |
+| implement | `NEEDS_CONTEXT`, `BLOCKED`, `FAILED`, `CANCELLED` | the task ends so; the red commit stays |
+| green check | passes, test guard passes | the green commit; the task ends `DONE`, or `DONE_WITH_CONCERNS` if a turn said so |
+| green check | passes, test guard fails, fewer than 2 fixes | a fix turn told which files to put back |
+| green check | fails or runs too long, fewer than 2 fixes | a fix turn with the check's output |
+| green check | fails after 2 fixes | the task ends `CHECK_FAILED`; the red commit stays |
+| green check | passes, test guard fails after 2 fixes | the task ends `FAILED`: the test was changed |
+| fix | `DONE` / `DONE_WITH_CONCERNS` | green check |
+| fix | `NEEDS_CONTEXT`, `BLOCKED`, `FAILED`, `CANCELLED` | the task ends so; the red commit stays |
+
+A test turn that did not count leaves its changes for the next try. A task that does not end `DONE` or `DONE_WITH_CONCERNS` stops the run; the tasks after it are `NOT_RUN`. A done task has 2 commits: `task N: failing test: Title` and `task N: Title`.
+
+**The judge** runs the `explore` agent, which reads but changes nothing. It sees the task, the staged test (`git diff --cached` from where the task started, cut to 64 KiB) and the end of the failing check's output (16 KiB, credentials hidden). It approves when the check fails because the task's feature is missing. A build or compile error counts when its only cause is the missing feature, such as an undefined function, type or field the task adds; a typo, a wrong import, a syntax error or a test of the wrong thing does not. The judge is a model's opinion: a lenient one lets a weak test through, which the green check and the test guard then keep.
+
+**The test guard.** cx reads the lines the red commit added (`git diff -U0`, with fixed `a/` and `b/` prefixes whatever your `diff.noprefix` says) as blocks: runs of added lines in one file, blank-only runs left out. After a passing green check, each block must still be in its file in the worktree as whole lines, byte for byte, though it may have moved. A file that is gone, is not a regular file, is reached through a symlink, is over 4 MiB, or whose path leaves the worktree counts as changed. When a block is missing, the fix turn is told `these test lines were changed or removed: put them back: <files>` (at most 20 names). A red diff with more than 4,096 blocks, or over 1 MiB, ends the task `FAILED` before the implement turn.
+
+What the guard does not catch: a test weakened by changing the code it calls (a helper, a fixture, the code under test), a new test that is never run, and lines the red commit changed or removed rather than added. The red commit is in the branch's history for your review. Whitespace counts, so run formatters in the check, not in the turns.
+
+| | `plan` | `sdd` | `tdd` |
+|---|---|---|---|
+| Worktrees | one | one per task, merged back | one |
+| Tasks at once | 1 | up to 4 | 1 |
+| A plan file without task lines | refused | refused | one task |
+| Check | optional | optional | required, and run once before the first task |
+| Turns per task | implement, fixes | implement, fixes, reviews | tests, judge, implement, fixes |
+| Commits per done task | 1 | 1 or more, then a merge | 2: the failing test, then the code |
+| A bad task | stops the run | stops no other task | stops the run |
+
 ## Commits
 
 cx commits with `git add -A` and `git commit`, with the message `task N: Title` (one line, at most 72 characters; `task N` when the title is empty). Work with no changes makes no commit. Commits are unsigned and skip the repository's git hooks: cx turns both off, as it does for all the git it runs. Your own hooks and signing apply when you merge or rebase the branch yourself.
@@ -158,6 +212,8 @@ The workflow session is a top-level session, listed with your others: `cx -c` ma
 ## Output and exit codes
 
 Progress goes to standard error, one line per step: `task 2: implementing`, `task 2: checking`, `task 2: check passed`, `task 2: fixing (1/2)`, `task 2: reviewing`, `task 2: committed 1a2b3c4`, `task 2: merged`, and the task's status last. The first line names the branch and worktree. The final table goes to standard output; for `sdd`, the `kept:` lines are part of it:
+
+`tdd` adds `baseline: checking`, `baseline: check passed` or `baseline: check failed`, `task 2: writing test (1/3)`, `task 2: test fails`, `task 2: test passes`, `task 2: check timed out`, `task 2: judging`, `task 2: judge: genuine`, `task 2: judge: 1 findings` and `task 2: test lines changed`.
 
 ```
 workflow sdd: 2 of 3 tasks done; branch cx/wf-parser; worktree /src/app/.worktrees/wf-parser; session 0123456789abcdef0123
@@ -190,5 +246,9 @@ Ctrl-C (or SIGTERM, SIGHUP) cancels the running turns and checks and starts noth
 | Findings | 50, of 2 KiB each |
 | Review diff | 64 KiB, or `--stat` past 1 MiB |
 | Commit message | 72 characters |
+| Test tries per task (`tdd`) | 3 |
+| Red diff for the test guard (`tdd`) | 1 MiB, 4,096 blocks |
+| File read by the test guard (`tdd`) | 4 MiB |
+| Files named by the test guard (`tdd`) | 20 |
 
 See also [permissions.md](permissions.md), [agents.md](agents.md) for `general`, `explore` and `cx worktree`, and [hooks.md](hooks.md) for project trust.

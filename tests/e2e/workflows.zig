@@ -143,6 +143,56 @@ test "M4b-1 R17, R19: a conflicting fixture stops with CONFLICT; the branches ar
     try std.testing.expectEqualStrings("main\n", try sh(p, "git branch --show-current"));
 }
 
+test "M4b-2 R39: a full cx workflow tdd run: the baseline, a failing test commit, then the green commit; exit 0" {
+    const p = try H.Project.init(
+        "{\"match\":\"Test task 1 of\",\"tool_calls\":[{\"name\":\"write\",\"args\":{\"path\":\"greet_test.txt\",\"content\":\"expects hello\"}}]}\n" ++
+            "{\"match\":\"Test task 1 of\",\"text\":\"{\\\"status\\\": \\\"DONE\\\"}\"}\n" ++
+            "{\"match\":\"Judge task 1 of\",\"text\":\"{\\\"approved\\\": true, \\\"findings\\\": []}\"}\n" ++
+            "{\"match\":\"Implement task 1 of\",\"tool_calls\":[{\"name\":\"write\",\"args\":{\"path\":\"greet.txt\",\"content\":\"hello\"}}]}\n" ++
+            "{\"match\":\"Implement task 1 of\",\"text\":\"{\\\"status\\\": \\\"DONE\\\"}\"}\n",
+    );
+    defer p.deinit();
+    try repo(p);
+    try p.writeFile("greet.md", "# Add a greeting\nWrite greet.txt with hello.\n");
+    _ = try sh(p, "git add greet.md && git commit -qm plan");
+    // Passes before the test exists, fails once it does, passes once the greeting exists.
+    const r = try p.run(&.{ "workflow", "tdd", "greet.md", "--yes", "--check", "test ! -f greet_test.txt || test -f greet.txt" }, null);
+    if (r.code != 0) std.debug.print("{s}\n{s}\n", .{ r.stdout, r.stderr });
+    try std.testing.expectEqual(@as(u8, 0), r.code);
+    try expect(contains(r.stderr, "baseline: checking\nbaseline: check passed\ntask 1: writing test (1/3)\ntask 1: checking\ntask 1: test fails\ntask 1: judging\ntask 1: judge: genuine\n"));
+    try expect(contains(r.stdout, " 1  DONE                2 commit(s)  Add a greeting\n"));
+    try std.testing.expectEqualStrings("task 1: Add a greeting\ntask 1: failing test: Add a greeting\n", try sh(p, "git log --format=%s main..cx/wf-greet"));
+    try std.testing.expectEqualStrings("main\n", try sh(p, "git branch --show-current"));
+}
+
+test "M4b-2 R20: the docs describe tdd: the command, the baseline, the judge, the test guard, NO_RED and the comparison" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const Doc = struct { path: []const u8, words: []const []const u8 };
+    const docs = [_]Doc{
+        .{ .path = "docs/workflows.md", .words = &.{
+            "cx workflow tdd",                                                                          "cx workflow plan|sdd|tdd <file>", "`NO_RED`",                     "baseline",
+            "test guard",                                                                               "judge",                           "`--no-check`",                 "4,096",
+            "4 MiB",                                                                                    "failing test: Title",             "| | `plan` | `sdd` | `tdd` |", "a new test that is never run",
+            "each task: test, red check, judge, commit, implement, green check and test guard, commit",
+        } },
+        .{ .path = "README.md", .words = &.{"cx workflow tdd"} },
+        .{ .path = "docs/orchestration/specs/2026-12-11-cx-architecture-design.md", .words = &.{
+            "2026-12-19-cx-m4b2-tdd-design.md",
+            "`workflow_red_diff` (M4b-2)",
+            "M4b-2: workflow `tdd` (`2026-12-19-cx-m4b2-tdd-design.md`), done",
+        } },
+    };
+    for (docs) |d| {
+        const text = try std.Io.Dir.cwd().readFileAlloc(io, d.path, a, .limited(1 << 20));
+        for (d.words) |w| {
+            errdefer std.debug.print("{s} lacks {s}\n", .{ d.path, w });
+            try expect(contains(text, w));
+        }
+    }
+}
+
 test "M4b-1 R23: a user MCP server's tool is offered to the implementer" {
     const p = try H.Project.init("{\"match\":\"Implement task 1 of\",\"text\":\"{\\\"status\\\": \\\"DONE\\\"}\"}\n");
     defer p.deinit();
@@ -184,8 +234,8 @@ test "M4b-1 R28: the docs name every flag, every status, the trust notes, the li
         .{ .path = "README.md", .words = &.{ "cx workflow plan", "docs/workflows.md" } },
         .{ .path = "docs/orchestration/specs/2026-12-11-cx-architecture-design.md", .words = &.{
             "2026-12-19-cx-m4b1-workflows-design.md",
-            "| `workflow/` | `plan` and `sdd` engines (M4b-1; `tdd` in M4b-2): agent turns through `subagent.child.runChild`, checks, commits, reviews and merges | `workflow.run(ctx, engine, plan, opts)` | shared, agent, gateway, permissions, skills, tools, subagent, vcs, runtime |",
-            "`workflow_plan` and `workflow_status` (M4b-1)",
+            "| `workflow/` | `plan`, `sdd` (M4b-1) and `tdd` (M4b-2) engines: agent turns through `subagent.child.runChild`, checks, commits, reviews, judged failing tests, the test guard and merges | `workflow.run(ctx, engine, plan, opts)` | shared, agent, gateway, permissions, skills, tools, subagent, vcs, runtime |",
+            "`workflow_plan` and `workflow_status` (M4b-1), `workflow_red_diff` (M4b-2)",
             "M4b-1: workflows",
         } },
     };
