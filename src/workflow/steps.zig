@@ -154,6 +154,8 @@ fn stepsOf(c: *Ctx, a: std.mem.Allocator, task: Task, tree: Tree, with_review: b
     const path = tree.made.path;
     var git = c.git();
     var fixes: u32 = 0;
+    // M4b-2 R17: the review turns so far.
+    var reviews: u32 = 0;
     if (c.cancelled()) return .cancelled;
     c.report.step(n, "implementing", .{});
     var said = try say(c, a, task, tree, .implement, try prompts.implement(a, task, path), run);
@@ -191,13 +193,14 @@ fn stepsOf(c: *Ctx, a: std.mem.Allocator, task: Task, tree: Tree, with_review: b
             .ended => |s| return s,
             .verdict => |got| got,
         };
+        reviews += 1;
         if (v.approved) {
             c.report.step(n, "review approved", .{});
             return ok;
         }
         c.report.step(n, "review: {d} findings", .{v.findings.len});
         if (fixes == max_fixes) {
-            run.note("not approved after 3 reviews");
+            run.note(try std.fmt.allocPrint(a, "not approved after {d} reviews", .{reviews}));
             if (v.note.len > 0) run.note(v.note);
             for (v.findings) |f| run.note(try std.fmt.allocPrint(a, "finding: {s}", .{f}));
             return .done_with_concerns;

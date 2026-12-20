@@ -105,3 +105,13 @@ test "M4b-1 R20: a cancel during a turn: CANCELLED, the rest NOT_RUN, exit 1" {
     try testing.expect(has(r.stdout(), " 2  NOT_RUN "));
     try testing.expect(has(r.stderr(), "task 1: CANCELLED\n"));
 }
+
+test "M4b-2 R18: a cancel after the last task, before the table: the task stays DONE, the table is printed, exit 1" {
+    const r = try Rig.init(.{ .script = says("Implement task 1 of", "DONE") });
+    defer r.deinit();
+    r.cancelAt("task 1: DONE\n");
+    try testing.expectEqual(@as(u8, 1), try r.run(.plan, "### Task 1: Look\nLook.\n"));
+    try testing.expect(std.mem.endsWith(u8, r.stderr(), "task 1: DONE\n"));
+    try testing.expect(std.mem.startsWith(u8, r.stdout(), "workflow plan: 1 of 1 tasks done; "));
+    try testing.expect(std.mem.endsWith(u8, r.stdout(), " 1  DONE                0 commit(s)  Look — no changes\n"));
+}

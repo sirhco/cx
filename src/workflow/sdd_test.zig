@@ -188,3 +188,15 @@ test "M4b-1 R17, R19, R20: a cancel during the check after merging is a cancel, 
     try testing.expect(has(r.stdout(), " 1  DONE "));
     try testing.expect(!has(r.stdout(), "check failed after merging"));
 }
+
+test "M4b-2 R17: a task not approved on its only review, because the check used both fixes, is not approved after 1 reviews" {
+    const r = try Rig.init(.{ .script = writes("Implement task 1 of", "one.txt", "1") ++ says("Implement task 1 of", "DONE") ++
+        says("Fix task 1 of", "DONE") ++ says("Fix task 1 of", "DONE") ++ rig_mod.rejects("Review task 1 of", "still wrong") });
+    defer r.deinit();
+    // The task's check fails twice, then passes; the fourth run is the check after merging.
+    try r.checkSequence("ffpp");
+    try testing.expectEqual(@as(u8, 0), try r.run(.sdd, "### Task 1: One\nWrite one.txt.\n"));
+    errdefer std.debug.print("{s}\n{s}\n", .{ r.stdout(), r.stderr() });
+    try testing.expectEqual(@as(usize, 1), (try r.requests("Review task 1 of")).len);
+    try testing.expect(has(r.stdout(), " 1  DONE_WITH_CONCERNS  1 commit(s)  One — not approved after 1 reviews\n"));
+}
