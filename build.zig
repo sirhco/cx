@@ -92,6 +92,12 @@ pub fn build(b: *std.Build) void {
     run_schema.setCwd(b.path("."));
     b.step("schema", "Generate (or --check) schema/config.json").dependOn(&run_schema.step);
 
+    // C1 R4: the startup timer of scripts/bench-startup.sh when hyperfine is missing. Built for
+    // the host, fast, and installed by this step only: it runs nothing.
+    const bench_mod = b.createModule(.{ .root_source_file = b.path("scripts/bench_startup.zig"), .target = b.graph.host, .optimize = .fast });
+    const bench_exe = b.addExecutable(.{ .name = "cx-bench-startup", .root_module = bench_mod });
+    b.step("bench-startup", "Build the startup timer as zig-out/bin/cx-bench-startup").dependOn(&b.addInstallArtifact(bench_exe, .{}).step);
+
     const test_filter = b.option([]const u8, "test-filter", "Run only unit or e2e tests whose name contains this text, every time");
     const unit_tests = b.addTest(.{ .root_module = test_mod, .filters = if (test_filter) |f| b.allocator.dupe([]const u8, &.{f}) catch @panic("OOM") else &.{} });
     const test_step = b.step("test", "Run unit tests");

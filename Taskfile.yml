@@ -61,6 +61,7 @@ tasks:
     cmds:
       - scripts/check-size-budget.sh zig-out/bin/cx
       - scripts/bench-startup.sh zig-out/bin/cx
+      - bash scripts/tests/bench_selftest.sh
   ci:
     desc: Everything CI runs
     cmds:
