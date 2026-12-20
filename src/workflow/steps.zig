@@ -128,13 +128,23 @@ pub const Ctx = struct {
     }
 };
 
-const Kind = enum { implement, fix, review };
+/// R7 and M4b-2 R6: the turns, and their child sessions' titles (`task N: <kind>`).
+pub const Kind = enum { implement, fix, review, @"test", judge };
+
+/// M4b-2 R15: frees a task's arena with `std.Io` cancel protection blocked, so that a cancel
+/// pending for the task is not taken by the teardown and stays pending for its caller.
+pub fn freeArena(c: *const Ctx, arena: *std.heap.ArenaAllocator) void {
+    const was = c.io.swapCancelProtection(.blocked);
+    defer _ = c.io.swapCancelProtection(was);
+    arena.deinit();
+}
 
 /// R15 (`with_review` false) and R16 (true): one task in `tree`, to its end, which is in
 /// `run.status`; its progress goes to the report, its last line the status.
 pub fn runTask(c: *Ctx, task: Task, tree: Tree, with_review: bool, run: *TaskRun) error{OutOfMemory}!void {
     var arena = std.heap.ArenaAllocator.init(c.gpa);
-    defer arena.deinit();
+    // M4b-2 R15.
+    defer freeArena(c, &arena);
     run.status = try stepsOf(c, arena.allocator(), task, tree, with_review, run);
     c.report.step(task.number, "{s}", .{run.status.label()});
 }
@@ -201,7 +211,7 @@ fn stepsOf(c: *Ctx, a: std.mem.Allocator, task: Task, tree: Tree, with_review: b
 }
 
 /// R7, R8: one turn, and what it said as the step tables take it.
-fn say(c: *Ctx, a: std.mem.Allocator, task: Task, tree: Tree, kind: Kind, prompt: []const u8, run: *TaskRun) error{OutOfMemory}!report.Status {
+pub fn say(c: *Ctx, a: std.mem.Allocator, task: Task, tree: Tree, kind: Kind, prompt: []const u8, run: *TaskRun) error{OutOfMemory}!report.Status {
     const res = try turn(c, a, task, tree, kind, prompt);
     if (res.io_canceled) return .cancelled;
     switch (res.status) {
@@ -228,10 +238,11 @@ fn say(c: *Ctx, a: std.mem.Allocator, task: Task, tree: Tree, kind: Kind, prompt
     };
 }
 
-/// R7, R21, R24: the turn of `general` (implement, fix) or `explore` (review) in the tree, in a
-/// child session of the workflow session. The agent's own model, else the run's.
-fn turn(c: *Ctx, a: std.mem.Allocator, task: Task, tree: Tree, kind: Kind, prompt: []const u8) error{OutOfMemory}!ChildResult {
-    const who = if (kind == .review) c.explore else c.general;
+/// R7, R21, R24, M4b-2 R6: the turn of `general` (implement, fix, test) or `explore` (review,
+/// judge) in the tree, in a child session of the workflow session. The agent's own model, else
+/// the run's.
+pub fn turn(c: *Ctx, a: std.mem.Allocator, task: Task, tree: Tree, kind: Kind, prompt: []const u8) error{OutOfMemory}!ChildResult {
+    const who = if (kind == .review or kind == .judge) c.explore else c.general;
     const model = who.model orelse c.model;
     const title = try std.fmt.allocPrint(a, "task {d}: {s}", .{ task.number, @tagName(kind) });
     const sess = s: {
@@ -273,7 +284,7 @@ fn turn(c: *Ctx, a: std.mem.Allocator, task: Task, tree: Tree, kind: Kind, promp
 }
 
 /// R13: the check in the tree; an `std.Io` cancel counts as the run's cancel.
-fn runCheck(c: *Ctx, a: std.mem.Allocator, cmd: []const u8, dir: []const u8) error{OutOfMemory}!check.Result {
+pub fn runCheck(c: *Ctx, a: std.mem.Allocator, cmd: []const u8, dir: []const u8) error{OutOfMemory}!check.Result {
     return check.run(c.gpa, c.io, a, .{ .cmd = cmd, .cwd = dir, .env = c.rt.env, .timeout_s = c.check_timeout_s, .cancel = c.parts.cancel }) catch |e| switch (e) {
         error.OutOfMemory => error.OutOfMemory,
         error.Canceled => r: {
@@ -284,7 +295,7 @@ fn runCheck(c: *Ctx, a: std.mem.Allocator, cmd: []const u8, dir: []const u8) err
 }
 
 /// R10: what the fix turn gets of a failed check; null after an `std.Io` cancel.
-fn fixOutput(c: *Ctx, a: std.mem.Allocator, r: check.Result) error{OutOfMemory}!?[]const u8 {
+pub fn fixOutput(c: *Ctx, a: std.mem.Allocator, r: check.Result) error{OutOfMemory}!?[]const u8 {
     if (r.start_error.len > 0) return r.start_error;
     const text = check.forFix(&c.rt.gw, a, c.model, r.tail) catch |e| switch (e) {
         error.OutOfMemory => return error.OutOfMemory,
@@ -299,7 +310,7 @@ fn fixOutput(c: *Ctx, a: std.mem.Allocator, r: check.Result) error{OutOfMemory}!
 
 /// R9: null when the work is committed (or there was none); else how the task ends, with the
 /// commit's failure as a note.
-fn commit(c: *Ctx, a: std.mem.Allocator, git: *vcs.Git, task: Task, tree: Tree, run: *TaskRun) error{OutOfMemory}!?report.Status {
+pub fn commit(c: *Ctx, a: std.mem.Allocator, git: *vcs.Git, task: Task, tree: Tree, run: *TaskRun) error{OutOfMemory}!?report.Status {
     const msg = try vcs.repo.message(a, task.number, task.title);
     const hash = vcs.repo.commitAll(git, a, tree.made.path, msg) catch |e| return try gitEnded(c, git, e, run);
     if (hash) |h| {
@@ -314,7 +325,7 @@ fn commit(c: *Ctx, a: std.mem.Allocator, git: *vcs.Git, task: Task, tree: Tree, 
 
 /// A git step's failure: CANCELLED for an `std.Io` cancel, which stays pending; FAILED with git's
 /// reason as a note otherwise.
-fn gitEnded(c: *Ctx, git: *const vcs.Git, e: vcs.Error, run: *TaskRun) error{OutOfMemory}!report.Status {
+pub fn gitEnded(c: *Ctx, git: *const vcs.Git, e: vcs.Error, run: *TaskRun) error{OutOfMemory}!report.Status {
     switch (e) {
         error.OutOfMemory => return error.OutOfMemory,
         error.Canceled => {

@@ -222,3 +222,28 @@ test "M4b-1 R22: without --yes a write is denied and the turn goes on; with --ye
     try testing.expect(r.repo.exists("repo/.worktrees/wf-plan/build/x"));
     try testing.expect(r.repo.exists("repo/.worktrees/wf-plan/one.txt"));
 }
+
+/// R15: a task in a task of its own; true when the `std.Io` cancel that ended it is still
+/// pending once `runTask` has returned.
+fn taskLeavesCancel(r: *Rig, tree: steps.Tree, tr: *report.TaskRun) bool {
+    steps.runTask(&r.ctx, one, tree, false, tr) catch return false;
+    std.testing.io.checkCancel() catch return true;
+    return false;
+}
+
+test "M4b-2 R15: a std.Io cancel that ends steps.runTask is still pending when it returns" {
+    const r = try Rig.init(.{ .script = says("Implement task 1 of", "DONE"), .check = "touch checking && sleep 30" });
+    defer r.deinit();
+    const tree = try r.tree("wf-plan");
+    var tr: report.TaskRun = .{ .number = one.number, .title = one.title };
+    var task = try testing.io.concurrent(taskLeavesCancel, .{ r, tree, &tr });
+    r.waitFor(&.{"repo/.worktrees/wf-plan/checking"}) catch |e| {
+        _ = task.cancel(testing.io);
+        return e;
+    };
+    try testing.expect(task.cancel(testing.io));
+    try testing.expectEqual(report.Status.cancelled, tr.status);
+    try testing.expect(has(r.stderr(), "task 1: checking\ntask 1: CANCELLED\n"));
+    // An `std.Io` cancel, not the run's flag.
+    try testing.expect(!r.rt.cancel.load(.acquire));
+}
