@@ -1,5 +1,6 @@
 //! A plan file (M4b-1 R2–R4): `### Task N: Title` headings at column 0, each task's body up to
-//! the next heading. The file is data: nothing in it is followed as an instruction to cx.
+//! the next heading; for `tdd` (M4b-2 R2), a file without one is one task. The file is data:
+//! nothing in it is followed as an instruction to cx.
 const std = @import("std");
 const shared = @import("../shared/shared.zig");
 
@@ -79,6 +80,35 @@ fn close(a: std.mem.Allocator, tasks: *std.ArrayList(Task), h: Heading, raw: []c
         return error.TaskTooLarge;
     }
     try tasks.append(a, .{ .number = h.number, .title = h.title, .body = body });
+}
+
+/// M4b-2 R2 (`tdd` only): `parse`; but a file with no task heading and some non-blank text is
+/// one task, number 1, whose body is the whole file, trimmed, and whose title is the rest of
+/// its first line that starts with `# ` at column 0, trimmed, or else `stem`. R3's limits hold:
+/// a title and body over 64 KiB is `TaskTooLarge` for task 1.
+pub fn parseWhole(a: std.mem.Allocator, bytes: []const u8, stem: []const u8, problem: *Problem) Error!Plan {
+    return parse(a, bytes, problem) catch |e| switch (e) {
+        error.NoTask => {
+            const body = std.mem.trim(u8, bytes, " \t\r\n");
+            if (body.len == 0) return error.NoTask;
+            const title = titleLine(bytes) orelse stem;
+            if (body.len + title.len > max_task_bytes) {
+                problem.number = 1;
+                return error.TaskTooLarge;
+            }
+            const tasks = try a.alloc(Task, 1);
+            tasks[0] = .{ .number = 1, .title = title, .body = body };
+            return .{ .tasks = tasks };
+        },
+        else => |x| return x,
+    };
+}
+
+/// The rest of the first line that starts with `# `, trimmed; null when there is none.
+fn titleLine(bytes: []const u8) ?[]const u8 {
+    var lines = std.mem.splitScalar(u8, bytes, '\n');
+    while (lines.next()) |l| if (std.mem.startsWith(u8, l, "# ")) return std.mem.trim(u8, l["# ".len..], " \t\r");
+    return null;
 }
 
 /// R3: why `parse` refused, without the file's name.
@@ -204,4 +234,47 @@ test "M4b-1 R4: the preview: number, title, line count, first non-blank line cut
     try testing.expect(std.mem.endsWith(u8, long, repeat("é", 79) ++ "…"));
     const exact = try preview(a, .{ .number = 5, .title = "E", .body = repeat("a", 80) });
     try testing.expect(std.mem.endsWith(u8, exact, ": " ++ repeat("a", 80)));
+}
+
+test "M4b-2 R2: a file with no task heading is one task: its # line's title, else the stem, and the whole file" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var problem: Problem = .{};
+    const titled = try parseWhole(a, "\n# Add a greeting \r\n\nWrite greet.txt.\n## Notes\nnone\n", "stem", &problem);
+    try testing.expectEqual(@as(usize, 1), titled.tasks.len);
+    try testing.expectEqual(@as(u32, 1), titled.tasks[0].number);
+    try testing.expectEqualStrings("Add a greeting", titled.tasks[0].title);
+    try testing.expectEqualStrings("# Add a greeting \r\n\nWrite greet.txt.\n## Notes\nnone", titled.tasks[0].body);
+    // The first line that starts with `# ` at column 0, wherever it is.
+    try testing.expectEqualStrings("Later", (try parseWhole(a, "intro\n #x\n##y\n# Later\n# Second\n", "stem", &problem)).tasks[0].title);
+    // None: the stem.
+    const bare = try parseWhole(a, "Just do it.\n#no space\n", "my-plan", &problem);
+    try testing.expectEqualStrings("my-plan", bare.tasks[0].title);
+    try testing.expectEqualStrings("Just do it.\n#no space", bare.tasks[0].body);
+    // `# ` with nothing after it is an empty title, not the stem.
+    try testing.expectEqualStrings("", (try parseWhole(a, "# \nbody\n", "stem", &problem)).tasks[0].title);
+}
+
+test "M4b-2 R2: parseWhole refuses an empty or blank file and a task over 64 KiB; with headings it is parse" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var problem: Problem = .{};
+    try testing.expectError(error.NoTask, parseWhole(a, "", "stem", &problem));
+    try testing.expectError(error.NoTask, parseWhole(a, " \n\t\r\n\n", "stem", &problem));
+    const big = try a.alloc(u8, 65 * 1024);
+    @memset(big, 'z');
+    try testing.expectError(error.TaskTooLarge, parseWhole(a, big, "stem", &problem));
+    try testing.expectEqual(@as(u32, 1), problem.number);
+    // The title counts too: a body of exactly 64 KiB with the stem as title is over.
+    try testing.expectError(error.TaskTooLarge, parseWhole(a, big[0..max_task_bytes], "s", &problem));
+    try testing.expectEqual(@as(usize, 1), (try parseWhole(a, big[0 .. max_task_bytes - 1], "s", &problem)).tasks.len);
+    const headed = try parseWhole(a, "# Plan\n### Task 2: B\nb\n### Task 1: A\na\n", "stem", &problem);
+    try testing.expectEqual(@as(usize, 2), headed.tasks.len);
+    try testing.expectEqualStrings("B", headed.tasks[0].title);
+    try testing.expectError(error.Duplicate, parseWhole(a, "### Task 2: A\n### Task 2: B\n", "stem", &problem));
+    const huge = try a.alloc(u8, max_file_bytes + 1);
+    @memset(huge, 'x');
+    try testing.expectError(error.TooLarge, parseWhole(a, huge, "stem", &problem));
 }

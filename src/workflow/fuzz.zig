@@ -17,6 +17,11 @@ test "fuzz: workflow_plan" {
             defer arena.deinit();
             const a = arena.allocator();
             var problem: plan_file.Problem = .{};
+            // M4b-2 R19: the one-task reading too.
+            if (plan_file.parseWhole(a, bytes, "plan", &problem)) |whole| {
+                try testing.expect(whole.tasks.len >= 1 and whole.tasks.len <= plan_file.max_tasks);
+                for (whole.tasks) |t| try testing.expect(t.title.len + t.body.len <= plan_file.max_task_bytes);
+            } else |e| if (e == error.OutOfMemory) return e;
             const plan = plan_file.parse(a, bytes, &problem) catch |e| switch (e) {
                 error.OutOfMemory => return e,
                 else => return,

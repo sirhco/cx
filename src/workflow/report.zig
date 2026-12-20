@@ -17,6 +17,8 @@ pub const Status = enum {
     failed,
     cancelled,
     check_failed,
+    /// M4b-2 R10: `tdd` found no genuine failing test.
+    no_red,
     not_run,
     conflict,
     not_merged,
@@ -30,6 +32,7 @@ pub const Status = enum {
             .failed => "FAILED",
             .cancelled => "CANCELLED",
             .check_failed => "CHECK_FAILED",
+            .no_red => "NO_RED",
             .not_run => "NOT_RUN",
             .conflict => "CONFLICT",
             .not_merged => "NOT_MERGED",
@@ -168,7 +171,12 @@ pub const Header = struct {
     path: []const u8,
     session: []const u8,
     no_check: bool,
+    /// M4b-2 R5: `tdd`'s baseline check failed; `baseline_failed_text` follows the tasks.
+    baseline_failed: bool = false,
 };
+
+/// M4b-2 R5.
+pub const baseline_failed_text = "the check fails before any test is written: fix it first";
 
 pub const Kept = struct { branch: []const u8, path: []const u8 };
 
@@ -194,6 +202,7 @@ pub fn writeTable(w: *std.Io.Writer, h: Header, runs: []const TaskRun, merged_ch
         }
         try w.writeByte('\n');
     }
+    if (h.baseline_failed) try w.writeAll(baseline_failed_text ++ "\n");
     if (merged_check_failed) try w.writeAll("check failed after merging\n");
     for (kept) |k| {
         try w.writeAll("kept: ");
@@ -295,4 +304,34 @@ test "M4b-1 R20: a write of the report neither takes a pending std.Io cancel nor
     var f = try testing.io.concurrent(stepWhileCancelled, .{&rep});
     try testing.expect(f.cancel(testing.io));
     try testing.expectEqualStrings("task 1: CANCELLED\ncx: warning: still here\n", err.written());
+}
+
+test "M4b-2 R10, R5: NO_RED is not good and exits 1; the header counts it as not done; the baseline line" {
+    try testing.expectEqualStrings("NO_RED", Status.no_red.label());
+    try testing.expect(!Status.no_red.good());
+    var runs = [_]TaskRun{
+        .{ .number = 1, .title = "A", .status = .done, .commits = 2 },
+        .{ .number = 2, .title = "B", .status = .no_red },
+    };
+    runs[1].note("no genuine failing test after 3 tries");
+    try testing.expectEqual(@as(u8, 1), exitCode(&runs, false));
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    try writeTable(&out.writer, .{ .engine = "tdd", .branch = "cx/wf-p", .path = "/r/.worktrees/wf-p", .session = "s1", .no_check = false }, &runs, false, &.{});
+    try testing.expectEqualStrings(
+        "workflow tdd: 1 of 2 tasks done; branch cx/wf-p; worktree /r/.worktrees/wf-p; session s1\n" ++
+            " 1  DONE                2 commit(s)  A\n" ++
+            " 2  NO_RED              0 commit(s)  B — no genuine failing test after 3 tries\n",
+        out.written(),
+    );
+    var none = [_]TaskRun{.{ .number = 1, .title = "A" }};
+    var after: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer after.deinit();
+    try writeTable(&after.writer, .{ .engine = "tdd", .branch = "cx/wf-p", .path = "/r/.worktrees/wf-p", .session = "s1", .no_check = false, .baseline_failed = true }, &none, false, &.{});
+    try testing.expectEqualStrings(
+        "workflow tdd: 0 of 1 tasks done; branch cx/wf-p; worktree /r/.worktrees/wf-p; session s1\n" ++
+            " 1  NOT_RUN             0 commit(s)  A\n" ++
+            baseline_failed_text ++ "\n",
+        after.written(),
+    );
 }
