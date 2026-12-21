@@ -428,13 +428,19 @@ pub const Server = struct {
     fn dropLine(x: *Server) void {
         x.mutex.lockUncancelable(x.io);
         defer x.mutex.unlock(x.io);
+        x.answerLineCancelledLocked();
+        x.active = false;
+    }
+
+    /// Answers every prompt in line `cancelled`, its session idle again, and frees it. Under
+    /// `mutex` (`dropLine`, `shutdown`).
+    fn answerLineCancelledLocked(x: *Server) void {
         while (x.line.pop()) |job| {
             job.session.state = .idle;
             const a = job.arena.allocator();
             x.out.result(a, job.id_json, wire.stopResult(a, .cancelled) catch "{\"stopReason\":\"cancelled\"}") catch {};
             job.destroy(x.gpa);
         }
-        x.active = false;
     }
 
     /// The next prompt in line, its session now running; null (and not `active`) when none.
@@ -604,12 +610,7 @@ pub const Server = struct {
         {
             x.mutex.lockUncancelable(x.io);
             defer x.mutex.unlock(x.io);
-            while (x.line.pop()) |job| {
-                job.session.state = .idle;
-                const a = job.arena.allocator();
-                x.out.result(a, job.id_json, wire.stopResult(a, .cancelled) catch "{\"stopReason\":\"cancelled\"}") catch {};
-                job.destroy(x.gpa);
-            }
+            x.answerLineCancelledLocked();
             if (x.current) |s| s.cancel.store(true, .release);
         }
         x.pending.cancelAll();

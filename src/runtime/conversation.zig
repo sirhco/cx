@@ -296,7 +296,7 @@ pub fn readMeta(ar: std.mem.Allocator, io: std.Io, sess: *session.Session) !?ses
     // `positional_simple` reads without `sendFile`, so every error reaches `reader.err`.
     var reader = file.reader(io, &.{});
     reader.mode = .positional_simple;
-    const text = reader.interface.allocRemaining(ar, .limited(1 << 20)) catch |e| switch (e) {
+    const text = reader.interface.allocRemainingAlignedSentinel(ar, .limited(1 << 20), .of(u8), null) catch |e| switch (e) {
         error.ReadFailed => return reader.err.?,
         error.OutOfMemory, error.StreamTooLong => |x| return x,
     };
