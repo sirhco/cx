@@ -491,3 +491,38 @@ test "M4a R18: a give whose deadline passes while another send holds the write l
     const change = (try r.p.received("textDocument/didChange"))[0];
     try testing.expectEqual(@as(i64, 2), int(change, &.{ "params", "textDocument", "version" }));
 }
+
+/// C1 R32: stands in for an eviction `didClose` that takes longer than the give's deadline.
+fn sleepPastDeadline(c: *Client) void {
+    _ = c;
+    io.sleep(.fromMilliseconds(150), .awake) catch {};
+}
+
+test "C1 R32: a deadline that passes during the eviction's didClose sends nothing more, forgets the file and leaves the server ready" {
+    const r = try Run.init();
+    defer r.deinit();
+    const a = r.p.arena.allocator();
+    const c = try r.start("{\"log\":\"LOG\",\"quiet\":true}", "root", 5000);
+    try testing.expectEqual(client.State.ready, try waitState(c, 5000));
+    const far = rig.nowMs() + 10_000;
+    for (0..256) |i| _ = (try c.give(a, try r.p.path(try std.fmt.allocPrint(a, "root/f{d}.zig", .{i})), "x", "zig", far)).?;
+    // The 257th file evicts f0; the deadline passes while its `didClose` is under way.
+    c.on_evicted = sleepPastDeadline;
+    const new = try r.p.path("root/new.zig");
+    try testing.expectEqual(@as(?@import("docs.zig").Sent, null), try c.give(a, new, "z", "zig", rig.nowMs() + 100));
+    c.on_evicted = null;
+    _ = try r.p.waitLog("didClose", 3000);
+    // A few of the watch's 50 ms rounds: nothing it could end.
+    try io.sleep(.fromMilliseconds(200), .awake);
+    try testing.expectEqual(client.State.ready, c.stateNow());
+    try testing.expectEqual(@as(usize, 0), r.got.count());
+    try testing.expectEqual(@as(usize, 256), (try r.p.received("textDocument/didOpen")).len);
+    const closed = try r.p.received("textDocument/didClose");
+    try testing.expectEqual(@as(usize, 1), closed.len);
+    try testing.expect(std.mem.endsWith(u8, str(closed[0], &.{ "params", "textDocument", "uri" }), "/root/f0.zig"));
+    // The book no longer has new.zig: the next give opens it (version 1), with room to spare.
+    const again = (try c.give(a, new, "z", "zig", rig.nowMs() + 3000)).?;
+    try testing.expectEqual(@as(i64, 1), again.version);
+    _ = try r.p.waitLog("new.zig", 3000);
+    try testing.expectEqual(@as(usize, 257), (try r.p.received("textDocument/didOpen")).len);
+}

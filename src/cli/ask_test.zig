@@ -762,3 +762,34 @@ test "C1 R10: cx ask -c --agent takes the agent's model over the session's; --mo
     try std.testing.expectEqualStrings("rev", (try h.meta(id)).agent);
     try std.testing.expectEqualStrings("fake/m3", (try h.meta(id)).model);
 }
+
+fn lspLeaked(rt: *runtime.Runtime) void {
+    rt.lsp.leaks.store(true, .release);
+}
+
+test "C1 R33: cx ask sets mcp_leaked when only the language servers leaked" {
+    const h = try Harness.init(text_script);
+    defer h.deinit();
+    var out: std.Io.Writer.Allocating = .init(h.gpa);
+    defer out.deinit();
+    var err: std.Io.Writer.Allocating = .init(h.gpa);
+    defer err.deinit();
+    var leaked = false;
+    // `execute` leaves a leaked runtime allocated (no `rt.deinit`), so the runtime lives in an
+    // arena of its own over `page_allocator`, freed here, not in `std.testing.allocator`.
+    var own = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer own.deinit();
+    const code = try ask.execute(.{
+        .gpa = own.allocator(),
+        .io = h.io,
+        .env = &h.env,
+        .cwd = h.repo,
+        .stdin_text = null,
+        .handle_sigint = false,
+        .mcp_leaked = &leaked,
+        .started = lspLeaked,
+    }, try ask.parseAskArgs(&.{ "--model", "fake/m", "say", "hi" }), &out.writer, &err.writer);
+    try std.testing.expectEqual(@as(u8, 0), code);
+    try std.testing.expectEqualStrings("hello from fake\n", out.written());
+    try std.testing.expect(leaked);
+}

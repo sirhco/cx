@@ -520,3 +520,54 @@ test "M4a R17: out of memory while a server starts loses only the diagnostics: n
     try testing.expectEqual(@as(usize, 0), (try r.events()).len);
     try testing.expectEqual(@as(usize, 0), (try r.starts()).len);
 }
+
+test "C1 R33: a call that holds a client past release_wait_ms makes leaked() true after shutdown; none does not" {
+    {
+        const r = try Run.create();
+        defer r.deinit();
+        r.start(try r.fake("{\"log\":\"LOG\"}"), true, .{});
+        _ = try r.write("a.zig", "fine");
+        r.m.?.shutdown();
+        try testing.expect(!r.m.?.leaked());
+    }
+    const r = try Run.create();
+    defer r.deinit();
+    r.start(try r.fake("{\"log\":\"LOG\"}"), true, .{});
+    _ = try r.write("a.zig", "fine");
+    const m = &r.m.?;
+    const h = hold(m).?;
+    try testing.expect(!m.leaked());
+    m.shutdown();
+    try testing.expect(m.leaked());
+    try testing.expectEqual(.stopped, h.c.stateNow()); // still valid memory
+    m.letGo(h.id);
+}
+
+test "C1 R33: with every orphan place taken, a client left to its call makes leaked() true" {
+    const r = try Run.create();
+    defer r.deinit();
+    r.start(try r.fake("{\"log\":\"LOG\"}"), true, .{});
+    _ = try r.write("a.zig", "fine");
+    const m = &r.m.?;
+    const h = hold(m).?;
+    // Every orphan place taken, by ids no place has: `orphanLocked` finds no room.
+    {
+        m.mutex.lockUncancelable(io);
+        defer m.mutex.unlock(io);
+        for (&m.orphans, 0..) |*o, i| o.* = .{ .id = 1000 + @as(u32, @intCast(i)), .client = h.c, .refs = 1 };
+    }
+    try testing.expect(!m.leaked());
+    const t0 = rig.nowMs();
+    m.setTrusted(false);
+    while (places(m) > 0 and rig.nowMs() - t0 < 2500) try io.sleep(.fromMilliseconds(10), .awake);
+    try testing.expectEqual(@as(usize, 0), places(m));
+    try testing.expect(m.leaked());
+    // The test's own cleanup: the stand-ins go, and the client left for good is freed here.
+    {
+        m.mutex.lockUncancelable(io);
+        defer m.mutex.unlock(io);
+        for (&m.orphans) |*o| o.* = null;
+    }
+    m.letGo(h.id); // no place and no orphan has the id: nothing
+    h.c.destroy();
+}

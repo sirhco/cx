@@ -972,8 +972,9 @@ pub const Ui = struct {
         // task that still runs never writes to a closed or reused descriptor. About 600 ms.
         // M4a R20: the language servers end alongside, within the same bound.
         if (ui.rt) |rt| rt.shutdownServers();
-        // A transport left a task stuck where no cancel reaches it: std's exit would wait for it.
-        const mcp_leaked = if (ui.rt) |rt| rt.mcp.leaked() else false;
+        // A transport left a task stuck where no cancel reaches it (std's exit would wait for
+        // it), or a language server's client was left to a call (C1 R33): no freeing.
+        const leaked = if (ui.rt) |rt| rt.leaked() else false;
         // It may hang on the disk, and uses the runtime.
         const walk_ended = ui.waitForWalk(began + ui.walk_grace_ms);
         ui.lastPaint();
@@ -985,7 +986,7 @@ pub const Ui = struct {
         }
         ui.closeTty(id, if (walk_ended) .all_ended else .process_ends);
         ui.lastWords(err);
-        if (!walk_ended or mcp_leaked) ui.endProcess();
+        if (!walk_ended or leaked) ui.endProcess();
 
         if (ui.bridge) |*b| b.deinit();
         ui.app.deinit();

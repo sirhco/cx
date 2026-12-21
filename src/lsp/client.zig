@@ -14,6 +14,7 @@
 //! frame (`sendLocked`) and when it lets go (`unlockWrite`), so `initialized` precedes any
 //! `didOpen`. The watch never writes, so it stays free to kill a blocked write.
 const std = @import("std");
+const builtin = @import("builtin");
 const Io = std.Io;
 const File = Io.File;
 const posix = std.posix;
@@ -105,6 +106,8 @@ pub const Client = struct {
     done: bool = false,
     /// Set by `shutdown` when the write lock stayed held past its grace; `destroy` then frees nothing.
     leaked: bool = false,
+    /// Tests only (C1 R32): runs in `give` right after the `didClose` that makes room.
+    on_evicted: ?*const fn (*Client) void = null,
     wait_task: ?Io.Future(void) = null,
     out_task: ?Io.Future(void) = null,
     watch_task: ?Io.Future(void) = null,
@@ -179,7 +182,7 @@ pub const Client = struct {
         // A failed send shows up as the exit or the watch; a cancel ends the server.
         c.send(try initializeBody(arena.allocator(), c), c.init_deadline) catch |e| switch (e) {
             error.Canceled => return error.Canceled,
-            error.OutOfMemory, error.TooLarge, error.Closed => {},
+            error.OutOfMemory, error.TooLarge, error.Closed, error.Late => {},
         };
         return c;
     }
@@ -198,7 +201,8 @@ pub const Client = struct {
     /// `didSave`; a `didClose` first for the file that makes room. Null when the text is not
     /// UTF-8, the server is not ready, the message would be over 16 MiB (R14), a send failed
     /// (the server is then broken, or being stopped), or the deadline passed before a send.
-    /// The sends must be done by `deadline` (awake ms, R18).
+    /// The sends must be done by `deadline` (awake ms, R18). C1 R32: when the deadline passes
+    /// during the eviction's `didClose`, nothing more is sent and the file is not in the book.
     pub fn give(c: *Client, a: std.mem.Allocator, path: []const u8, text: []const u8, language_id: []const u8, deadline: i64) error{ OutOfMemory, Canceled }!?docs.Sent {
         // `std.json` would write the bytes of invalid UTF-8 as they are: not JSON (Decisions, R15).
         if (!std.unicode.utf8ValidateSlice(text)) return null;
@@ -217,7 +221,23 @@ pub const Client = struct {
             break :given .{ try c.book.give(a, path), c.reads };
         };
         const uri = try frame.fileUri(a, path);
-        if (g.closed) |old| c.sendLocked(try docBody(a, "textDocument/didClose", .{ .textDocument = .{ .uri = try frame.fileUri(a, old) } }), deadline) catch |e| return lost(e);
+        if (g.closed) |old| {
+            // `Late` here (the outbox's flush ran past the deadline): the `didClose` did not go
+            // either, and `path` is forgotten as below.
+            const late = if (c.sendLocked(try docBody(a, "textDocument/didClose", .{ .textDocument = .{ .uri = try frame.fileUri(a, old) } }), deadline)) |_| false else |e| switch (e) {
+                error.Late => true,
+                else => return lost(e),
+            };
+            if (builtin.is_test) if (c.on_evicted) |f| f(c);
+            // C1 R32: the deadline passed during the eviction: nothing more is sent, and the
+            // book forgets `path`, which it took in `give` above, so the next give opens it.
+            if (late or nowMs(c.io) >= deadline) {
+                c.mutex.lockUncancelable(c.io);
+                _ = c.book.close(path);
+                c.mutex.unlock(c.io);
+                return null;
+            }
+        }
         const body = if (g.opened)
             try docBody(a, "textDocument/didOpen", .{ .textDocument = .{ .uri = uri, .languageId = language_id, .version = g.version, .text = text } })
         else
@@ -229,6 +249,16 @@ pub const Client = struct {
                 _ = c.book.close(path);
                 c.mutex.unlock(c.io);
                 if (!g.opened) c.sendLocked(try docBody(a, "textDocument/didClose", .{ .textDocument = .{ .uri = uri } }), deadline) catch |e2| return lost(e2);
+                return null;
+            },
+            // C1 R32: too late, nothing went: a file only now opened is forgotten, so that the
+            // next give opens it; a changed one keeps its newer version, which only grows.
+            error.Late => {
+                if (g.opened) {
+                    c.mutex.lockUncancelable(c.io);
+                    _ = c.book.close(path);
+                    c.mutex.unlock(c.io);
+                }
                 return null;
             },
             else => return lost(e),
@@ -375,15 +405,17 @@ pub const Client = struct {
         return c.sendLocked(body, deadline);
     }
 
-    const SendError = error{ OutOfMemory, TooLarge, Closed, Canceled };
+    /// `Late`: the deadline had passed before the write (C1 R32): nothing was sent.
+    const SendError = error{ OutOfMemory, TooLarge, Closed, Canceled, Late };
 
     /// One framed message, under `write_mutex`, written under cancel protection: a cancel never
     /// leaves half a frame in the pipe. A blocked write ends at its deadline, when the watch
-    /// kills the group (R18).
+    /// kills the group (R18). A deadline that has passed never arms the watch (C1 R32).
     fn sendLocked(c: *Client, body: []const u8, deadline: i64) SendError!void {
         // The reader's frames go first: `initialized` before any `didOpen`.
         try c.flushLocked();
         if (!c.stdin_open) return error.Closed;
+        if (nowMs(c.io) >= deadline) return error.Late;
         const framed = try frame.encode(c.gpa, body);
         defer c.gpa.free(framed);
         c.write_deadline.store(deadline, .release);
@@ -608,7 +640,7 @@ fn lost(e: Client.SendError) error{ OutOfMemory, Canceled }!?docs.Sent {
     return switch (e) {
         error.Canceled => error.Canceled,
         error.OutOfMemory => error.OutOfMemory,
-        error.TooLarge, error.Closed => null,
+        error.TooLarge, error.Closed, error.Late => null,
     };
 }
 

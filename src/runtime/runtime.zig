@@ -281,6 +281,13 @@ pub const Runtime = struct {
         f.await(self.io);
     }
 
+    /// C1 R33: an MCP transport or a language server's client was left to a task or call that
+    /// may still use this runtime. Front ends check it after `shutdownServers` and end the
+    /// process instead of calling `deinit`.
+    pub fn leaked(self: *const Runtime) bool {
+        return self.mcp.leaked() or self.lsp.leaked();
+    }
+
     /// M3a R12, R13: before the first turn of `conv`, waits until no allowed server is starting
     /// (`error.Cancelled` when `cancel` is set meanwhile), then fixes its set. Returns the line
     /// that names the servers that are not ready, or null. Does nothing more once the set is
@@ -922,4 +929,18 @@ test "C1 R16: the user's and the project's absolute rule patterns get the real s
     try std.testing.expectEqualStrings(link_x, rt.permissions.user_rules[0].pattern.?);
     try std.testing.expectEqualStrings(real_x, rt.permissions.user_rules[0].real_pattern.?);
     try std.testing.expectEqualStrings(real_x, rt.permissions.project_rules[0].real_pattern.?);
+}
+
+test "C1 R33: Runtime.leaked is true when either manager leaked" {
+    const r = try McpRig.init("{\"model\":\"fake/m\"}");
+    defer r.deinit();
+    try std.testing.expect(!r.rt.leaked());
+    r.rt.lsp.leaks.store(true, .release);
+    try std.testing.expect(r.rt.leaked());
+    r.rt.lsp.leaks.store(false, .release);
+    r.rt.mcp.leaks.store(true, .release);
+    try std.testing.expect(r.rt.leaked());
+    // Nothing really leaked: `r.deinit` frees as usual.
+    r.rt.mcp.leaks.store(false, .release);
+    try std.testing.expect(!r.rt.leaked());
 }

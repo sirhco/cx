@@ -6,6 +6,7 @@
 //! Exit codes: 0 done, 2 a call was denied as nobody could be asked or a hook blocked the
 //! message, 1 anything else (failed, cancelled, usage or setup error).
 const std = @import("std");
+const builtin = @import("builtin");
 const shared = @import("../shared/shared.zig");
 const agent = @import("../agent/agent.zig");
 const runtime = @import("../runtime/runtime.zig");
@@ -128,9 +129,12 @@ pub const Ctx = struct {
     /// Plain mode streams text only to a terminal; otherwise it holds each step's text
     /// until the step completed, so a retried stream is not repeated (`sinks.PlainSink.hold`).
     stdout_tty: bool = false,
-    /// M3a R17: set after the servers ended: whether one left a task stuck where no cancel
-    /// reaches it (`Manager.leaked`), so that the process must end through `std.process.exit`.
+    /// M3a R17, C1 R33: set after the servers ended: whether an MCP transport left a task stuck
+    /// where no cancel reaches it, or a language server's client was left to a call
+    /// (`Runtime.leaked`), so that the process must end through `std.process.exit`.
     mcp_leaked: ?*bool = null,
+    /// Tests only: runs once the runtime exists.
+    started: ?*const fn (*runtime.Runtime) void = null,
 };
 
 /// argv after "ask". Returns the exit code.
@@ -212,7 +216,11 @@ pub fn execute(ctx: Ctx, a: AskArgs, out: *std.Io.Writer, err: *std.Io.Writer) !
         } else try err.print("cx: could not start: {t}\n", .{e});
         return 1;
     };
-    defer rt.deinit();
+    // C1 R33: a call may still use a leaked runtime: it stays allocated until the process ends.
+    // The shutdown `defer` below runs first (defers run last first), so `rt.leaked()` is final
+    // here.
+    defer if (!rt.leaked()) rt.deinit();
+    if (builtin.is_test) if (ctx.started) |f| f(rt);
     // R17: from before the servers start until after they end, SIGINT/SIGTERM/SIGHUP only set
     // `rt.cancel` (a second SIGINT or SIGTERM ends every command group and cx at once): on the
     // default action cx would die with server groups alive and remote sessions open.
@@ -222,7 +230,7 @@ pub fn execute(ctx: Ctx, a: AskArgs, out: *std.Io.Writer, err: *std.Io.Writer) !
     defer {
         // M4a R20: the language servers end alongside MCP's.
         rt.shutdownServers();
-        if (ctx.mcp_leaked) |flag| flag.* = rt.mcp.leaked();
+        if (ctx.mcp_leaked) |flag| flag.* = rt.leaked();
         if (ctx.handle_sigint) signals.restoreCancelSignals();
     }
     if (a.mode) |m| rt.permissions.setMode(m);

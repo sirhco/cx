@@ -97,6 +97,9 @@ pub const Manager = struct {
     /// The shutdowns of retired places.
     chores: Io.Group = .init,
     closed: bool = false,
+    /// C1 R33: a client was left to calls that may still `letGo` through this manager
+    /// (`leaked`).
+    leaks: std.atomic.Value(bool) = .init(false),
 
     /// `listed`: what `servers.detect` gave, alive as long as the manager. `trusted`: the
     /// stored answer (R9).
@@ -180,6 +183,12 @@ pub const Manager = struct {
             m.io.sleep(.fromMilliseconds(poll_ms), .awake) catch {};
         }
         for (left) |l| if (l) |c| c.destroy();
+        // C1 R33: a call still holds a client, now or from an earlier retire, and its `letGo`
+        // will lock `mutex`: the manager must outlive it, so its owner ends the process instead
+        // of freeing (`leaked`).
+        m.mutex.lockUncancelable(m.io);
+        defer m.mutex.unlock(m.io);
+        for (m.orphans) |o| if (o != null) m.leaks.store(true, .release);
     }
 
     /// R21–R25: the text to append to a tool's result after its writes; "" for none. Out of
@@ -285,12 +294,14 @@ pub const Manager = struct {
         }
     }
 
-    /// Keeps `c` for the calls that still hold it; with no room, it is left to them for good.
+    /// Keeps `c` for the calls that still hold it; with no room, it is left to them for good,
+    /// and the manager counts as leaked (C1 R33).
     fn orphanLocked(m: *Manager, id: u32, c: *Client, refs: u32) void {
         for (&m.orphans) |*o| if (o.* == null) {
             o.* = .{ .id = id, .client = c, .refs = refs };
             return;
         };
+        m.leaks.store(true, .release);
     }
 
     /// One call lets go of place `id`: a retired place with no task frees with its last call,
@@ -314,6 +325,13 @@ pub const Manager = struct {
             break :ending null;
         };
         if (ending) |c| c.destroy();
+    }
+
+    /// C1 R33: true when `shutdown` left a client to the calls that hold it, or a client was
+    /// left to its calls with no orphan place. A call may then still `letGo`, which locks
+    /// `mutex`: the owner ends the process instead of calling `deinit`, as for MCP's leak.
+    pub fn leaked(m: *const Manager) bool {
+        return m.leaks.load(.acquire);
     }
 
     fn slotById(m: *Manager, id: u32) ?*Slot {

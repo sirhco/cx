@@ -37,6 +37,8 @@ pub const Project = struct {
         p.skills.deinit();
         // M4a R20: a closing project's language servers end alongside its MCP servers.
         p.rt.shutdownServers();
+        // C1 R33: a task or call may still use the runtime: it stays allocated, and `p` too.
+        if (p.rt.leaked()) return;
         p.rt.deinit();
         gpa.destroy(p);
     }
@@ -289,7 +291,8 @@ pub const Sessions = struct {
         x.o.diag.text(warn.written());
         errdefer {
             rt.shutdownServers();
-            rt.deinit();
+            // C1 R33: as `Project.close`.
+            if (!rt.leaked()) rt.deinit();
         }
         // R3: an editor cannot answer the trust question: only a stored "yes" runs the project's
         // hooks and servers, its language servers included (M4a R9).
@@ -841,4 +844,28 @@ test "C1 R30: loading an id this project does not have closes no session and sta
     var open: usize = 0;
     for (h.s.projects) |p| open += @intFromBool(p != null);
     try T.expectEqual(@as(usize, 1), open);
+}
+
+test "C1 R33: a project whose runtime leaked is left allocated: no rt.deinit, no destroy" {
+    var h: Home = undefined;
+    try h.init("{\"model\":\"fake/m\"}", .{});
+    defer h.deinit();
+    // The leaking project lives in an arena of its own, freed here at the end, so that
+    // `std.testing.allocator` sees none of it.
+    var own = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer own.deinit();
+    const oa = own.allocator();
+    const p0 = try h.dir(oa, "p0");
+    var warn: std.Io.Writer.Allocating = .init(oa);
+    const rt = try runtime.Runtime.initWith(oa, T.io, &h.env, p0, &warn.writer);
+    const set = try skills.find(oa, T.io, rt.home, rt.root);
+    const p = try oa.create(Project);
+    p.* = .{ .rt = rt, .skills = set };
+    rt.lsp.leaks.store(true, .release);
+    p.close(oa);
+    // `rt.deinit` would have freed `rt.cwd` (its bytes overwritten in a debug build).
+    try T.expectEqualStrings(p0, rt.cwd);
+    try T.expect(rt.leaked());
+    // The servers did end.
+    try T.expect(rt.lsp.closed);
 }

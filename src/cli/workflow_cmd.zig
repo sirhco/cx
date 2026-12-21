@@ -103,7 +103,8 @@ pub const Ctx = struct {
     cwd: []const u8,
     /// R20: the SIGINT/SIGTERM/SIGHUP handlers (off in tests).
     handle_signals: bool,
-    /// As in `ask_cmd.Ctx`: an MCP server left a stuck task.
+    /// As in `ask_cmd.Ctx`: an MCP server left a stuck task, or a language server's client was
+    /// left to a call (`Runtime.leaked`, C1 R33).
     mcp_leaked: ?*bool = null,
     /// Never set outside tests (M4b-2 R16): an agent the command takes as not defined, since no
     /// config can remove `general` or `explore`. `run` leaves it null.
@@ -204,7 +205,9 @@ pub fn execute(ctx: Ctx, a: Args, out: *std.Io.Writer, err: *std.Io.Writer) !u8 
         try err.print("cx: could not start: {t}\n", .{e});
         return 1;
     };
-    defer rt.deinit();
+    // C1 R33: as in `ask_cmd.execute`: a leaked runtime stays allocated. The shutdown `defer`
+    // below runs first, so `rt.leaked()` is final here.
+    defer if (!rt.leaked()) rt.deinit();
     // R5, before any worktree: the repository, its commit, the identity.
     var git: vcs.Git = .{ .gpa = ctx.gpa, .io = ctx.io, .env = ctx.env, .safe = tools.git_files.checkAt };
     var trees = vcs.Worktrees.open(ar, &git, rt.root) catch |e| switch (e) {
@@ -250,7 +253,7 @@ pub fn execute(ctx: Ctx, a: Args, out: *std.Io.Writer, err: *std.Io.Writer) !u8 
     if (ctx.handle_signals) signals.installCancelSignals(&rt.cancel);
     defer {
         rt.shutdownServers();
-        if (ctx.mcp_leaked) |flag| flag.* = rt.mcp.leaked();
+        if (ctx.mcp_leaked) |flag| flag.* = rt.leaked();
         if (ctx.handle_signals) signals.restoreCancelSignals();
     }
     // R22.
