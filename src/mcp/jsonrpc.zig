@@ -11,6 +11,7 @@ pub const max_message_depth = rpc.max_message_depth;
 pub const protocol_version = "2025-06-18";
 pub const accepted_versions = [_][]const u8{ "2025-06-18", "2025-03-26", "2024-11-05" };
 pub const method_not_found = rpc.method_not_found;
+pub const invalid_request = rpc.invalid_request;
 /// The version cx reports in `clientInfo`.
 pub const client_version = "0.1.0";
 
@@ -24,6 +25,7 @@ pub const request = rpc.request;
 pub const notification = rpc.notification;
 pub const response = rpc.response;
 pub const errorResponse = rpc.errorResponse;
+pub const badIdRequest = rpc.badIdRequest;
 
 /// R10: `initialize`'s params: the version, no capabilities, and who cx is.
 pub fn initializeParams(a: std.mem.Allocator, version: []const u8) error{OutOfMemory}![]u8 {
@@ -204,10 +206,19 @@ test "fuzz: mcp_messages" {
             const a = arena.allocator();
             _ = checkSessionId(bytes);
             _ = replyKind(bytes);
-            const m = parse(a, bytes) catch |e| return testing.expect(e == error.Invalid);
+            const m = parse(a, bytes) catch |e| {
+                try testing.expect(e == error.Invalid);
+                // C1 R22: an odd id has some text and is never a string.
+                if (try badIdRequest(a, bytes)) |id| {
+                    try testing.expect(id.len > 0 and id[0] != '"');
+                }
+                return;
+            };
             switch (m) {
                 .request => |r| {
                     try testing.expect(r.method.len > 0);
+                    // A request `parse` takes never counts as one with a bad id.
+                    try testing.expect(try badIdRequest(a, bytes) == null);
                     const back = try response(a, r.id_json, "{}");
                     _ = try parse(a, back);
                 },
@@ -223,5 +234,6 @@ test "fuzz: mcp_messages" {
     }.one, .{ .corpus = &(@import("fuzz_seed").slices(.{
         "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":\"2025-06-18\",\"instructions\":\"i\",\"tools\":[{\"name\":\"a\",\"inputSchema\":{\"type\":\"object\"}}],\"nextCursor\":\"c\",\"content\":[{\"type\":\"text\",\"text\":\"t\"}]}}",
         "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"content\":[],\"structuredContent\":" ++ repeat("[", 120) ++ repeat("]", 120) ++ "}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1.5,\"method\":\"ping\"}",
     }) ++ @import("fuzz_corpus").mcp_messages.*) });
 }

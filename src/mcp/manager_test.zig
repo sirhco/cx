@@ -537,3 +537,51 @@ test "R8: a Trust, or Don't trust and Trust, answered between start's lock and i
         try expectOneConnect(r);
     }
 }
+
+test "C1 R21: destroyConn waits 5 s for a call that never ends, then ends the server, leaks the connection and frees nothing" {
+    // The manager's memory is its own, freed at the end in one go: what the leak keeps is never
+    // reported by the test allocator, and stays valid until then.
+    var leaky = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer leaky.deinit();
+    const r = try Rig.init();
+    defer r.deinit();
+    r.m = try manager.Manager.init(leaky.allocator(), io, &r.env, null, &.{try r.server("s", "{\"log\":\"LOG\",\"linger_ms\":30000}", false)}, &.{});
+    try r.m.start(r.places(), false);
+    _ = try r.waitState("s", .ready, 5000);
+    // A call that never ends: it holds the connection, as `Manager.call` does, and never lets go.
+    r.m.mutex.lockUncancelable(io);
+    const c = r.m.servers[0].conn.?;
+    c.calls += 1;
+    r.m.mutex.unlock(io);
+    const Shut = struct {
+        fn go(m: *manager.Manager, done: *std.atomic.Value(bool)) void {
+            m.shutdown();
+            done.store(true, .release);
+        }
+    };
+    var done: std.atomic.Value(bool) = .init(false);
+    const t0 = Io.Timestamp.now(io, .awake).toMilliseconds();
+    var f = try io.concurrent(Shut.go, .{ &r.m, &done });
+    while (!done.load(.acquire) and Io.Timestamp.now(io, .awake).toMilliseconds() - t0 < 8000)
+        try io.sleep(.fromMilliseconds(10), .awake);
+    const took = Io.Timestamp.now(io, .awake).toMilliseconds() - t0;
+    if (!done.load(.acquire)) {
+        // The wait has no end: let the call go so that the test itself can end.
+        r.m.mutex.lockUncancelable(io);
+        c.calls -= 1;
+        r.m.mutex.unlock(io);
+        f.await(io);
+        return error.Timeout;
+    }
+    f.await(io);
+    try std.testing.expect(took >= manager.destroy_wait_ms - 100);
+    try std.testing.expect(took < 6000);
+    try std.testing.expect(r.m.leaked());
+    // The server was ended all the same.
+    try std.testing.expectEqual(@as(usize, 1), try startedGroupsGone(r));
+    // The stuck call returns now: its connection and client are still there.
+    try std.testing.expectEqualStrings("the server was shut down", (try c.client.closedReason(r.a())).?);
+    r.m.mutex.lockUncancelable(io);
+    c.calls -= 1;
+    r.m.mutex.unlock(io);
+}

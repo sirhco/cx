@@ -309,3 +309,25 @@ test "R20: a server that exits fails its waiting requests with the reason" {
     try std.testing.expectEqualStrings("the server exited with code 3", (try k.client.closedReason(k.arena.allocator())).?);
     try std.testing.expectError(error.Closed, k.client.call(k.arena.allocator(), "echo", "{}", null));
 }
+
+test "C1 R22: over stdio, a request with an id of 1.5 or true is answered -32600 and the server stays ready; a line that is not JSON still fails it" {
+    for ([_][]const u8{ "1.5", "true" }) |id| {
+        var p = try support.Place.init();
+        defer p.deinit();
+        const a = p.arena.allocator();
+        const line = try std.fmt.allocPrint(a, "{{\"jsonrpc\":\"2.0\",\"id\":{s},\"method\":\"sampling/createMessage\"}}", .{id});
+        const k = try Conn.start(&p, try std.fmt.allocPrint(a, "{{\"log\":\"LOG\",\"raw_line\":{f}}}", .{std.json.fmt(line, .{})}));
+        defer k.stop();
+        _ = try k.connect(5000);
+        _ = try p.waitLog("{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32600,\"message\":\"Invalid Request\"}}", 5000);
+        try std.testing.expect(!k.client.isClosed());
+        const res = try k.client.call(k.arena.allocator(), "echo", "{}", null);
+        try std.testing.expect(!res.failed);
+    }
+    var p = try support.Place.init();
+    defer p.deinit();
+    const k = try Conn.start(&p, "{\"raw_line\":\"not json\",\"linger_ms\":30000}");
+    defer k.stop();
+    _ = try k.failure(5000);
+    try std.testing.expectEqualStrings("protocol error: the server sent a line that is not a JSON-RPC message", (try k.client.closedReason(k.arena.allocator())).?);
+}

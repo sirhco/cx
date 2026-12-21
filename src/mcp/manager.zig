@@ -90,6 +90,9 @@ pub const View = struct {
     list_changed: bool = false,
 };
 
+/// C1 R21: how long `destroyConn` waits for calls to end after `close`.
+pub const destroy_wait_ms = 5000;
+
 const Conn = struct {
     m: *Manager,
     index: usize,
@@ -551,17 +554,28 @@ pub const Manager = struct {
 
     /// Off the lock. `close` first: it wakes every call waiting for a reply or stuck in a write
     /// (`Client.sendWatched` sees it), and refuses every later request, so that once `calls`
-    /// is 0 nothing reaches the `Stdio` that `destroy` frees.
+    /// is 0 nothing reaches the `Stdio` that `destroy` frees. C1 R21: a call that still holds
+    /// the connection after `destroy_wait_ms` keeps it: the transport is shut down (the process
+    /// group or the connection ends), the manager is marked leaked, and nothing is freed, so the
+    /// call still has valid memory when it returns.
     fn destroyConn(m: *Manager, c: *Conn) void {
         const was = m.io.swapCancelProtection(.blocked);
         defer _ = m.io.swapCancelProtection(was);
         c.client.close("the server was shut down");
-        while (true) {
+        const until = client.awakeMs(m.io) + destroy_wait_ms;
+        const ended = while (true) {
             m.mutex.lockUncancelable(m.io);
             const n = c.calls;
             m.mutex.unlock(m.io);
-            if (n == 0) break;
+            if (n == 0) break true;
+            if (client.awakeMs(m.io) >= until) break false;
             m.io.sleep(.fromMilliseconds(10), .awake) catch {};
+        };
+        if (!ended) {
+            if (c.stdio) |p| p.shutdown();
+            if (c.http) |h| h.shutdown();
+            m.leaks.store(true, .release);
+            return;
         }
         // A transport that had to leave a stuck task keeps its memory; the process must then end
         // through `std.process.exit` (`leaked`).
@@ -666,7 +680,8 @@ pub const Manager = struct {
     }
 
     /// R17: whether a server's transport had to leave a task stuck where no cancel reaches it
-    /// (a stdio write to a pipe a stray process holds open, an HTTP host lookup). Its memory is
+    /// (a stdio write to a pipe a stray process holds open, an HTTP host lookup), or (C1 R21) a
+    /// call still held a connection `destroy_wait_ms` after it was closed. Its memory is
     /// kept for it, and std's exit would wait for its thread: the caller then ends the process
     /// with `std.process.exit` after `shutdown`, once its output is flushed.
     pub fn leaked(m: *const Manager) bool {

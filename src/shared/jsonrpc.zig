@@ -96,6 +96,25 @@ pub fn refusalCode(gpa: std.mem.Allocator, bytes: []const u8) error{OutOfMemory}
     return if (try std.json.validate(gpa, bytes)) invalid_request else parse_error;
 }
 
+/// C1 R22: for bytes that `parse` refused, the id's JSON text when they are a request
+/// (`jsonrpc` "2.0", a non-empty string `method`, an `id`) whose id is neither a string nor an
+/// integer; null for anything else. The caller answers `invalid_request` with a null id, and
+/// judges the id's size by the text.
+pub fn badIdRequest(a: std.mem.Allocator, bytes: []const u8) error{OutOfMemory}!?[]const u8 {
+    if (bytes.len > max_message_bytes or nestedOver(bytes, max_message_depth)) return null;
+    const v = std.json.parseFromSliceLeaky(std.json.Value, a, bytes, .{ .duplicate_field_behavior = .use_last }) catch |e|
+        return if (e == error.OutOfMemory) error.OutOfMemory else null;
+    if (v != .object) return null;
+    const o = v.object;
+    const version = o.get("jsonrpc") orelse return null;
+    if (version != .string or !std.mem.eql(u8, version.string, "2.0")) return null;
+    const m = o.get("method") orelse return null;
+    if (m != .string or m.string.len == 0) return null;
+    const id = o.get("id") orelse return null;
+    if (id == .string or id == .integer) return null;
+    return try std.json.Stringify.valueAlloc(a, id, .{});
+}
+
 /// Whether `bytes` opens more than `max` arrays and objects at once. Iterative; brackets inside
 /// strings do not count. Bytes that are not JSON give an answer that does not matter: the parser
 /// refuses them next.
@@ -191,4 +210,33 @@ test "M4a R14: parseWithin takes its own limit, and parse keeps 4 MiB" {
     try testing.expectEqualStrings("m", got.notification.method);
     try testing.expectError(error.TooLarge, parseWithin(a, msg, msg.len - 1));
     try testing.expectError(error.Invalid, parseWithin(a, "{}", 16 << 20));
+}
+
+test "C1 R22: badIdRequest gives the id of a request whose id is not a string or an integer" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try testing.expectEqualStrings("1.5", (try badIdRequest(a, "{\"jsonrpc\":\"2.0\",\"id\":1.5,\"method\":\"ping\"}")).?);
+    try testing.expectEqualStrings("true", (try badIdRequest(a, "{\"jsonrpc\":\"2.0\",\"id\":true,\"method\":\"m\"}")).?);
+    try testing.expectEqualStrings("null", (try badIdRequest(a, "{\"jsonrpc\":\"2.0\",\"id\":null,\"method\":\"m\"}")).?);
+    try testing.expectEqualStrings("{}", (try badIdRequest(a, "{\"jsonrpc\":\"2.0\",\"id\":{},\"method\":\"m\"}")).?);
+    for ([_][]const u8{
+        // Good ids: `parse` takes these.
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"m\"}",
+        "{\"jsonrpc\":\"2.0\",\"id\":\"s\",\"method\":\"m\"}",
+        // Not requests.
+        "{\"jsonrpc\":\"2.0\",\"method\":\"m\"}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1.5,\"result\":{}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1.5,\"method\":\"\"}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1.5,\"method\":3}",
+        "{\"jsonrpc\":\"1.0\",\"id\":1.5,\"method\":\"m\"}",
+        "{\"id\":1.5,\"method\":\"m\"}",
+        "[1]",
+        "not json",
+        "",
+        "{\"jsonrpc\":\"2.0\",\"id\":" ++ repeat("[", 200) ++ repeat("]", 200) ++ ",\"method\":\"m\"}",
+    }) |bytes| {
+        errdefer std.debug.print("{s}\n", .{bytes});
+        try testing.expect(try badIdRequest(a, bytes) == null);
+    }
 }

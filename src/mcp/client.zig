@@ -1,6 +1,7 @@
 //! One connection to an MCP server (M3a R10, R11, R18, R19). cx's requests get integer ids from
 //! 1; at most 64 wait at once. Each message from the server goes to `deliver`: a response wakes
-//! its request, a `ping` is answered, any other request gets -32601, `list_changed` is noted.
+//! its request, a `ping` is answered, any other request gets -32601, a request whose id is not a
+//! string or an integer gets -32600 with a null id (C1 R22), `list_changed` is noted.
 //! Answers wait in an outbox (64) until the transport calls `flushOutbox`, so that a task that
 //! reads the server never blocks on its own write.
 //!
@@ -184,11 +185,18 @@ pub const Client = struct {
     }
 
     /// One message from the server. False: it is not a JSON-RPC message (or cx ran out of
-    /// memory), and the server fails.
+    /// memory), and the server fails. C1 R22: a request with an id that is not a string or an
+    /// integer is answered -32600 with a null id, and the server goes on.
     pub fn deliver(c: *Client, bytes: []const u8) bool {
         var arena = std.heap.ArenaAllocator.init(c.gpa);
         defer arena.deinit();
-        const msg = jsonrpc.parse(arena.allocator(), bytes) catch return false;
+        const msg = jsonrpc.parse(arena.allocator(), bytes) catch |e| {
+            if (e != error.Invalid) return false;
+            const id_json = (jsonrpc.badIdRequest(arena.allocator(), bytes) catch return false) orelse return false;
+            // Dropped, as an answer with a long id is.
+            if (id_json.len > max_id_bytes) return true;
+            return c.queue(jsonrpc.errorResponse(c.gpa, "null", jsonrpc.invalid_request, "Invalid Request") catch return false);
+        };
         switch (msg) {
             .request => |r| {
                 // Malformed for MCP (an id is a string or a number): dropped, not answered.
@@ -197,21 +205,28 @@ pub const Client = struct {
                     jsonrpc.response(c.gpa, r.id_json, "{}")
                 else
                     jsonrpc.errorResponse(c.gpa, r.id_json, jsonrpc.method_not_found, "Method not found")) catch return false;
-                c.mutex.lockUncancelable(c.io);
-                defer c.mutex.unlock(c.io);
-                if (c.outbox.items.len >= max_outbox) {
-                    c.gpa.free(answer);
-                    return true;
-                }
-                c.outbox.append(c.gpa, answer) catch {
-                    c.gpa.free(answer);
-                    return false;
-                };
+                return c.queue(answer);
             },
             .notification => |n| if (std.mem.eql(u8, n.method, "notifications/tools/list_changed")) c.list_changed.store(true, .release),
             .result => |r| c.wake(r.id, bytes),
             .failure => |f| c.wake(f.id, bytes),
         }
+        return true;
+    }
+
+    /// `answer` (owned, from `c.gpa`) into the outbox, or dropped past `max_outbox`. False when
+    /// memory ran out.
+    fn queue(c: *Client, answer: []u8) bool {
+        c.mutex.lockUncancelable(c.io);
+        defer c.mutex.unlock(c.io);
+        if (c.outbox.items.len >= max_outbox) {
+            c.gpa.free(answer);
+            return true;
+        }
+        c.outbox.append(c.gpa, answer) catch {
+            c.gpa.free(answer);
+            return false;
+        };
         return true;
     }
 
@@ -722,6 +737,24 @@ test "R19, R30: an answer whose id is over 1 KiB is not queued" {
     c.mutex.lockUncancelable(std.testing.io);
     defer c.mutex.unlock(std.testing.io);
     try std.testing.expectEqual(@as(usize, 1), c.outbox.items.len);
+}
+
+test "C1 R22: a server request whose id is not a string or an integer gets -32600 with a null id; the server is not failed" {
+    var m: Memory = .{};
+    defer m.deinit();
+    var c: Client = .init(std.testing.allocator, std.testing.io, "s");
+    defer c.deinit();
+    try std.testing.expect(c.deliver("{\"jsonrpc\":\"2.0\",\"id\":1.5,\"method\":\"sampling/createMessage\"}"));
+    try std.testing.expect(c.deliver("{\"jsonrpc\":\"2.0\",\"id\":true,\"method\":\"ping\"}"));
+    // An odd id over 1 KiB is dropped, as an answer with a long id is.
+    try std.testing.expect(c.deliver("{\"jsonrpc\":\"2.0\",\"id\":[" ++ @import("fuzz_seed").repeat("1,", 600) ++ "1],\"method\":\"ping\"}"));
+    // Not JSON-RPC at all: the server fails, as before.
+    try std.testing.expect(!c.deliver("not json"));
+    try std.testing.expect(!c.deliver("{\"jsonrpc\":\"2.0\",\"id\":1.5}"));
+    c.attach(m.transport());
+    try std.testing.expectEqual(@as(usize, 2), m.sent.items.len);
+    for (m.sent.items) |sent| try std.testing.expectEqualStrings("{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32600,\"message\":\"Invalid Request\"}}", sent);
+    try std.testing.expect(!c.isClosed());
 }
 
 /// A transport that refuses messages holding "big" as too large and keeps the rest.
