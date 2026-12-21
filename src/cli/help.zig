@@ -137,3 +137,10 @@ test "C1 R8: docs/ui.md says -c continues the session used last" {
     try std.testing.expect(std.mem.indexOf(u8, doc, "`cx -c` continues the project's session that you used last") != null);
     try std.testing.expect(std.mem.indexOf(u8, doc, "even if you have used an older one since") == null);
 }
+
+test "C1 R10: docs/agents.md states the start order of the model" {
+    const gpa = std.testing.allocator;
+    const doc = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, "docs/agents.md", gpa, .limited(1 << 20));
+    defer gpa.free(doc);
+    try std.testing.expect(std.mem.indexOf(u8, doc, "The order for the first model is `--model`; the model of the agent that `--agent` chose; the session's model; the model of the session's agent or of `default_agent`; `model` in config; then `CX_MODEL`.") != null);
+}

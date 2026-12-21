@@ -742,3 +742,23 @@ test "C1 R9: cx ask: a blocked first message leaves no session; -c finds none, -
     try std.testing.expectEqual(@as(u8, 1), r.code);
     try std.testing.expect(contains(r.err, "not found in this project"));
 }
+
+test "C1 R10: cx ask -c --agent takes the agent's model over the session's; --model still wins; without --agent the session's" {
+    const h = try Harness.init(text_script ++ text_script ++ text_script ++ text_script);
+    defer h.deinit();
+    try h.env.put("CX_CONFIG_CONTENT", "{\"agent\":{\"rev\":{\"description\":\"Reviews\",\"mode\":\"primary\",\"model\":\"fake/m2\"}}}");
+    const first = try h.ask_(&.{ "--model", "fake/m1", "one" }, null);
+    try std.testing.expectEqual(@as(u8, 0), first.code);
+    const id = try h.arena.allocator().dupe(u8, Harness.sessionId(first));
+    const x = try h.ask_(&.{ "-c", "--agent", "rev", "two" }, null);
+    try std.testing.expectEqual(@as(u8, 0), x.code);
+    try std.testing.expectEqualStrings("fake/m2", (try h.meta(id)).model);
+    const m = try h.ask_(&.{ "-c", "--agent", "rev", "--model", "fake/m3", "three" }, null);
+    try std.testing.expectEqual(@as(u8, 0), m.code);
+    try std.testing.expectEqualStrings("fake/m3", (try h.meta(id)).model);
+    // The session's agent is rev now, but without --agent its recorded model stays.
+    const k = try h.ask_(&.{ "-c", "four" }, null);
+    try std.testing.expectEqual(@as(u8, 0), k.code);
+    try std.testing.expectEqualStrings("rev", (try h.meta(id)).agent);
+    try std.testing.expectEqualStrings("fake/m3", (try h.meta(id)).model);
+}

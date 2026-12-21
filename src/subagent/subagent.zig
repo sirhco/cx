@@ -22,6 +22,7 @@ pub const Set = discover.Set;
 pub const Chosen = discover.Chosen;
 pub const find = discover.find;
 pub const choose = discover.choose;
+pub const startModel = discover.startModel;
 
 test {
     std.testing.refAllDecls(@This());

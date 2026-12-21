@@ -149,3 +149,21 @@ test "M3b R9: /agent waits for loading and for the turn" {
     try h.has("not while a turn runs");
     try std.testing.expectEqual(null, h.action());
 }
+
+/// C1 R10: `rev` with model `fake/m2` (the file's `rev_config` gives it `fake/other`).
+const rev_m2_config = "{\"model\":\"fake/m\",\"agent\":{\"rev\":{\"description\":\"Reviews\",\"mode\":\"primary\",\"model\":\"fake/m2\"}}}";
+
+test "C1 R10: cx -c --agent starts on the agent's model unless --model; without --agent, or a refused one, on the session's" {
+    const Case = struct { agent: ?[]const u8, model: ?[]const u8, want: []const u8 };
+    for ([_]Case{
+        .{ .agent = "rev", .model = null, .want = "fake/m2" },
+        .{ .agent = "rev", .model = "fake/m3", .want = "fake/m3" },
+        .{ .agent = null, .model = null, .want = "fake/m1" },
+        .{ .agent = "explore", .model = null, .want = "fake/m1" },
+    }) |c| {
+        const t = try TestUi.initExtra("", rev_m2_config, &.{}, .{ .agent = c.agent, .model = c.model, .cont = true, .session_model = "fake/m1" });
+        defer t.deinit();
+        try expect(t.ui.conv != null);
+        try std.testing.expectEqualStrings(c.want, t.ui.app.model.?);
+    }
+}

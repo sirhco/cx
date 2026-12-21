@@ -4,6 +4,7 @@ const app_mod = @import("app.zig");
 const bridge = @import("bridge.zig");
 const keys = @import("keys.zig");
 const run = @import("run.zig");
+const session = @import("../session/session.zig");
 const App = app_mod.App;
 const Pty = @import("pty").Pty;
 const Row = @import("wrap.zig").Row;
@@ -121,6 +122,10 @@ pub const TestUi = struct {
         title_script: ?[]const u8 = null,
         /// `CX_FAKE_LOG` is `fake.log` in the temp folder.
         log: bool = false,
+        /// `-c` (C1 R10).
+        cont: bool = false,
+        /// A session with this recorded model is made in the project before loading (C1 R10).
+        session_model: ?[]const u8 = null,
     };
 
     /// The same, with `extra`.
@@ -154,9 +159,13 @@ pub const TestUi = struct {
             try t.env.put("CX_FAKE_TITLE_SCRIPT", try std.fs.path.join(a, &.{ base, "title.jsonl" }));
         }
         if (extra.log) try t.env.put("CX_FAKE_LOG", try std.fs.path.join(a, &.{ base, "fake.log" }));
+        if (extra.session_model) |m| {
+            var store = session.Store.init(gpa, io, try std.fs.path.join(a, &.{ base, "home" }));
+            (try store.create(try std.fs.path.join(a, &.{ base, "repo" }), m)).close();
+        }
         t.pty = try Pty.open(80, 24);
         errdefer t.pty.close();
-        try t.ui.init(.{ .gpa = gpa, .io = io, .env = &t.env, .in = t.pty.slave, .out = t.pty.slave, .cwd = try std.fs.path.join(a, &.{ base, "repo" }), .walk = null, .mode = extra.mode, .agent = extra.agent, .model = extra.model });
+        try t.ui.init(.{ .gpa = gpa, .io = io, .env = &t.env, .in = t.pty.slave, .out = t.pty.slave, .cwd = try std.fs.path.join(a, &.{ base, "repo" }), .walk = null, .mode = extra.mode, .agent = extra.agent, .model = extra.model, .cont = extra.cont });
         errdefer _ = t.leave();
         t.ui.load.tty = &t.ui.tty;
         run.Load.task(&t.ui.load);

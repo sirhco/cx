@@ -76,8 +76,10 @@ pub const Load = struct {
         l.agent_lines = try rt.agents.startLines(a);
         const chosen = subagent.choose(&rt.agents, o.agent, if (l.conv) |c| c.recorded_agent else "", rt.cfg.default_agent);
         l.chosen = chosen;
-        // As in `cx ask`: the option, the session's model, the agent's, the config, the environment.
+        // C1 R10 (D2), as in `cx ask`: the option, `--agent`'s model, the session's, the model of
+        // the agent in effect without `--agent`, the config, the environment.
         const recorded = if (l.conv) |c| c.recorded_model else "";
-        l.model = try a.dupe(u8, o.model orelse if (recorded.len > 0) recorded else chosen.agent.model orelse rt.cfg.model orelse o.env.get("CX_MODEL") orelse "");
+        const recorded_agent = if (l.conv) |c| c.recorded_agent else "";
+        l.model = try a.dupe(u8, subagent.startModel(&rt.agents, o.model, o.agent, recorded_agent, recorded, rt.cfg.default_agent, rt.cfg.model orelse o.env.get("CX_MODEL")) orelse "");
     }
 };

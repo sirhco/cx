@@ -21,7 +21,7 @@ Subagents run through the `task` tool: see [Tasks](#tasks).
 - `/agent` in the UI lists the primary agents; `/agent plan` chooses one. Not while a turn runs: cx says so and keeps the line in the composer.
 - Without a choice: the agent of the session you continue (`-c`, `-r`, `/resume`), then `default_agent` from your config, then `build`.
 - An agent that cannot be the primary one (a subagent, `title`, `compaction`, or a name nobody defined) is refused: `cx ask` exits 1 before a session starts; the UI says so in red and keeps the agent it had, or, for `cx --agent`, starts with the next one in this order. A `default_agent` or a session's agent that is gone falls back to `build` with a line that says so.
-- An agent with a `model` brings it along when you choose it, unless you started cx with `--model`. The order for the first model is `--model`, the session's model, the agent's, `model` in config, then `CX_MODEL`.
+- An agent with a `model` brings it along when you choose it, unless you started cx with `--model`. The order for the first model is `--model`; the model of the agent that `--agent` chose; the session's model; the model of the session's agent or of `default_agent`; `model` in config; then `CX_MODEL`. So `cx -c --agent review` continues the session on `review`'s model, as `/agent review` would, and `cx -c` alone keeps the session's model.
 
 ## Your own agents
 

@@ -254,11 +254,12 @@ pub fn execute(ctx: Ctx, a: AskArgs, out: *std.Io.Writer, err: *std.Io.Writer) !
     if (rt.cancel.load(.acquire)) return cancelledStarting(err);
 
     const resumed = a.cont or a.resume_id != null;
-    // Model precedence: --model, then (when resuming) the session's recorded model, then the
-    // agent's, then config, then CX_MODEL. A new session needs one before it is created.
+    // C1 R10 (D2): --model, the --agent's model, (when resuming) the session's recorded model,
+    // the model of the agent in effect without --agent, then config, then CX_MODEL. A new
+    // session needs one before it is created.
     const fallback_model = rt.cfg.model orelse nonEmpty(ctx.env.get("CX_MODEL"));
-    const first_agent = subagent.choose(&rt.agents, a.agent, "", rt.cfg.default_agent).agent;
-    if (!resumed and a.model == null and first_agent.model == null and fallback_model == null) {
+    const new_model = subagent.startModel(&rt.agents, a.model, a.agent, "", "", rt.cfg.default_agent, fallback_model);
+    if (!resumed and new_model == null) {
         try fail(gpa, err, no_model_text);
         return 1;
     }
@@ -275,7 +276,7 @@ pub fn execute(ctx: Ctx, a: AskArgs, out: *std.Io.Writer, err: *std.Io.Writer) !
     }
     // The last look before a session opens; a signal after it ends the turn below as cancelled.
     if (rt.cancel.load(.acquire)) return cancelledStarting(err);
-    const conv = openConversation(rt, a, a.model orelse first_agent.model orelse fallback_model orelse "", err) catch |e| switch (e) {
+    const conv = openConversation(rt, a, new_model orelse "", err) catch |e| switch (e) {
         error.Reported => return 1,
         else => |x| return x,
     };
@@ -285,7 +286,7 @@ pub fn execute(ctx: Ctx, a: AskArgs, out: *std.Io.Writer, err: *std.Io.Writer) !
 
     const chosen = subagent.choose(&rt.agents, a.agent, conv.recorded_agent, rt.cfg.default_agent);
     if (chosen.fell_back) |n| sinks.warning(err, try subagent.discover.fellBackText(agent_arena.allocator(), n)) catch {};
-    const model = a.model orelse (if (resumed) nonEmpty(conv.recorded_model) else null) orelse chosen.agent.model orelse fallback_model orelse {
+    const model = subagent.startModel(&rt.agents, a.model, a.agent, conv.recorded_agent, if (resumed) conv.recorded_model else "", rt.cfg.default_agent, fallback_model) orelse {
         try fail(gpa, err, no_model_text);
         return 1;
     };

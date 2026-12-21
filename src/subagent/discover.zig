@@ -82,9 +82,12 @@ pub fn find(gpa: std.mem.Allocator, io: std.Io, home: []const u8, root: []const 
     for (user.entries) |e| try f.user(e);
     for (user.bad) |b| try f.skip(b.source, b.name, b.reason);
     if (user.left_out > 0) try f.note("more than 200 agents in the user's config; {d} left out", .{user.left_out});
-    try f.folder(try std.fs.path.join(a, &.{ home, "agents" }), "~/.cx/agents", null);
+    const user_folder = try std.fs.path.join(a, &.{ home, "agents" });
+    try f.folder(user_folder, "~/.cx/agents", null);
     const real_root = try realPath(a, io, root) orelse root;
-    try f.folder(try std.fs.path.join(a, &.{ root, ".cx", "agents" }), ".cx/agents", real_root);
+    const project_folder = try std.fs.path.join(a, &.{ root, ".cx", "agents" });
+    // C1 R26: with the project at `$HOME`, `.cx/agents` is the user's folder, read just above.
+    if (!try sameFolder(a, io, user_folder, project_folder)) try f.folder(project_folder, ".cx/agents", real_root);
     try f.folder(try std.fs.path.join(a, &.{ root, ".claude", "agents" }), ".claude/agents", real_root);
     if (f.left_out > 0) try f.note("more than 200 agent files; {d} left out", .{f.left_out});
     try f.checkModels();
@@ -276,6 +279,18 @@ pub fn choose(set: *const Set, given: ?[]const u8, recorded: []const u8, default
     return out;
 }
 
+/// C1 R10 (D2): the model a conversation starts on. `--model`; the model of the agent that
+/// `--agent` named, unless it was refused; the session's recorded model (empty: none); the model
+/// of the agent in effect without `--agent` (the session's, else `default_agent`); then
+/// `fallback` (`model` in config, then `CX_MODEL`). Null: none.
+pub fn startModel(set: *const Set, model_flag: ?[]const u8, given: ?[]const u8, recorded_agent: []const u8, recorded_model: []const u8, default_agent: ?[]const u8, fallback: ?[]const u8) ?[]const u8 {
+    if (model_flag) |m| return m;
+    if (given) |g| if (set.primary(g)) |x| if (x.model) |m| return m;
+    if (recorded_model.len > 0) return recorded_model;
+    if (choose(set, null, recorded_agent, default_agent).agent.model) |m| return m;
+    return fallback;
+}
+
 fn shownName(a: std.mem.Allocator, name: []const u8) error{OutOfMemory}![]const u8 {
     return defs.shown(try shared.sanitize.line(a, name));
 }
@@ -298,6 +313,13 @@ fn realPath(a: std.mem.Allocator, io: std.Io, path: []const u8) error{ OutOfMemo
         error.Canceled => error.Canceled,
         else => null,
     };
+}
+
+/// C1 R26: both exist and have one real path.
+fn sameFolder(a: std.mem.Allocator, io: std.Io, x: []const u8, y: []const u8) error{ OutOfMemory, Canceled }!bool {
+    const rx = try realPath(a, io, x) orelse return false;
+    const ry = try realPath(a, io, y) orelse return false;
+    return std.mem.eql(u8, rx, ry);
 }
 
 fn below(path: []const u8, folder_: []const u8) bool {
@@ -510,4 +532,44 @@ test "M3b R9, R13: the choice of the primary agent, and its texts" {
     try std.testing.expect(std.mem.indexOfScalar(u8, try refusedText(a, "x\x1by"), 0x1b) == null);
     try std.testing.expectEqualStrings("no primary agent named \"explore\" (cx agent list shows them)", try refusedCliText(a, "explore"));
     try std.testing.expectEqualStrings("agent \"gone\" is not available; using build", try fellBackText(a, "gone"));
+}
+
+test "C1 R26: with the project at $HOME, .cx/agents is ~/.cx/agents and is read once, as the user's" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    var buf: [64]u8 = undefined;
+    // 150 files: read twice they would count 300 toward the cap of 200.
+    for (0..150) |i| try f.write(try std.fmt.bufPrint(&buf, ".cx/agents/a{d:0>3}.md", .{i}), "---\ndescription: A\nmode: primary\n---\nPrompt.\n");
+    const home = try std.fs.path.join(f.arena.allocator(), &.{ f.base, ".cx" });
+    const cfg: config.Config = .{};
+    var set = try find(std.testing.allocator, test_io, home, f.base, .{}, &cfg);
+    defer set.deinit();
+    try std.testing.expectEqual(@as(usize, defs.builtins.len + 150), set.agents.len);
+    try std.testing.expectEqual(@as(usize, 0), set.skipped.len);
+    try std.testing.expectEqual(@as(usize, 0), set.notes.len);
+    const x = set.get("a000").?;
+    try std.testing.expectEqualStrings("~/.cx/agents/a000.md", x.source);
+    try std.testing.expectEqual(defs.PromptSource.user, x.prompt_source);
+}
+
+test "C1 R10: the start model: --model, --agent's, the session's, the agent in effect, then the fallback" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    try f.write("home/agents/rev.md", "---\ndescription: R\nmode: primary\nmodel: fake/a\n---\n");
+    try f.write("home/agents/bare.md", "---\ndescription: B\nmode: primary\n---\n");
+    const cfg: config.Config = .{};
+    var set = try f.find_(.{}, &cfg);
+    defer set.deinit();
+    const C = struct { flag: ?[]const u8, given: ?[]const u8, rec_agent: []const u8, rec_model: []const u8, default: ?[]const u8, fallback: ?[]const u8, want: ?[]const u8 };
+    for ([_]C{
+        .{ .flag = "fake/x", .given = "rev", .rec_agent = "", .rec_model = "fake/s", .default = null, .fallback = "fake/cfg", .want = "fake/x" },
+        .{ .flag = null, .given = "rev", .rec_agent = "", .rec_model = "fake/s", .default = null, .fallback = "fake/cfg", .want = "fake/a" },
+        .{ .flag = null, .given = "bare", .rec_agent = "rev", .rec_model = "fake/s", .default = null, .fallback = "fake/cfg", .want = "fake/s" },
+        .{ .flag = null, .given = "explore", .rec_agent = "", .rec_model = "fake/s", .default = null, .fallback = "fake/cfg", .want = "fake/s" },
+        .{ .flag = null, .given = null, .rec_agent = "rev", .rec_model = "fake/s", .default = null, .fallback = "fake/cfg", .want = "fake/s" },
+        .{ .flag = null, .given = null, .rec_agent = "rev", .rec_model = "", .default = null, .fallback = "fake/cfg", .want = "fake/a" },
+        .{ .flag = null, .given = "bare", .rec_agent = "", .rec_model = "", .default = "rev", .fallback = "fake/cfg", .want = "fake/a" },
+        .{ .flag = null, .given = null, .rec_agent = "", .rec_model = "", .default = null, .fallback = "fake/cfg", .want = "fake/cfg" },
+        .{ .flag = null, .given = null, .rec_agent = "", .rec_model = "", .default = null, .fallback = null, .want = null },
+    }) |c| try expectOptStr(c.want, startModel(&set, c.flag, c.given, c.rec_agent, c.rec_model, c.default, c.fallback));
 }
