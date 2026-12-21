@@ -45,8 +45,9 @@ pub const Rule = struct {
     /// The config file, for messages.
     source: []const u8 = "",
     /// C1 R16: `pattern` with the real spelling of its folder, when that differs. Set by
-    /// `permissions.resolveRules`. A deny or ask matches by either form; an allow needs one
-    /// form for the given path and one for the real path.
+    /// `permissions.resolveRules` for deny and ask rules only. A deny or ask matches by either
+    /// form; an allow never gets one and is matched as written, so a repository symlink
+    /// cannot widen it.
     real_pattern: ?[]const u8 = null,
 };
 

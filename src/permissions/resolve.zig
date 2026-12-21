@@ -1,16 +1,19 @@
 //! C1 R16: the second form of an absolute rule pattern, with its folder spelled as it really
-//! is. On macOS a deny of `/tmp/x` then also covers `/private/tmp/x`.
+//! is. On macOS a deny of `/tmp/x` then also covers `/private/tmp/x`. Only deny and ask rules
+//! get it: a symlink in a repository must never widen what an allow covers.
 const std = @import("std");
 const types = @import("types.zig");
 
-/// Copies of `rules` in `arena`. A path rule whose pattern is absolute and whose literal
+/// Copies of `rules` in `arena`. A deny or ask path rule whose pattern is absolute and whose literal
 /// prefix resolves to another real path gets `real_pattern = <real prefix><rest>`. At most one
 /// `realpath` per part of the prefix of an absolute pattern. Reads the file system: never before
-/// the first paint.
+/// the first paint. An allow rule gets no second form: a symlink in a repository (`out` ->
+/// `/home/u/bin`) would otherwise widen an allow of `<repo>/out/**` to the folder it points at.
 pub fn resolveRules(arena: std.mem.Allocator, io: std.Io, rules: []const types.Rule) error{ OutOfMemory, Canceled }![]types.Rule {
     const out = try arena.dupe(types.Rule, rules);
     for (out) |*r| {
         if (r.tool != .read and r.tool != .edit and r.tool != .any) continue;
+        if (r.action == .allow) continue;
         const pattern = r.pattern orelse continue;
         r.real_pattern = try realForm(arena, io, pattern);
     }
@@ -107,7 +110,7 @@ test "C1 R16: the literal prefix of an absolute pattern is resolved; the rest is
     }
 }
 
-test "C1 R16: resolveRules copies the rules and sets the second form of path rules only" {
+test "C1 R16: resolveRules copies the rules and sets the second form of deny and ask path rules only" {
     const io = std.testing.io;
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -124,14 +127,17 @@ test "C1 R16: resolveRules copies the rules and sets the second form of path rul
         .{ .tool = .any, .pattern = link_x, .action = .ask },
         .{ .tool = .shell, .pattern = try std.mem.concat(a, u8, &.{ link_x, " *" }), .action = .deny },
         .{ .tool = .edit, .action = .deny },
+        .{ .tool = .edit, .pattern = link_x, .action = .allow },
     };
     const out = try resolveRules(a, io, &rules);
-    try std.testing.expectEqual(@as(usize, 4), out.len);
+    try std.testing.expectEqual(@as(usize, 5), out.len);
     const real_x = try std.fs.path.join(a, &.{ base, "real", "x" });
     try std.testing.expectEqualStrings(real_x, out[0].real_pattern.?);
     try std.testing.expectEqualStrings(real_x, out[1].real_pattern.?);
     try std.testing.expectEqual(null, out[2].real_pattern);
     try std.testing.expectEqual(null, out[3].real_pattern);
+    // An allow matches only as written.
+    try std.testing.expectEqual(null, out[4].real_pattern);
     try std.testing.expectEqual(null, rules[0].real_pattern);
     try std.testing.expectEqualStrings(link_x, out[0].pattern.?);
 }

@@ -389,3 +389,30 @@ test "C1 R16: an agent's deny rule on a symlinked folder denies an edit of the r
     const plain = [_]AgentRules{.{ .agent = "rev", .rules = &rules }};
     try std.testing.expectEqual(Decision.allow, decide(.{ .mode = .full_access, .agent_rules = &plain, .places = .{ .root = base, .real_root = base, .home = null } }, &.{t}).decision);
 }
+
+test "C1 R16: a repository symlink never widens a user's allow; a deny over the same link still covers its target" {
+    const io = std.testing.io;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    // `proj/out` is a symlink committed in the repository, pointing at `bin` elsewhere.
+    try tmp.dir.createDirPath(io, "bin");
+    try tmp.dir.writeFile(io, .{ .sub_path = "bin/x", .data = "" });
+    try tmp.dir.createDirPath(io, "proj");
+    try tmp.dir.symLink(io, "../bin", "proj/out", .{});
+    const base = try tmp.dir.realPathFileAlloc(io, ".", a);
+    const root = try std.fs.path.join(a, &.{ base, "proj" });
+    const out = try std.fs.path.join(a, &.{ root, "out/**" });
+    const bin_x = try std.fs.path.join(a, &.{ base, "bin", "x" });
+    const t: Target = .{ .text = bin_x, .subject = .{ .edit = .{ .given = bin_x, .real = bin_x, .inside = false } } };
+    const at: patterns.Places = .{ .root = root, .real_root = root, .home = null };
+    const allow = try @import("resolve.zig").resolveRules(a, io, &.{.{ .tool = .edit, .pattern = out, .action = .allow }});
+    const v = decide(.{ .mode = .ask, .user_rules = allow, .places = at }, &.{t});
+    try std.testing.expectEqual(Decision.ask, v.decision);
+    try std.testing.expect(v.why != .user_rule);
+    try std.testing.expectEqual(null, allow[0].real_pattern);
+    const deny = try @import("resolve.zig").resolveRules(a, io, &.{.{ .tool = .edit, .pattern = out, .action = .deny }});
+    try std.testing.expectEqual(Decision.deny, decide(.{ .mode = .ask, .user_rules = deny, .places = at }, &.{t}).decision);
+}

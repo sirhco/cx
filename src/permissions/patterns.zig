@@ -68,8 +68,8 @@ fn ofRead(r: types.Rule, x: Target.Read, at: Places) Match {
     if (m != .no) return m;
     const tail = x.tail orelse return .no;
     if (tailMayMatch(pattern, x, tail, at)) return .maybe;
-    // C1 R16: the real spelling of an absolute pattern, too.
-    if (r.real_pattern) |real| if (tailMayMatch(real, x, tail, at)) return .maybe;
+    // C1 R16: the real spelling of an absolute pattern, too (never for an allow).
+    if (r.action != .allow) if (r.real_pattern) |real| if (tailMayMatch(real, x, tail, at)) return .maybe;
     return .no;
 }
 
@@ -137,9 +137,11 @@ fn ofPath(r: types.Rule, p: Target.Path, at: Places) Match {
     const allow = r.action == .allow;
     if (allow and p.guarded and (r.pattern == null or hasGlob(r.pattern.?))) return .no;
     const pattern = r.pattern orelse return .yes;
-    // C1 R16: either form of the pattern, for the given and for the real path.
-    const a = either(onePath(pattern, p.given, at, p, allow), if (r.real_pattern) |s| onePath(s, p.given, at, p, allow) else .no);
-    const b = either(onePath(pattern, p.real, at, p, allow), if (r.real_pattern) |s| onePath(s, p.real, at, p, allow) else .no);
+    // C1 R16: a deny or ask matches by either form of the pattern, for the given and for the
+    // real path. An allow matches only as written: a repository symlink must not widen it.
+    const second = if (allow) null else r.real_pattern;
+    const a = either(onePath(pattern, p.given, at, p, allow), if (second) |s| onePath(s, p.given, at, p, allow) else .no);
+    const b = either(onePath(pattern, p.real, at, p, allow), if (second) |s| onePath(s, p.real, at, p, allow) else .no);
     if (allow) return yes(a == .yes and b == .yes);
     if (a == .yes or b == .yes) return .yes;
     if (a == .maybe or b == .maybe) return .maybe;
@@ -592,12 +594,13 @@ test "C1 R16: a rule's second form matches the real spelling of its folder" {
         // One form only: the real spelling is not covered.
         try expectEqual(Match.no, rule(.{ .tool = .edit, .pattern = "/l/x", .action = action }, edit("/r/x", "/r/x"), at));
     }
+    // An allow matches only as written, even with a second form set: both the given and the
+    // real path must fit it, and a repository symlink cannot widen it.
     const allow: types.Rule = .{ .tool = .edit, .pattern = "/l/*", .real_pattern = "/r/*", .action = .allow };
-    try expectEqual(Match.yes, rule(allow, edit("/r/y", "/r/y"), at));
-    try expectEqual(Match.yes, rule(allow, edit("/l/y", "/r/y"), at));
-    // The given and the real path must each fit one of the forms.
-    try expectEqual(Match.no, rule(allow, edit("/l/y", "/q/y"), at));
+    try expectEqual(Match.no, rule(allow, edit("/r/y", "/r/y"), at));
+    try expectEqual(Match.no, rule(allow, edit("/l/y", "/r/y"), at));
     try expectEqual(Match.no, rule(allow, edit("/q/y", "/r/y"), at));
+    try expectEqual(Match.yes, rule(allow, edit("/l/y", "/l/y"), at));
     try expectEqual(Match.no, rule(.{ .tool = .edit, .pattern = "/l/*", .action = .allow }, edit("/l/y", "/r/y"), at));
     // A command's read with a glob tail (`cat /r/*`) meets the second form too.
     const read: Target.Read = .{ .path = .{ .given = "/r", .real = "/r", .inside = false }, .tail = "*" };

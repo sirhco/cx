@@ -91,8 +91,8 @@ fn onePattern(_: void, smith: *testing.Smith) !void {
         // What may run by a rule can be refused by the same pattern.
         if (allow == .yes) try testing.expect(deny != .no);
     }
-    // C1 R16: a second form only widens what a deny or an ask matches, and an allow by both
-    // forms is still refused by a deny of the same forms.
+    // C1 R16: a second form only widens what a deny or an ask matches; an allow ignores it, so
+    // what it allows is what it allows as written, and a deny of the same forms refuses it.
     if (pattern.len > 0 and pattern[0] == '/') {
         const real = try std.mem.concat(a, u8, &.{ "/q", pattern });
         for ([_]types.Tool{ .read, .edit }, targets[0..2]) |tool, t| {
@@ -102,6 +102,7 @@ fn onePattern(_: void, smith: *testing.Smith) !void {
             if (one == .yes) try testing.expect(two == .yes);
             const allow = patterns.rule(.{ .tool = tool, .pattern = pattern, .real_pattern = real, .action = .allow }, t, at);
             if (allow == .yes) try testing.expect(two != .no);
+            try testing.expectEqual(patterns.rule(.{ .tool = tool, .pattern = pattern, .action = .allow }, t, at), allow);
         }
     }
     // M3a R24: an approval of one MCP tool covers exactly that offered name.
