@@ -14,6 +14,8 @@ A model is named `<provider>/<model>`, for example `openai/gpt-5.5`.
 
 cx's model table is built in (`src/gateway/models.zig`). A model that is not in it still works; where the API takes an output limit, cx then asks for at most 8,192 tokens.
 
+To `google` and `google-cloud`, cx sends the schemas of its own tools as Gemini `parameters`, which take only part of JSON Schema (no `additionalProperties`, for example), and the schemas of MCP tools as `parametersJsonSchema`, as the servers wrote them.
+
 ## API keys
 
 cx takes the first key it finds:

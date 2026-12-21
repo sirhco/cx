@@ -532,6 +532,7 @@ test {
     _ = @import("conversation.zig");
     _ = @import("ledger.zig");
     _ = @import("turn_rig.zig");
+    _ = @import("tool_schemas_test.zig");
 }
 
 const McpRig = struct {

@@ -24,7 +24,7 @@ const too_large_text = std.fmt.comptimePrint("invalid arguments: larger than {d}
 const no_spawner_text = "task cannot start an agent in this turn";
 
 const schema_json =
-    \\{"type":"object","properties":{"description":{"type":"string","description":"What the task is about, in 3-5 words"},"prompt":{"type":"string","description":"The whole task for the agent. It sees nothing of this conversation, so say everything it needs."},"agent":{"type":"string","description":"The agent that runs the task: one of the names listed in this tool's description"},"task_id":{"type":"string","description":"The task_id of an earlier task of the same agent, to continue it with this prompt"},"worktree":{"type":"boolean","description":"Run the task in a new git worktree (default false)"}},"required":["description","prompt","agent"],"additionalProperties":false}
+    \\{"type":"object","properties":{"description":{"type":"string","description":"What the task is about, in 3-5 words"},"prompt":{"type":"string","description":"The whole task for the agent. It sees nothing of this conversation, so say everything it needs."},"agent":{"type":"string","description":"The agent that runs the task: one of the names listed in this tool's description"},"task_id":{"type":"string","description":"The task_id of an earlier task of the same agent, to continue it with this prompt"},"worktree":{"type":"boolean","description":"Run the task in a new git worktree (default false)"}},"required":["description","prompt","agent"]}
 ;
 
 const intro = std.fmt.comptimePrint(
