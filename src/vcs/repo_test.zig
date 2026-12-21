@@ -218,3 +218,49 @@ test "M4b-2 R9: redDiff is -U0 with a/ and b/ whatever diff.noprefix says; null 
     const huge = (try repo.head(&g, a, t.root)).?;
     try std.testing.expect(try repo.redDiff(&g, a, t.root, base, huge) == null);
 }
+
+fn expectArgv(want: []const []const u8, got: []const []const u8) !void {
+    try std.testing.expectEqual(want.len, got.len);
+    for (want, got) |w, g| try std.testing.expectEqualStrings(w, g);
+}
+
+test "C1 R25: every diff's argv has --end-of-options before the revisions and -- last" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try expectArgv(&.{ "diff", "--no-ext-diff", "--no-textconv", "--no-color", "--end-of-options", "-x..HEAD", "--" }, try repo.diffArgv(a, &.{}, false, &.{"-x..HEAD"}));
+    try expectArgv(&.{ "diff", "--no-ext-diff", "--no-textconv", "--no-color", "--stat", "--end-of-options", "-x..HEAD", "--" }, try repo.diffArgv(a, &.{}, true, &.{"-x..HEAD"}));
+    try expectArgv(&.{ "diff", "--no-ext-diff", "--no-textconv", "--no-color", "--cached", "--end-of-options", "-x", "--" }, try repo.diffArgv(a, &.{"--cached"}, false, &.{"-x"}));
+    try expectArgv(&.{ "diff", "--no-ext-diff", "--no-textconv", "--no-color", "--cached", "--stat", "--end-of-options", "-x", "--" }, try repo.diffArgv(a, &.{"--cached"}, true, &.{"-x"}));
+    try expectArgv(&.{ "diff", "--no-ext-diff", "--no-textconv", "--no-color", "--no-renames", "--src-prefix=a/", "--dst-prefix=b/", "-U0", "--end-of-options", "-x..abc", "--" }, try repo.redDiffArgv(a, "-x", "abc"));
+}
+
+test "C1 R25: a base that starts with - is a revision for diff, diffCached and redDiff, also past 1 MiB" {
+    const t = try withIdentity();
+    defer t.deinit();
+    const a = t.arena.allocator();
+    var g = t.git();
+    try t.sh(t.root, "git update-ref refs/heads/-x HEAD");
+    try t.sh(t.root, "echo small > s && git add s && " ++ testing.commit ++ " -m s");
+    const red = (try repo.head(&g, a, t.root)).?;
+    const plain = try repo.diff(&g, a, t.root, "-x", repo.max_diff_bytes);
+    try std.testing.expect(has(plain.text, "+small"));
+    try std.testing.expect(has((try repo.redDiff(&g, a, t.root, "-x", red)).?, "+small"));
+    try t.sh(t.root, "echo staged > c && git add c");
+    const staged = try repo.diffCached(&g, a, t.root, "-x", repo.max_diff_bytes);
+    try std.testing.expect(has(staged.text, "+staged"));
+    try std.testing.expect(has(staged.text, "+small"));
+    // Over git's 1 MiB of stdout: the `--stat` fallback, with the same revisions.
+    try t.sh(t.root, "awk 'BEGIN { for (i = 0; i < 30000; i++) printf \"line %06d of a file that makes the diff pass one mebibyte\\n\", i }' > huge && git add huge && " ++ testing.commit ++ " -m huge");
+    const stat = try repo.diff(&g, a, t.root, "-x", repo.max_diff_bytes);
+    try std.testing.expect(has(stat.text, "huge"));
+    try std.testing.expectEqualStrings("the full diff is over 1 MiB, so this is `git diff --stat`", stat.note);
+}
+
+test "C1 R25: docs/workflows.md names git 2.24 as the floor" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    // Unit tests run in the build root.
+    const text = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, "docs/workflows.md", arena.allocator(), .limited(1 << 20));
+    try std.testing.expect(has(text, "git 2.24 or later"));
+}

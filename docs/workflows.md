@@ -39,6 +39,8 @@ cx refuses, with exit code 2, a plan file over 1 MiB, one with no task, a task n
 
 ## Before a run
 
+cx needs git 2.24 or later (November 2019): it passes `--end-of-options` so that a revision that starts with `-` is never read as an option. With an older git, `git diff` fails with an unknown option.
+
 cx refuses, with exit code 2 and before it makes any worktree, when:
 
 - the folder is not in a git repository, or git's settings or files in it could make git start other programs;

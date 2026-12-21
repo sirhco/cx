@@ -340,7 +340,7 @@ MCP (R33–R34), hooks (R25), skills (R26), agents/subagents (R35–R36), LSP (R
   - `edit_apply`, `patch_apply`
   - `markdown_render`
   - `sanitize_terminal`
-- Later targets: M2 `permission_command`, `permission_patterns`, `permission_rules`, `permission_store`, `git_config`, `git_index`, `hook_output`; M3 `jsonrpc_acp`, `mcp_messages`; M4 `lsp_frames` and `lsp_config` (M4a), `workflow_plan` and `workflow_status` (M4b-1), `workflow_red_diff` (M4b-2).
+- Later targets: M2 `permission_command`, `permission_patterns`, `permission_rules`, `permission_store`, `git_config`, `git_index`, `hook_output`; M3 `jsonrpc_acp`, `mcp_messages`; M4 `lsp_frames` and `lsp_config` (M4a), `workflow_plan` and `workflow_status` (M4b-1), `workflow_red_diff` (M4b-2); C1 `worktree_gitdir`.
 - Each target asserts properties, not just "no crash":
   - decode→encode round-trips where a codec has both directions;
   - session replay always yields valid history;

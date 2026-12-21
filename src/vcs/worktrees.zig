@@ -385,7 +385,8 @@ pub const Worktrees = struct {
 
     /// The folder `<common>/worktrees/<id>` whose `gitdir` file names `<path>/.git`: by the text,
     /// or, as git matches, by the real paths of both sides (links, and the case of a file system
-    /// that ignores it).
+    /// that ignores it). C1 R24: the first match by the text wins over any match by real path,
+    /// whatever the order the folder lists them in.
     fn entryOf(w: *Worktrees, path: []const u8) Error!?[]const u8 {
         const a = w.arena;
         const io = w.git.io;
@@ -399,6 +400,7 @@ pub const Worktrees = struct {
         defer dir.close(io);
         var it = dir.iterate();
         var seen: usize = 0;
+        var by_real: ?[]const u8 = null;
         while (it.next(io) catch |err| switch (err) {
             error.Canceled => return error.Canceled,
             else => return null,
@@ -410,12 +412,13 @@ pub const Worktrees = struct {
             const text = try w.readSmall(try std.fs.path.join(a, &.{ entry, "gitdir" })) orelse continue;
             const named = std.mem.trimEnd(u8, text, "\r\n");
             if (std.mem.eql(u8, named, want)) return entry;
+            if (by_real != null) continue;
             const real = want_real orelse continue;
             if (!std.mem.endsWith(u8, named, "/.git")) continue;
             const named_real = try w.realOf(named[0 .. named.len - "/.git".len]) orelse continue;
-            if (std.mem.eql(u8, named_real, real)) return entry;
+            if (std.mem.eql(u8, named_real, real)) by_real = entry;
         }
-        return null;
+        return by_real;
     }
 
     /// The real path of the absolute `path`; of its parent and its own name when it is gone; null
@@ -535,4 +538,26 @@ test "M3b R32: a folder made at the chosen name before git runs is refused, and 
     w.undo(path, "cx/late", made);
     try std.testing.expect(t.exists("repo/.worktrees/late/theirs"));
     try std.testing.expectEqualStrings("", try t.shOut(t.root, "git branch --list 'cx/*'"));
+}
+
+test "C1 R24: entryOf prefers the entry whose gitdir names the folder byte for byte, whatever the order" {
+    const testing = @import("testing.zig");
+    const t = try testing.TestRepo.init(true);
+    defer t.deinit();
+    const a = t.arena.allocator();
+    var g = t.git();
+    var w = try Worktrees.open(a, &g, t.root);
+    try t.sh(t.base, "ln -s repo alias && mkdir -p repo/.worktrees/x");
+    const path = try t.path("repo/.worktrees/x");
+    const by_bytes = try std.fmt.allocPrint(a, "{s}/.git\n", .{path});
+    const by_real = try std.fmt.allocPrint(a, "{s}/.git\n", .{try t.path("alias/.worktrees/x")});
+    // Each order of names, so one of the two runs meets the real-path match first in any readdir
+    // order.
+    for ([_][2][]const u8{ .{ by_real, by_bytes }, .{ by_bytes, by_real } }) |texts| {
+        try t.sh(t.root, "rm -rf .git/worktrees && mkdir -p .git/worktrees/e1 .git/worktrees/e2");
+        try t.tmp.dir.writeFile(std.testing.io, .{ .sub_path = "repo/.git/worktrees/e1/gitdir", .data = texts[0] });
+        try t.tmp.dir.writeFile(std.testing.io, .{ .sub_path = "repo/.git/worktrees/e2/gitdir", .data = texts[1] });
+        const want: []const u8 = if (texts[0].ptr == by_bytes.ptr) "e1" else "e2";
+        try std.testing.expectEqualStrings(want, std.fs.path.basename((try w.entryOf(path)).?));
+    }
 }

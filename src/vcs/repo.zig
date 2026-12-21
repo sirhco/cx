@@ -123,24 +123,35 @@ pub const Diff = struct {
 
 const diff_flags = [_][]const u8{ "diff", "--no-ext-diff", "--no-textconv", "--no-color" };
 const stat_flag = [_][]const u8{"--stat"};
+/// C1 R25: after it, git reads every argument as a revision, never as an option. Git 2.24 or
+/// later.
+pub const end_of_options = "--end-of-options";
+
+/// C1 R25: `git diff` with `diff_flags`, `opts` (`--cached`), `--stat` when `stat`, then
+/// `--end-of-options`, `revs` and `--`: a revision that starts with `-` is never read as an
+/// option or as a path.
+pub fn diffArgv(a: std.mem.Allocator, opts: []const []const u8, stat: bool, revs: []const []const u8) error{OutOfMemory}![]const []const u8 {
+    const stat_part: []const []const u8 = if (stat) &stat_flag else &.{};
+    return std.mem.concat(a, []const u8, &.{ &diff_flags, opts, stat_part, &.{end_of_options}, revs, &.{"--"} });
+}
 
 /// R26: `git diff <base>..HEAD` in `dir`, cut to `cap` bytes at a character boundary with a
 /// note; past `vcs.Git`'s 1 MiB, `git diff --stat` with a note.
 pub fn diff(g: *Git, a: std.mem.Allocator, dir: []const u8, base: []const u8, cap: usize) Error!Diff {
-    return diffOf(g, a, dir, &.{try std.fmt.allocPrint(a, "{s}..HEAD", .{base})}, cap);
+    return diffOf(g, a, dir, &.{}, &.{try std.fmt.allocPrint(a, "{s}..HEAD", .{base})}, cap);
 }
 
 /// M4b-2 R8: `git diff --cached <base>` in `dir`: what is staged, from `base`; cut and noted as
 /// `diff` is.
 pub fn diffCached(g: *Git, a: std.mem.Allocator, dir: []const u8, base: []const u8, cap: usize) Error!Diff {
-    return diffOf(g, a, dir, &.{ "--cached", base }, cap);
+    return diffOf(g, a, dir, &.{"--cached"}, &.{base}, cap);
 }
 
-/// `git diff` with `diff_flags` and `what`; the cut and the `--stat` fallback of R26.
-fn diffOf(g: *Git, a: std.mem.Allocator, dir: []const u8, what: []const []const u8, cap: usize) Error!Diff {
-    const full = g.run(a, dir, try std.mem.concat(a, []const u8, &.{ &diff_flags, what }), .read) catch |e| {
+/// `git diff` with `diffArgv`'s order; the cut and the `--stat` fallback of R26.
+fn diffOf(g: *Git, a: std.mem.Allocator, dir: []const u8, opts: []const []const u8, revs: []const []const u8, cap: usize) Error!Diff {
+    const full = g.run(a, dir, try diffArgv(a, opts, false, revs), .read) catch |e| {
         if (e == error.Failed and tooLarge(g)) {
-            const stat = try g.run(a, dir, try std.mem.concat(a, []const u8, &.{ &diff_flags, &stat_flag, what }), .read);
+            const stat = try g.run(a, dir, try diffArgv(a, opts, true, revs), .read);
             return .{ .text = stat, .note = "the full diff is over 1 MiB, so this is `git diff --stat`" };
         }
         return e;
@@ -151,12 +162,17 @@ fn diffOf(g: *Git, a: std.mem.Allocator, dir: []const u8, what: []const []const 
     return .{ .text = full[0..n], .note = try std.fmt.allocPrint(a, "the diff is cut: {d} of its {d} bytes are left out", .{ full.len - n, full.len }) };
 }
 
+/// C1 R25: `redDiff`'s argv: `--end-of-options`, then `<base>..<red>`, then `--`.
+pub fn redDiffArgv(a: std.mem.Allocator, base: []const u8, red: []const u8) error{OutOfMemory}![]const []const u8 {
+    const span = try std.fmt.allocPrint(a, "{s}..{s}", .{ base, red });
+    return a.dupe([]const u8, &.{ "diff", "--no-ext-diff", "--no-textconv", "--no-color", "--no-renames", "--src-prefix=a/", "--dst-prefix=b/", "-U0", end_of_options, span, "--" });
+}
+
 /// M4b-2 R9: the red commit's added lines for the test guard: `git diff -U0 <base>..<red>` with
 /// fixed `a/` and `b/` prefixes (over a user's `diff.noprefix` or `diff.mnemonicPrefix`) and no
 /// rename detection. Null when git wrote more than `vcs.Git`'s 1 MiB.
 pub fn redDiff(g: *Git, a: std.mem.Allocator, dir: []const u8, base: []const u8, red: []const u8) Error!?[]const u8 {
-    const span = try std.fmt.allocPrint(a, "{s}..{s}", .{ base, red });
-    return g.run(a, dir, &.{ "diff", "--no-ext-diff", "--no-textconv", "--no-color", "--no-renames", "--src-prefix=a/", "--dst-prefix=b/", "-U0", span }, .read) catch |e| {
+    return g.run(a, dir, try redDiffArgv(a, base, red), .read) catch |e| {
         if (e == error.Failed and tooLarge(g)) return null;
         return e;
     };
