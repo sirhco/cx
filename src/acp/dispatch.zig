@@ -408,9 +408,33 @@ pub const Server = struct {
 
     // ------------------------------------------------------------ the drain task
 
-    /// R14: runs the prompts in line, one at a time, then ends.
+    /// R14: runs the prompts in line, one at a time, then ends. C1 R31: when the task is
+    /// cancelled, it ends after the running prompt, and the prompts still in line end
+    /// `cancelled`.
     fn drainLoop(x: *Server) void {
-        while (x.next()) |job| x.runJob(job);
+        while (x.next()) |job| if (!x.runJob(job)) {
+            // The line's answers first, then the recancel: with the cancel pending again, a
+            // write to a real stdout (a `File.Writer` on `Io.Threaded`) would fail with
+            // `error.Canceled`, `Out` would mark itself failed and every later answer would be
+            // lost.
+            x.dropLine();
+            x.io.recancel();
+            return;
+        };
+    }
+
+    /// C1 R31: answers every prompt still in line `cancelled`, and leaves the line, so a later
+    /// prompt starts a new drain task.
+    fn dropLine(x: *Server) void {
+        x.mutex.lockUncancelable(x.io);
+        defer x.mutex.unlock(x.io);
+        while (x.line.pop()) |job| {
+            job.session.state = .idle;
+            const a = job.arena.allocator();
+            x.out.result(a, job.id_json, wire.stopResult(a, .cancelled) catch "{\"stopReason\":\"cancelled\"}") catch {};
+            job.destroy(x.gpa);
+        }
+        x.active = false;
     }
 
     /// The next prompt in line, its session now running; null (and not `active`) when none.
@@ -433,12 +457,18 @@ pub const Server = struct {
         return j;
     }
 
-    fn runJob(x: *Server, job: *Job) void {
+    /// Runs `job`'s turn and answers it. False when the task was cancelled (C1 R31): the
+    /// prompt is answered `cancelled`; the caller answers the line, then recancels.
+    fn runJob(x: *Server, job: *Job) bool {
         defer job.destroy(x.gpa);
         const a = job.arena.allocator();
+        var canceled = false;
         const reply: Reply = x.turn(job) catch |e| switch (e) {
             error.OutOfMemory => .{ .failed = "out of memory" },
-            error.Canceled => .{ .stop = .cancelled },
+            error.Canceled => r: {
+                canceled = true;
+                break :r .{ .stop = .cancelled };
+            },
         };
         {
             x.mutex.lockUncancelable(x.io);
@@ -449,9 +479,17 @@ pub const Server = struct {
         }
         // After idle: a client that prompts again on this answer is never refused as busy.
         switch (reply) {
-            .stop => |why| x.out.result(a, job.id_json, wire.stopResult(a, why) catch return x.out.failureNoMemory(job.id_json)) catch x.out.failureNoMemory(job.id_json),
+            .stop => |why| x.out.result(a, job.id_json, wire.stopResult(a, why) catch return x.noMemory(canceled, job)) catch x.out.failureNoMemory(job.id_json),
             .failed => |text| x.out.failure(a, job.id_json, jsonrpc.internal_error, text) catch x.out.failureNoMemory(job.id_json),
         }
+        // No recancel here: `drainLoop` answers the line first, then recancels.
+        return !canceled;
+    }
+
+    /// `runJob`'s answer could not be made: out of memory, said with the request's id.
+    fn noMemory(x: *Server, canceled: bool, job: *Job) bool {
+        x.out.failureNoMemory(job.id_json);
+        return !canceled;
     }
 
     /// R5: one turn of `job`'s session, as `cx ask` runs one.
@@ -472,6 +510,16 @@ pub const Server = struct {
             defer x.mutex.unlock(x.io);
             s.turn_no = @max(s.turn_no + 1, sessions.userTurns(s.conv.history.items) + 1);
             break :blk s.turn_no;
+        };
+        // C1 R29: the number goes into the meta before the turn runs, so a later process goes
+        // on from it; blocked, `/compact`, cancelled and failed turns count too. After the
+        // unlock: the write syncs.
+        s.conv.recordTurn(turn_no) catch |e| switch (e) {
+            error.Canceled => return error.Canceled,
+            else => {
+                var buf: [128]u8 = undefined;
+                x.diag.warning(x.gpa, std.fmt.bufPrint(&buf, "could not update the session meta: {t}", .{e}) catch "could not update the session meta");
+            },
         };
         var surf = surface.TurnSurface.init(.{
             .gpa = x.gpa,
@@ -757,6 +805,7 @@ test "M3c R14: when stdout fails, serve ends with 1" {
 
 /// A server over a temporary home and a project `p` (a git root), fed lines by hand.
 const Live = struct {
+    gpa: std.mem.Allocator,
     tmp: std.testing.TmpDir,
     base: [:0]u8,
     env: std.process.Environ.Map,
@@ -765,30 +814,40 @@ const Live = struct {
     x: *Server,
 
     fn init(l: *Live) !void {
+        return l.initWith("{\"model\":\"fake/m\",\"provider\":{\"fake\":{\"models\":[\"m\",\"n\"]}}}", T.allocator);
+    }
+
+    /// `user_config` is `~/.cx/config.jsonc`, with `BASE` replaced by the temp folder. `gpa`
+    /// is the server's: a test that cancels the drain task passes `std.heap.smp_allocator`,
+    /// as the testing allocator can swallow a cancel (it takes a lock).
+    fn initWith(l: *Live, user_config: []const u8, gpa: std.mem.Allocator) !void {
+        l.gpa = gpa;
         l.tmp = std.testing.tmpDir(.{});
         try l.tmp.dir.createDirPath(T.io, "home/.cx");
         try l.tmp.dir.createDirPath(T.io, "p/.git");
-        try l.tmp.dir.writeFile(T.io, .{ .sub_path = "home/.cx/config.jsonc", .data = "{\"model\":\"fake/m\",\"provider\":{\"fake\":{\"models\":[\"m\",\"n\"]}}}" });
-        l.base = try l.tmp.dir.realPathFileAlloc(T.io, ".", T.allocator);
-        l.env = .init(T.allocator);
+        l.base = try l.tmp.dir.realPathFileAlloc(T.io, ".", gpa);
+        const config_text = try std.mem.replaceOwned(u8, gpa, user_config, "BASE", l.base);
+        defer gpa.free(config_text);
+        try l.tmp.dir.writeFile(T.io, .{ .sub_path = "home/.cx/config.jsonc", .data = config_text });
+        l.env = .init(gpa);
         var buf: [4096]u8 = undefined;
         try l.env.put("HOME", try std.fmt.bufPrint(&buf, "{s}/home", .{l.base}));
         try l.env.put("CX_HOME", try std.fmt.bufPrint(&buf, "{s}/home/.cx", .{l.base}));
         try l.env.put("CX_NO_KEYCHAIN", "1");
         try l.env.put("PATH", "/usr/bin:/bin");
-        l.out = .init(T.allocator);
-        l.err = .init(T.allocator);
-        l.x = try T.allocator.create(Server);
-        l.x.init(T.allocator, T.io, &l.env, &l.out.writer, &l.err.writer, .{ .version = "1" });
+        l.out = .init(gpa);
+        l.err = .init(gpa);
+        l.x = try gpa.create(Server);
+        l.x.init(gpa, T.io, &l.env, &l.out.writer, &l.err.writer, .{ .version = "1" });
         try l.x.handleLine("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":1}}");
     }
     fn deinit(l: *Live) void {
         l.x.deinit();
-        T.allocator.destroy(l.x);
+        l.gpa.destroy(l.x);
         l.out.deinit();
         l.err.deinit();
         l.env.deinit();
-        T.allocator.free(l.base);
+        l.gpa.free(l.base);
         l.tmp.cleanup();
     }
     fn send(l: *Live, comptime fmt: []const u8, args: anytype) !void {
@@ -894,4 +953,99 @@ test "M3c R9: the credential sweep runs without the server mutex in new, load, s
     var arena = std.heap.ArenaAllocator.init(T.allocator);
     defer arena.deinit();
     try T.expect((try l.last(arena.allocator())).get("result") != null);
+}
+
+/// Waits until `s`'s prompt has left the line and its turn runs.
+fn waitRunning(l: *Live, s: *sessions.AcpSession) !void {
+    for (0..1000) |_| {
+        {
+            l.x.mutex.lockUncancelable(T.io);
+            defer l.x.mutex.unlock(T.io);
+            if (s.state == .running) return;
+        }
+        try T.io.sleep(.fromMilliseconds(10), .awake);
+    }
+    return error.Timeout;
+}
+
+/// The `stopReason` of the reply to request `id` in `written`; null without one.
+fn stopOf(a: std.mem.Allocator, written: []const u8, id: i64) !?[]const u8 {
+    var lines = std.mem.splitScalar(u8, written, '\n');
+    while (lines.next()) |line| {
+        if (line.len == 0) continue;
+        const m = (try std.json.parseFromSliceLeaky(std.json.Value, a, line, .{})).object;
+        if (m.get("method") != null) continue;
+        const got = m.get("id") orelse continue;
+        if (got != .integer or got.integer != id) continue;
+        const result = m.get("result") orelse return null;
+        return result.object.get("stopReason").?.string;
+    }
+    return null;
+}
+
+test "C1 R29: a blocked prompt and a prompt cancelled while servers start each advance acp_turn in the meta" {
+    var l: Live = undefined;
+    try l.initWith("{\"model\":\"fake/m\",\"hooks\":{\"UserPromptSubmit\":[{\"hooks\":[{\"type\":\"command\",\"command\":\"exit 2\"}]}]}}", T.allocator);
+    defer l.deinit();
+    var arena = std.heap.ArenaAllocator.init(T.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const s = try l.open();
+    // A UserPromptSubmit hook blocks it: no message reaches the history.
+    const blocked = try Job.create(T.allocator, s, "9", &.{.{ .text = "hi" }});
+    defer blocked.destroy(T.allocator);
+    try T.expectEqual(wire.StopReason.refusal, (try l.x.turn(blocked)).stop);
+    try T.expectEqual(@as(u64, 1), (try runtime.conversation.readMeta(a, T.io, s.conv.sess)).?.acp_turn);
+    // Cancelled while the servers start: a fresh session, whose tool set is not fixed yet
+    // (`conv.mcp == null`), so `prepareToolsFor` reaches `Manager.waitStarting`, which sees the
+    // flag and gives `error.Cancelled` before anything is sent. (On `s` the set is fixed after
+    // its first turn and `prepareToolsFor` returns at once, never looking at the flag.)
+    const s2 = try l.open();
+    try T.expect(s2.conv.mcp == null);
+    s2.cancel.store(true, .release);
+    const cancelled = try Job.create(T.allocator, s2, "10", &.{.{ .text = "hi" }});
+    defer cancelled.destroy(T.allocator);
+    try T.expectEqual(wire.StopReason.cancelled, (try l.x.turn(cancelled)).stop);
+    try T.expectEqual(@as(u64, 1), (try runtime.conversation.readMeta(a, T.io, s2.conv.sess)).?.acp_turn);
+    try T.expectEqual(@as(u64, 1), s2.conv.recorded_acp_turn);
+    // No user message: the turn ended in `prepare`, before `runTurn`.
+    try T.expectEqual(@as(u32, 0), sessions.userTurns(s2.conv.history.items));
+    // The first session's number is its own.
+    try T.expectEqual(@as(u64, 1), (try runtime.conversation.readMeta(a, T.io, s.conv.sess)).?.acp_turn);
+}
+
+test "C1 R31: a cancel of the drain task answers the running prompt and those in line cancelled, and the drain stops" {
+    const gpa = std.heap.smp_allocator;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const fake = try std.Io.Dir.cwd().realPathFileAlloc(T.io, @import("mcp_test_options").fake_mcp_path, a);
+    // A user MCP server that never answers: each turn waits for it in `prepare`, where a
+    // cancel of the task is `error.Canceled`.
+    var l: Live = undefined;
+    try l.initWith(try std.fmt.allocPrint(a, "{{\"model\":\"fake/m\",\"mcp\":{{\"slow\":{{\"type\":\"local\",\"command\":[{f},\"BASE/mute.json\"],\"timeout_ms\":20000}}}}}}", .{std.json.fmt(fake, .{})}), gpa);
+    defer l.deinit();
+    try l.tmp.dir.writeFile(T.io, .{ .sub_path = "mute.json", .data = "{\"mute\":true}" });
+    const s1 = try l.open();
+    const s2 = try l.open();
+    const s3 = try l.open();
+    const start = std.Io.Timestamp.now(T.io, .awake).toMilliseconds();
+    for ([_]*sessions.AcpSession{ s1, s2, s3 }, [_]i64{ 11, 12, 13 }) |s, id|
+        try l.send("{{\"jsonrpc\":\"2.0\",\"id\":{d},\"method\":\"session/prompt\",\"params\":{{\"sessionId\":\"{s}\",\"prompt\":[{{\"type\":\"text\",\"text\":\"hi\"}}]}}}}", .{ id, s.id() });
+    try waitRunning(&l, s1);
+    // The reader is this test: nobody else touches `drain`.
+    if (l.x.drain) |*f| f.cancel(T.io);
+    l.x.drain = null;
+    // Long before the server's 20 s start limit: nothing waited for it after the cancel.
+    try T.expect(std.Io.Timestamp.now(T.io, .awake).toMilliseconds() - start < 10_000);
+    for ([_]i64{ 11, 12, 13 }) |id| {
+        errdefer std.debug.print("reply {d}\n{s}\n", .{ id, l.out.written() });
+        try T.expectEqualStrings("cancelled", (try stopOf(a, l.out.written(), id)) orelse "no stop reply");
+    }
+    try T.expect(!l.x.active);
+    try T.expect(l.x.line.pop() == null);
+    for ([_]*sessions.AcpSession{ s1, s2, s3 }) |s| try T.expectEqual(sessions.State.idle, s.state);
+    // The prompts in line never ran a turn: the cancel stayed pending and the loop stopped.
+    try T.expectEqual(@as(u32, 0), s2.turn_no);
+    try T.expectEqual(@as(u32, 0), s3.turn_no);
 }

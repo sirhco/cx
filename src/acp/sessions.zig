@@ -404,6 +404,8 @@ pub const Sessions = struct {
         if (!validId(id)) return x.fail(error.NotFound, "session not found", .{});
         const cwd = try x.checkCwd(given_cwd);
         defer x.o.gpa.free(cwd);
+        // C1 R30: an id the project does not have closes no session and starts no runtime.
+        if (!try x.stored(cwd, id)) return x.fail(error.NotFound, "session not found", .{});
         // R6: read before `makeRoom`, which may push `id` out of the remembered list.
         const last_turn = x.rememberedTurn(id);
         try x.makeRoom();
@@ -430,10 +432,27 @@ pub const Sessions = struct {
         // R4, R8: the recorded mode, else the default.
         const mode = permissions.Mode.parse(conv.recorded_mode) orelse x.defaultMode(rt);
         const s = try x.adopt(project, conv, cwd, model, mode);
-        // R6: a reopened session's numbers go on from its last turn, never back.
-        s.turn_no = @max(s.turn_no, last_turn);
+        // R6: a reopened session's numbers go on from its last turn, never back. C1 R29: nor
+        // from the last one another process took (the meta's `acp_turn`).
+        const stored_turn: u32 = @intCast(@min(conv.recorded_acp_turn, std.math.maxInt(u32)));
+        s.turn_no = @max(s.turn_no, last_turn, stored_turn);
         x.forget(id);
         return s;
+    }
+
+    /// C1 R30: whether `cwd`'s project has the stored session `id`, found as `projectFor` and
+    /// the runtime's store find it, without starting either.
+    fn stored(x: *Sessions, cwd: []const u8, id: []const u8) Error!bool {
+        const gpa = x.o.gpa;
+        const root = shared.paths.projectRoot(gpa, x.o.io, cwd) catch return error.OutOfMemory;
+        defer gpa.free(root);
+        const home = shared.paths.cxHome(gpa, x.o.env) catch |e| switch (e) {
+            error.OutOfMemory => return error.OutOfMemory,
+            // The runtime fails to start and says why.
+            error.NoHome => return true,
+        };
+        defer gpa.free(home);
+        return runtime.conversation.sessionExists(gpa, x.o.io, home, root, id);
     }
 
     /// R9: the built-in models of providers with a credential, then the models of the providers
@@ -783,4 +802,43 @@ test "M4a R9: without a stored yes, a project's language server is skipped and n
     } else return error.NoProject;
     try T.expect(!p.rt.lsp.trusted);
     try T.expectEqual(@as(usize, 1), p.rt.hooks.projectLanguageServers());
+}
+
+test "C1 R29: load goes on from the meta's acp_turn when it is greater than the count and the remembered number" {
+    var h: Home = undefined;
+    try h.init("{\"model\":\"fake/m\"}", .{});
+    defer h.deinit();
+    var arena = std.heap.ArenaAllocator.init(T.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const p0 = try h.dir(a, "p0");
+    const s = try h.s.create(p0);
+    const id = try a.dupe(u8, s.id());
+    // As another process left it: 7 turns taken, none of them in this process's memory.
+    try s.conv.recordTurn(7);
+    h.s.close(s);
+    try T.expectEqual(@as(u32, 0), h.s.rememberedTurn(id));
+    try T.expectEqual(@as(u32, 7), (try h.s.load(id, p0)).turn_no);
+}
+
+test "C1 R30: loading an id this project does not have closes no session and starts no runtime" {
+    var h: Home = undefined;
+    try h.init("{\"model\":\"fake/m\"}", .{});
+    defer h.deinit();
+    var arena = std.heap.ArenaAllocator.init(T.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const p0 = try h.dir(a, "p0");
+    var ids: [max_sessions][]const u8 = undefined;
+    for (&ids) |*id| id.* = try a.dupe(u8, (try h.s.create(p0)).id());
+    // A valid id, in another project: p1 has no runtime yet.
+    try T.expectError(error.NotFound, h.s.load("ffffffffffffffffffff", try h.dir(a, "p1")));
+    try T.expectEqualStrings("session not found", h.s.why);
+    // And in p0, whose runtime is open: still no session closes.
+    try T.expectError(error.NotFound, h.s.load("ffffffffffffffffffff", p0));
+    try T.expectEqual(@as(usize, max_sessions), h.s.open.items.len);
+    for (ids) |id| try T.expect(h.s.find(id) != null);
+    var open: usize = 0;
+    for (h.s.projects) |p| open += @intFromBool(p != null);
+    try T.expectEqual(@as(usize, 1), open);
 }

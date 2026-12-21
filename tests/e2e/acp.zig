@@ -626,3 +626,36 @@ test "M3c R1, R14: EOF while the model streams cancels the turn, answers it, and
     };
     try T.expect(answered);
 }
+
+test "C1 R29: turn ids go on in a new process after /compact lowered the count; meta.json keeps acp_turn" {
+    const p = try H.Project.init(
+        "{\"text\":\"a\"}\n{\"text\":\"b\"}\n{\"text\":\"c\"}\n{\"text\":\"S\"}\n" ++
+            "{\"tool_calls\":[{\"name\":\"read\",\"args\":{\"path\":\"a.txt\"}}]}\n{\"text\":\"read it\"}\n",
+    );
+    defer p.deinit();
+    try p.env.put("CX_CONFIG_CONTENT", "{\"model\":\"fake/m\",\"compaction\":{\"auto\":false}}");
+    try p.writeFile("a.txt", "alpha\n");
+    var arena = std.heap.ArenaAllocator.init(T.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const sid = sid: {
+        const c = try Client.open(p, &.{});
+        defer c.deinit();
+        const sid = try a.dupe(u8, try c.newSession(null));
+        // Turns 1 to 3, then turn 4: `/compact` leaves fewer user messages than turns.
+        for ([_][]const u8{ "one", "two", "three" }) |t| try T.expectEqualStrings("end_turn", stopReason(try c.response(try c.prompt(sid, t))));
+        try T.expectEqualStrings("end_turn", stopReason(try c.response(try c.prompt(sid, "/compact"))));
+        try T.expectEqual(@as(u8, 0), try c.finish());
+        break :sid sid;
+    };
+    const c = try Client.open(p, &.{});
+    defer c.deinit();
+    _ = try c.response(try c.request("session/load", try std.fmt.allocPrint(a, "{{\"sessionId\":\"{s}\",\"cwd\":\"{s}\",\"mcpServers\":[]}}", .{ sid, p.repo })));
+    try T.expectEqualStrings("end_turn", stopReason(try c.response(try c.prompt(sid, "read a.txt"))));
+    const card = (try c.updates(a, "tool_call"))[0];
+    errdefer std.debug.print("toolCallId {s}\n", .{card.get("toolCallId").?.string});
+    try T.expect(std.mem.startsWith(u8, card.get("toolCallId").?.string, "5-"));
+    const meta_text = try std.Io.Dir.cwd().readFileAlloc(p.io, try std.fs.path.join(a, &.{ try p.sessionDir(), "meta.json" }), a, .limited(1 << 20));
+    const meta = (try std.json.parseFromSliceLeaky(std.json.Value, a, meta_text, .{})).object;
+    try T.expectEqual(@as(i64, 5), meta.get("acp_turn").?.integer);
+}

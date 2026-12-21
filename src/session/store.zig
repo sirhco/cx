@@ -26,7 +26,9 @@ const max_blob_read: usize = 1 << 30;
 /// `worktree`, `worktree_path` and `worktree_id`: the name, folder and identity (its `cx-id`) of a
 /// task's worktree (M3b R32).
 /// `mode` (M3c R8): the permission mode `cx acp` last used for the session; empty when none.
-pub const Meta = struct { id: []const u8, project_root: []const u8, created_ms: i64, updated_ms: i64, title: []const u8 = "", model: []const u8 = "", agent: []const u8 = "", parent: []const u8 = "", worktree: []const u8 = "", worktree_path: []const u8 = "", worktree_id: []const u8 = "", mode: []const u8 = "" };
+/// `acp_turn` (C1 R29): the last turn number `cx acp` took in the session, so ids never repeat
+/// across processes; 0 for a session `cx acp` never ran.
+pub const Meta = struct { id: []const u8, project_root: []const u8, created_ms: i64, updated_ms: i64, title: []const u8 = "", model: []const u8 = "", agent: []const u8 = "", parent: []const u8 = "", worktree: []const u8 = "", worktree_path: []const u8 = "", worktree_id: []const u8 = "", mode: []const u8 = "", acp_turn: u64 = 0 };
 
 /// One session in `Store.list`.
 pub const Summary = struct { id: []const u8, title: []const u8, updated_ms: i64 };
@@ -238,6 +240,21 @@ pub const Store = struct {
             else => return e,
         };
         return Session.openAt(self.gpa, self.io, dir_path, id);
+    }
+
+    /// C1 R30: whether the session `id` of the project has a folder; false for an id that is not
+    /// valid. Opens nothing and takes no lock.
+    pub fn exists(self: *Store, project_root: []const u8, id: []const u8) error{ OutOfMemory, Canceled }!bool {
+        if (!validId(id)) return false;
+        const dir_path = try self.sessionDir(self.gpa, project_root, id);
+        defer self.gpa.free(dir_path);
+        std.Io.Dir.cwd().access(self.io, dir_path, .{}) catch |e| switch (e) {
+            error.Canceled => return error.Canceled,
+            error.FileNotFound => return false,
+            // `open` says what is wrong.
+            else => return true,
+        };
+        return true;
     }
 
     /// C1 R9: deletes the folder of the closed session `id`: log, meta, lock and blobs. Its line

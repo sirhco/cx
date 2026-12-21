@@ -32,6 +32,9 @@ pub const Conversation = struct {
     recorded_parent: []const u8 = "",
     /// The permission mode in the meta data (M3c R8, `cx acp`); empty when unknown.
     recorded_mode: []const u8 = "",
+    /// C1 R29: the last turn number `cx acp` took in this session, from the meta data; 0 when
+    /// unknown.
+    recorded_acp_turn: u64 = 0,
     /// What the estimate of context use starts from (compaction R1); empty after a load.
     gauge: chat.Gauge = .{},
     /// Whether SessionStart fired for this session, with which source, and its context that
@@ -126,6 +129,7 @@ pub const Conversation = struct {
             self.recorded_agent = m.agent;
             self.recorded_parent = m.parent;
             self.recorded_mode = m.mode;
+            self.recorded_acp_turn = m.acp_turn;
         }
     }
 
@@ -220,6 +224,17 @@ pub const Conversation = struct {
         try self.sess.writeMeta(meta);
     }
 
+    /// C1 R29: `cx acp`'s turn number `n`, in the meta data now, with `recordChoice`'s
+    /// read-modify-write. Without a meta there is nothing to change.
+    pub fn recordTurn(self: *Conversation, n: u64) !void {
+        var arena = std.heap.ArenaAllocator.init(self.gpa);
+        defer arena.deinit();
+        var meta = try readMeta(arena.allocator(), self.io, self.sess) orelse return;
+        meta.acp_turn = n;
+        try self.sess.writeMeta(meta);
+        self.recorded_acp_turn = n;
+    }
+
     /// M3b R12: the title agent's title, cleaned as the first message's is. Empty: nothing
     /// changes. Without a meta yet, there is nothing to name.
     pub fn setTitle(self: *Conversation, text: []const u8) !void {
@@ -271,14 +286,31 @@ fn printableId(id: []const u8) []const u8 {
 /// The session's `meta.json`, or null if it is missing or not valid. Lives in `ar`.
 pub fn readMeta(ar: std.mem.Allocator, io: std.Io, sess: *session.Session) !?session.Meta {
     const path = try std.fs.path.join(ar, &.{ sess.dir_path, "meta.json" });
-    const text = std.Io.Dir.cwd().readFileAlloc(io, path, ar, .limited(1 << 20)) catch |e| switch (e) {
+    var file = std.Io.Dir.cwd().openFile(io, path, .{}) catch |e| switch (e) {
         error.FileNotFound => return null,
         else => return e,
+    };
+    defer file.close(io);
+    // C1 R31: not `readFileAlloc`. Its `Writer.Allocating.sendFile` drops any error of the
+    // size's `stat`, `error.Canceled` too, and a cancel of the task that arrives then is lost.
+    // `positional_simple` reads without `sendFile`, so every error reaches `reader.err`.
+    var reader = file.reader(io, &.{});
+    reader.mode = .positional_simple;
+    const text = reader.interface.allocRemaining(ar, .limited(1 << 20)) catch |e| switch (e) {
+        error.ReadFailed => return reader.err.?,
+        error.OutOfMemory, error.StreamTooLong => |x| return x,
     };
     return std.json.parseFromSliceLeaky(session.Meta, ar, text, .{ .ignore_unknown_fields = true }) catch |e| switch (e) {
         error.OutOfMemory => return error.OutOfMemory,
         else => null,
     };
+}
+
+/// C1 R30: whether `id` is a stored session of `project_root` among the sessions of `home`
+/// (`~/.cx`), without opening it or starting a runtime.
+pub fn sessionExists(gpa: std.mem.Allocator, io: std.Io, home: []const u8, project_root: []const u8, id: []const u8) error{ OutOfMemory, Canceled }!bool {
+    var store = session.Store.init(gpa, io, home);
+    return store.exists(project_root, id);
 }
 
 /// The first `title_chars` characters of `prompt` on one line, as valid UTF-8:
@@ -693,4 +725,26 @@ test "C1 R8: .newest opens the session used last, not the one made last" {
     const c = try Conversation.start(&t.store, "/p", .newest, &d);
     defer c.close();
     try std.testing.expectEqualStrings(&a_id, c.sess.id);
+}
+
+test "C1 R29: recordTurn writes acp_turn into the meta, and a reopened conversation reads it back" {
+    var t: TestHome = undefined;
+    try t.init();
+    defer t.deinit();
+    var d: Diag = .{};
+    const c = try Conversation.start(&t.store, "/p", .{ .new = "fake/m" }, &d);
+    try c.recordTurn(4);
+    try std.testing.expectEqual(@as(u64, 4), c.recorded_acp_turn);
+    // `updateMeta` reads the meta first, so it keeps the number.
+    try c.updateMeta("fake/m", "build", null, "first prompt");
+    const id = try std.testing.allocator.dupe(u8, c.sess.id);
+    defer std.testing.allocator.free(id);
+    c.close();
+    const r = try Conversation.start(&t.store, "/p", .{ .id = id }, &d);
+    defer r.close();
+    try std.testing.expectEqual(@as(u64, 4), r.recorded_acp_turn);
+    try std.testing.expect(try sessionExists(std.testing.allocator, std.testing.io, t.home, "/p", id));
+    try std.testing.expect(!try sessionExists(std.testing.allocator, std.testing.io, t.home, "/p", "ffffffffffffffffffff"));
+    try std.testing.expect(!try sessionExists(std.testing.allocator, std.testing.io, t.home, "/other", id));
+    try std.testing.expect(!try sessionExists(std.testing.allocator, std.testing.io, t.home, "/p", "../x"));
 }
