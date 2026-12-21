@@ -101,14 +101,47 @@ fn costLine(arena: std.mem.Allocator, out: *std.ArrayList(u8), name: []const u8,
     if (r.cost == 0 and r.unpriced) try out.appendSlice(arena, "no price\n") else try out.print(arena, "{s}{s}\n", .{ try footer.money(arena, r.cost), if (r.unpriced) " and a part without a price" else "" });
 }
 
-/// Every model of the table, as `provider/model`.
-pub fn modelItems(arena: std.mem.Allocator) ![]const picker.Item {
-    const out = try arena.alloc(picker.Item, gateway.models.table.len);
-    for (gateway.models.table, out) |m, *o| o.* = .{
-        .label = try std.fmt.allocPrint(arena, "{s}/{s}", .{ m.provider, m.id }),
-        .detail = try std.fmt.allocPrint(arena, "{s} context", .{try footer.tokens(arena, m.context_window)}),
+/// ML R6: what `/model` says when it would list nothing.
+pub const no_models_text = "no models: sign in with cx auth login <provider>, or list models under provider.<id>.models; /model provider/model takes any model";
+
+/// ML R4: `current` first (unless null or empty), then `catalog` (`App.catalog`) without it.
+/// The detail is the context window for a model of the built-in table, `from config` for one
+/// that only config can have put in `catalog`, and none for a current model in neither. With
+/// a null `catalog` (an `App` that never loaded, in tests) every model of the table.
+pub fn modelItems(arena: std.mem.Allocator, current: ?[]const u8, catalog: ?[]const []const u8) ![]const picker.Item {
+    const cat = catalog orelse {
+        const out = try arena.alloc(picker.Item, gateway.models.table.len);
+        for (gateway.models.table, out) |m, *o| o.* = .{
+            .label = try std.fmt.allocPrint(arena, "{s}/{s}", .{ m.provider, m.id }),
+            .detail = try contextDetail(arena, m),
+        };
+        return out;
     };
+    const c = current orelse "";
+    const refs = if (c.len > 0) try runtime.model_list.withCurrent(arena, c, cat) else cat;
+    const out = try arena.alloc(picker.Item, refs.len);
+    for (refs, out) |ref, *o| o.* = .{ .label = ref, .detail = try detailOf(arena, ref, cat) };
     return out;
+}
+
+fn contextDetail(arena: std.mem.Allocator, m: gateway.models.Model) ![]const u8 {
+    return std.fmt.allocPrint(arena, "{s} context", .{try footer.tokens(arena, m.context_window)});
+}
+
+/// ML R4: the row of the built-in table that `ref` names exactly.
+fn tableModel(ref: []const u8) ?gateway.models.Model {
+    for (gateway.models.table) |m| {
+        if (ref.len != m.provider.len + 1 + m.id.len) continue;
+        if (std.mem.startsWith(u8, ref, m.provider) and ref[m.provider.len] == '/' and std.mem.endsWith(u8, ref, m.id)) return m;
+    }
+    return null;
+}
+
+/// ML R4: `"<n> context"`, `from config`, or empty.
+fn detailOf(arena: std.mem.Allocator, ref: []const u8, cat: []const []const u8) ![]const u8 {
+    if (tableModel(ref)) |m| return contextDetail(arena, m);
+    for (cat) |x| if (std.mem.eql(u8, x, ref)) return "from config";
+    return "";
 }
 
 /// `now_ms` is wall clock time, as in the summaries.
@@ -159,7 +192,8 @@ test "R27: /cost per model and in total; ages of sessions" {
     try std.testing.expect(std.mem.indexOf(u8, t, "\ntotal: 1.0M in") != null);
     try std.testing.expect(std.mem.indexOf(u8, t, " and a part without a price\n") != null);
     for ([_]i64{ -5, 61_000, 7_300_000, 90_000_000, 200_000_000 }, [_][]const u8{ "just now", "1 min ago", "2 h ago", "1 day ago", "2 days ago" }) |ms, want| try std.testing.expectEqualStrings(want, try age(a, ms));
-    try std.testing.expect((try modelItems(a)).len == gateway.models.table.len);
+    // An `App` that never loaded has no list: every model of the table (ML R4).
+    try std.testing.expect((try modelItems(a, null, null)).len == gateway.models.table.len);
 }
 
 // What the app does with them.
@@ -780,4 +814,61 @@ test "M3a R28: /mcp is a command without an argument, in /help and in / completi
     for (@import("complete.zig").commands) |c| {
         if (std.mem.eql(u8, c, "/mcp")) break;
     } else return error.NotCompleted;
+}
+
+test "ML R4: /model's items: the current model first, then the list without it; what each detail says" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const cat = [_][]const u8{ "anthropic/claude-sonnet-5-5", "fake/m", "fake/x" };
+    const items = try modelItems(a, "fake/m", &cat);
+    const labels = [_][]const u8{ "fake/m", "anthropic/claude-sonnet-5-5", "fake/x" };
+    const details = [_][]const u8{ "from config", "1.0M context", "from config" };
+    try std.testing.expectEqual(labels.len, items.len);
+    for (items, labels, details) |it, l, d| {
+        try std.testing.expectEqualStrings(l, it.label);
+        try std.testing.expectEqualStrings(d, it.detail);
+    }
+    // A current model in neither the table nor the list has no detail.
+    const other = try modelItems(a, "zz/q", &cat);
+    try std.testing.expectEqual(@as(usize, 4), other.len);
+    try std.testing.expectEqualStrings("zz/q", other[0].label);
+    try std.testing.expectEqualStrings("", other[0].detail);
+    // No current model: the list as it is.
+    for ([_]?[]const u8{ null, "" }) |none| {
+        const plain = try modelItems(a, none, &cat);
+        try std.testing.expectEqual(cat.len, plain.len);
+        for (plain, cat) |it, c| try std.testing.expectEqualStrings(c, it.label);
+    }
+}
+
+test "ML R6: with nothing to list, /model opens no list and says how to get models" {
+    var h = Harness.init();
+    defer h.deinit();
+    try h.app.loaded("", h.now);
+    h.app.catalog = &.{};
+    try h.typed("/model\r");
+    try expect(h.app.list == null);
+    try std.testing.expectEqualStrings("no models: sign in with cx auth login <provider>, or list models under provider.<id>.models; /model provider/model takes any model", h.app.notice.?.text);
+}
+
+test "ML R3: loading makes the model list once, as runtime.model_list.catalog does, and /model shows it" {
+    const t = try TestUi.initWith("", "{\"model\":\"fake/m\",\"provider\":{\"fake\":{\"models\":[\"m\",\"n\"]}}}", null);
+    defer t.deinit();
+    const got = t.ui.app.catalog.?;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const want = try runtime.model_list.catalog(arena.allocator(), t.ui.rt.?);
+    try std.testing.expectEqual(want.len, got.len);
+    for (want, got) |w, g| try std.testing.expectEqualStrings(w, g);
+    // The test home has no credential, and `fake` has no built-in rows.
+    try std.testing.expectEqual(@as(usize, 2), got.len);
+    try t.typed("/model\r", 1);
+    const l = t.ui.app.list.?;
+    try expect(l.of == .models);
+    try std.testing.expectEqual(@as(usize, 2), l.picker.items.len);
+    for (l.picker.items, [_][]const u8{ "fake/m", "fake/n" }) |it, label| {
+        try std.testing.expectEqualStrings(label, it.label);
+        try std.testing.expectEqualStrings("from config", it.detail);
+    }
 }

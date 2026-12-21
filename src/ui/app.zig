@@ -202,6 +202,10 @@ pub const App = struct {
     agent: []const u8 = "",
     /// The open session's; borrowed.
     ledger: ?*runtime.Ledger = null,
+    /// ML R3: the load task's model list (`runtime.model_list.catalog`) for `/model`. Null while
+    /// loading, and in tests that never load. Borrowed from the load arena, which lasts as long
+    /// as the `Ui`.
+    catalog: ?[]const []const u8 = null,
     /// The trust question of the start is open: nothing is sent until it is answered (M2c R7).
     trusting: bool = false,
     /// Holds `complete.skills`.
@@ -534,7 +538,11 @@ pub const App = struct {
                 if (bad) return app.say("a model is named provider/model, for example anthropic/claude-sonnet-5-5", now);
                 try app.setModel(n);
             } else {
-                const p = try picker.Picker.init(app.gpa, "Model", try commands.modelItems(a));
+                // ML R4, R6: the current model, then the load task's list; with nothing to list,
+                // what to do instead. R5's "cx is still loading" comes first, above.
+                const items = try commands.modelItems(a, app.model, app.catalog);
+                if (items.len == 0) return app.say(commands.no_models_text, now);
+                const p = try picker.Picker.init(app.gpa, "Model", items);
                 app.list = .{ .picker = p, .of = .models };
             },
             .mode => |name| if (name) |n| {

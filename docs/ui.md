@@ -30,7 +30,7 @@ A paste never sends a message. If the end of a paste gets lost, cx says so, and 
 
 | Command | What it does |
 |---|---|
-| `/model` | a list of models; `/model provider/model` takes any model, also one that is not in the list |
+| `/model` | a list of the models you can use: the current one, the built-in models of each provider you have a credential for, and the models your config lists under `provider.<id>.models`. It is the same list as the editor's (`cx acp`). cx makes it once while it starts, so a provider you sign in to elsewhere appears after a restart. `/model provider/model` takes any model, also one that is not in the list |
 | `/mode` | a list of permission modes; `/mode auto` sets one, see [Permissions](permissions.md) |
 | `/agent` | a list of the primary agents; `/agent plan` chooses one for the next turns, see [Agents](agents.md) |
 | `/permissions` | shows the mode, rules and approvals, and removes an approval |

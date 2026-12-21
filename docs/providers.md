@@ -14,6 +14,8 @@ A model is named `<provider>/<model>`, for example `openai/gpt-5.5`.
 
 cx's model table is built in (`src/gateway/models.zig`). A model that is not in it still works; where the API takes an output limit, cx then asks for at most 8,192 tokens.
 
+`/model` in the terminal and the editor's model picker (`cx acp`) list the same models: the current one, then the built-in models of each provider you have a credential for, in the table's order, then the models your config lists under `provider.<id>.models`, as `<id>/<model>`. In the terminal, cx makes the list once while it starts, so a provider you sign in to elsewhere appears after a restart. `/model provider/model` takes any model, listed or not.
+
 To `google` and `google-cloud`, cx sends the schemas of its own tools as Gemini `parameters`, which take only part of JSON Schema (no `additionalProperties`, for example), and the schemas of MCP tools as `parametersJsonSchema`, as the servers wrote them.
 
 ## API keys

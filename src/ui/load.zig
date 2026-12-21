@@ -25,6 +25,8 @@ pub const Load = struct {
     skills: ?skills_mod.Set = null,
     /// Empty when none is set.
     model: []const u8 = "",
+    /// ML R3: the model list (`runtime.model_list.catalog`), made last; in `arena`.
+    models: ?[]const []const u8 = null,
     /// The start agent (M3b R9), and the skip and note lines of the agents (R5).
     chosen: ?subagent.Chosen = null,
     agent_lines: []const []const u8 = &.{},
@@ -81,5 +83,8 @@ pub const Load = struct {
         const recorded = if (l.conv) |c| c.recorded_model else "";
         const recorded_agent = if (l.conv) |c| c.recorded_agent else "";
         l.model = try a.dupe(u8, subagent.startModel(&rt.agents, o.model, o.agent, recorded_agent, recorded, rt.cfg.default_agent, rt.cfg.model orelse o.env.get("CX_MODEL")) orelse "");
+        // ML R3: last, so the session, the skills and the agents are ready first: on macOS a
+        // provider's credential check may run `security`. Once per run; the UI loop never checks.
+        l.models = try runtime.model_list.catalog(a, rt);
     }
 };

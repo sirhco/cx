@@ -144,3 +144,18 @@ test "C1 R10: docs/agents.md states the start order of the model" {
     defer gpa.free(doc);
     try std.testing.expect(std.mem.indexOf(u8, doc, "The order for the first model is `--model`; the model of the agent that `--agent` chose; the session's model; the model of the session's agent or of `default_agent`; `model` in config; then `CX_MODEL`.") != null);
 }
+
+test "ML R7: docs/ui.md and docs/providers.md say what /model lists" {
+    const gpa = std.testing.allocator;
+    for ([_][2][]const u8{
+        .{ "docs/ui.md", "It is the same list as the editor's (`cx acp`)." },
+        .{ "docs/ui.md", "cx makes it once while it starts, so a provider you sign in to elsewhere appears after a restart." },
+        .{ "docs/providers.md", "`/model` in the terminal and the editor's model picker (`cx acp`) list the same models:" },
+        .{ "docs/providers.md", "In the terminal, cx makes the list once while it starts, so a provider you sign in to elsewhere appears after a restart." },
+    }) |c| {
+        const doc = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, c[0], gpa, .limited(1 << 20));
+        defer gpa.free(doc);
+        errdefer std.debug.print("{s} does not say: {s}\n", .{ c[0], c[1] });
+        try std.testing.expect(std.mem.indexOf(u8, doc, c[1]) != null);
+    }
+}

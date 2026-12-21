@@ -914,8 +914,9 @@ test "R24, R27: what is typed right behind /model chooses nothing, and behind /c
     try t.send("first\r");
     try t.see("One.");
     try idle(t);
-    try t.send("/model\ropus\r\r");
-    try t.see("Model  opus");
+    // ML R4: no provider has a credential here, so `fake/m` is the one model listed.
+    try t.send("/model\rfake\r\r");
+    try t.see("Model  fake");
     try settle();
     try t.see("❯ ");
     try t.send("\x1b");
@@ -1088,5 +1089,24 @@ test "R29: an unknown session ends cx, a missing key does not" {
     try t.see("anthropic/claude-sonnet-5-5 · build · ask");
     try t.send("go\r");
     try t.see("ANTHROPIC_API_KEY, run `cx auth login");
+    try quit(t);
+}
+
+test "ML R3, R4: /model lists the current model, then the config's models, and no provider without a credential" {
+    const p = try H.Project.init("{\"text\":\"Finished.\"}\n");
+    defer p.deinit();
+    try p.env.put("CX_CONFIG_CONTENT", "{\"model\":\"fake/m\",\"provider\":{\"fake\":{\"models\":[\"extra\"]}}}");
+    const t = try open(p, &.{});
+    defer t.deinit();
+    try t.send("/model\r");
+    try t.see("Model  type to filter");
+    try t.see("❯ fake/m");
+    try t.see("  fake/extra  from config");
+    const all = try t.all();
+    defer gpa.free(all);
+    try expect(std.mem.indexOf(u8, all, "❯ fake/m").? < std.mem.indexOf(u8, all, "fake/extra  from config").?);
+    try t.count("anthropic/", 0);
+    try t.send("\x1b");
+    try t.gone("fake/extra");
     try quit(t);
 }

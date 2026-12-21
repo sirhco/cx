@@ -394,6 +394,7 @@ pub const Ui = struct {
         ui.app.mode = rt.permissions.getMode();
         // R7: before anything that was typed is sent.
         if (rt.hooks.hasProject() and rt.trust_answer == null) try ui.app.askTrust(rt.hooks.project, rt.hooks.servers, rt.hooks.lsp_lines);
+        ui.app.catalog = l.models;
         try ui.app.loaded(l.model, ui.now());
         ui.startWalk();
     }
