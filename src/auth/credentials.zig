@@ -115,6 +115,7 @@ pub fn storeErrorMessage(err: anyerror) ?[]const u8 {
         error.AuthFileTooLarge => "the credential file ~/.cx/auth.json is larger than 1 MiB",
         error.FileLocksUnsupported => "the file system that holds ~/.cx does not support file locks, which cx needs to change credentials safely; set CX_HOME to a directory on one that does",
         error.EntropyUnavailable => "the system random source is unavailable",
+        error.NotRegularFile => "~/.cx/auth.lock is not a regular file; remove it",
         else => null,
     };
 }
@@ -684,4 +685,8 @@ test "available and knownSecrets: what is held, from the environment, the store 
             if (std.mem.eql(u8, v, want)) break;
         } else return error.NotCollected;
     }
+}
+
+test "C1 R17: a lock that is not a regular file is named" {
+    try std.testing.expectEqualStrings("~/.cx/auth.lock is not a regular file; remove it", storeErrorMessage(error.NotRegularFile).?);
 }

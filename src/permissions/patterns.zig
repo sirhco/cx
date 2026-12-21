@@ -67,6 +67,14 @@ fn ofRead(r: types.Rule, x: Target.Read, at: Places) Match {
     const m = ofPath(r, x.path, at);
     if (m != .no) return m;
     const tail = x.tail orelse return .no;
+    if (tailMayMatch(pattern, x, tail, at)) return .maybe;
+    // C1 R16: the real spelling of an absolute pattern, too.
+    if (r.real_pattern) |real| if (tailMayMatch(real, x, tail, at)) return .maybe;
+    return .no;
+}
+
+/// Whether a path below `x`'s folder that fits `tail` may match `pattern`.
+fn tailMayMatch(pattern: []const u8, x: Target.Read, tail: []const u8, at: Places) bool {
     const home = std.mem.startsWith(u8, pattern, "~/");
     const whole = pattern[0] == '/';
     const body = std.mem.trim(u8, if (home) pattern[2..] else pattern, "/");
@@ -81,9 +89,9 @@ fn ofRead(r: types.Rule, x: Target.Read, at: Places) Match {
             .body = body,
             .anchored = whole or home or std.mem.indexOfScalar(u8, body, '/') != null,
             .only_folders = pattern[pattern.len - 1] == '/',
-        })) return .maybe;
+        })) return true;
     };
-    return .no;
+    return false;
 }
 
 fn ofSubject(r_: types.Rule, t: Target, at: Places) Match {
@@ -129,14 +137,22 @@ fn ofPath(r: types.Rule, p: Target.Path, at: Places) Match {
     const allow = r.action == .allow;
     if (allow and p.guarded and (r.pattern == null or hasGlob(r.pattern.?))) return .no;
     const pattern = r.pattern orelse return .yes;
-    const a = onePath(pattern, p.given, at, p, allow);
-    const b = onePath(pattern, p.real, at, p, allow);
+    // C1 R16: either form of the pattern, for the given and for the real path.
+    const a = either(onePath(pattern, p.given, at, p, allow), if (r.real_pattern) |s| onePath(s, p.given, at, p, allow) else .no);
+    const b = either(onePath(pattern, p.real, at, p, allow), if (r.real_pattern) |s| onePath(s, p.real, at, p, allow) else .no);
     if (allow) return yes(a == .yes and b == .yes);
     if (a == .yes or b == .yes) return .yes;
     if (a == .maybe or b == .maybe) return .maybe;
     // The real path may be in the folder that the pattern is about.
     const unknown = if (pattern[0] == '/') false else if (std.mem.startsWith(u8, pattern, "~/")) at.home_unknown else at.root_unknown;
     return if (unknown) .maybe else .no;
+}
+
+/// The stronger answer: yes over maybe over no.
+fn either(x: Match, y: Match) Match {
+    if (x == .yes or y == .yes) return .yes;
+    if (x == .maybe or y == .maybe) return .maybe;
+    return .no;
 }
 
 /// Whether `pattern` can be compared with what `tool` touches.
@@ -558,4 +574,33 @@ fn subcommandWord(w: []const u8) bool {
     if (w.len == 0 or !std.ascii.isAlphabetic(w[0])) return false;
     for (w) |c| if (!std.ascii.isAlphanumeric(c) and std.mem.indexOfScalar(u8, "-_:", c) == null) return false;
     return true;
+}
+
+test "C1 R16: a rule's second form matches the real spelling of its folder" {
+    const at: Places = .{ .root = "/p", .real_root = "/p", .home = "/h" };
+    const edit = struct {
+        fn of(given: []const u8, real: []const u8) Target {
+            return .{ .text = given, .subject = .{ .edit = .{ .given = given, .real = real, .inside = false } } };
+        }
+    }.of;
+    const expectEqual = std.testing.expectEqual;
+    for ([_]types.Decision{ .deny, .ask }) |action| {
+        const r: types.Rule = .{ .tool = .edit, .pattern = "/l/x", .real_pattern = "/r/x", .action = action };
+        try expectEqual(Match.yes, rule(r, edit("/r/x", "/r/x"), at));
+        try expectEqual(Match.yes, rule(r, edit("/l/x", "/r/x"), at));
+        try expectEqual(Match.no, rule(r, edit("/r/y", "/r/y"), at));
+        // One form only: the real spelling is not covered.
+        try expectEqual(Match.no, rule(.{ .tool = .edit, .pattern = "/l/x", .action = action }, edit("/r/x", "/r/x"), at));
+    }
+    const allow: types.Rule = .{ .tool = .edit, .pattern = "/l/*", .real_pattern = "/r/*", .action = .allow };
+    try expectEqual(Match.yes, rule(allow, edit("/r/y", "/r/y"), at));
+    try expectEqual(Match.yes, rule(allow, edit("/l/y", "/r/y"), at));
+    // The given and the real path must each fit one of the forms.
+    try expectEqual(Match.no, rule(allow, edit("/l/y", "/q/y"), at));
+    try expectEqual(Match.no, rule(allow, edit("/q/y", "/r/y"), at));
+    try expectEqual(Match.no, rule(.{ .tool = .edit, .pattern = "/l/*", .action = .allow }, edit("/l/y", "/r/y"), at));
+    // A command's read with a glob tail (`cat /r/*`) meets the second form too.
+    const read: Target.Read = .{ .path = .{ .given = "/r", .real = "/r", .inside = false }, .tail = "*" };
+    try expectEqual(Match.maybe, ofRead(.{ .tool = .read, .pattern = "/l/x", .real_pattern = "/r/x", .action = .deny }, read, at));
+    try expectEqual(Match.no, ofRead(.{ .tool = .read, .pattern = "/l/x", .action = .deny }, read, at));
 }

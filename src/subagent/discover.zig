@@ -6,6 +6,7 @@ const std = @import("std");
 const shared = @import("../shared/shared.zig");
 const config = @import("../config/config.zig");
 const gateway = @import("../gateway/gateway.zig");
+const permissions = @import("../permissions/permissions.zig");
 const defs = @import("defs.zig");
 const frontmatter = @import("frontmatter.zig");
 const Agent = defs.Agent;
@@ -91,6 +92,8 @@ pub fn find(gpa: std.mem.Allocator, io: std.Io, home: []const u8, root: []const 
     try f.folder(try std.fs.path.join(a, &.{ root, ".claude", "agents" }), ".claude/agents", real_root);
     if (f.left_out > 0) try f.note("more than 200 agent files; {d} left out", .{f.left_out});
     try f.checkModels();
+    // C1 R16: an agent's absolute patterns also match the real spelling of their folder.
+    for (f.agents.items) |*x| x.rules = try permissions.resolveRules(a, io, x.rules);
     set.agents = f.agents.items;
     set.skipped = f.skipped.items;
     set.notes = f.notes.items;
@@ -572,4 +575,22 @@ test "C1 R10: the start model: --model, --agent's, the session's, the agent in e
         .{ .flag = null, .given = null, .rec_agent = "", .rec_model = "", .default = null, .fallback = "fake/cfg", .want = "fake/cfg" },
         .{ .flag = null, .given = null, .rec_agent = "", .rec_model = "", .default = null, .fallback = null, .want = null },
     }) |c| try expectOptStr(c.want, startModel(&set, c.flag, c.given, c.rec_agent, c.rec_model, c.default, c.fallback));
+}
+
+test "C1 R16: an agent's absolute rule pattern gets the real spelling of its folder" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    const a = f.arena.allocator();
+    try f.write("real/x", "");
+    try f.tmp.dir.symLink(test_io, "real", "link", .{});
+    const link_x = try std.fs.path.join(a, &.{ f.base, "link", "x" });
+    const real_x = try std.fs.path.join(a, &.{ f.base, "real", "x" });
+    try f.write("repo/.cx/agents/rev.md", try std.fmt.allocPrint(a, "---\ndescription: Reviews\npermissions: [{{\"tool\":\"edit\",\"pattern\":\"{s}\",\"action\":\"deny\"}}]\n---\n", .{link_x}));
+    const cfg: config.Config = .{};
+    var set = try f.find_(.{}, &cfg);
+    defer set.deinit();
+    const rules = set.get("rev").?.rules;
+    try std.testing.expectEqual(@as(usize, 1), rules.len);
+    try std.testing.expectEqualStrings(link_x, rules[0].pattern.?);
+    try std.testing.expectEqualStrings(real_x, rules[0].real_pattern.?);
 }

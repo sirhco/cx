@@ -655,6 +655,8 @@ pub const Ui = struct {
         const now_ms = std.Io.Timestamp.now(ui.o.io, .real).toMilliseconds();
         hooks_mod.trust.store(arena.allocator(), ui.o.io, rt.home, rt.permissions.places.real_root, &rt.hooks.print, yes, now_ms) catch |e| {
             if (e == error.Canceled) return e;
+            // C1 R17: name the file when it is the problem.
+            if (hooks_mod.trust.storeErrorText(e)) |text| return ui.app.noteFmt("{s} until cx ends, but the answer could not be stored: {s}", .{ what, text }, .{ .fg = .red });
             return ui.app.noteFmt("{s} until cx ends, but the answer could not be stored: {t}", .{ what, e }, .{ .fg = .red });
         };
         try ui.app.note(what, .{ .fg = .gray });

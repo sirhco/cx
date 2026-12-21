@@ -365,3 +365,27 @@ test "M3b R7: an agent's rules where only rules are read" {
     try std.testing.expect(p.asksAboutReading());
     try std.testing.expect(!(Policy{ .places = at }).asksAboutReading());
 }
+
+test "C1 R16: an agent's deny rule on a symlinked folder denies an edit of the real file" {
+    const io = std.testing.io;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "real");
+    try tmp.dir.writeFile(io, .{ .sub_path = "real/x", .data = "" });
+    try tmp.dir.symLink(io, "real", "link", .{});
+    const base = try tmp.dir.realPathFileAlloc(io, ".", a);
+    const rules = [_]types.Rule{.{ .tool = .edit, .pattern = try std.fs.path.join(a, &.{ base, "link", "x" }), .action = .deny }};
+    const resolved = try @import("resolve.zig").resolveRules(a, io, &rules);
+    const real_x = try std.fs.path.join(a, &.{ base, "real", "x" });
+    const t: Target = .{ .text = real_x, .subject = .{ .edit = .{ .given = real_x, .real = real_x, .inside = true } } };
+    const agents = [_]AgentRules{.{ .agent = "rev", .rules = resolved }};
+    const v = decide(.{ .mode = .full_access, .agent_rules = &agents, .places = .{ .root = base, .real_root = base, .home = null } }, &.{t});
+    try std.testing.expectEqual(Decision.deny, v.decision);
+    try std.testing.expect(v.why == .agent_rule);
+    // Unresolved, the rule does not see the real spelling.
+    const plain = [_]AgentRules{.{ .agent = "rev", .rules = &rules }};
+    try std.testing.expectEqual(Decision.allow, decide(.{ .mode = .full_access, .agent_rules = &plain, .places = .{ .root = base, .real_root = base, .home = null } }, &.{t}).decision);
+}

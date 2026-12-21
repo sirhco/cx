@@ -120,7 +120,8 @@ pub const Store = struct {
         if (!std.unicode.utf8ValidateSlice(s.root)) return error.UnusableRoot;
         const cwd = std.Io.Dir.cwd();
         _ = try cwd.createDirPathStatus(s.io, s.home, dir_perm);
-        const lock = try cwd.createFile(s.io, try std.fs.path.join(arena, &.{ s.home, lock_name }), .{ .truncate = false, .permissions = file_perm });
+        // C1 R17: a pipe or a device in its place must not block.
+        const lock = try shared.regular_file.openLock(s.io, try std.fs.path.join(arena, &.{ s.home, lock_name }), file_perm);
         defer lock.close(s.io);
         const began = s.now();
         while (!try lock.tryLock(s.io, .exclusive)) {
@@ -535,4 +536,13 @@ test "fuzz: permission_store" {
             for (got) |x| try std.testing.expect(x != .edits and try fromEntry(toEntry(x).?) != null);
         }
     }.one, .{ .corpus = &.{@import("fuzz_seed").slice("{\"projects\":{\"/r\":[{\"command\":[\"zig\",\"build\"],\"start\":true},{\"read\":\"/data\"},{\"edit\":\"/d\"},{\"site\":\"a.com\"}]}}")} });
+}
+
+test "C1 R17: a pipe in the place of permissions.lock is an error, not a hang" {
+    var t = try TestHome.init();
+    defer t.deinit();
+    const a = t.arena.allocator();
+    try shared.regular_file.makePipe(try std.fs.path.join(a, &.{ t.home, lock_name }));
+    try std.testing.expectError(error.NotRegularFile, t.store("/one").change(a, .{ .add = .{ .site = "a" } }));
+    try std.testing.expectEqualStrings("permissions.json or permissions.lock is not a regular file", errorText(error.NotRegularFile));
 }

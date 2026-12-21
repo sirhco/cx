@@ -1,5 +1,5 @@
-//! Opens files whose name others can choose: what tools and previews read, config files and
-//! instruction files. Only regular ones: opening or reading a named
+//! Opens files whose name others can choose: what tools and previews read, config files,
+//! instruction files and cx's lock files (C1 R17). Only regular ones: opening or reading a named
 //! pipe or a device can block for good, and no cancel ends that everywhere.
 const std = @import("std");
 const File = std.Io.File;
@@ -38,6 +38,37 @@ fn check(st: File.Stat) error{ IsDir, NotRegularFile, SymLinkLoop }!void {
         .sym_link => return error.SymLinkLoop,
         else => return error.NotRegularFile,
     }
+}
+
+/// C1 R17: a lock file in a folder of cx's state: created 0600 (`permissions`) if missing,
+/// never truncated, never followed through a symlink, opened without waiting (a named pipe
+/// opens at once read-only with `O_NONBLOCK`) and only kept when it is a regular file; anything
+/// else, a symlink included, is closed and gives `error.NotRegularFile`. `flock` works on the
+/// read-only descriptor. `path` is absolute.
+pub fn openLock(io: std.Io, path: []const u8, permissions: File.Permissions) !File {
+    // First, as in `open`: opening a device can do something.
+    if (std.Io.Dir.cwd().statFile(io, path, .{ .follow_symlinks = false })) |st| {
+        if (st.kind != .file) return error.NotRegularFile;
+    } else |e| switch (e) {
+        error.Canceled => return e,
+        else => {}, // opening says why more exactly
+    }
+    const fd = std.posix.openat(std.posix.AT.FDCWD, path, .{
+        .ACCMODE = .RDONLY,
+        .CREAT = true,
+        .CLOEXEC = true,
+        .NOCTTY = true,
+        .NONBLOCK = true,
+        .NOFOLLOW = true,
+    }, permissions.toMode()) catch |e| return switch (e) {
+        // `O_NOFOLLOW`: the lock is a symlink.
+        error.SymLinkLoop => error.NotRegularFile,
+        else => e,
+    };
+    const file: File = .{ .handle = fd, .flags = .{ .nonblocking = false } };
+    errdefer file.close(io);
+    if ((try file.stat(io)).kind != .file) return error.NotRegularFile;
+    return file;
 }
 
 /// Like `std.Io.Dir.readFileAlloc`: `error.StreamTooLong` for `limit` bytes or more.
@@ -131,4 +162,33 @@ test "a pipe that takes the place of a file is refused without waiting" {
         try std.testing.expectEqual(File.Kind.file, (try file.stat(io)).kind);
     }
     try std.testing.expect(files > 0);
+}
+
+test "C1 R17: openLock creates a missing lock 0600 and keeps what it holds; a pipe or a symlink is refused at once" {
+    const io = std.testing.io;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const base = try tmp.dir.realPathFileAlloc(io, ".", a);
+    const lock = try std.fs.path.join(a, &.{ base, "x.lock" });
+    const perm: File.Permissions = .fromMode(0o600);
+    {
+        const f = try openLock(io, lock, perm);
+        defer f.close(io);
+        try std.testing.expectEqual(@as(std.posix.mode_t, 0o600), (try f.stat(io)).permissions.toMode() & 0o777);
+        // flock works on the read-only descriptor.
+        try std.testing.expect(try f.tryLock(io, .exclusive));
+    }
+    try tmp.dir.writeFile(io, .{ .sub_path = "x.lock", .data = "kept" });
+    (try openLock(io, lock, perm)).close(io);
+    try std.testing.expectEqualStrings("kept", try tmp.dir.readFileAlloc(io, "x.lock", a, .limited(10)));
+    const pipe = try std.fs.path.join(a, &.{ base, "pipe" });
+    try makePipe(pipe);
+    const began = std.Io.Timestamp.now(io, .awake).toMilliseconds();
+    try std.testing.expectError(error.NotRegularFile, openLock(io, pipe, perm));
+    try std.testing.expect(std.Io.Timestamp.now(io, .awake).toMilliseconds() - began < 100);
+    try tmp.dir.symLink(io, "x.lock", "to_lock", .{});
+    try std.testing.expectError(error.NotRegularFile, openLock(io, try std.fs.path.join(a, &.{ base, "to_lock" }), perm));
 }

@@ -83,7 +83,8 @@ pub fn store(a: std.mem.Allocator, io: std.Io, home: []const u8, root: []const u
     if (!std.unicode.utf8ValidateSlice(root)) return error.UnusableRoot;
     const cwd = std.Io.Dir.cwd();
     _ = try cwd.createDirPathStatus(io, home, dir_perm);
-    const lock = try cwd.createFile(io, try std.fs.path.join(a, &.{ home, lock_name }), .{ .truncate = false, .permissions = file_perm });
+    // C1 R17: a pipe or a device in its place must not block.
+    const lock = try shared.regular_file.openLock(io, try std.fs.path.join(a, &.{ home, lock_name }), file_perm);
     defer lock.close(io);
     const began = nowMs(io);
     while (!try lock.tryLock(io, .exclusive)) {
@@ -109,6 +110,15 @@ pub fn store(a: std.mem.Allocator, io: std.Io, home: []const u8, root: []const u
         data = try encode(a, f);
     }
     try write(a, io, home, data);
+}
+
+/// C1 R17: the text for an error of `store` that is about a file of cx's state; null for the
+/// rest, which are shown by name.
+pub fn storeErrorText(e: anyerror) ?[]const u8 {
+    return switch (e) {
+        error.NotRegularFile => lock_name ++ " is not a regular file",
+        else => null,
+    };
 }
 
 /// Removes the entry with the oldest `at`, but never `keep`'s. Returns about how many bytes of
@@ -327,6 +337,15 @@ test "R6: a lock that another cx holds is waited for, but not for long" {
     try std.testing.expect(waited >= 950);
     try std.testing.expect(waited < 3000);
     try std.testing.expectError(error.FileNotFound, t.tmp.dir.access(io, file_name, .{}));
+}
+
+test "C1 R17: a pipe in the place of trusted.lock is an error, not a hang, and its text names it" {
+    var t = try TestHome.init();
+    defer t.deinit();
+    try shared.regular_file.makePipe(try std.fs.path.join(t.arena.allocator(), &.{ t.home, lock_name }));
+    try std.testing.expectError(error.NotRegularFile, t.put("/one", &print_a, true, 1));
+    try std.testing.expectEqualStrings("trusted.lock is not a regular file", storeErrorText(error.NotRegularFile).?);
+    try std.testing.expectEqual(null, storeErrorText(error.StoreBusy));
 }
 
 test "R6: a root that is not UTF-8 is not stored" {

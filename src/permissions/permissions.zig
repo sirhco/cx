@@ -8,6 +8,8 @@ pub const git_repo = @import("git_repo.zig");
 pub const patterns = @import("patterns.zig");
 pub const read_only = @import("read_only.zig");
 pub const suggest = @import("suggest.zig");
+pub const resolve = @import("resolve.zig");
+pub const resolveRules = resolve.resolveRules;
 pub const State = @import("state.zig").State;
 pub const Scope = @import("state.zig").Scope;
 pub const storeErrorText = @import("store.zig").errorText;
@@ -28,4 +30,5 @@ test {
     _ = @import("globs.zig");
     _ = @import("logic_test.zig");
     _ = @import("permissions_fuzz.zig");
+    _ = @import("resolve.zig");
 }

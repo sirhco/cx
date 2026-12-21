@@ -160,7 +160,12 @@ pub const Store = struct {
         _ = try cwd.createDirPathStatus(self.io, self.home, dir_perm);
         var buf: [std.fs.max_path_bytes]u8 = undefined;
         const path = std.fmt.bufPrint(&buf, "{s}/" ++ lock_name, .{self.home}) catch return error.NameTooLong;
-        return .{ .io = self.io, .file = try cwd.createFile(self.io, path, .{ .truncate = false, .lock = .exclusive, .permissions = file_perm }) };
+        // C1 R17: a pipe or a device in its place must not block; the wait for the lock can
+        // still be cancelled.
+        const file = try shared.regular_file.openLock(self.io, path, file_perm);
+        errdefer file.close(self.io);
+        try file.lock(self.io, .exclusive);
+        return .{ .io = self.io, .file = file };
     }
 
     /// Fails where a later `put` would, so that nobody signs in for a credential that cannot
@@ -370,6 +375,22 @@ test "waiting for the lock can be cancelled" {
     released = true;
     // Nothing was written, and the cancelled wait holds no lock.
     try std.testing.expect(!try st.remove("p"));
+}
+
+test "C1 R17: a pipe in the place of auth.lock is an error, not a hang" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(home);
+    const lock_path = try std.fs.path.join(gpa, &.{ home, lock_name });
+    defer gpa.free(lock_path);
+    try shared.regular_file.makePipe(lock_path);
+    var env = try testEnv(gpa);
+    defer env.deinit();
+    var st = Store.init(gpa, io, &env, home);
+    try std.testing.expectError(error.NotRegularFile, st.put("p", .{ .api_key = "k" }));
 }
 
 test "encrypted envelope round-trips and rejects tampering" {

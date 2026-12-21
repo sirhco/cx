@@ -135,11 +135,14 @@ pub const Runtime = struct {
         errdefer gpa.free(home);
         var parena = std.heap.ArenaAllocator.init(gpa);
         errdefer parena.deinit();
+        // C1 R16: copies in the permissions arena, with the real spelling of absolute patterns.
+        const user_rules = try permissions.resolveRules(parena.allocator(), io, loaded.user_rules);
+        const project_rules = try permissions.resolveRules(parena.allocator(), io, loaded.project_rules);
         var state: permissions.State = .init(gpa, io, .{
             // `config.load` has checked it.
             .mode = if (loaded.value.permission_mode) |m| permissions.Mode.parse(m) orelse .ask else .ask,
-            .user_rules = loaded.user_rules,
-            .project_rules = loaded.project_rules,
+            .user_rules = user_rules,
+            .project_rules = project_rules,
             .places = try tools.targets.places(parena.allocator(), io, env, root),
             .home = home,
         });
@@ -888,4 +891,35 @@ test "M4a R20, R26: the runtime's diagnoser reaches the manager; shutdownServers
     // leaves room for a loaded machine.
     try std.testing.expect(std.Io.Timestamp.now(io, .awake).toMilliseconds() - t0 < 3000);
     try std.testing.expectError(error.ProcessNotFound, std.posix.kill(-pid, @fromBackingInt(@intCast(0))));
+}
+
+test "C1 R16: the user's and the project's absolute rule patterns get the real spelling of their folder" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    for ([_][]const u8{ "repo/.git", "home", "real" }) |d| try tmp.dir.createDirPath(io, d);
+    try tmp.dir.writeFile(io, .{ .sub_path = "real/x", .data = "" });
+    try tmp.dir.symLink(io, "real", "link", .{});
+    const base = try tmp.dir.realPathFileAlloc(io, ".", a);
+    const root = try std.fs.path.join(a, &.{ base, "repo" });
+    const home = try std.fs.path.join(a, &.{ base, "home" });
+    const link_x = try std.fs.path.join(a, &.{ base, "link", "x" });
+    const real_x = try std.fs.path.join(a, &.{ base, "real", "x" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "home/config.jsonc", .data = try std.fmt.allocPrint(a, "{{\"permissions\":[{{\"tool\":\"read\",\"pattern\":\"{s}\",\"action\":\"deny\"}}]}}", .{link_x}) });
+    try tmp.dir.writeFile(io, .{ .sub_path = "repo/cx.jsonc", .data = try std.fmt.allocPrint(a, "{{\"permissions\":[{{\"tool\":\"edit\",\"pattern\":\"{s}\",\"action\":\"ask\"}}]}}", .{link_x}) });
+    var env: std.process.Environ.Map = .init(gpa);
+    defer env.deinit();
+    try env.put("CX_HOME", home);
+    try env.put("CX_NO_KEYCHAIN", "1");
+    var warn: std.Io.Writer.Allocating = .init(a);
+    const rt = try Runtime.initWith(gpa, io, &env, root, &warn.writer);
+    defer rt.deinit();
+    try std.testing.expectEqual(@as(usize, 1), rt.permissions.user_rules.len);
+    try std.testing.expectEqualStrings(link_x, rt.permissions.user_rules[0].pattern.?);
+    try std.testing.expectEqualStrings(real_x, rt.permissions.user_rules[0].real_pattern.?);
+    try std.testing.expectEqualStrings(real_x, rt.permissions.project_rules[0].real_pattern.?);
 }
