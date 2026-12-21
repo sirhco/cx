@@ -3,13 +3,21 @@
 const std = @import("std");
 const gateway = @import("../gateway/gateway.zig");
 const Runtime = @import("runtime.zig").Runtime;
+const config = @import("../config/config.zig");
 
-/// The built-in models of providers with a credential, in table order, then every
-/// `provider.<id>.models` entry of the config as `<id>/<model>`; each once. A credential check
-/// may read the Keychain (a `security` process on macOS), so each provider is checked once per
-/// call: callers call this once and reuse the list, and never on the UI loop. Reads only the
-/// runtime's config and gateway. In `a`, which should be an arena: nothing is freed one by one.
+/// ML R1, R10: `builtCatalog`, with Copilot's own list in place of the built-in `copilot/` rows
+/// once `rt.copilotList()` is ready (`withCopilot`). In `a`.
 pub fn catalog(a: std.mem.Allocator, rt: *Runtime) error{ OutOfMemory, Canceled }![]const []const u8 {
+    const cat = try builtCatalog(a, rt);
+    return switch (rt.copilotList()) {
+        .ready => |fetched| try withCopilot(a, cat, fetched, try configRefs(a, &rt.cfg)),
+        .none, .pending, .failed => cat,
+    };
+}
+
+/// ML R1: the built-in models of providers with a credential, in table order, then
+/// `configRefs`, each once. In `a`.
+fn builtCatalog(a: std.mem.Allocator, rt: *Runtime) error{ OutOfMemory, Canceled }![]const []const u8 {
     var out: std.ArrayList([]const u8) = .empty;
     var checked: std.StringHashMapUnmanaged(bool) = .empty;
     for (gateway.models.table) |m| {
@@ -18,7 +26,15 @@ pub fn catalog(a: std.mem.Allocator, rt: *Runtime) error{ OutOfMemory, Canceled 
         if (!got.found_existing) got.value_ptr.* = try gateway.secrets.hasCredential(&rt.gw, ref);
         if (got.value_ptr.*) try appendNew(a, &out, ref);
     }
-    var it = rt.cfg.provider.map.iterator();
+    for (try configRefs(a, &rt.cfg)) |ref| try appendNew(a, &out, ref);
+    return out.items;
+}
+
+/// ML R1, R10: `<id>/<model>` for each model a `provider.<id>.models` entry of `cfg` lists, in
+/// config order, each once. Reads only `cfg`: no I/O, no credential check. In `a`.
+pub fn configRefs(a: std.mem.Allocator, cfg: *const config.Config) error{OutOfMemory}![]const []const u8 {
+    var out: std.ArrayList([]const u8) = .empty;
+    var it = cfg.provider.map.iterator();
     while (it.next()) |e| for (e.value_ptr.models orelse &.{}) |m| {
         try appendNew(a, &out, try std.fmt.allocPrint(a, "{s}/{s}", .{ e.key_ptr.*, m }));
     };
@@ -31,6 +47,42 @@ pub fn withCurrent(a: std.mem.Allocator, current: []const u8, cat: []const []con
     try out.append(a, current);
     for (cat) |m| try appendNew(a, &out, m);
     return out.items;
+}
+
+/// ML R10: rebuilt from three parts, each ref once: the built-in rows of `cat` (from
+/// `builtCatalog` or `App.catalog`) other than `copilot/` ones, in order; `copilot/<id>` for each
+/// `fetched` entry, in Copilot's order, where the first built-in `copilot/` row was (after the
+/// last built-in row when there is none); then `cfg_refs` (`configRefs`). So a config ref stays
+/// even when it names a built-in Copilot model Copilot did not list; one equal to a fetched ref
+/// stays at the fetched place, and one equal to a kept built-in row at that row. In `a`.
+pub fn withCopilot(a: std.mem.Allocator, cat: []const []const u8, fetched: []const gateway.copilot_models.Entry, cfg_refs: []const []const u8) error{OutOfMemory}![]const []const u8 {
+    var out: std.ArrayList([]const u8) = .empty;
+    var placed = false;
+    for (cat) |ref| {
+        const m = builtinRow(ref) orelse continue;
+        if (std.mem.eql(u8, m.provider, "copilot")) {
+            if (!placed) try appendFetched(a, &out, fetched);
+            placed = true;
+            continue;
+        }
+        try appendNew(a, &out, ref);
+    }
+    if (!placed) try appendFetched(a, &out, fetched);
+    for (cfg_refs) |ref| try appendNew(a, &out, ref);
+    return out.items;
+}
+
+/// The row of the built-in table that `ref` names.
+fn builtinRow(ref: []const u8) ?gateway.models.Model {
+    const r = gateway.models.splitRef(ref) catch return null;
+    for (gateway.models.table) |m| {
+        if (std.mem.eql(u8, m.provider, r.provider) and std.mem.eql(u8, m.id, r.model)) return m;
+    }
+    return null;
+}
+
+fn appendFetched(a: std.mem.Allocator, out: *std.ArrayList([]const u8), fetched: []const gateway.copilot_models.Entry) error{OutOfMemory}!void {
+    for (fetched) |e| try appendNew(a, out, try std.fmt.allocPrint(a, "copilot/{s}", .{e.id}));
 }
 
 fn appendNew(a: std.mem.Allocator, out: *std.ArrayList([]const u8), ref: []const u8) error{OutOfMemory}!void {
@@ -84,5 +136,41 @@ test "ML R1: withCurrent puts the current model first and lists each model once"
         const got = try withCurrent(a, current, &cat);
         try T.expectEqual(want.len, got.len);
         for (want, got) |w, g| try T.expectEqualStrings(w, g);
+    }
+}
+
+test "ML R10: withCopilot puts Copilot's rows where its first built-in row was, drops the other built-in ones, keeps config refs" {
+    var arena = std.heap.ArenaAllocator.init(T.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const fetched = [_]gateway.copilot_models.Entry{
+        .{ .id = "o9-copilot-only", .context_window = null },
+        .{ .id = "gpt-4.1", .context_window = 64_000 },
+    };
+    const Case = struct { cat: []const []const u8, cfg: []const []const u8, want: []const []const u8 };
+    for ([_]Case{
+        // Built-ins of another provider, Copilot's built-ins, then config refs: one equal to a
+        // fetched id (it stays at the fetched place), one Copilot does not list.
+        .{
+            .cat = &.{ "anthropic/claude-opus-5-5", "copilot/claude-sonnet-5", "copilot/gpt-4.1", "copilot/gpt-5-mini", "fake/m", "copilot/o9-copilot-only", "copilot/mine" },
+            .cfg = &.{ "fake/m", "copilot/o9-copilot-only", "copilot/mine" },
+            .want = &.{ "anthropic/claude-opus-5-5", "copilot/o9-copilot-only", "copilot/gpt-4.1", "fake/m", "copilot/mine" },
+        },
+        // R10 "config entries still follow": a config ref that is a built-in Copilot id Copilot
+        // did not list stays, after the fetched rows (`builtCatalog` had it at its built-in place).
+        .{
+            .cat = &.{ "anthropic/claude-opus-5-5", "copilot/claude-sonnet-5", "copilot/gpt-4.1", "copilot/gpt-5-mini", "fake/m" },
+            .cfg = &.{ "fake/m", "copilot/gpt-5-mini" },
+            .want = &.{ "anthropic/claude-opus-5-5", "copilot/o9-copilot-only", "copilot/gpt-4.1", "fake/m", "copilot/gpt-5-mini" },
+        },
+        // No built-in Copilot row: after the last built-in row.
+        .{ .cat = &.{ "anthropic/claude-opus-5-5", "fake/m" }, .cfg = &.{"fake/m"}, .want = &.{ "anthropic/claude-opus-5-5", "copilot/o9-copilot-only", "copilot/gpt-4.1", "fake/m" } },
+        // No built-in row at all: first.
+        .{ .cat = &.{"fake/m"}, .cfg = &.{"fake/m"}, .want = &.{ "copilot/o9-copilot-only", "copilot/gpt-4.1", "fake/m" } },
+        .{ .cat = &.{}, .cfg = &.{}, .want = &.{ "copilot/o9-copilot-only", "copilot/gpt-4.1" } },
+    }) |c| {
+        const got = try withCopilot(a, c.cat, &fetched, c.cfg);
+        try T.expectEqual(c.want.len, got.len);
+        for (c.want, got) |w, g| try T.expectEqualStrings(w, g);
     }
 }

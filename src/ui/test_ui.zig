@@ -2,6 +2,7 @@
 const std = @import("std");
 const app_mod = @import("app.zig");
 const bridge = @import("bridge.zig");
+const copilot_list_ui = @import("copilot_list_ui.zig");
 const keys = @import("keys.zig");
 const run = @import("run.zig");
 const session = @import("../session/session.zig");
@@ -126,6 +127,8 @@ pub const TestUi = struct {
         cont: bool = false,
         /// A session with this recorded model is made in the project before loading (C1 R10).
         session_model: ?[]const u8 = null,
+        /// ML R11: the Copilot list's deadline, set before loading ends starts the list.
+        copilot_deadline_ms: ?u32 = null,
         /// More environment variables, put before loading (ML R14).
         env: []const [2][]const u8 = &.{},
     };
@@ -172,11 +175,16 @@ pub const TestUi = struct {
         errdefer _ = t.leave();
         t.ui.load.tty = &t.ui.tty;
         run.Load.task(&t.ui.load);
+        if (extra.copilot_deadline_ms) |ms| if (t.ui.load.rt) |rt| {
+            rt.copilot.deadline_ms = ms;
+        };
         try t.ui.finishLoading();
         // A request or turn left behind on a busy machine would make `leave` end the test program.
         t.ui.rt.?.gw.abandon_grace_ms = 60_000;
         t.ui.turn_grace_ms = 60_000;
         t.ui.walk_grace_ms = 60_000;
+        // The same for the Copilot list's request (ML R12): `leave` would end the test program.
+        t.ui.rt.?.copilot.stop_wait_ms = 60_000;
         return t;
     }
 
@@ -220,6 +228,19 @@ pub const TestUi = struct {
             try std.testing.io.sleep(.fromMilliseconds(5), .awake);
         }
         return error.TurnNeverEnded;
+    }
+
+    /// ML R10, R11: waits (at most `ms`) until the Copilot list is no longer pending, then lets
+    /// the UI look at it, as the loop would.
+    pub fn waitCopilotList(t: *TestUi, ms: i64) !void {
+        const io = std.testing.io;
+        const rt = t.ui.rt.?;
+        const until = std.Io.Timestamp.now(io, .awake).toMilliseconds() + ms;
+        while (rt.copilotList() == .pending) {
+            if (std.Io.Timestamp.now(io, .awake).toMilliseconds() >= until) return error.CopilotListPending;
+            try io.sleep(.fromMilliseconds(5), .awake);
+        }
+        try copilot_list_ui.pollCopilotList(&t.ui);
     }
 };
 

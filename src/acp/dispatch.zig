@@ -842,6 +842,7 @@ const Live = struct {
         l.err = .init(gpa);
         l.x = try gpa.create(Server);
         l.x.init(gpa, T.io, &l.env, &l.out.writer, &l.err.writer, .{ .version = "1" });
+        l.x.sessions.copilot_stop_wait_ms = 60_000; // as `Home.init` in sessions.zig
         try l.x.handleLine("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":1}}");
     }
     fn deinit(l: *Live) void {

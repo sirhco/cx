@@ -150,6 +150,11 @@ pub const Sessions = struct {
     sweeps: u32 = 0,
     /// Test only: called inside each `catalog` sweep, so a test can see what is held then.
     on_sweep: ?*const fn (*Sessions) void = null,
+    /// Test only: `rt.copilot.stop_wait_ms` for each project's runtime (ML R12). The ACP test
+    /// homes raise it, as `TestUi` does: on a loaded machine the Copilot task may not have
+    /// finished its credential check within 250 ms of `Project.close`, which would then leave
+    /// the project (`leaked()`) and the testing allocator would report it.
+    copilot_stop_wait_ms: ?u32 = null,
 
     pub fn init(o: Options) Sessions {
         return .{ .o = o };
@@ -304,6 +309,10 @@ pub const Sessions = struct {
         }
         try rt.startMcp();
         mcpEvents(rt, x.o.diag);
+        // ML R8: once the runtime has started. No I/O here, so the server mutex may be held;
+        // `catalog` reads the result at the next sweep.
+        if (x.copilot_stop_wait_ms) |ms| rt.copilot.stop_wait_ms = ms;
+        rt.startCopilotList(null);
         try rt.findAgents();
         var lines = std.heap.ArenaAllocator.init(gpa);
         defer lines.deinit();
@@ -516,6 +525,7 @@ const Home = struct {
         try h.env.put("PATH", "/usr/bin:/bin");
         h.diag = .init(io, &h.err.writer);
         h.s = .init(.{ .gpa = T.allocator, .io = io, .env = &h.env, .diag = &h.diag, .model = o.model, .mode = o.mode });
+        h.s.copilot_stop_wait_ms = 60_000;
     }
     fn deinit(h: *Home) void {
         h.s.deinit();
@@ -863,4 +873,31 @@ test "ML R14: --model vertex/<m> gives a new session google-cloud/<m>" {
     defer arena.deinit();
     const s = try h.s.create(try h.dir(arena.allocator(), "p0"));
     try T.expectEqualStrings("google-cloud/gemini-2.5-pro", s.model);
+}
+
+test "ML R8, R10: a project's runtime asks Copilot once; the next sweep lists Copilot's models" {
+    var arena = std.heap.ArenaAllocator.init(T.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const cl = runtime.copilot_list;
+    const copilot = try cl.TestServer.start(T.allocator, T.io, try cl.response(a, "200 OK", cl.test_reply_body), false);
+    defer copilot.deinit();
+    var h: Home = undefined;
+    try h.init(try copilot.config(a), .{});
+    defer h.deinit();
+    try h.tmp.dir.writeFile(T.io, .{ .sub_path = "home/.cx/auth.json", .data = cl.test_auth_json });
+    const s = try h.s.create(try h.dir(a, "p0"));
+    for (0..2000) |_| {
+        if (s.rt().copilotList() != .pending) break;
+        try T.io.sleep(.fromMilliseconds(5), .awake);
+    }
+    try T.expect(s.rt().copilotList() == .ready);
+    const list = try h.s.models(a, s);
+    var fetched_only = false;
+    for (list) |m| {
+        try T.expect(!std.mem.eql(u8, m, "copilot/claude-sonnet-5"));
+        if (std.mem.eql(u8, m, "copilot/o9-copilot-only")) fetched_only = true;
+    }
+    try T.expect(fetched_only);
+    try T.expectEqual(@as(u32, 1), copilot.requests.load(.acquire));
 }

@@ -106,9 +106,11 @@ pub const no_models_text = "no models: sign in with cx auth login <provider>, or
 
 /// ML R4: `current` first (unless null or empty), then `catalog` (`App.catalog`) without it.
 /// The detail is the context window for a model of the built-in table, `from config` for one
-/// that only config can have put in `catalog`, and none for a current model in neither. With
-/// a null `catalog` (an `App` that never loaded, in tests) every model of the table.
-pub fn modelItems(arena: std.mem.Allocator, current: ?[]const u8, catalog: ?[]const []const u8) ![]const picker.Item {
+/// that only config can have put in `catalog`, and none for a current model in neither. ML R10:
+/// for a model in `fetched` (Copilot's own list, `App.copilot`), Copilot's context window, else
+/// the table's, else `from Copilot`. With a null `catalog` (an `App` that never loaded, in
+/// tests) every model of the table.
+pub fn modelItems(arena: std.mem.Allocator, current: ?[]const u8, catalog: ?[]const []const u8, fetched: []const gateway.copilot_models.Entry) ![]const picker.Item {
     const cat = catalog orelse {
         const out = try arena.alloc(picker.Item, gateway.models.table.len);
         for (gateway.models.table, out) |m, *o| o.* = .{
@@ -120,7 +122,7 @@ pub fn modelItems(arena: std.mem.Allocator, current: ?[]const u8, catalog: ?[]co
     const c = current orelse "";
     const refs = if (c.len > 0) try runtime.model_list.withCurrent(arena, c, cat) else cat;
     const out = try arena.alloc(picker.Item, refs.len);
-    for (refs, out) |ref, *o| o.* = .{ .label = ref, .detail = try detailOf(arena, ref, cat) };
+    for (refs, out) |ref, *o| o.* = .{ .label = ref, .detail = try detailOf(arena, ref, cat, fetched) };
     return out;
 }
 
@@ -137,11 +139,25 @@ fn tableModel(ref: []const u8) ?gateway.models.Model {
     return null;
 }
 
-/// ML R4: `"<n> context"`, `from config`, or empty.
-fn detailOf(arena: std.mem.Allocator, ref: []const u8, cat: []const []const u8) ![]const u8 {
+/// ML R4, R10: `"<n> context"`, `from config`, `from Copilot`, or empty. A fetched entry wins
+/// over config.
+fn detailOf(arena: std.mem.Allocator, ref: []const u8, cat: []const []const u8, fetched: []const gateway.copilot_models.Entry) ![]const u8 {
+    if (fetchedEntry(ref, fetched)) |e| {
+        if (e.context_window) |n| return std.fmt.allocPrint(arena, "{s} context", .{try footer.tokens(arena, n)});
+        if (tableModel(ref)) |m| return contextDetail(arena, m);
+        return "from Copilot";
+    }
     if (tableModel(ref)) |m| return contextDetail(arena, m);
     for (cat) |x| if (std.mem.eql(u8, x, ref)) return "from config";
     return "";
+}
+
+/// ML R10: the entry of Copilot's list that `ref` (`copilot/<id>`) names.
+fn fetchedEntry(ref: []const u8, fetched: []const gateway.copilot_models.Entry) ?gateway.copilot_models.Entry {
+    const prefix = "copilot/";
+    if (!std.mem.startsWith(u8, ref, prefix)) return null;
+    for (fetched) |e| if (std.mem.eql(u8, e.id, ref[prefix.len..])) return e;
+    return null;
 }
 
 /// `now_ms` is wall clock time, as in the summaries.
@@ -193,7 +209,7 @@ test "R27: /cost per model and in total; ages of sessions" {
     try std.testing.expect(std.mem.indexOf(u8, t, " and a part without a price\n") != null);
     for ([_]i64{ -5, 61_000, 7_300_000, 90_000_000, 200_000_000 }, [_][]const u8{ "just now", "1 min ago", "2 h ago", "1 day ago", "2 days ago" }) |ms, want| try std.testing.expectEqualStrings(want, try age(a, ms));
     // An `App` that never loaded has no list: every model of the table (ML R4).
-    try std.testing.expect((try modelItems(a, null, null)).len == gateway.models.table.len);
+    try std.testing.expect((try modelItems(a, null, null, &.{})).len == gateway.models.table.len);
 }
 
 // What the app does with them.
@@ -821,7 +837,7 @@ test "ML R4: /model's items: the current model first, then the list without it; 
     defer arena_state.deinit();
     const a = arena_state.allocator();
     const cat = [_][]const u8{ "anthropic/claude-sonnet-5-5", "fake/m", "fake/x" };
-    const items = try modelItems(a, "fake/m", &cat);
+    const items = try modelItems(a, "fake/m", &cat, &.{});
     const labels = [_][]const u8{ "fake/m", "anthropic/claude-sonnet-5-5", "fake/x" };
     const details = [_][]const u8{ "from config", "1.0M context", "from config" };
     try std.testing.expectEqual(labels.len, items.len);
@@ -830,13 +846,13 @@ test "ML R4: /model's items: the current model first, then the list without it; 
         try std.testing.expectEqualStrings(d, it.detail);
     }
     // A current model in neither the table nor the list has no detail.
-    const other = try modelItems(a, "zz/q", &cat);
+    const other = try modelItems(a, "zz/q", &cat, &.{});
     try std.testing.expectEqual(@as(usize, 4), other.len);
     try std.testing.expectEqualStrings("zz/q", other[0].label);
     try std.testing.expectEqualStrings("", other[0].detail);
     // No current model: the list as it is.
     for ([_]?[]const u8{ null, "" }) |none| {
-        const plain = try modelItems(a, none, &cat);
+        const plain = try modelItems(a, none, &cat, &.{});
         try std.testing.expectEqual(cat.len, plain.len);
         for (plain, cat) |it, c| try std.testing.expectEqualStrings(c, it.label);
     }
@@ -895,4 +911,25 @@ test "ML R14: CX_MODEL=vertex/<m>, and a session that recorded vertex/<m>, start
     defer t.deinit();
     try expect(t.ui.conv != null);
     try std.testing.expectEqualStrings("google-cloud/x", t.ui.app.model.?);
+}
+
+test "ML R10: a model Copilot listed shows Copilot's context, else the table's, else from Copilot; config gives way" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const cat = [_][]const u8{ "copilot/gpt-4.1", "copilot/gpt-5-mini", "copilot/o9-copilot-only", "fake/x" };
+    const fetched = [_]gateway.copilot_models.Entry{
+        .{ .id = "gpt-4.1", .context_window = 64_000 },
+        .{ .id = "gpt-5-mini", .context_window = null },
+        .{ .id = "o9-copilot-only", .context_window = null },
+    };
+    const items = try modelItems(a, null, &cat, &fetched);
+    // `copilot/o9-copilot-only` is in the list but not in the table: without `fetched` it would
+    // show `from config`.
+    const details = [_][]const u8{ "64.0k context", "128.0k context", "from Copilot", "from config" };
+    try std.testing.expectEqual(cat.len, items.len);
+    for (items, cat, details) |it, l, d| {
+        try std.testing.expectEqualStrings(l, it.label);
+        try std.testing.expectEqualStrings(d, it.detail);
+    }
 }

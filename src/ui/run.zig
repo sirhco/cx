@@ -14,6 +14,7 @@ const subagent = @import("../subagent/subagent.zig");
 const agent_commands = @import("agent_commands.zig");
 const app_mod = @import("app.zig");
 const bridge = @import("bridge.zig");
+const copilot_list_ui = @import("copilot_list_ui.zig");
 const extension_commands = @import("extension_commands.zig");
 const mcp_commands = @import("mcp_commands.zig");
 const keys = @import("keys.zig");
@@ -117,6 +118,8 @@ pub const Ui = struct {
     load: Load,
     loading: ?std.Io.Future(void) = null,
     loaded: bool = false,
+    /// ML R10, R11: what the UI did with Copilot's model list.
+    copilot: copilot_list_ui.State = .{},
 
     /// Both set once loaded.
     rt: ?*runtime.Runtime = null,
@@ -211,6 +214,8 @@ pub const Ui = struct {
                 typed = true;
             }
             if (!ui.loaded and ui.load.done.load(.acquire)) try ui.finishLoading();
+            // ML R10, R11: reads the list's state under its lock; no I/O.
+            if (ui.loaded) try copilot_list_ui.pollCopilotList(ui);
             if (ui.bridge != null) {
                 const ran = ui.turn != null;
                 try ui.drain();
@@ -396,6 +401,9 @@ pub const Ui = struct {
         if (rt.hooks.hasProject() and rt.trust_answer == null) try ui.app.askTrust(rt.hooks.project, rt.hooks.servers, rt.hooks.lsp_lines);
         ui.app.catalog = l.models;
         try ui.app.loaded(l.model, ui.now());
+        // ML R8: once loading is done; it does no I/O here. Then a first look (R10, R11).
+        copilot_list_ui.startCopilotList(ui);
+        try copilot_list_ui.pollCopilotList(ui);
         ui.startWalk();
     }
 
@@ -991,6 +999,7 @@ pub const Ui = struct {
 
         if (ui.bridge) |*b| b.deinit();
         ui.app.deinit();
+        copilot_list_ui.deinit(ui);
         if (ui.files) |*f| f.deinit();
         ui.live.deinit();
         ui.frame_arena.deinit();

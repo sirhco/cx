@@ -215,3 +215,23 @@ test "ML R12: a request that ignores cancel is left behind: shutdownServers retu
     // A front end would end the process here. The deferred `stuck_release.set` lets the fetch
     // end first, so that `deinit`, which waits for both tasks with no bound, returns.
 }
+
+test "ML R10: model_list.catalog takes Copilot's list in once it is ready" {
+    var arena = std.heap.ArenaAllocator.init(T.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const server = try TestServer.start(T.allocator, T.io, try copilot_list.response(a, "200 OK", copilot_list.test_reply_body), false);
+    defer server.deinit();
+    const r = try Rig.init(try server.config(a), true);
+    defer r.deinit();
+    // Before: the built-in Copilot rows (only Copilot has a credential here).
+    const before = try runtime.model_list.catalog(a, r.rt);
+    try T.expect(before.len > 2);
+    try T.expectEqualStrings("copilot/claude-sonnet-5", before[0]);
+    r.rt.startCopilotList(null);
+    try T.expect((try settle(r.rt, 5000)) == .ready);
+    const got = try runtime.model_list.catalog(a, r.rt);
+    try T.expectEqual(@as(usize, 2), got.len);
+    try T.expectEqualStrings("copilot/gpt-4.1", got[0]);
+    try T.expectEqualStrings("copilot/o9-copilot-only", got[1]);
+}

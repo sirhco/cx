@@ -196,6 +196,9 @@ pub const App = struct {
 
     /// Null while loading; owned.
     model: ?[]u8 = null,
+    /// ML R10: Copilot's own model list once it is in, for the details of `/model`; borrowed from
+    /// the runtime, which outlives the `App`.
+    copilot: []const gateway.copilot_models.Entry = &.{},
     /// Null while loading.
     mode: ?permissions.Mode = null,
     /// The primary agent of the next turn (M3b R9); borrowed from the runtime; empty while loading.
@@ -541,7 +544,7 @@ pub const App = struct {
             } else {
                 // ML R4, R6: the current model, then the load task's list; with nothing to list,
                 // what to do instead. R5's "cx is still loading" comes first, above.
-                const items = try commands.modelItems(a, app.model, app.catalog);
+                const items = try commands.modelItems(a, app.model, app.catalog, app.copilot);
                 if (items.len == 0) return app.say(commands.no_models_text, now);
                 const p = try picker.Picker.init(app.gpa, "Model", items);
                 app.list = .{ .picker = p, .of = .models };

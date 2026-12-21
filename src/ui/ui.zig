@@ -41,4 +41,5 @@ test {
     _ = @import("agent_commands.zig");
     _ = @import("agent_test.zig");
     _ = @import("title_test.zig");
+    _ = @import("copilot_list_test.zig");
 }

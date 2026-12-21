@@ -62,6 +62,29 @@ pub const Picker = struct {
         p.* = undefined;
     }
 
+    /// ML R10: the label of the chosen row; null when nothing matches.
+    pub fn selectedLabel(p: *const Picker) ?[]const u8 {
+        if (p.selected >= p.matches.items.len) return null;
+        return p.items[p.matches.items[p.selected]].label;
+    }
+
+    /// ML R10: the filter becomes `text` (as `filter` holds it: already stripped), cut at
+    /// `max_filter_bytes`, and the items are ranked again; the best match is chosen.
+    pub fn setFilter(p: *Picker, text: []const u8) !void {
+        p.filter.clearRetainingCapacity();
+        try p.filter.appendSlice(p.gpa, text[0..@min(text.len, max_filter_bytes)]);
+        try p.update();
+    }
+
+    /// ML R10: chooses the matching row labelled `label`, else the first one.
+    pub fn selectLabel(p: *Picker, label: []const u8) void {
+        for (p.matches.items, 0..) |m, i| if (std.mem.eql(u8, p.items[m].label, label)) {
+            p.selected = i;
+            return;
+        };
+        p.selected = 0;
+    }
+
     pub fn key(p: *Picker, k: keys.Key) !Outcome {
         if (!p.filters) switch (k.code) {
             .up, .down, .enter, .esc => {},
@@ -387,4 +410,18 @@ test "C1 R13: a title wider than the window wraps, and the list keeps the other 
     const one = try p.rows(a, 40, 1);
     try std.testing.expectEqual(@as(usize, 1), one.len);
     try std.testing.expect(std.mem.startsWith(u8, try rowText(a, one[0]), "Trust this project's"));
+}
+
+test "ML R10: setFilter ranks again; selectLabel finds a row by its label, else takes the first" {
+    var p = try Picker.init(std.testing.allocator, "Model", &.{ .{ .label = "a/one" }, .{ .label = "b/two" }, .{ .label = "c/three" } });
+    defer p.deinit();
+    try p.setFilter("t");
+    try std.testing.expectEqualStrings("t", p.filter.items);
+    try std.testing.expectEqual(@as(usize, 2), p.matches.items.len); // b/two and c/three
+    p.selectLabel("c/three");
+    try std.testing.expectEqualStrings("c/three", p.selectedLabel().?);
+    p.selectLabel("a/one"); // filtered out
+    try std.testing.expectEqual(@as(usize, 0), p.selected);
+    try p.setFilter("zzz");
+    try std.testing.expectEqual(@as(?[]const u8, null), p.selectedLabel());
 }
