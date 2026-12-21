@@ -63,6 +63,8 @@ Ctrl-C ends the turn at once even then, but the process can take longer to exit:
 
 Which models work depends on your Copilot plan and its policies.
 
+cx asks GitHub which models your account can use. In the terminal it asks once loading is done; in an editor, once the project's runtime has started. It sends one `GET https://api.githubcopilot.com/models` per run (to `provider.copilot.baseURL` when you set one), in the background, with your Copilot sign-in, and only when you are signed in. Nothing waits for it: you can send a message before it answers. When it answers, `/model` and the editor's model list show those models in GitHub's order, in place of cx's built-in `copilot/` rows, with the context window GitHub reports. The models you list under `provider.copilot.models` still follow. cx keeps only chat models that the model picker and your policies enable, at most 512. If the request fails, takes more than 10 seconds, or lists no models, the built-in rows stay, and the terminal prints one dim line: `could not get your Copilot model list (<reason>); /model shows cx's built-in Copilot models`. The reason is `HTTP <status>`, `timed out`, `no models`, `reply too large` (over 1 MiB) or an error name. A model that GitHub lists and cx's table does not still gets at most 8,192 output tokens, as any model outside the table.
+
 ## When a sign-in fails
 
 | Message | What to do |

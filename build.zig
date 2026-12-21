@@ -150,6 +150,10 @@ pub fn build(b: *std.Build) void {
     const smoke_step = b.step("smoke", "Live provider round-trips (opt-in via CX_SMOKE_*)");
     if (fileExists(b, "tests/smoke_root.zig")) {
         const smoke_mod = b.createModule(.{ .root_source_file = b.path("tests/smoke_root.zig"), .target = target, .optimize = optimize });
+        // ML: the Copilot model-list check compares against cx's built-in rows. `model_table.zig`
+        // imports nothing, so it can be a module of its own here (`models.zig` cannot: it
+        // imports `../shared/shared.zig`).
+        smoke_mod.addImport("cx_models", b.createModule(.{ .root_source_file = b.path("src/gateway/model_table.zig"), .target = target, .optimize = optimize }));
         const run_smoke = b.addRunArtifact(b.addTest(.{ .root_module = smoke_mod }));
         run_smoke.step.dependOn(b.getInstallStep());
         run_smoke.has_side_effects = true;

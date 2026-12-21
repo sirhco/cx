@@ -73,6 +73,17 @@ CX_HOME=${CX_SMOKE_HOME:?} CX_NO_KEYCHAIN=1 zig-out/bin/cx ask --yes --model cop
 
 `$CX_SMOKE_HOME/auth.json` holds the tokens unencrypted (mode 0600). The sessions of these tests stay there too. Delete the directory when you are done; that does not revoke the tokens, which you do on the providers' sites (see [ChatGPT](providers.md#chatgpt) and [Copilot](providers.md#copilot)). `CX_SMOKE_HOME` must be an absolute path. Without one these tests fail instead of being skipped.
 
+### Copilot's model list
+
+`CX_SMOKE_COPILOT=1` also runs `smoke: copilot model list (ML R7)`. It starts `cx acp` on the same home, with `{"model":"copilot/gpt-4.1"}` in `CX_CONFIG_CONTENT`, and sends `initialize`. Then it sends `session/new` once a second, for at most 15 seconds, until the Copilot rows of the editor's model list differ from cx's built-in `copilot/` rows, in which models they are or in their order. That shows that cx read GitHub's answer to `GET https://api.githubcopilot.com/models`, so the field names cx reads are still GitHub's. It fails when no answer is taken in within 15 seconds, and also when GitHub's list is exactly cx's table, which is unlikely.
+
+If it fails, open the terminal UI on the same home. When the list could not be read, a dim line says why:
+
+```sh
+CX_HOME=${CX_SMOKE_HOME:?} CX_NO_KEYCHAIN=1 zig-out/bin/cx --model copilot/gpt-4.1
+```
+
+
 ## Google Cloud (Vertex AI)
 
 Needs `GOOGLE_CLOUD_PROJECT` in the environment. `GOOGLE_CLOUD_LOCATION` is optional. The test uses `us`, the US multi-region, when it is not set; cx itself defaults to `global`, so set it to `us` when you rerun the command by hand. Not every region serves this model.

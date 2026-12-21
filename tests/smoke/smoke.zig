@@ -107,3 +107,138 @@ test "smoke: custom openai-compatible" {
     var mbuf: [256]u8 = undefined;
     try smoke("CX_SMOKE_CUSTOM", try std.fmt.bufPrint(&mbuf, "smoke/{s}", .{model}), cfg);
 }
+
+const cx_models = @import("cx_models");
+
+/// `cx acp` over pipes: lines out, JSON lines in.
+const Lines = struct {
+    child: *std.process.Child,
+    a: std.mem.Allocator,
+    buf: std.ArrayList(u8) = .empty,
+
+    fn send(l: *Lines, line: []const u8) !void {
+        try l.child.stdin.?.writeStreamingAll(std.testing.io, line);
+        try l.child.stdin.?.writeStreamingAll(std.testing.io, "\n");
+    }
+
+    /// The response to `id`; notifications and cx's own requests are skipped.
+    fn response(l: *Lines, id: i64, timeout_ms: i64) !std.json.ObjectMap {
+        const io = std.testing.io;
+        const deadline = std.Io.Timestamp.now(io, .awake).toMilliseconds() + timeout_ms;
+        while (true) {
+            if (std.mem.indexOfScalar(u8, l.buf.items, '\n')) |nl| {
+                const line = try l.a.dupe(u8, l.buf.items[0..nl]);
+                const rest = l.buf.items.len - nl - 1;
+                std.mem.copyForwards(u8, l.buf.items[0..rest], l.buf.items[nl + 1 ..]);
+                l.buf.shrinkRetainingCapacity(rest);
+                const v = std.json.parseFromSliceLeaky(std.json.Value, l.a, line, .{}) catch return error.NotJson;
+                if (v != .object) return error.NotJson;
+                if (v.object.get("method") != null) continue;
+                const got = v.object.get("id") orelse continue;
+                if (got == .integer and got.integer == id) return v.object;
+                continue;
+            }
+            const left = deadline - std.Io.Timestamp.now(io, .awake).toMilliseconds();
+            if (left <= 0) return error.Timeout;
+            var fds = [_]std.posix.pollfd{.{ .fd = l.child.stdout.?.handle, .events = std.posix.POLL.IN, .revents = 0 }};
+            if (try std.posix.poll(&fds, @intCast(left)) == 0) return error.Timeout;
+            var chunk: [65536]u8 = undefined;
+            const n = try std.posix.read(l.child.stdout.?.handle, &chunk);
+            if (n == 0) return error.EndOfStream;
+            try l.buf.appendSlice(l.a, chunk[0..n]);
+        }
+    }
+};
+
+/// cx's built-in `copilot/` rows in table order, without `current`.
+fn builtinCopilot(a: std.mem.Allocator, current: []const u8) ![]const []const u8 {
+    var out: std.ArrayList([]const u8) = .empty;
+    for (cx_models.table) |m| {
+        if (!std.mem.eql(u8, m.provider, "copilot")) continue;
+        const ref = try std.fmt.allocPrint(a, "copilot/{s}", .{m.id});
+        if (!std.mem.eql(u8, ref, current)) try out.append(a, ref);
+    }
+    return out.items;
+}
+
+/// The model option's values of a `session/new` response; null for an error response.
+fn modelValues(a: std.mem.Allocator, r: std.json.ObjectMap) !?[]const []const u8 {
+    const result = r.get("result") orelse return null;
+    if (result != .object) return null;
+    const opts = result.object.get("configOptions") orelse return null;
+    for (opts.array.items) |o| {
+        if (!std.mem.eql(u8, o.object.get("id").?.string, "model")) continue;
+        var out: std.ArrayList([]const u8) = .empty;
+        for (o.object.get("options").?.array.items) |c| try out.append(a, c.object.get("value").?.string);
+        return out.items;
+    }
+    return null;
+}
+
+/// The `copilot/` rows after the first value, which is the current model.
+fn copilotRows(a: std.mem.Allocator, values: []const []const u8) ![]const []const u8 {
+    var out: std.ArrayList([]const u8) = .empty;
+    if (values.len == 0) return out.items;
+    for (values[1..]) |v| if (std.mem.startsWith(u8, v, "copilot/")) try out.append(a, v);
+    return out.items;
+}
+
+fn sameList(x: []const []const u8, y: []const []const u8) bool {
+    if (x.len != y.len) return false;
+    for (x, y) |p, q| if (!std.mem.eql(u8, p, q)) return false;
+    return true;
+}
+
+// ML (Live): the editor's model list takes in GitHub's reply to `GET /models`, which confirms
+// the field names cx reads. It fails only if the reply never comes in 15 s, or if GitHub's list
+// is exactly cx's table (docs/smoke.md says so).
+test "smoke: copilot model list (ML R7)" {
+    const env_flag = std.testing.environ.getPosix("CX_SMOKE_COPILOT") orelse return error.SkipZigTest;
+    if (!std.mem.eql(u8, env_flag, "1")) return error.SkipZigTest;
+    const home = std.testing.environ.getPosix("CX_SMOKE_HOME") orelse "";
+    if (!std.fs.path.isAbsolute(home)) {
+        std.debug.print("smoke copilot model list: set CX_SMOKE_HOME to an absolute path; see docs/smoke.md\n", .{});
+        return error.SmokeNotConfigured;
+    }
+    const current = "copilot/gpt-4.1";
+    const p = try H.Project.initLive("{\"model\":\"" ++ current ++ "\"}");
+    defer p.deinit();
+    try p.env.put("CX_HOME", home);
+    const a = p.arena.allocator();
+    const io = p.io;
+    var child = try std.process.spawn(io, .{
+        .argv = &.{ p.bin, "acp" },
+        .cwd = .{ .path = p.repo },
+        .environ_map = &p.env,
+        .stdin = .pipe,
+        .stdout = .pipe,
+        .stderr = .ignore,
+    });
+    defer {
+        if (child.stdin) |f| {
+            f.close(io);
+            child.stdin = null;
+        }
+        H.stopBounded(&child, 5_000);
+    }
+    var lines: Lines = .{ .child = &child, .a = a };
+    try lines.send("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":1,\"clientCapabilities\":{}}}");
+    _ = try lines.response(1, 20_000);
+    const builtin = try builtinCopilot(a, current);
+    const params = try std.fmt.allocPrint(a, "{{\"cwd\":{f},\"mcpServers\":[]}}", .{std.json.fmt(p.repo, .{})});
+    const t0 = std.Io.Timestamp.now(io, .awake).toMilliseconds();
+    var id: i64 = 2;
+    while (true) : (id += 1) {
+        try lines.send(try std.fmt.allocPrint(a, "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"method\":\"session/new\",\"params\":{s}}}", .{ id, params }));
+        const values = (try modelValues(a, try lines.response(id, 20_000))) orelse {
+            std.debug.print("smoke copilot model list: session/new failed (output withheld)\n", .{});
+            return error.SmokeFailed;
+        };
+        if (!sameList(try copilotRows(a, values), builtin)) return;
+        if (std.Io.Timestamp.now(io, .awake).toMilliseconds() - t0 >= 15_000) {
+            std.debug.print("smoke copilot model list: after 15 s the editor's list still has cx's built-in Copilot rows; see docs/smoke.md\n", .{});
+            return error.SmokeFailed;
+        }
+        try io.sleep(.fromSeconds(1), .awake);
+    }
+}

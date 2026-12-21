@@ -51,6 +51,8 @@ In the lists, type to filter, and choose with the arrow keys and Enter or Tab. E
 
 `/model`, `/agent`, `/compact`, `/clear` and `/resume` do not work while a turn runs. `/clear`, and choosing a session with `/resume`, stop background jobs and end the approvals of the session. The mode stays. Files that the model has read count as not read, so it must read them again before it can change them. Text that you typed and did not send is kept: in the composer, or with the Up key.
 
+With a Copilot sign-in, the `/model` list changes once GitHub has said which Copilot models your account can use. A list that is open then is rebuilt in place and keeps what you typed. If GitHub does not answer, a dim line says why, and the list keeps cx's built-in Copilot models. See [Providers](providers.md#copilot).
+
 Costs are estimates from list prices that are part of cx. Models without a price, and subscriptions, show tokens only.
 
 ## Project hooks
