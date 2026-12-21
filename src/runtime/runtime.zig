@@ -25,6 +25,9 @@ pub const TurnRig = @import("turn_rig.zig").TurnRig;
 pub const TurnParts = @import("turn_rig.zig").Parts;
 /// ML R1: the model list of `/model` and of the editor's model picker.
 pub const model_list = @import("model_list.zig");
+/// ML R8–R12: Copilot's own model list, fetched once per runtime in the background.
+pub const copilot_list = @import("copilot_list.zig");
+pub const CopilotView = copilot_list.View;
 /// What `/mcp` shows of a server (M3a R28), and its state.
 pub const McpView = mcp.manager.View;
 pub const McpState = mcp.manager.State;
@@ -98,6 +101,8 @@ pub const Runtime = struct {
     secrets_mutex: std.Io.Mutex = .init,
     secrets_arena: ?std.heap.ArenaAllocator = null,
     secrets_list: []const []const u8 = &.{},
+    /// ML R8–R12: Copilot's model list. `startCopilotList` starts it; `shutdownServers` stops it.
+    copilot: copilot_list.CopilotList,
 
     comptime {
         // For the parent turn and each child that runs at once (M3b R35): background shell jobs
@@ -205,6 +210,7 @@ pub const Runtime = struct {
             .lsp = lsp.Manager.init(gpa, io, env, listed, hook_lists.runs_project, .{}),
             .agents = .builtinsOnly(gpa),
             .secrets_wiping = .init(gpa),
+            .copilot = .init(gpa, io),
         };
         rt.creds = auth.Credentials.init(gpa, io, env, home, &rt.cfg, &rt.net);
         rt.gw = gateway.Gateway.init(gpa, io, env, &rt.cfg, &rt.net, &rt.creds);
@@ -272,8 +278,13 @@ pub const Runtime = struct {
 
     /// M4a R20: the language servers end on a task of their own while the MCP servers end, so
     /// ending cx takes no longer than MCP's bound (M3a R17). The front ends call this where they
-    /// called `mcp.shutdown()`.
+    /// called `mcp.shutdown()`. ML R12: first the Copilot list's wake goes and its request is
+    /// told to stop; it ends alongside, and is waited for until `copilot.stop_wait_ms` after
+    /// this call at most, else it is marked leaked.
     pub fn shutdownServers(self: *Runtime) void {
+        const until = std.Io.Timestamp.now(self.io, .awake).toMilliseconds() + self.copilot.stop_wait_ms;
+        self.copilot.stopBegin();
+        defer self.copilot.stopEnd(until);
         var f = self.io.concurrent(lsp.Manager.shutdown, .{&self.lsp}) catch {
             self.mcp.shutdown();
             self.lsp.shutdown();
@@ -284,10 +295,24 @@ pub const Runtime = struct {
     }
 
     /// C1 R33: an MCP transport or a language server's client was left to a task or call that
-    /// may still use this runtime. Front ends check it after `shutdownServers` and end the
-    /// process instead of calling `deinit`.
+    /// may still use this runtime; ML R12: or the Copilot list's request. Front ends check it
+    /// after `shutdownServers` and end the process instead of calling `deinit`.
     pub fn leaked(self: *const Runtime) bool {
-        return self.mcp.leaked() or self.lsp.leaked();
+        return self.mcp.leaked() or self.lsp.leaked() or self.copilot.leaks.load(.acquire);
+    }
+
+    /// ML R8: starts this runtime's one Copilot model-list attempt on a task of its own and
+    /// returns at once: no I/O, so the UI loop and ACP's server mutex may call it. Later calls do
+    /// nothing. `wake`, when set, is called when the list is in or failed, until
+    /// `shutdownServers`.
+    pub fn startCopilotList(self: *Runtime, wake: ?mcp.manager.Wake) void {
+        self.copilot.start(&self.gw, wake);
+    }
+
+    /// ML R10, R11: what the attempt has come to, read under the list's lock. A `ready` list and
+    /// a `failed` reason stay valid until `deinit`.
+    pub fn copilotList(self: *Runtime) CopilotView {
+        return self.copilot.view();
     }
 
     /// M3a R12, R13: before the first turn of `conv`, waits until no allowed server is starting
@@ -325,7 +350,10 @@ pub const Runtime = struct {
     /// everything. Close any session first: tools that use it have ended by then.
     pub fn deinit(self: *Runtime) void {
         const gpa = self.gpa;
-        // First: servers use env, net, the gateway (redaction) and the config's lists.
+        // ML R12: first: the Copilot request uses the gateway, its credentials, net and the
+        // config. Waits for both of its tasks with no bound.
+        self.copilot.deinit();
+        // Then: servers use env, net, the gateway (redaction) and the config's lists.
         self.mcp.deinit();
         // The language servers use env and `loaded`'s strings.
         self.lsp.deinit();
@@ -546,6 +574,8 @@ test {
     _ = @import("turn_rig.zig");
     _ = @import("tool_schemas_test.zig");
     _ = @import("model_list.zig");
+    _ = @import("copilot_list.zig");
+    _ = @import("copilot_list_test.zig");
 }
 
 const McpRig = struct {
