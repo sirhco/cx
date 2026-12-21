@@ -8,6 +8,8 @@ const std = @import("std");
 /// R9: the most models kept, and the longest id.
 pub const max_models = 512;
 pub const max_id_bytes = 128;
+/// R9: the deepest `{}`/`[]` nesting read; a real reply is 5 deep. Deeper gives an empty list.
+pub const max_depth = 32;
 
 pub const Entry = struct {
     id: []const u8,
@@ -18,23 +20,19 @@ pub const Entry = struct {
 /// R9: the kept models, in the reply's order, each id once (the first wins), at most
 /// `max_models`. A model is kept when its `id` is valid (`validId`), `capabilities.type` is
 /// `chat` when present, `model_picker_enabled` is not `false` when present, and `policy.state`
-/// is `enabled` when present. Anything that is not an object with a `data` array gives an empty
-/// list. Everything, the parse tree too, is allocated in `a`: pass a scratch arena and copy what
-/// you keep.
+/// is `enabled` when present. Of a key that appears twice in one object, the first counts.
+/// Anything that is not one well-formed object with a `data` array, or that nests deeper than
+/// `max_depth`, gives an empty list. The reply is read as a stream of tokens, never as a tree,
+/// so memory is a small multiple of the input's size at most. Everything is allocated in `a`:
+/// pass a scratch arena and copy what you keep.
 pub fn parse(a: std.mem.Allocator, bytes: []const u8) error{OutOfMemory}![]const Entry {
-    const root = std.json.parseFromSliceLeaky(std.json.Value, a, bytes, .{ .allocate = .alloc_always }) catch |e| {
-        if (e == error.OutOfMemory) return error.OutOfMemory;
-        return &.{};
-    };
-    const data = field(root, "data") orelse return &.{};
-    if (data != .array) return &.{};
+    var s = Scanner.initCompleteInput(a, bytes);
+    defer s.deinit();
     var out: std.ArrayList(Entry) = .empty;
-    for (data.array.items) |m| {
-        if (out.items.len == max_models) break;
-        const e = entry(m) orelse continue;
-        if (has(out.items, e.id)) continue;
-        try out.append(a, e);
-    }
+    readRoot(a, &s, &out) catch |e| switch (e) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.Bad => return &.{},
+    };
     return out.items;
 }
 
@@ -48,28 +46,192 @@ pub fn validId(id: []const u8) bool {
     return true;
 }
 
-/// `v.name` when `v` is an object that has it.
-fn field(v: std.json.Value, name: []const u8) ?std.json.Value {
-    if (v != .object) return null;
-    return v.object.get(name);
+const Scanner = std.json.Scanner;
+
+/// `Bad`: the bytes are not a reply `parse` reads; it gives an empty list.
+const Fail = error{ Bad, OutOfMemory };
+
+fn readRoot(a: std.mem.Allocator, s: *Scanner, out: *std.ArrayList(Entry)) Fail!void {
+    if (try next(s) != .object_begin) return error.Bad;
+    var seen_data = false;
+    while (try key(a, s)) |k| {
+        if (!seen_data and eql(k, "data")) {
+            seen_data = true;
+            try readData(a, s, out);
+        } else try skip(s);
+    }
+    if (try next(s) != .end_of_document) return error.Bad;
 }
 
-fn entry(m: std.json.Value) ?Entry {
-    const id = field(m, "id") orelse return null;
-    if (id != .string or !validId(id.string)) return null;
-    const caps = field(m, "capabilities");
-    if (caps) |c| if (field(c, "type")) |t| {
-        if (t != .string or !std.mem.eql(u8, t.string, "chat")) return null;
-    };
-    if (field(m, "model_picker_enabled")) |p| if (p == .bool and !p.bool) return null;
-    if (field(m, "policy")) |pol| if (field(pol, "state")) |s| {
-        if (s != .string or !std.mem.eql(u8, s.string, "enabled")) return null;
-    };
+fn readData(a: std.mem.Allocator, s: *Scanner, out: *std.ArrayList(Entry)) Fail!void {
+    if (try peek(s) != .array_begin) return error.Bad;
+    _ = try next(s);
+    while (try peek(s) != .array_end) {
+        if (out.items.len == max_models) {
+            try skip(s);
+            continue;
+        }
+        const e = try readModel(a, s) orelse continue;
+        if (has(out.items, e.id)) continue;
+        try out.append(a, .{ .id = try a.dupe(u8, e.id), .context_window = e.context_window });
+    }
+    _ = try next(s);
+}
+
+/// One element of `data`: its entry, or null when a rule drops it. `id` may point into the
+/// input or a scratch copy; `readData` copies the ones it keeps.
+fn readModel(a: std.mem.Allocator, s: *Scanner) Fail!?Entry {
+    if (try peek(s) != .object_begin) {
+        try skip(s);
+        return null;
+    }
+    _ = try next(s);
+    var id: ?[]const u8 = null;
+    var drop = false;
     var context: ?u64 = null;
-    if (caps) |c| if (field(c, "limits")) |l| if (field(l, "max_context_window_tokens")) |n| {
-        if (n == .integer and n.integer > 0) context = @intCast(n.integer);
+    var seen: struct { id: bool = false, caps: bool = false, picker: bool = false, policy: bool = false } = .{};
+    while (try key(a, s)) |k| {
+        if (!seen.id and eql(k, "id")) {
+            seen.id = true;
+            id = try string(a, s);
+        } else if (!seen.caps and eql(k, "capabilities")) {
+            seen.caps = true;
+            try readCapabilities(a, s, &drop, &context);
+        } else if (!seen.picker and eql(k, "model_picker_enabled")) {
+            seen.picker = true;
+            if (try peek(s) == .false) drop = true;
+            try skip(s);
+        } else if (!seen.policy and eql(k, "policy")) {
+            seen.policy = true;
+            try readPolicy(a, s, &drop);
+        } else try skip(s);
+    }
+    const i = id orelse return null;
+    if (drop or !validId(i)) return null;
+    return .{ .id = i, .context_window = context };
+}
+
+/// `capabilities`: `type` must be the string `chat`; `limits.max_context_window_tokens` is
+/// the context window when it is a positive integer that fits an i64.
+fn readCapabilities(a: std.mem.Allocator, s: *Scanner, drop: *bool, context: *?u64) Fail!void {
+    if (try peek(s) != .object_begin) return skip(s);
+    _ = try next(s);
+    var seen_type = false;
+    var seen_limits = false;
+    while (try key(a, s)) |k| {
+        if (!seen_type and eql(k, "type")) {
+            seen_type = true;
+            const t = try string(a, s);
+            if (t == null or !eql(t.?, "chat")) drop.* = true;
+        } else if (!seen_limits and eql(k, "limits")) {
+            seen_limits = true;
+            if (try peek(s) != .object_begin) {
+                try skip(s);
+                continue;
+            }
+            _ = try next(s);
+            var seen_max = false;
+            while (try key(a, s)) |lk| {
+                if (!seen_max and eql(lk, "max_context_window_tokens")) {
+                    seen_max = true;
+                    context.* = try positive(a, s);
+                } else try skip(s);
+            }
+        } else try skip(s);
+    }
+}
+
+/// `policy`: `state` must be the string `enabled`.
+fn readPolicy(a: std.mem.Allocator, s: *Scanner, drop: *bool) Fail!void {
+    if (try peek(s) != .object_begin) return skip(s);
+    _ = try next(s);
+    var seen_state = false;
+    while (try key(a, s)) |k| {
+        if (!seen_state and eql(k, "state")) {
+            seen_state = true;
+            const st = try string(a, s);
+            if (st == null or !eql(st.?, "enabled")) drop.* = true;
+        } else try skip(s);
+    }
+}
+
+/// The next value when it is a string; any other value is skipped and gives null.
+fn string(a: std.mem.Allocator, s: *Scanner) Fail!?[]const u8 {
+    if (try peek(s) != .string) {
+        try skip(s);
+        return null;
+    }
+    return switch (try nextAlloc(a, s)) {
+        .string => |v| v,
+        .allocated_string => |v| v,
+        else => error.Bad,
     };
-    return .{ .id = id.string, .context_window = context };
+}
+
+/// The next value when it is a positive integer that fits an i64; anything else gives null.
+fn positive(a: std.mem.Allocator, s: *Scanner) Fail!?u64 {
+    if (try peek(s) != .number) {
+        try skip(s);
+        return null;
+    }
+    const text = switch (try nextAlloc(a, s)) {
+        .number => |v| v,
+        .allocated_number => |v| v,
+        else => return error.Bad,
+    };
+    if (!std.json.isNumberFormattedLikeAnInteger(text)) return null;
+    const n = std.fmt.parseInt(i64, text, 10) catch return null;
+    return if (n > 0) @intCast(n) else null;
+}
+
+/// The next key of the open object, or null at its end.
+fn key(a: std.mem.Allocator, s: *Scanner) Fail!?[]const u8 {
+    return switch (try nextAlloc(a, s)) {
+        .object_end => null,
+        .string => |v| v,
+        .allocated_string => |v| v,
+        else => error.Bad,
+    };
+}
+
+/// Skips the next value without keeping any of it; nesting past `max_depth` is `Bad`.
+fn skip(s: *Scanner) Fail!void {
+    const height = s.stackHeight();
+    while (true) {
+        switch (try next(s)) {
+            .object_begin, .array_begin => {},
+            .partial_number, .partial_string, .partial_string_escaped_1, .partial_string_escaped_2, .partial_string_escaped_3, .partial_string_escaped_4 => {},
+            .end_of_document => return error.Bad,
+            else => if (s.stackHeight() == height) return,
+        }
+    }
+}
+
+fn next(s: *Scanner) Fail!std.json.Token {
+    const t = s.next() catch |e| return switch (e) {
+        error.OutOfMemory => error.OutOfMemory,
+        else => error.Bad,
+    };
+    if (s.stackHeight() > max_depth) return error.Bad;
+    return t;
+}
+
+/// The next string or number whole, allocated in `a` only when it has escapes.
+fn nextAlloc(a: std.mem.Allocator, s: *Scanner) Fail!std.json.Token {
+    const t = s.nextAllocMax(a, .alloc_if_needed, s.input.len) catch |e| return switch (e) {
+        error.OutOfMemory => error.OutOfMemory,
+        else => error.Bad,
+    };
+    if (s.stackHeight() > max_depth) return error.Bad;
+    return t;
+}
+
+fn peek(s: *Scanner) Fail!std.json.TokenType {
+    return s.peekNextTokenType() catch error.Bad;
+}
+
+fn eql(x: []const u8, y: []const u8) bool {
+    return std.mem.eql(u8, x, y);
 }
 
 fn has(list: []const Entry, id: []const u8) bool {
@@ -175,6 +337,69 @@ test "ML R9: any other shape gives an empty list" {
     const a = arena.allocator();
     for ([_][]const u8{ "", "{", "[]", "42", "\"x\"", "null", "{}", "{\"data\":{}}", "{\"data\":\"x\"}", "{\"data\":[1,\"x\",null,[]]}", "<html>forbidden</html>" }) |bytes| {
         try T.expectEqual(@as(usize, 0), (try parse(a, bytes)).len);
+    }
+}
+
+test "ML R9: a repeated key keeps its first value; escaped keys and ids are read" {
+    var arena = std.heap.ArenaAllocator.init(T.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for ([_][2][]const u8{
+        .{ "{\"data\":[{\"id\":\"m\",\"id\":\"n\"}]}", "m" },
+        .{ "{\"data\":[{\"id\":\"m\"}],\"data\":[{\"id\":\"n\"}]}", "m" },
+        .{ "{\"data\":[{\"id\":\"m\",\"policy\":{\"state\":\"enabled\",\"state\":\"disabled\"}}]}", "m" },
+        .{ "{\"data\":[{\"id\":\"m\",\"capabilities\":{\"type\":\"embeddings\",\"type\":\"chat\"}}]}", "" },
+        .{ "{\"x\":1,\"x\":2,\"\\u0064ata\":[{\"\\u0069d\":\"\\u006d1\"}]}", "m1" },
+        .{ "{\"data\":[{\"id\":\"m\"}]} trailing", "" },
+        .{ "{\"data\":[{\"id\":\"m\"},]}", "" },
+    }) |c| try T.expectEqualStrings(c[1], try ids(a, c[0]));
+}
+
+test "ML R9: nesting deeper than max_depth gives an empty list; a real reply's depth is read" {
+    var arena = std.heap.ArenaAllocator.init(T.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const deep = "{\"data\":[{\"id\":\"m\",\"x\":" ++ @as([max_depth - 3]u8, @splat('[')) ++ @as([max_depth - 3]u8, @splat(']')) ++ "}]}";
+    try T.expectEqualStrings("m", try ids(a, deep));
+    const too_deep = "{\"data\":[{\"id\":\"m\",\"x\":" ++ @as([max_depth - 2]u8, @splat('[')) ++ @as([max_depth - 2]u8, @splat(']')) ++ "}]}";
+    try T.expectEqualStrings("", try ids(a, too_deep));
+}
+
+test "ML R9: 1 MiB of hostile input parses in under 4 MiB" {
+    const input = try T.allocator.alloc(u8, 1 << 20);
+    defer T.allocator.free(input);
+    const budget = try T.allocator.alloc(u8, 4 << 20);
+    defer T.allocator.free(budget);
+
+    @memset(input, '[');
+    {
+        var fixed = std.heap.FixedBufferAllocator.init(budget);
+        var arena = std.heap.ArenaAllocator.init(fixed.allocator());
+        defer arena.deinit();
+        try T.expectEqual(@as(usize, 0), (try parse(arena.allocator(), input)).len);
+    }
+
+    // `{"data":[{"id":"m"},{"id":"m"},…,{"id":"m"}]}`, 1 MiB long.
+    const head = "{\"data\":[";
+    const item = "{\"id\":\"m\"},";
+    const tail = "{\"id\":\"m\"}]}";
+    const n = (input.len - head.len - tail.len) / item.len;
+    var w: usize = 0;
+    @memcpy(input[w..][0..head.len], head);
+    w += head.len;
+    for (0..n) |_| {
+        @memcpy(input[w..][0..item.len], item);
+        w += item.len;
+    }
+    @memcpy(input[w..][0..tail.len], tail);
+    w += tail.len;
+    {
+        var fixed = std.heap.FixedBufferAllocator.init(budget);
+        var arena = std.heap.ArenaAllocator.init(fixed.allocator());
+        defer arena.deinit();
+        const list = try parse(arena.allocator(), input[0..w]);
+        try T.expectEqual(@as(usize, 1), list.len);
+        try T.expectEqualStrings("m", list[0].id);
     }
 }
 
