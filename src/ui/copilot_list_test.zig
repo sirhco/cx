@@ -78,7 +78,7 @@ test "ML R10: a /model list that is open when Copilot's list comes is rebuilt, w
     const a = arena.allocator();
     const server = try cl.TestServer.start(T.allocator, T.io, try cl.response(a, "200 OK", cl.test_reply_body), true);
     defer server.deinit();
-    const t = try TestUi.initExtra("", try server.config(a), &signed_in, .{});
+    const t = try TestUi.initExtra("", try server.config(a), &signed_in, .{ .settle_copilot = false });
     defer t.deinit();
     try t.typed("/model\r", 1);
     try t.typed("4.1", 1);

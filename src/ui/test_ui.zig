@@ -129,6 +129,13 @@ pub const TestUi = struct {
         session_model: ?[]const u8 = null,
         /// ML R11: the Copilot list's deadline, set before loading ends starts the list.
         copilot_deadline_ms: ?u32 = null,
+        /// ML R8: `initExtra` returns once the Copilot list that loading started is no longer
+        /// pending, without the UI looking at it. A task still running into the test would
+        /// allocate alongside it, and with the testing allocator that can lose a cancel: each
+        /// allocation captures a stack trace, and on macOS the unwinder takes a debug-info lock
+        /// with a cancelable wait, which takes a pending cancel when the lock is held by another
+        /// thread and drops the error (Zig 0.17.1). False only for a test that needs it pending.
+        settle_copilot: bool = true,
         /// More environment variables, put before loading (ML R14).
         env: []const [2][]const u8 = &.{},
     };
@@ -185,6 +192,7 @@ pub const TestUi = struct {
         t.ui.walk_grace_ms = 60_000;
         // The same for the Copilot list's request (ML R12): `leave` would end the test program.
         t.ui.rt.?.copilot.stop_wait_ms = 60_000;
+        if (extra.settle_copilot) try t.untilCopilotEnded(5000);
         return t;
     }
 
@@ -241,6 +249,19 @@ pub const TestUi = struct {
             try io.sleep(.fromMilliseconds(5), .awake);
         }
         try copilot_list_ui.pollCopilotList(&t.ui);
+    }
+
+    /// `Extra.settle_copilot`: waits (at most `ms`) until the Copilot list's task, and so its
+    /// request task, has ended (`done`), not only until the list is published.
+    fn untilCopilotEnded(t: *TestUi, ms: i64) !void {
+        const io = std.testing.io;
+        const l = &t.ui.rt.?.copilot;
+        if (!l.started) return;
+        const until = std.Io.Timestamp.now(io, .awake).toMilliseconds() + ms;
+        while (!l.done.isSet()) {
+            if (std.Io.Timestamp.now(io, .awake).toMilliseconds() >= until) return error.CopilotListPending;
+            try io.sleep(.fromMilliseconds(5), .awake);
+        }
     }
 };
 
