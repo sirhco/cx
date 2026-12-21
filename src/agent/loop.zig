@@ -285,9 +285,11 @@ fn runStep(t: *Turn, result: *TurnResult, base_prompt: []const u8, final: bool, 
         return .stop;
     }
 
-    const results = if (cut_off) |why|
-        try fixedResults(t, msg.tool_calls, .failed, try ha.print("not run: the reply was cut off before its end ({s}), so this call may be incomplete; call again, with less in one reply", .{why}))
-    else if (final) final: {
+    const results = if (cut_off) |why| cut: {
+        // C1 R28: the step cap came while the model still calls tools, also in a reply cut off.
+        if (final) result.capped = true;
+        break :cut try fixedResults(t, msg.tool_calls, .failed, try ha.print("not run: the reply was cut off before its end ({s}), so this call may be incomplete; call again, with less in one reply", .{why}));
+    } else if (final) final: {
         // M3b R19: the step cap came while the model still calls tools.
         result.capped = true;
         break :final try fixedResults(t, msg.tool_calls, .denied, final_step_text);
@@ -400,6 +402,8 @@ const Slot = struct {
 /// Decides and runs `calls`, returning one result per call in call order, allocated in
 /// the history arena.
 pub fn runBatch(t: *Turn, calls: []const chat.ToolCall, result: *TurnResult) ![]chat.ToolResult {
+    // C1 R27: a `task` call id is a duplicate only among the calls of this reply.
+    if (t.spawner) |s| s.beginReply();
     var batch_arena = std.heap.ArenaAllocator.init(t.gpa);
     defer batch_arena.deinit();
     const slots = try batch_arena.allocator().alloc(Slot, calls.len);

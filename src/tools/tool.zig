@@ -47,6 +47,9 @@ pub const Spawner = struct {
     /// call. A call whose `run` never happened (the registry refused it first) gives back its
     /// ticket here, so the calls after it do not wait for it forever (R22).
     finishedFn: *const fn (ctx: *anyopaque, call_id: []const u8) void,
+    /// C1 R27: called by `agent.loop.runBatch` once per model reply, before it prepares any of
+    /// that reply's calls. Null: the whole turn counts as one reply.
+    beginReplyFn: ?*const fn (ctx: *anyopaque) void = null,
     /// The agents a call may name (R15); empty: `task` is not offered (R14).
     startable: []const []const u8 = &.{},
 
@@ -61,6 +64,9 @@ pub const Spawner = struct {
     }
     pub fn finished(self: Spawner, call_id: []const u8) void {
         self.finishedFn(self.ctx, call_id);
+    }
+    pub fn beginReply(self: Spawner) void {
+        if (self.beginReplyFn) |f| f(self.ctx);
     }
 };
 

@@ -23,6 +23,9 @@ const FakeSpawner = struct {
     prepared: u32 = 0,
     /// `finished` calls; under `mutex`.
     finished: u32 = 0,
+    /// C1 R27: `beginReply` calls, and the count each `prepare` saw (in prepare order).
+    begun: u32 = 0,
+    begun_at: [8]u32 = undefined,
     nobody: bool = false,
 
     fn of(ctx: *anyopaque) *FakeSpawner {
@@ -36,9 +39,14 @@ const FakeSpawner = struct {
 
     fn prepare(ctx: *anyopaque, arena: std.mem.Allocator, call: chat.ToolCall) error{OutOfMemory}!?[]const u8 {
         const self = of(ctx);
+        if (self.prepared < self.begun_at.len) self.begun_at[self.prepared] = self.begun;
         self.prepared += 1;
         if (std.mem.indexOf(u8, call.args_json, "\"nope\"") != null) return try arena.dupe(u8, "no agent named \"nope\"; available: explore");
         return null;
+    }
+
+    fn beginReply(ctx: *anyopaque) void {
+        of(ctx).begun += 1;
     }
 
     fn run(ctx: *anyopaque, tctx: *tools.Context) anyerror!tools.Output {
@@ -68,7 +76,7 @@ const FakeSpawner = struct {
     }
 
     fn spawner(self: *FakeSpawner, startable: []const []const u8) tools.Spawner {
-        return .{ .ctx = self, .prepareFn = prepare, .runFn = run, .nobodyAnsweredFn = nobodyAnswered, .finishedFn = finish, .startable = startable };
+        return .{ .ctx = self, .prepareFn = prepare, .runFn = run, .nobodyAnsweredFn = nobodyAnswered, .finishedFn = finish, .beginReplyFn = beginReply, .startable = startable };
     }
 };
 
@@ -200,4 +208,37 @@ test "M3b R19: the last step that still calls tools is capped; one that answers 
         const r = try loop.runTurn(h.turn(), "go");
         try std.testing.expect(!r.capped);
     }
+}
+
+test "C1 R27: runBatch begins a reply once, before it prepares that reply's task calls" {
+    const h = try LoopHarness.init(
+        "{\"tool_calls\":[{\"name\":\"task\",\"args\":{\"description\":\"a\",\"prompt\":\"x\",\"agent\":\"explore\"}},{\"name\":\"task\",\"args\":{\"description\":\"b\",\"prompt\":\"y\",\"agent\":\"explore\"}}]}\n" ++
+            "{\"tool_calls\":[{\"name\":\"task\",\"args\":{\"description\":\"c\",\"prompt\":\"z\",\"agent\":\"explore\"}}]}\n" ++
+            "{\"text\":\"done\"}\n",
+        10,
+        &list,
+    );
+    defer h.deinit();
+    var fs: FakeSpawner = .{};
+    const t = h.turn();
+    t.spawner = fs.spawner(explore);
+    const r = try loop.runTurn(t, "go");
+    try std.testing.expectEqual(loop.TurnResult.Status.done, r.status);
+    try std.testing.expectEqual(@as(u32, 2), fs.begun);
+    try std.testing.expectEqual(@as(u32, 3), fs.prepared);
+    // Both calls of the first reply were prepared after the first `beginReply`, the third after
+    // the second.
+    try std.testing.expectEqualSlices(u32, &.{ 1, 1, 2 }, fs.begun_at[0..3]);
+}
+
+test "C1 R28: a final step whose reply is cut off while it calls tools is capped" {
+    const h = try LoopHarness.init("{\"tool_calls\":[{\"name\":\"probe\",\"args\":{\"n\":0}}],\"finish\":\"length\"}\n", 1, &list);
+    defer h.deinit();
+    const r = try loop.runTurn(h.turn(), "go");
+    try std.testing.expect(r.capped);
+    try std.testing.expectEqual(loop.TurnResult.Status.done, r.status);
+    const rs = try results(h);
+    try std.testing.expectEqual(@as(usize, 1), rs.len);
+    try std.testing.expectEqual(chat.ToolStatus.failed, rs[0].status);
+    try std.testing.expect(std.mem.startsWith(u8, rs[0].content, "not run: the reply was cut off before its end"));
 }

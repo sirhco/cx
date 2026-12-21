@@ -694,3 +694,63 @@ test "M3b R28, R32: four worktree tasks of one step get their own names and all 
     try std.testing.expectEqualStrings("", try sh(r, "git branch --list 'cx/*'"));
     try std.testing.expectEqualStrings("", try sh(r, "ls .worktrees"));
 }
+
+test "C1 R27: a task id is a duplicate only within one reply; a later reply may use it again" {
+    const r = try Rig.init("{\"match\":\"job-1\",\"text\":\"one ran\"}\n{\"match\":\"job-2\",\"text\":\"two ran\"}\n", 10);
+    defer r.deinit();
+    const t = try r.attach("build");
+    const s = t.spawner.?;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var ctx = agent.loop.context(t, a);
+    ctx.call_id = "t1";
+    // Reply 1: `t1` runs; a second `t1` in the same reply is refused.
+    s.beginReply();
+    try std.testing.expectEqual(null, try s.prepare(a, .{ .id = "t1", .name = "task", .args_json = "{\"description\":\"One\",\"prompt\":\"job-1\",\"agent\":\"small\"}" }));
+    try std.testing.expectEqualStrings(task_tool.same_id_text, (try s.prepare(a, .{ .id = "t1", .name = "task", .args_json = "{\"description\":\"Dup\",\"prompt\":\"job-1 again\",\"agent\":\"small\"}" })).?);
+    try std.testing.expect(std.mem.endsWith(u8, (try s.run(&ctx)).text, "\nstatus: done\n\none ran"));
+    s.finished("t1");
+    // Reply 2: `t1` again runs its own child.
+    s.beginReply();
+    try std.testing.expectEqual(null, try s.prepare(a, .{ .id = "t1", .name = "task", .args_json = "{\"description\":\"Two\",\"prompt\":\"job-2\",\"agent\":\"small\"}" }));
+    try std.testing.expect(std.mem.endsWith(u8, (try s.run(&ctx)).text, "\nstatus: done\n\ntwo ran"));
+    s.finished("t1");
+}
+
+test "C1 R27: a call of an earlier reply that never ran is not taken by a later call with its id" {
+    const r = try Rig.init("{\"match\":\"job-1\",\"text\":\"one ran\"}\n{\"match\":\"job-2\",\"text\":\"two ran\"}\n", 10);
+    defer r.deinit();
+    const t = try r.attach("build");
+    const s = t.spawner.?;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // Reply 1 prepares `t1` (ticket 0), which never runs and is never reported finished.
+    s.beginReply();
+    try std.testing.expectEqual(null, try s.prepare(a, .{ .id = "t1", .name = "task", .args_json = "{\"description\":\"One\",\"prompt\":\"job-1\",\"agent\":\"small\"}" }));
+    s.beginReply();
+    try std.testing.expectEqual(null, try s.prepare(a, .{ .id = "t1", .name = "task", .args_json = "{\"description\":\"Two\",\"prompt\":\"job-2\",\"agent\":\"small\"}" }));
+    // Ticket 0 will never ask for its slot: ticket 1 must not wait for it.
+    r.runner.slots.forget(r.h.io, 0);
+    var ctx = agent.loop.context(t, a);
+    ctx.call_id = "t1";
+    try std.testing.expect(std.mem.endsWith(u8, (try s.run(&ctx)).text, "\nstatus: done\n\ntwo ran"));
+    s.finished("t1");
+    // `deinit` closes reply 1's session, which nothing took.
+}
+
+test "C1 R28: a child whose final step's reply is cut off while it calls tools reports step limit" {
+    const r = try Rig.init(
+        "{\"tool_calls\":[" ++ taskCall("Cut", "job-c", "small") ++ "]}\n" ++
+            "{\"match\":\"job-c\",\"tool_calls\":[{\"name\":\"glob\",\"args\":{\"pattern\":\"*\"}}]}\n" ++
+            "{\"match\":\"job-c\",\"tool_calls\":[{\"name\":\"glob\",\"args\":{\"pattern\":\"*\"}}],\"finish\":\"length\"}\n" ++
+            "{\"text\":\"all done\"}\n",
+        2,
+    );
+    defer r.deinit();
+    const res = try agent.runTurn(try r.attach("build"), "go");
+    try std.testing.expectEqual(agent.TurnResult.Status.done, res.status);
+    const got = try r.results();
+    try std.testing.expect(has(got[0], "\nstatus: step limit\n\n" ++ task_tool.no_final_text));
+}

@@ -41,6 +41,8 @@ const Pending = struct {
     /// M3b R32: the child's worktree, made or found by `prepare`.
     tree: ?worktree_task.Tree = null,
     taken: bool = false,
+    /// C1 R27: the parent's reply that prepared it (`Runner.reply` then).
+    reply: u32 = 0,
 };
 
 pub const Runner = struct {
@@ -59,6 +61,8 @@ pub const Runner = struct {
     /// Under `mutex`.
     pending: [defs.max_tasks_per_turn]Pending = undefined,
     pending_len: usize = 0,
+    /// C1 R27: the parent's current reply, counted by `beginReply`; under `mutex`.
+    reply: u32 = 0,
     /// M3b R30, R32: one worktree command of this runner at a time. A removal deletes folders
     /// under `.git` that another command's safety check would be walking.
     tree_mutex: std.Io.Mutex = .init,
@@ -83,6 +87,7 @@ pub const Runner = struct {
             .runFn = run,
             .nobodyAnsweredFn = nobodyAnswered,
             .finishedFn = finished,
+            .beginReplyFn = beginReply,
             .startable = startable,
         };
     }
@@ -104,6 +109,15 @@ pub const Runner = struct {
 
     fn nobodyAnswered(ctx: *anyopaque) bool {
         return of(ctx).shared.nobody.load(.acquire);
+    }
+
+    /// C1 R27: a new model reply of the parent turn; `has`, `take` and `finished` see only its
+    /// calls from here on. Entries of earlier replies stay until `deinit`.
+    fn beginReply(ctx: *anyopaque) void {
+        const r = of(ctx);
+        r.mutex.lockUncancelable(r.io);
+        defer r.mutex.unlock(r.io);
+        r.reply += 1;
     }
 
     /// R22: a prepared call whose `run` never happened (the registry refused it) gives back its
@@ -246,23 +260,25 @@ pub const Runner = struct {
         defer r.mutex.unlock(r.io);
         r.pending[r.pending_len] = p;
         r.pending[r.pending_len].ticket = r.slots.take(r.io);
+        r.pending[r.pending_len].reply = r.reply;
         r.pending_len += 1;
         return null;
     }
 
-    /// Whether a call of this turn was prepared with `call_id`, run or not.
+    /// Whether a call of the current reply was prepared with `call_id`, run or not (C1 R27).
     fn has(r: *Runner, call_id: []const u8) bool {
         r.mutex.lockUncancelable(r.io);
         defer r.mutex.unlock(r.io);
-        for (r.pending[0..r.pending_len]) |p| if (std.mem.eql(u8, p.call_id, call_id)) return true;
+        for (r.pending[0..r.pending_len]) |p| if (p.reply == r.reply and std.mem.eql(u8, p.call_id, call_id)) return true;
         return false;
     }
 
-    /// The prepared call `call_id`, now owned by the caller (who closes its session).
+    /// The prepared call `call_id` of the current reply, now owned by the caller (who closes its
+    /// session). C1 R27: an untaken call of an earlier reply is never given out.
     fn take(r: *Runner, call_id: []const u8) ?Pending {
         r.mutex.lockUncancelable(r.io);
         defer r.mutex.unlock(r.io);
-        for (r.pending[0..r.pending_len]) |*p| if (!p.taken and std.mem.eql(u8, p.call_id, call_id)) {
+        for (r.pending[0..r.pending_len]) |*p| if (!p.taken and p.reply == r.reply and std.mem.eql(u8, p.call_id, call_id)) {
             p.taken = true;
             return p.*;
         };

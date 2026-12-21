@@ -17,8 +17,8 @@ pub const no_final_text = "the agent ended without a final message";
 pub const too_many_text = std.fmt.comptimePrint("not run: more than {d} tasks in this turn; do the rest yourself or in the next turn", .{defs.max_tasks_per_turn});
 pub const description_text = "description must be 1 to 100 bytes after trimming";
 pub const prompt_text = "prompt must not be blank or over 64 KiB";
-/// A call whose id an earlier task call of the turn has: ids name the prepared calls.
-pub const same_id_text = "not run: another task call in this turn has the same call id";
+/// A call whose id an earlier task call of the same reply has: ids name the prepared calls (C1 R27).
+pub const same_id_text = "not run: another task call in this reply has the same call id";
 const invalid_text = "invalid arguments: description, prompt and agent must be strings";
 const too_large_text = std.fmt.comptimePrint("invalid arguments: larger than {d} bytes", .{tools.max_args_bytes});
 const no_spawner_text = "task cannot start an agent in this turn";
