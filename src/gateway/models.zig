@@ -1,4 +1,5 @@
 const std = @import("std");
+const shared = @import("../shared/shared.zig");
 
 pub const Model = struct { provider: []const u8, id: []const u8, context_window: u32, max_output: u32, reasoning: bool = false };
 
@@ -73,6 +74,9 @@ pub fn splitRef(ref: []const u8) !Ref {
     if (slash == 0 or slash + 1 == ref.len) return error.InvalidModelRef;
     return .{ .provider = ref[0..slash], .model = ref[slash + 1 ..] };
 }
+
+/// ML R14: `google-cloud/<m>` (in `a`) for `vertex/<m>`, else `ref` itself (may alias it).
+pub const canonicalRef = shared.model_ref.canonicalRef;
 
 test "lookup known and unknown models; splitRef" {
     try std.testing.expect(lookup("anthropic", "claude-sonnet-5-5").context_window >= 200000);

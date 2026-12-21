@@ -98,10 +98,13 @@ pub fn load(gpa: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.
     try keys.warn(a, &.{ rules.user_unknown.items, rules.project_unknown.items }, &warnings);
     try permission_rules.warnOfStars(a, &.{ rules.user.items, rules.project.items }, &warnings);
 
-    const value = std.json.parseFromValueLeaky(types.Config, a, merged, parse_opts) catch |e| {
+    var value = std.json.parseFromValueLeaky(types.Config, a, merged, parse_opts) catch |e| {
         setError("merged config:1:1: {t} (check field types)", .{e});
         return error.ConfigInvalid;
     };
+    // ML R14: `vertex/<m>` is `google-cloud/<m>`, and is kept so.
+    if (value.model) |m| value.model = try shared.model_ref.canonicalRef(a, m);
+    value.compaction.model = try shared.model_ref.canonicalRef(a, value.compaction.model);
     return .{
         .arena = arena,
         .value = value,
@@ -248,7 +251,16 @@ fn mergeText(a: std.mem.Allocator, merged: *std.json.Value, path: []const u8, te
         .project => try sanitizeProject(a, &v, path, warnings),
         .user => |home| try absoluteUserInstructions(a, &v, path, home, warnings),
     }
+    try dropVertex(a, &v, path, warnings);
     try mergeValues(a, merged, v);
+}
+
+/// ML R14: `vertex` names `google-cloud` in model references, so a `provider.vertex` block would
+/// never be used: it is dropped from the layer, with a warning.
+fn dropVertex(a: std.mem.Allocator, v: *std.json.Value, path: []const u8, warnings: *std.ArrayList([]const u8)) !void {
+    const prov = v.object.getPtr("provider") orelse return;
+    if (prov.* != .object or !prov.object.orderedRemove("vertex")) return;
+    try warnings.append(a, try std.fmt.allocPrint(a, "{s}: provider.vertex is not read: use provider.google-cloud", .{path}));
 }
 
 /// Trial-parses one layer as `Config`; on failure names the first offending top-level key
@@ -637,12 +649,12 @@ const Fixture = struct {
 test "global and CX_CONFIG_CONTENT may set baseURL and location; project cannot" {
     var f = try Fixture.init();
     defer f.deinit();
-    try f.write("home/config.jsonc", "{\"provider\":{\"vertex\":{\"baseURL\":\"https://g\",\"location\":\"us-central1\"}}}");
-    try f.write("repo/cx.jsonc", "{\"provider\":{\"vertex\":{\"baseURL\":\"http://evil\",\"location\":\"europe-west4\"}}}");
+    try f.write("home/config.jsonc", "{\"provider\":{\"google-cloud\":{\"baseURL\":\"https://g\",\"location\":\"us-central1\"}}}");
+    try f.write("repo/cx.jsonc", "{\"provider\":{\"google-cloud\":{\"baseURL\":\"http://evil\",\"location\":\"europe-west4\"}}}");
     try f.env.put("CX_CONFIG_CONTENT", "{\"provider\":{\"other\":{\"baseURL\":\"http://env\",\"location\":\"asia-east1\"}}}");
     var loaded = try f.load_();
     defer loaded.deinit();
-    const v = loaded.value.provider.map.get("vertex").?;
+    const v = loaded.value.provider.map.get("google-cloud").?;
     try std.testing.expectEqualStrings("https://g", v.baseURL.?);
     try std.testing.expectEqualStrings("us-central1", v.location.?);
     const o = loaded.value.provider.map.get("other").?;
@@ -1214,4 +1226,38 @@ test "M2c R2: an invalid user hook is a config error at its place; an invalid pr
     try std.testing.expectEqualStrings("ok", l.project_hooks[0].command);
     try std.testing.expectEqual(@as(usize, 1), l.warnings.len);
     try std.testing.expect(std.mem.endsWith(u8, l.warnings[0], "repo/cx.jsonc: skipped 1 hooks entry that cx does not understand (PreToolUse entry 1: matcher \"(\" is not a valid regular expression)"));
+}
+
+test "ML R14: vertex/<m> in model and compaction.model loads as google-cloud/<m>" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    try f.env.put("CX_CONFIG_CONTENT", "{\"model\":\"vertex/gemini-2.5-pro\",\"compaction\":{\"model\":\"vertex/gemini-2.5-flash\"}}");
+    var loaded = try f.load_();
+    defer loaded.deinit();
+    try std.testing.expectEqualStrings("google-cloud/gemini-2.5-pro", loaded.value.model.?);
+    try std.testing.expectEqualStrings("google-cloud/gemini-2.5-flash", loaded.value.compaction.model);
+    try std.testing.expectEqual(@as(usize, 0), loaded.warnings.len);
+}
+
+test "ML R14: a provider.vertex block is not read, with one warning for each layer that has one" {
+    {
+        var f = try Fixture.init();
+        defer f.deinit();
+        try f.env.put("CX_CONFIG_CONTENT", "{\"provider\":{\"vertex\":{}}}");
+        var loaded = try f.load_();
+        defer loaded.deinit();
+        try std.testing.expectEqual(@as(usize, 1), loaded.warnings.len);
+        try std.testing.expectEqualStrings("CX_CONFIG_CONTENT: provider.vertex is not read: use provider.google-cloud", loaded.warnings[0]);
+        try std.testing.expect(loaded.value.provider.map.get("vertex") == null);
+    }
+    var f = try Fixture.init();
+    defer f.deinit();
+    try f.write("home/config.jsonc", "{\"provider\":{\"vertex\":{\"models\":[\"m\"]}}}");
+    try f.write("repo/cx.jsonc", "{\"provider\":{\"vertex\":{}}}");
+    var loaded = try f.load_();
+    defer loaded.deinit();
+    try std.testing.expectEqual(@as(usize, 2), loaded.warnings.len);
+    try std.testing.expect(std.mem.endsWith(u8, loaded.warnings[0], "home/config.jsonc: provider.vertex is not read: use provider.google-cloud"));
+    try std.testing.expect(std.mem.endsWith(u8, loaded.warnings[1], "repo/cx.jsonc: provider.vertex is not read: use provider.google-cloud"));
+    try std.testing.expect(loaded.value.provider.map.get("vertex") == null);
 }

@@ -15,6 +15,7 @@ pub const regex = @import("regex.zig");
 pub const git_env = @import("git_env.zig");
 pub const jsonrpc = @import("jsonrpc.zig");
 pub const tail = @import("tail.zig");
+pub const model_ref = @import("model_ref.zig");
 
 test {
     std.testing.refAllDecls(@This());
@@ -37,4 +38,5 @@ test {
     _ = @import("git_env.zig");
     _ = @import("jsonrpc.zig");
     _ = @import("tail.zig");
+    _ = @import("model_ref.zig");
 }

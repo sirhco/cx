@@ -134,14 +134,16 @@ fn dispatch(ctx: Ctx, args: []const []const u8, out: *std.Io.Writer, err: *std.I
     }
     if (std.mem.eql(u8, sub, "logout")) {
         if (args.len != 2) return usage(err);
-        const provider = args[1];
+        // ML R14: `vertex` is `google-cloud`.
+        const provider = shared.model_ref.canonicalProvider(args[1]);
         if (!try checkProvider(err, provider)) return 1;
         if (try st.remove(provider)) try out.print("removed {s}\n", .{provider}) else try out.print("no credential for {s}\n", .{provider});
         return 0;
     }
     if (std.mem.eql(u8, sub, "login")) {
         if (args.len < 2) return usage(err);
-        const provider = args[1];
+        // ML R14: `vertex` is `google-cloud`.
+        const provider = shared.model_ref.canonicalProvider(args[1]);
         if (!try checkProvider(err, provider)) return 1;
         for (oauth_logins) |l| if (std.mem.eql(u8, provider, l.id)) {
             if (args.len > 3 or (args.len == 3 and !std.mem.eql(u8, args[2], "--no-browser"))) return usage(err);
@@ -793,4 +795,29 @@ test "a failed sign-in leaves no new state directory behind, and does not hold t
     const code = try runWith(.{ .gpa = std.testing.allocator, .io = io, .env = &h.env, .stdin = &stdin, .tty = null, .now_ms = 0 }, &.{ "login", "chatgpt", "--no-browser" }, &out, &err);
     try std.testing.expectEqual(@as(u8, 1), code);
     try std.testing.expect(HoldsLock.free);
+}
+
+test "ML R14: cx auth logout vertex removes the stored google-cloud credential" {
+    var h = try TestHome.init();
+    defer h.deinit();
+    var st = auth.Store.init(std.testing.allocator, std.testing.io, &h.env, h.home);
+    try st.put("google-cloud", .{ .oauth = .{ .refresh_token = "1//secret-rt", .access_token = "ya29.secret" } });
+    const r = try h.call("", &.{ "logout", "vertex" });
+    defer freeResult(r);
+    try std.testing.expectEqual(@as(u8, 0), r.code);
+    try std.testing.expectEqualStrings("removed google-cloud\n", r.out);
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    try std.testing.expect((try st.get(arena.allocator(), "google-cloud")) == null);
+}
+
+test "ML R14: cx auth login vertex without an OAuth client prints the google-cloud text" {
+    const build_options = @import("build_options");
+    if (build_options.google_cloud_client_id != null) return error.SkipZigTest;
+    var h = try TestHome.init();
+    defer h.deinit();
+    const r = try h.call("", &.{ "login", "vertex" });
+    defer freeResult(r);
+    try std.testing.expectEqual(@as(u8, 1), r.code);
+    try std.testing.expectEqualStrings(google_client_missing, r.err);
 }

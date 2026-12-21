@@ -266,7 +266,8 @@ pub fn execute(ctx: Ctx, a: AskArgs, out: *std.Io.Writer, err: *std.Io.Writer) !
     // the model of the agent in effect without --agent, then config, then CX_MODEL. A new
     // session needs one before it is created.
     const fallback_model = rt.cfg.model orelse nonEmpty(ctx.env.get("CX_MODEL"));
-    const new_model = subagent.startModel(&rt.agents, a.model, a.agent, "", "", rt.cfg.default_agent, fallback_model);
+    // ML R14: `vertex/<m>` as `google-cloud/<m>`.
+    const new_model = if (subagent.startModel(&rt.agents, a.model, a.agent, "", "", rt.cfg.default_agent, fallback_model)) |m| try gateway.models.canonicalRef(agent_arena.allocator(), m) else null;
     if (!resumed and new_model == null) {
         try fail(gpa, err, no_model_text);
         return 1;
@@ -294,10 +295,12 @@ pub fn execute(ctx: Ctx, a: AskArgs, out: *std.Io.Writer, err: *std.Io.Writer) !
 
     const chosen = subagent.choose(&rt.agents, a.agent, conv.recorded_agent, rt.cfg.default_agent);
     if (chosen.fell_back) |n| sinks.warning(err, try subagent.discover.fellBackText(agent_arena.allocator(), n)) catch {};
-    const model = subagent.startModel(&rt.agents, a.model, a.agent, conv.recorded_agent, if (resumed) conv.recorded_model else "", rt.cfg.default_agent, fallback_model) orelse {
+    const start_model = subagent.startModel(&rt.agents, a.model, a.agent, conv.recorded_agent, if (resumed) conv.recorded_model else "", rt.cfg.default_agent, fallback_model) orelse {
         try fail(gpa, err, no_model_text);
         return 1;
     };
+    // ML R14: also a resumed session's `vertex/<m>`.
+    const model = try gateway.models.canonicalRef(agent_arena.allocator(), start_model);
     if (resumed) loadConversation(conv, err) catch |e| switch (e) {
         error.Reported => return 1,
         else => |x| return x,

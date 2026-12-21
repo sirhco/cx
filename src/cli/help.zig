@@ -159,3 +159,11 @@ test "ML R7: docs/ui.md and docs/providers.md say what /model lists" {
         try std.testing.expect(std.mem.indexOf(u8, doc, c[1]) != null);
     }
 }
+
+test "ML R14: docs/providers.md names vertex as google-cloud and ends it as a custom provider" {
+    const gpa = std.testing.allocator;
+    const doc = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, "docs/providers.md", gpa, .limited(1 << 20));
+    defer gpa.free(doc);
+    try std.testing.expect(std.mem.indexOf(u8, doc, "`vertex` is another name for `google-cloud`") != null);
+    try std.testing.expect(std.mem.indexOf(u8, doc, "so `vertex` can no longer name a custom provider") != null);
+}

@@ -396,10 +396,12 @@ pub const Server = struct {
         if (mode) |m| {
             try x.applyMode(a, s, m, cat);
         } else {
+            // ML R14: `vertex/<m>` is `google-cloud/<m>`, as the list names it; `setModel` copies it.
+            const want = try gateway.models.canonicalRef(a, p.value);
             for (try sessions.Sessions.withCurrent(a, s.model, cat)) |m| {
-                if (std.mem.eql(u8, m, p.value)) break;
+                if (std.mem.eql(u8, m, want)) break;
             } else return x.out.failure(a, r.id_json, jsonrpc.invalid_params, "unknown model");
-            try s.setModel(p.value);
+            try s.setModel(want);
             x.record(s, s.model, null);
             try x.sendUpdate(a, s, wire.ConfigUpdate{ .configOptions = try wire.configOptions(a, try choices(a, s, cat)) });
         }
@@ -1049,4 +1051,18 @@ test "C1 R31: a cancel of the drain task answers the running prompt and those in
     // The prompts in line never ran a turn: the cancel stayed pending and the loop stopped.
     try T.expectEqual(@as(u32, 0), s2.turn_no);
     try T.expectEqual(@as(u32, 0), s3.turn_no);
+}
+
+test "ML R14: set_config_option takes vertex/<m> and stores google-cloud/<m>" {
+    var l: Live = undefined;
+    try l.initWith("{\"model\":\"fake/m\",\"provider\":{\"google-cloud\":{\"models\":[\"m\"]}}}", T.allocator);
+    defer l.deinit();
+    var arena = std.heap.ArenaAllocator.init(T.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const s = try l.open();
+    try l.send("{{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"session/set_config_option\",\"params\":{{\"sessionId\":\"{s}\",\"configId\":\"model\",\"value\":\"vertex/m\"}}}}", .{s.id()});
+    const got = (try l.last(a)).get("result").?.object.get("configOptions").?.array.items[1].object;
+    try T.expectEqualStrings("google-cloud/m", got.get("currentValue").?.string);
+    try T.expectEqualStrings("google-cloud/m", s.model);
 }

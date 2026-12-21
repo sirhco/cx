@@ -80,6 +80,10 @@ fn nonEmpty(s: ?[]const u8) ?[]const u8 {
     return if (v.len == 0) null else v;
 }
 
+/// ML R13: what the `google` missing-key message adds: the Gemini API and Gemini on Vertex AI
+/// are two providers.
+pub const vertex_hint = " (for Gemini on Vertex AI, use google-cloud/<model>)";
+
 /// The message for an error from `headers`, or null for errors without one.
 /// Never includes a secret; `provider_id` is printed only if valid.
 pub fn describe(buf: []u8, err: anyerror, provider_id: []const u8) ?[]const u8 {
@@ -88,7 +92,7 @@ pub fn describe(buf: []u8, err: anyerror, provider_id: []const u8) ?[]const u8 {
     const env_name = apiKeyEnvName(&name_buf, id) catch "<ID>_API_KEY";
     return switch (err) {
         error.InvalidProviderId => "invalid provider id: use 1-64 characters of a-z, 0-9 and '-'",
-        error.MissingApiKey => std.fmt.bufPrint(buf, "no API key for {s}: set {s}, run `cx auth login {s}`, or set provider.{s}.apiKey in ~/.cx/config.jsonc", .{ id, env_name, id, id }) catch null,
+        error.MissingApiKey => std.fmt.bufPrint(buf, "no API key for {s}: set {s}, run `cx auth login {s}`, or set provider.{s}.apiKey in ~/.cx/config.jsonc{s}", .{ id, env_name, id, id, if (std.mem.eql(u8, id, "google")) vertex_hint else "" }) catch null,
         error.InvalidApiKey => std.fmt.bufPrint(buf, "the API key for {s} is empty, too long, or holds whitespace or control characters", .{id}) catch null,
         error.NoGoogleCredentials => google_cloud.no_credentials_message,
         error.NotSignedIn, error.ChatgptNotSignedIn => std.fmt.bufPrint(buf, "not signed in to {s}: run `cx auth login {s}`", .{ id, id }) catch null,
@@ -689,4 +693,13 @@ test "available and knownSecrets: what is held, from the environment, the store 
 
 test "C1 R17: a lock that is not a regular file is named" {
     try std.testing.expectEqualStrings("~/.cx/auth.lock is not a regular file; remove it", storeErrorMessage(error.NotRegularFile).?);
+}
+
+test "ML R13: google's missing-key message points at google-cloud; other providers' do not" {
+    var buf: [512]u8 = undefined;
+    try std.testing.expectEqualStrings("no API key for google: set GOOGLE_API_KEY, run `cx auth login google`, or set provider.google.apiKey in ~/.cx/config.jsonc (for Gemini on Vertex AI, use google-cloud/<model>)", describe(&buf, error.MissingApiKey, "google").?);
+    var other: [512]u8 = undefined;
+    const m = describe(&other, error.MissingApiKey, "my-llm").?;
+    try std.testing.expect(std.mem.endsWith(u8, m, "or set provider.my-llm.apiKey in ~/.cx/config.jsonc"));
+    try std.testing.expect(std.mem.indexOf(u8, m, "Vertex") == null);
 }

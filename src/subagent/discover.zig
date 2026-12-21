@@ -243,9 +243,15 @@ const Found = struct {
     }
 
     /// R5: a model that is not `provider/model` of a provider cx knows becomes the
-    /// conversation's, with a note.
+    /// conversation's, with a note. ML R14: `vertex/<m>` is kept as `google-cloud/<m>`, from
+    /// config `agent.*.model` and from front matter alike.
     fn checkModels(f: *Found) error{OutOfMemory}!void {
-        for (f.agents.items) |*x| if (x.model) |m| if (!known(f.cfg, m)) {
+        for (f.agents.items) |*x| if (x.model) |m| {
+            const ref = try gateway.models.canonicalRef(f.a, m);
+            if (known(f.cfg, ref)) {
+                x.model = ref;
+                continue;
+            }
             try f.note("agent {s}: model \"{s}\" is not one cx knows; it uses the conversation's model", .{ x.name, defs.shown(try shared.sanitize.line(f.a, m)) });
             x.model = null;
         };
@@ -593,4 +599,18 @@ test "C1 R16: an agent's absolute rule pattern gets the real spelling of its fol
     try std.testing.expectEqual(@as(usize, 1), rules.len);
     try std.testing.expectEqualStrings(link_x, rules[0].pattern.?);
     try std.testing.expectEqualStrings(real_x, rules[0].real_pattern.?);
+}
+
+test "ML R14: an agent's vertex/<m> is google-cloud/<m>, a model cx knows, from a file and from config" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    try f.write("repo/.cx/agents/vx.md", "---\ndescription: V\nmodel: vertex/gemini-2.5-pro\n---\n");
+    const cfg: config.Config = .{};
+    var set = try f.find_(.{ .entries = &.{
+        .{ .name = "cv", .source = "~/.cx/config.jsonc", .description = "C", .prompt = "P.", .model = "vertex/gemini-2.5-flash" },
+    } }, &cfg);
+    defer set.deinit();
+    try std.testing.expectEqualStrings("google-cloud/gemini-2.5-pro", set.get("vx").?.model.?);
+    try std.testing.expectEqualStrings("google-cloud/gemini-2.5-flash", set.get("cv").?.model.?);
+    try std.testing.expectEqual(@as(usize, 0), set.notes.len);
 }

@@ -126,6 +126,8 @@ pub const TestUi = struct {
         cont: bool = false,
         /// A session with this recorded model is made in the project before loading (C1 R10).
         session_model: ?[]const u8 = null,
+        /// More environment variables, put before loading (ML R14).
+        env: []const [2][]const u8 = &.{},
     };
 
     /// The same, with `extra`.
@@ -154,6 +156,7 @@ pub const TestUi = struct {
             .{ "CX_FAKE_SCRIPT", try std.fs.path.join(a, &.{ base, "script.jsonl" }) },
             .{ "CX_CONFIG_CONTENT", config },
         }) |v| try t.env.put(v[0], v[1]);
+        for (extra.env) |v| try t.env.put(v[0], v[1]);
         if (extra.title_script) |s| {
             try t.tmp.dir.writeFile(io, .{ .sub_path = "title.jsonl", .data = s });
             try t.env.put("CX_FAKE_TITLE_SCRIPT", try std.fs.path.join(a, &.{ base, "title.jsonl" }));

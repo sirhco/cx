@@ -872,3 +872,27 @@ test "ML R3: loading makes the model list once, as runtime.model_list.catalog do
         try std.testing.expectEqualStrings("from config", it.detail);
     }
 }
+
+test "ML R14: /model vertex/<m> and a resumed session's vertex/<m> are google-cloud/<m>" {
+    var h = try ready();
+    defer h.deinit();
+    try h.typed("/model vertex/gemini-2.5-pro\r");
+    try std.testing.expectEqualStrings("google-cloud/gemini-2.5-pro", h.app.model.?);
+    try printed(&h, "model: google-cloud/gemini-2.5-pro\n");
+    var conv = try earlier(&h, "vertex/gemini-2.5-flash", &.{"hi"});
+    defer conv.ledger.deinit();
+    try h.app.sessionOpened(&conv);
+    try std.testing.expectEqualStrings("google-cloud/gemini-2.5-flash", h.app.model.?);
+}
+
+test "ML R14: CX_MODEL=vertex/<m>, and a session that recorded vertex/<m>, start on google-cloud/<m>" {
+    {
+        const t = try TestUi.initExtra("", "{}", &.{}, .{ .env = &.{.{ "CX_MODEL", "vertex/x" }} });
+        defer t.deinit();
+        try std.testing.expectEqualStrings("google-cloud/x", t.ui.app.model.?);
+    }
+    const t = try TestUi.initExtra("", "{\"model\":\"fake/m\"}", &.{}, .{ .cont = true, .session_model = "vertex/x" });
+    defer t.deinit();
+    try expect(t.ui.conv != null);
+    try std.testing.expectEqualStrings("google-cloud/x", t.ui.app.model.?);
+}

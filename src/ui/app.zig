@@ -536,7 +536,8 @@ pub const App = struct {
             .model => |name| if (name) |n| {
                 const bad = if (gateway.models.splitRef(n)) |_| false else |_| true;
                 if (bad) return app.say("a model is named provider/model, for example anthropic/claude-sonnet-5-5", now);
-                try app.setModel(n);
+                // ML R14: `vertex/<m>` is `google-cloud/<m>`; `setModel` copies it.
+                try app.setModel(try gateway.models.canonicalRef(a, n));
             } else {
                 // ML R4, R6: the current model, then the load task's list; with nothing to list,
                 // what to do instead. R5's "cx is still loading" comes first, above.
@@ -916,7 +917,10 @@ pub const App = struct {
     /// `resumed`, for a session that takes the place of another one. Its model goes on with it.
     pub fn sessionOpened(app: *App, conv: *runtime.Conversation) !void {
         if (conv.recorded_model.len > 0) {
-            const own = try app.gpa.dupe(u8, conv.recorded_model);
+            // ML R14: a recorded `vertex/<m>` goes on as `google-cloud/<m>`.
+            var arena = std.heap.ArenaAllocator.init(app.gpa);
+            defer arena.deinit();
+            const own = try app.gpa.dupe(u8, try gateway.models.canonicalRef(arena.allocator(), conv.recorded_model));
             app.gpa.free(app.model.?);
             app.model = own;
         }

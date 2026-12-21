@@ -82,7 +82,9 @@ pub const Load = struct {
         // the agent in effect without `--agent`, the config, the environment.
         const recorded = if (l.conv) |c| c.recorded_model else "";
         const recorded_agent = if (l.conv) |c| c.recorded_agent else "";
-        l.model = try a.dupe(u8, subagent.startModel(&rt.agents, o.model, o.agent, recorded_agent, recorded, rt.cfg.default_agent, rt.cfg.model orelse o.env.get("CX_MODEL")) orelse "");
+        const start = subagent.startModel(&rt.agents, o.model, o.agent, recorded_agent, recorded, rt.cfg.default_agent, rt.cfg.model orelse o.env.get("CX_MODEL")) orelse "";
+        // ML R14: `vertex/<m>` as `google-cloud/<m>`: `--model`, `CX_MODEL`, a resumed session's.
+        l.model = try a.dupe(u8, try shared.model_ref.canonicalRef(a, start));
         // ML R3: last, so the session, the skills and the agents are ready first: on macOS a
         // provider's credential check may run `security`. Once per run; the UI loop never checks.
         l.models = try runtime.model_list.catalog(a, rt);

@@ -18,6 +18,8 @@ cx's model table is built in (`src/gateway/models.zig`). A model that is not in 
 
 To `google` and `google-cloud`, cx sends the schemas of its own tools as Gemini `parameters`, which take only part of JSON Schema (no `additionalProperties`, for example), and the schemas of MCP tools as `parametersJsonSchema`, as the servers wrote them.
 
+`vertex` is another name for `google-cloud`. `vertex/gemini-2.5-pro` works wherever a model is named: config `model` and `compaction.model`, `--model`, `CX_MODEL`, `/model`, an agent's `model`, and the editor's model option. cx stores and shows it as `google-cloud/gemini-2.5-pro`, also for a session that recorded `vertex/…`. `cx auth login vertex` and `cx auth logout vertex` act on `google-cloud`. Config keys stay `provider.google-cloud`: a `provider.vertex` block is not read, and cx warns about it, so `vertex` can no longer name a custom provider. The `google` provider is the Gemini API with an API key; its missing-key message points at `google-cloud/<model>` for Gemini on Vertex AI.
+
 ## API keys
 
 cx takes the first key it finds:

@@ -367,14 +367,12 @@ pub const Sessions = struct {
     }
 
     /// R4, R9: a stored session's recorded model (`""` for a new one), then `--model`, the
-    /// agent's model, config `model`, `CX_MODEL`.
-    fn defaultModel(x: *Sessions, rt: *runtime.Runtime, recorded: []const u8, agent: *const subagent.Agent) ?[]const u8 {
-        if (recorded.len > 0) return recorded;
-        if (x.o.model) |m| return m;
-        if (agent.model) |m| return m;
-        if (rt.cfg.model) |m| return m;
-        const env = x.o.env.get("CX_MODEL") orelse return null;
-        return if (env.len > 0) env else null;
+    /// agent's model, config `model`, `CX_MODEL`. ML R14: `vertex/<m>` as `google-cloud/<m>`,
+    /// in `a` (`adopt` copies it).
+    fn defaultModel(x: *Sessions, a: std.mem.Allocator, rt: *runtime.Runtime, recorded: []const u8, agent: *const subagent.Agent) error{OutOfMemory}!?[]const u8 {
+        const env = x.o.env.get("CX_MODEL") orelse "";
+        const m = if (recorded.len > 0) recorded else x.o.model orelse agent.model orelse rt.cfg.model orelse (if (env.len > 0) env else return null);
+        return try gateway.models.canonicalRef(a, m);
     }
 
     fn defaultMode(x: *Sessions, rt: *runtime.Runtime) permissions.Mode {
@@ -389,7 +387,9 @@ pub const Sessions = struct {
         const project = try x.projectFor(cwd);
         const rt = project.rt;
         const first = subagent.choose(&rt.agents, null, "", rt.cfg.default_agent).agent;
-        const model = x.defaultModel(rt, "", first) orelse return x.fail(error.NoModel, "{s}", .{no_model_text});
+        var arena = std.heap.ArenaAllocator.init(x.o.gpa);
+        defer arena.deinit();
+        const model = try x.defaultModel(arena.allocator(), rt, "", first) orelse return x.fail(error.NoModel, "{s}", .{no_model_text});
         var diag: runtime.conversation.Diag = .{};
         const conv = runtime.Conversation.open(&rt.store, rt.root, .{ .new = model }, &diag) catch |e| switch (e) {
             error.Reported => return x.fail(error.StartFailed, "{s}", .{diag.text}),
@@ -428,7 +428,13 @@ pub const Sessions = struct {
             };
         };
         const agent = subagent.choose(&rt.agents, null, conv.recorded_agent, rt.cfg.default_agent).agent;
-        const model = x.defaultModel(rt, conv.recorded_model, agent) orelse {
+        var arena = std.heap.ArenaAllocator.init(x.o.gpa);
+        defer arena.deinit();
+        const found = x.defaultModel(arena.allocator(), rt, conv.recorded_model, agent) catch |e| {
+            conv.close();
+            return e;
+        };
+        const model = found orelse {
             conv.close();
             return x.fail(error.NoModel, "{s}", .{no_model_text});
         };
@@ -847,4 +853,14 @@ test "C1 R33: a project whose runtime leaked is left allocated: no rt.deinit, no
     try T.expect(rt.leaked());
     // The servers did end.
     try T.expect(rt.lsp.closed);
+}
+
+test "ML R14: --model vertex/<m> gives a new session google-cloud/<m>" {
+    var h: Home = undefined;
+    try h.init("{}", .{ .model = "vertex/gemini-2.5-pro" });
+    defer h.deinit();
+    var arena = std.heap.ArenaAllocator.init(T.allocator);
+    defer arena.deinit();
+    const s = try h.s.create(try h.dir(arena.allocator(), "p0"));
+    try T.expectEqualStrings("google-cloud/gemini-2.5-pro", s.model);
 }

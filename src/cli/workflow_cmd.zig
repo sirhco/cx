@@ -224,8 +224,8 @@ pub fn execute(ctx: Ctx, a: Args, out: *std.Io.Writer, err: *std.Io.Writer) !u8 
         else => |x| return refuse(ar, err, whyOf(&git, x)),
     };
     if (!identity) return refuse(ar, err, no_identity_text);
-    // The model: --model, config, CX_MODEL.
-    const model = a.model orelse rt.cfg.model orelse nonEmpty(ctx.env.get("CX_MODEL")) orelse return refuse(ar, err, ask_cmd.no_model_text);
+    // The model: --model, config, CX_MODEL; ML R14: `vertex/<m>` as `google-cloud/<m>`.
+    const model = try shared.model_ref.canonicalRef(ar, a.model orelse rt.cfg.model orelse nonEmpty(ctx.env.get("CX_MODEL")) orelse return refuse(ar, err, ask_cmd.no_model_text));
     // R11, R12: the check, and whether it may run.
     const trusted = a.trust_project or rt.trust_answer == true;
     var check_cmd: ?[]const u8 = null;
