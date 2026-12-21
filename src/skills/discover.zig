@@ -197,18 +197,35 @@ fn below(path: []const u8, folder_: []const u8) bool {
 pub const Loaded = union(enum) { body: []const u8, failed: []const u8 };
 
 /// R29: `SKILL.md` read again, the body without front matter. C1 R19: a project skill's file is
-/// first resolved again and must still be inside the real project root, as discovery checked.
+/// opened, and the real path of what was opened must still be inside the real project root, as
+/// discovery checked; the body is read from that same descriptor, so a swap cannot get between.
 pub fn load(a: std.mem.Allocator, io: std.Io, skill: Skill) error{ OutOfMemory, Canceled }!Loaded {
-    // A file that no longer resolves fails below, when it is read.
-    if (skill.inside) |root| if (try realPath(a, io, skill.file)) |real| if (!below(real, root))
-        return .{ .failed = now_outside_text };
-    const text = shared.regular_file.readAlloc(io, skill.file, a, max_file_bytes + 1) catch |e| return switch (e) {
+    var file = shared.regular_file.open(io, skill.file, .{}) catch |e| return switch (e) {
+        error.Canceled => error.Canceled,
+        else => .{ .failed = try std.fmt.allocPrint(a, "{t}", .{e}) },
+    };
+    defer file.close(io);
+    if (skill.inside) |root| if (!try opensInside(a, io, file, root)) return .{ .failed = now_outside_text };
+    const text = shared.regular_file.readOpenAlloc(io, file, a, max_file_bytes + 1) catch |e| return switch (e) {
         error.Canceled => error.Canceled,
         error.OutOfMemory => error.OutOfMemory,
         error.StreamTooLong => .{ .failed = too_large_text },
         else => .{ .failed = try std.fmt.allocPrint(a, "{t}", .{e}) },
     };
     return .{ .body = frontmatter.body(text) };
+}
+
+/// C1 R19: true when the open `file` is below `root` (a real path). False, too, when where it
+/// is cannot be told: its path does not resolve, or now names another file (Linux gives a file
+/// deleted meanwhile another name).
+fn opensInside(a: std.mem.Allocator, io: std.Io, file: std.Io.File, root: []const u8) error{ OutOfMemory, Canceled }!bool {
+    const buf = try a.alloc(u8, std.Io.Dir.max_path_bytes);
+    defer a.free(buf);
+    const path = buf[0 .. file.realPath(io, buf) catch |e| return if (e == error.Canceled) error.Canceled else false];
+    const there = std.Io.Dir.cwd().statFile(io, path, .{ .follow_symlinks = false }) catch |e|
+        return if (e == error.Canceled) error.Canceled else false;
+    const opened = file.stat(io) catch |e| return if (e == error.Canceled) error.Canceled else false;
+    return there.inode == opened.inode and below(path, root);
 }
 
 const Fixture = struct {
@@ -454,4 +471,19 @@ test "C1 R19: a project skill whose SKILL.md now links outside the root fails to
     }
     try std.testing.expectEqualStrings(now_outside_text, (try load(arena.allocator(), io, p)).failed);
     try std.testing.expectEqualStrings("Body of x\n", (try load(arena.allocator(), io, u)).body);
+}
+
+test "C1 R19: an opened SKILL.md whose place cannot be told is refused, not read" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    const io = std.testing.io;
+    try f.skill("repo/.cx/skills", "p", "p", "project");
+    const real_root = try f.tmp.dir.realPathFileAlloc(io, "repo", f.arena.allocator());
+    const path = try std.fs.path.join(f.arena.allocator(), &.{ f.root, ".cx/skills/p/SKILL.md" });
+    var file = try shared.regular_file.open(io, path, .{});
+    defer file.close(io);
+    try std.testing.expect(try opensInside(std.testing.allocator, io, file, real_root));
+    // Deleted while open: its path no longer names it.
+    try f.tmp.dir.deleteFile(io, "repo/.cx/skills/p/SKILL.md");
+    try std.testing.expect(!try opensInside(std.testing.allocator, io, file, real_root));
 }
