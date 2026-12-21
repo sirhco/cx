@@ -29,7 +29,8 @@ test "R7: the trust question waits for its answer, and so does a message typed b
     try h.app.askTrust(&project, &.{}, &.{});
     try h.app.loaded("fake/m", h.now);
     try expect(h.action() == null);
-    try h.has(ext.trust_title[0..50]); // the title is wider than the harness
+    // C1 R13: the whole title, wrapped at 59 columns.
+    try h.has(ext.trust_title[0..53] ++ "\n" ++ ext.trust_title[53..]);
     try h.has("❯ Don't trust");
     try expect(contains(h.transcript.items, "SessionStart *: echo hi"));
     try expect(contains(h.transcript.items, ext.full_commands_text));
@@ -93,6 +94,7 @@ test "R7: Don't trust, and a question closed without an answer" {
             try h.typed("\r");
             try expect(h.action() == null);
             _ = try h.screen();
+            h.now += prompt_mod.guard_ms; // C1 R12: the arrows were early keys
             try h.typed("\r");
             const a = h.action().?;
             try expect(a == .trust and !a.trust);
@@ -113,7 +115,8 @@ test "R9: /hooks lists the hooks, and its question starts at the current answer"
     try h.typed("/hooks\r");
     try expect(h.action().? == .list_hooks);
     try h.app.showHooks(.{ .user = &.{}, .project = &project, .runs_project = false });
-    try h.has(ext.trust_title[0..50]); // the title is wider than the harness
+    // C1 R13: the whole title, wrapped at 59 columns.
+    try h.has(ext.trust_title[0..53] ++ "\n" ++ ext.trust_title[53..]);
     try expect(contains(h.transcript.items, "project hooks (not trusted: they do not run):"));
     h.now += prompt_mod.guard_ms;
     try h.typed("\r"); // "Don't trust" is chosen: the current answer
@@ -811,4 +814,42 @@ test "C1 R9: a blocked first message removes its new session; the next one start
     try runTurn(t);
     try std.testing.expectEqualStrings(&id, ui.conv.?.sess.id);
     try expect((try rt.store.list(arena.allocator(), rt.root, 10)).len == 1);
+}
+
+test "C1 R12: Up or Down on the trust question is an early key: Enter right after it does not answer" {
+    // Up: "Trust" is chosen; Down: back to "Don't trust".
+    for ([_]struct { keys: []const u8, chosen: []const u8, trust: bool }{
+        .{ .keys = "\x1b[A", .chosen = "❯ Trust", .trust = true },
+        .{ .keys = "\x1b[A\x1b[B", .chosen = "❯ Don't trust", .trust = false },
+    }) |c| {
+        var h = Harness.init();
+        defer h.deinit();
+        try h.app.askTrust(&project, &.{}, &.{});
+        try h.app.loaded("fake/m", h.now);
+        try h.has("❯ Don't trust");
+        h.now += 5000; // long after the question came
+        try h.typed(c.keys);
+        try h.has(c.chosen); // a frame showed the row
+        h.now += 10;
+        try h.typed("\r");
+        try expect(h.action() == null);
+        // The early Enter moved the guard on.
+        try std.testing.expectEqual(h.now, h.app.list.?.early_at);
+        h.now += prompt_mod.guard_ms;
+        try h.typed("\r");
+        const a = h.action().?;
+        try expect(a == .trust and a.trust == c.trust);
+    }
+}
+
+test "C1 R13: the trust question shows its whole title in a 40-column window" {
+    var h = Harness.init();
+    defer h.deinit();
+    try h.app.askTrust(&project, &.{}, &.{});
+    try h.app.loaded("fake/m", h.now);
+    h.app.size = .{ .cols = 40, .rows = 20 };
+    // 39 columns: the title breaks at the space after "servers", which the break takes.
+    try h.has(ext.trust_title[0..39] ++ "\n" ++ ext.trust_title[40..]);
+    try h.has("❯ Don't trust");
+    try h.has("  Trust\n");
 }

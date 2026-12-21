@@ -567,8 +567,10 @@ test "R20: Ctrl-O reads output that only the session has" {
     try t.see("Finished.");
     try t.count("\n  10000\n", 0);
     try t.send("\x0f");
-    try t.see("  20000");
-    try t.count("\n  10000\n", 1);
+    // C1 R11: at most 2000 rows of the 20,000 are printed, with a note for the rest.
+    try t.see("only the first 2000 rows are shown; 18002 more rows");
+    try t.count("\n  2000\n", 1);
+    try t.count("\n  10000\n", 0);
     try quit(t);
 }
 

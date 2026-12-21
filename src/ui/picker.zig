@@ -5,6 +5,7 @@ const keys = @import("keys.zig");
 const style = @import("style.zig");
 const width_mod = @import("width.zig");
 const Row = @import("wrap.zig").Row;
+const wrap_mod = @import("wrap.zig");
 const Span = style.Span;
 
 pub const max_filter_bytes = 256;
@@ -111,20 +112,34 @@ pub const Picker = struct {
     }
 
     /// The title with the filter, then items around the chosen one: at most `max_rows` in all.
+    /// C1 R13: the title wraps, and takes at most `max_rows - 1` rows (at least 1).
     pub fn rows(p: *const Picker, arena: std.mem.Allocator, width: usize, max_rows: usize) ![]const Row {
         if (max_rows == 0) return &.{};
         var out: std.ArrayList(Row) = .empty;
+        const title = try p.head(arena, width);
+        const title_rows = @min(title.len, @max(max_rows - 1, 1));
+        try out.appendSlice(arena, title[0..title_rows]);
+        const left = max_rows - title_rows;
+        const labels = try arena.alloc(Item, p.matches.items.len);
+        for (p.matches.items, labels) |m, *l| l.* = p.items[m];
+        if (labels.len == 0 and left > 0) try out.append(arena, try cut(arena, &.{.{ .text = "  no match", .style = .{ .fg = .gray } }}, width));
+        try out.appendSlice(arena, try listRows(arena, labels, p.selected, width, left));
+        return out.items;
+    }
+
+    /// C1 R13: how many rows the whole title takes at `width`.
+    pub fn titleRows(p: *const Picker, arena: std.mem.Allocator, width: usize) !usize {
+        return (try p.head(arena, width)).len;
+    }
+
+    /// The title and the filter, wrapped at `width`.
+    fn head(p: *const Picker, arena: std.mem.Allocator, width: usize) ![]const Row {
         const typed = if (p.filter.items.len > 0) p.filter.items else if (p.filters) "type to filter" else "";
-        try out.append(arena, try cut(arena, &.{
+        return wrap_mod.wrap(arena, &.{
             .{ .text = p.title, .style = .{ .bold = true } },
             .{ .text = "  " },
             .{ .text = typed, .style = if (p.filter.items.len > 0) .{} else .{ .fg = .gray } },
-        }, width));
-        const labels = try arena.alloc(Item, p.matches.items.len);
-        for (p.matches.items, labels) |m, *l| l.* = p.items[m];
-        if (labels.len == 0 and max_rows > 1) try out.append(arena, try cut(arena, &.{.{ .text = "  no match", .style = .{ .fg = .gray } }}, width));
-        try out.appendSlice(arena, try listRows(arena, labels, p.selected, width, max_rows - 1));
-        return out.items;
+        }, .{ .width = width });
     }
 };
 
@@ -338,4 +353,38 @@ test "R27: every match can be reached, best first" {
     try std.testing.expectEqual(Outcome{ .chosen = 99 }, try p.key(.{ .code = .enter }));
     for ("80") |c| _ = try p.key(.{ .code = .{ .char = c } });
     try std.testing.expectEqual(@as(usize, 0), p.matches.items.len);
+}
+
+fn rowText(a: std.mem.Allocator, r: Row) ![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    for (r.spans) |s| try out.appendSlice(a, s.text);
+    return out.items;
+}
+
+test "C1 R13: a title wider than the window wraps, and the list keeps the other rows" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const title = "Trust this project's hooks, MCP servers and language servers?"; // 61 columns
+    var p = try Picker.init(std.testing.allocator, title, &.{ .{ .label = "Trust" }, .{ .label = "Don't trust" } });
+    defer p.deinit();
+    p.filters = false;
+    try std.testing.expectEqual(@as(usize, 2), try p.titleRows(a, 40));
+    const all = try p.rows(a, 40, 8);
+    try std.testing.expectEqual(@as(usize, 4), all.len);
+    for (all) |r| try std.testing.expect(r.cols <= 40);
+    const both = try std.mem.concat(a, u8, &.{ try rowText(a, all[0]), try rowText(a, all[1]) });
+    var words = std.mem.tokenizeScalar(u8, title, ' ');
+    while (words.next()) |w| try std.testing.expect(std.mem.indexOf(u8, both, w) != null);
+    try std.testing.expect(std.mem.startsWith(u8, try rowText(a, all[1]), "and language servers?"));
+    try std.testing.expectEqualStrings("❯ Trust", try rowText(a, all[2]));
+    try std.testing.expectEqualStrings("  Don't trust", try rowText(a, all[3]));
+    // Three rows: two for the title, one for the list.
+    const three = try p.rows(a, 40, 3);
+    try std.testing.expectEqual(@as(usize, 3), three.len);
+    try std.testing.expectEqualStrings("❯ Trust", try rowText(a, three[2]));
+    // One row: the title's first, at least.
+    const one = try p.rows(a, 40, 1);
+    try std.testing.expectEqual(@as(usize, 1), one.len);
+    try std.testing.expect(std.mem.startsWith(u8, try rowText(a, one[0]), "Trust this project's"));
 }

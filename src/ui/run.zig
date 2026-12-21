@@ -718,16 +718,14 @@ pub const Ui = struct {
 
     fn readOutput(ui: *Ui, handle: []const u8) !void {
         const sess = (ui.conv orelse return ui.failure(unreadable, error.NoSession)).sess;
-        var all: std.ArrayList(u8) = .empty;
-        defer all.deinit(ui.o.gpa);
-        const size = sess.blobSize(handle) catch |e| return ui.failure(unreadable, e);
-        while (all.items.len < @min(size, bridge.max_output_bytes)) {
-            const part = sess.readBlob(ui.o.gpa, handle, all.items.len, bridge.max_output_bytes - all.items.len) catch |e| return ui.failure(unreadable, e);
-            defer ui.o.gpa.free(part);
-            if (part.len == 0) break;
-            try all.appendSlice(ui.o.gpa, part);
-        }
-        try ui.app.output(all.items, size);
+        const got = readStored(ui.o.gpa, sess, handle) catch |e| switch (e) {
+            error.OutOfMemory => return error.OutOfMemory,
+            // A cancel is never turned into a note: it goes on to the loop.
+            error.Canceled => return error.Canceled,
+            else => return ui.failure(unreadable, e),
+        };
+        defer ui.o.gpa.free(got.bytes);
+        try ui.app.output(got.bytes, got.size);
     }
 
     const unreadable = "could not read the stored output";
@@ -1119,4 +1117,23 @@ pub fn message(gpa: std.mem.Allocator, err: *std.Io.Writer, text: []const u8) !v
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
     try err.print("cx: {s}\n", .{try picker.oneLine(arena.allocator(), text)});
+}
+
+/// C1 R11: what Ctrl-O gets of a stored output.
+pub const Stored = struct { bytes: []u8, size: u64 };
+
+/// C1 R11: at most `app.max_output_shown_bytes` of stored output `handle`, and its whole size.
+/// The caller frees `bytes`.
+pub fn readStored(gpa: std.mem.Allocator, sess: *session.Session, handle: []const u8) !Stored {
+    const size = try sess.blobSize(handle);
+    const most = app_mod.max_output_shown_bytes;
+    var all: std.ArrayList(u8) = .empty;
+    errdefer all.deinit(gpa);
+    while (all.items.len < @min(size, most)) {
+        const part = try sess.readBlob(gpa, handle, all.items.len, most - all.items.len);
+        defer gpa.free(part);
+        if (part.len == 0) break;
+        try all.appendSlice(gpa, part);
+    }
+    return .{ .bytes = try all.toOwnedSlice(gpa), .size = size };
 }

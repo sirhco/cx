@@ -582,3 +582,20 @@ test "waiting for loading to end does not spin, whatever the terminal has" {
     try std.testing.expect(ui.now() - began >= grace_ms);
     try std.testing.expect(cpu() - before < grace_ms / 4);
 }
+
+test "C1 R11: a stored output is read up to 256 KiB, with its whole size" {
+    const gpa = std.testing.allocator;
+    const t = try TestUi.init("");
+    defer t.deinit();
+    const ui = &t.ui;
+    var diag: runtime.conversation.Diag = .{};
+    ui.conv = try runtime.Conversation.start(&ui.rt.?.store, ui.rt.?.root, .{ .new = "fake/m" }, &diag);
+    const blob = try gpa.alloc(u8, 1 << 20);
+    defer gpa.free(blob);
+    @memset(blob, 'a');
+    const handle = try ui.conv.?.sess.putBlob(blob);
+    const got = try run_mod.readStored(gpa, ui.conv.?.sess, handle);
+    defer gpa.free(got.bytes);
+    try std.testing.expectEqual(@as(usize, 256 * 1024), got.bytes.len);
+    try std.testing.expectEqual(@as(u64, 1 << 20), got.size);
+}

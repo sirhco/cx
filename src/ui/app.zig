@@ -36,6 +36,20 @@ pub const no_model_text = "no model is set: choose one with /model, or set \"mod
 const min_size: Size = .{ .cols = 20, .rows = 6 };
 const max_composer_rows = 10;
 const max_picker_rows = 10;
+
+/// C1 R11: Ctrl-O wraps at most this much of an output (`Ui.readOutput` reads no more of a
+/// stored one), and prints at most this many of the rows that gives.
+pub const max_output_shown_bytes: usize = 256 * 1024;
+pub const max_output_rows: usize = 2000;
+
+/// C1 R11: the first `max` bytes of `bytes`, moved back to the start of a UTF-8 character that
+/// the cut would split. Before sanitising.
+fn utf8Head(bytes: []const u8, max: usize) []const u8 {
+    if (bytes.len <= max) return bytes;
+    var n = max;
+    while (n > 0 and n + 3 > max and (bytes[n] & 0xC0) == 0x80) n -= 1;
+    return bytes[0..n];
+}
 /// Most sessions that `/resume` offers.
 pub const max_sessions = 50;
 const notice_ms = 4000;
@@ -409,14 +423,17 @@ pub const App = struct {
         const l = if (app.last_call) |*l| l else return;
         const a = app.out.allocator();
         try app.noteFmt("output of {s}:", .{l.title}, .{ .bold = true });
-        const text = std.mem.trimEnd(u8, try shared.sanitize.strip(a, bytes), "\n");
-        try app.add(.note, try wrap_mod.wrap(a, &.{.{ .text = if (text.len > 0) text else "(none)" }}, .{
+        const shown = utf8Head(bytes, max_output_shown_bytes);
+        const text = std.mem.trimEnd(u8, try shared.sanitize.strip(a, shown), "\n");
+        const got = try wrap_mod.wrapSome(a, &.{.{ .text = if (text.len > 0) text else "(none)" }}, .{
             .width = app.width(),
             .first = &.{.{ .text = "  " }},
             .rest = &.{.{ .text = "  " }},
             .mode = .exact,
-        }));
-        if (size > bytes.len) try app.noteFmt("only the first {d} of {d} bytes are shown", .{ bytes.len, size }, .{ .fg = .yellow });
+        }, max_output_rows);
+        try app.add(.note, got.rows);
+        if (got.more > 0) try app.noteFmt("only the first {d} rows are shown; {d} more rows", .{ max_output_rows, got.more }, .{ .fg = .yellow });
+        if (size > shown.len) try app.noteFmt("only the first {d} of {d} bytes are shown", .{ shown.len, size }, .{ .fg = .yellow });
     }
 
     fn rememberCall(app: *App, t: bridge.ToolEnd) !void {
@@ -631,7 +648,12 @@ pub const App = struct {
             }
         }
         switch (try l.picker.key(k)) {
-            .open => l.seen = false, // another row may be the chosen one now
+            .open => {
+                l.seen = false; // another row may be the chosen one now
+                // C1 R12: on the trust question an arrow is an early key: an Enter or Tab within
+                // `guard_ms` after it does not answer.
+                if (l.of == .trust and (k.code == .up or k.code == .down)) l.early_at = now;
+            },
             // The question takes no letters: they are part of the draft, which comes back after.
             .ignored => if (l.of == .trust and !k.ctrl and !k.alt and (prompt_mod.isPrintable(k) or k.code == .backspace)) {
                 try app.edited(try app.editor.key(k), now);
@@ -1191,7 +1213,7 @@ pub const App = struct {
             .prompt = if (app.prompt) |*p| (try p.rowsFor(w)).len else 0,
             .answer = if (app.prompt) |*p| @min(try p.answerHeight(arena, w), max_rows - 2) else 0,
             .composer = if (open) 0 else composer.rows.len,
-            .list = if (app.prompt != null) 0 else if (app.list) |*l| @min(@max(l.picker.matches.items.len, 1) + 1, max_picker_rows) else app.complete.len,
+            .list = if (app.prompt != null) 0 else if (app.list) |*l| @min(@max(l.picker.matches.items.len, 1) + try l.picker.titleRows(arena, w), max_picker_rows) else app.complete.len,
             .footer = 1,
         }, max_rows);
 

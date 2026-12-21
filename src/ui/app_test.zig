@@ -652,3 +652,45 @@ test "M3b R24: a running task shows its last call; its card lists the calls and 
     try std.testing.expect(std.mem.indexOf(u8, h.transcript.items, "✓ task  Find auth · explore  (2.0 s)\n  ✓ read  a.zig\n  ✓ grep  login\n  done · 2 tool calls · 2.0 s\n") != null);
     try std.testing.expectEqual(null, h.app.task_lines.last("t1"));
 }
+
+test "C1 R11: Ctrl-O wraps the first 256 KiB of an output and prints at most 2000 rows" {
+    var h = Harness.init();
+    defer h.deinit();
+    // Every line fits one row: "  " and 83 columns in 99.
+    h.app.size = .{ .cols = 100, .rows = 20 };
+    try h.app.loaded("fake/m", h.now);
+    try h.event(.{ .tool_end = .{ .id = "1", .handle = "b0123456789abcdef", .card = .{ .name = "shell", .arg = "ls", .status = .ok, .elapsed_ms = 1, .content = "cut" } } });
+    _ = h.action(); // nothing asked yet; keeps the queue empty
+    const line = shared.text.repeat("x", 83) ++ "\n";
+    // 100,000 lines, 8,400,000 bytes, as `Ui.readOutput` would pass them before C1.
+    const big = try std.testing.allocator.alloc(u8, 100_000 * line.len);
+    defer std.testing.allocator.free(big);
+    for (0..100_000) |i| @memcpy(big[i * line.len ..][0..line.len], line);
+    try h.app.output(big, big.len);
+    _ = try h.screen();
+    // 262,144 bytes are 3,120 whole lines and 64 bytes of the next: 3,121 rows, 2,000 printed.
+    try std.testing.expectEqual(@as(usize, 2000), std.mem.count(u8, h.transcript.items, "  " ++ shared.text.repeat("x", 83) ++ "\n"));
+    try std.testing.expect(std.mem.endsWith(u8, h.transcript.items, "only the first 2000 rows are shown; 1121 more rows\nonly the first 262144 of 8400000 bytes are shown\n"));
+    // A short output prints all its rows and no note.
+    try h.event(.{ .tool_end = .{ .id = "2", .handle = null, .card = .{ .name = "shell", .arg = "ls", .status = .ok, .elapsed_ms = 1, .content = "a\nb" } } });
+    try h.typed("\x0f");
+    _ = try h.screen();
+    try std.testing.expect(std.mem.endsWith(u8, h.transcript.items, "output of shell  ls:\n  a\n  b\n"));
+}
+
+test "C1 R11: a cut inside a UTF-8 character moves back to its start" {
+    var h = Harness.init();
+    defer h.deinit();
+    try h.app.loaded("fake/m", h.now);
+    try h.event(.{ .tool_end = .{ .id = "1", .handle = "b0123456789abcdef", .card = .{ .name = "shell", .arg = "ls", .status = .ok, .elapsed_ms = 1, .content = "cut" } } });
+    _ = h.action();
+    // 262,143 bytes of "a", then "é" (2 bytes): byte 262,144 is inside the "é".
+    const big = try std.testing.allocator.alloc(u8, app_mod.max_output_shown_bytes + 1);
+    defer std.testing.allocator.free(big);
+    @memset(big, 'a');
+    @memcpy(big[app_mod.max_output_shown_bytes - 1 ..], "é");
+    try h.app.output(big, big.len);
+    _ = try h.screen();
+    try std.testing.expect(std.mem.endsWith(u8, h.transcript.items, "only the first 262143 of 262145 bytes are shown\n"));
+    try std.testing.expect(std.mem.indexOf(u8, h.transcript.items, "é") == null);
+}
