@@ -12,7 +12,8 @@ pub const ToolStart = struct { index: u32, id: []const u8, name: []const u8, sig
 pub const ToolDelta = struct { index: u32, args_fragment: []const u8 };
 pub const ToolEnd = struct { index: u32 };
 pub const Retry = struct { attempt: u32, delay_ms: u64, reason: []const u8 };
-pub const Failure = struct { kind: ErrorKind, status: u16 = 0, message: []const u8 };
+/// `quota`: a decoder found a used-up quota in the stream's error (C1 R14); `status` is 429.
+pub const Failure = struct { kind: ErrorKind, status: u16 = 0, message: []const u8, quota: bool = false };
 
 /// One step of a provider stream. Slices are valid only during the `emit` call.
 pub const Event = union(enum) {
@@ -103,7 +104,7 @@ pub const Accumulator = struct {
                 self.failure = null;
                 return;
             },
-            .failure => |f| self.failure = .{ .kind = f.kind, .status = f.status, .message = try a.dupe(u8, f.message) },
+            .failure => |f| self.failure = .{ .kind = f.kind, .status = f.status, .message = try a.dupe(u8, f.message), .quota = f.quota },
         }
         self.any = true;
     }

@@ -451,7 +451,7 @@ const Attempt = struct {
     }
 
     /// Rules out the token a 401 was for, also when no retry follows: the next request must
-    /// not use it either. Called once per attempt, as Google's cache drops whatever it holds.
+    /// not use it either. Google's and ChatGPT's caches drop it only while it is the cached one.
     fn rejectToken(att: *Attempt) void {
         att.creds.invalidate(att.prov.id, att.token);
     }
@@ -604,6 +604,8 @@ const Attempt = struct {
     fn decoderFailure(att: *Attempt, f: event.Failure) !void {
         const message = try att.redacted(f.message);
         if (f.kind != .http_status) return att.failWith(.{ .kind = .client_error, .report = f.kind, .status = f.status, .message = message });
+        // C1 R14: a used-up quota sent mid-stream ends the turn, as an HTTP 429 with its code does.
+        if (f.quota) return att.failWith(.{ .kind = .client_error, .status = 429, .message = message });
         const kind: recovery.Kind = if (recovery.classifyStatus(400, message) == .context_overflow) .context_overflow else recovery.classifyStatus(f.status, message);
         if (kind == .auth_expired) att.rejectToken();
         return att.failWith(.{ .kind = kind, .status = f.status, .message = message });
@@ -1276,6 +1278,31 @@ test "mid-stream decoder statuses classify sensibly" {
     try std.testing.expectError(error.AttemptFailed, att.decoderFailure(.{ .kind = .stream_malformed, .message = "bad" }));
     try std.testing.expectEqual(recovery.Kind.client_error, att.result.failure.kind);
     try std.testing.expectEqual(event.ErrorKind.stream_malformed, att.result.failure.report.?);
+}
+
+test "C1 R14: a decoder's quota failure is a client error with status 429; a plain one a server error" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var cfg: config.Config = .{};
+    var env: std.process.Environ.Map = .init(gpa);
+    defer env.deinit();
+    var nc = try shared.net.Client.init(gpa, io, &env);
+    defer nc.deinit();
+    var creds = auth.credentials.Credentials.init(gpa, io, &env, "/nonexistent", &cfg, &nc);
+    defer creds.deinit();
+    var gw = Gateway.init(gpa, io, &env, &cfg, &nc, &creds);
+    defer gw.deinit();
+    var acc = Accumulator.init(gpa);
+    defer acc.deinit();
+    const quota = try Attempt.create(&gw, try providers.resolve("anthropic", "m", null), null, acc.sink());
+    defer quota.destroy();
+    try std.testing.expectError(error.AttemptFailed, quota.decoderFailure(.{ .kind = .http_status, .status = 429, .quota = true, .message = "m" }));
+    try std.testing.expectEqual(recovery.Kind.client_error, quota.result.failure.kind);
+    try std.testing.expectEqual(@as(u16, 429), quota.result.failure.status);
+    const plain = try Attempt.create(&gw, try providers.resolve("anthropic", "m", null), null, acc.sink());
+    defer plain.destroy();
+    try std.testing.expectError(error.AttemptFailed, plain.decoderFailure(.{ .kind = .http_status, .status = 500, .message = "m" }));
+    try std.testing.expectEqual(recovery.Kind.server_error, plain.result.failure.kind);
 }
 
 test "a failing fake step's body is classified like a provider's" {

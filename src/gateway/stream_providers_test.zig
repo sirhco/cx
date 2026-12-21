@@ -393,3 +393,40 @@ test "usage of a stream that fails is counted, also when a retry succeeds" {
         try std.testing.expectEqual(@as(u64, 1 + 4), h.acc.usage.output_tokens);
     }
 }
+
+test "C1 R14: a used-up quota inside a Chat Completions stream fails at once; another stream error is retried" {
+    const io = std.testing.io;
+    var dog = try io.concurrent(kit.watchdog, .{io});
+    defer dog.cancel(io);
+    const quota = kit.sseResponse("data: {\"error\":{\"message\":\"You exceeded your current quota\",\"code\":\"insufficient_quota\"}}\n\n");
+    const plain = kit.sseResponse("data: {\"error\":{\"message\":\"internal\"}}\n\n");
+    const ok = kit.sseResponse("data: {\"choices\":[{\"delta\":{\"content\":\"hi\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n");
+    var srv = try kit.Server.start(&.{ .{ .bytes = quota }, .{ .bytes = plain }, .{ .bytes = ok } });
+    defer srv.deinit();
+    var fut = try io.concurrent(kit.Server.serve, .{ &srv, io });
+    defer fut.cancel(io);
+    var url_buf: [64]u8 = undefined;
+    const h = try kit.Harness.init("");
+    defer h.deinit();
+    try h.provider("local", srv.url(&url_buf));
+    try h.env.put("LOCAL_API_KEY", key);
+    h.gw.retry_scale = 0.01;
+    const req: event.Request = .{ .model = "m", .system = "", .messages = &.{}, .tools = &.{} };
+    var cancel = std.atomic.Value(bool).init(false);
+    var rec = kit.Recorder{};
+    try std.testing.expectEqual(Outcome.failed, try h.gw.run(req, "local/m", rec.tee(h.acc.sink()), &cancel));
+    try std.testing.expectEqual(@as(u32, 0), rec.retries);
+    try std.testing.expectEqual(@as(u32, 1), srv.served.load(.acquire));
+    const f = h.acc.failure.?;
+    try std.testing.expectEqual(event.ErrorKind.http_status, f.kind);
+    try std.testing.expectEqual(@as(u16, 429), f.status);
+    try std.testing.expectEqualStrings("You exceeded your current quota", f.message);
+    // Any other stream error is a server error: retried, and the next stream completes.
+    var rec2 = kit.Recorder{};
+    var acc2 = event.Accumulator.init(std.testing.allocator);
+    defer acc2.deinit();
+    try std.testing.expectEqual(Outcome.completed, try h.gw.run(req, "local/m", rec2.tee(acc2.sink()), &cancel));
+    try std.testing.expectEqual(@as(u32, 1), rec2.retries);
+    try std.testing.expectEqual(@as(u32, 3), srv.served.load(.acquire));
+    try std.testing.expectEqualStrings("hi", (try acc2.message()).text);
+}

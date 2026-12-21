@@ -363,15 +363,15 @@ pub const Credentials = struct {
 
     /// Forces fresh credentials for `provider_id` after the server rejected `token`, the
     /// bearer token it was sent (empty when there was none). API keys and Copilot tokens are
-    /// never cached, so only Google and ChatGPT tokens are dropped, and a ChatGPT token only
-    /// if it is the rejected one.
+    /// never cached, so only Google and ChatGPT tokens are dropped, and each only if it is the
+    /// rejected one (C1 R15).
     pub fn invalidate(self: *Credentials, provider_id: []const u8, token: []const u8) void {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
         self.invalidations += 1;
         if (self.chatgpt) |c| if (std.mem.eql(u8, provider_id, chatgpt.store_key)) c.tokens.invalidate(self.io, token);
         const g = self.google orelse return;
-        if (self.google_ids_overflow or self.isGoogleId(provider_id)) g.tokens.invalidate();
+        if (self.google_ids_overflow or self.isGoogleId(provider_id)) g.tokens.invalidate(token);
     }
 
     fn isGoogleId(self: *const Credentials, provider_id: []const u8) bool {
@@ -592,6 +592,33 @@ test "google_cloud: bearer header from Tokens; invalidate drops only Google's ca
     _ = try creds.header(a, "google-cloud", .bearer, .google_cloud, 1000);
     try std.testing.expectEqual(@as(u32, 2), fg.calls);
     try std.testing.expectEqual(@as(u32, 2), creds.invalidations);
+}
+
+test "C1 R15: Credentials.invalidate passes the rejected token to Google's cache" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var env: std.process.Environ.Map = .init(gpa);
+    defer env.deinit();
+    try env.put("CX_NO_KEYCHAIN", "1");
+    var cfg: config.Config = .{};
+    var client = try net.Client.init(gpa, io, &env);
+    defer client.deinit();
+    var creds = Credentials.init(gpa, io, &env, "/nonexistent-cx-home", &cfg, &client);
+    defer creds.deinit();
+    var fg: FakeGoogle = .{};
+    creds.google_deps = .{ .ctx = &fg, .refreshFn = FakeGoogle.refresh, .readAdcFn = FakeGoogle.readAdc, .gcloudFn = FakeGoogle.gcloud, .storedFn = FakeGoogle.stored };
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    _ = try creds.header(a, "google-cloud", .bearer, .google_cloud, 0);
+    try std.testing.expectEqual(@as(u32, 1), fg.calls);
+    // A 401 for a token that is no longer cached keeps the cached one.
+    creds.invalidate("google-cloud", "ya29.old");
+    _ = try creds.header(a, "google-cloud", .bearer, .google_cloud, 1000);
+    try std.testing.expectEqual(@as(u32, 1), fg.calls);
+    creds.invalidate("google-cloud", "ya29.t");
+    _ = try creds.header(a, "google-cloud", .bearer, .google_cloud, 1000);
+    try std.testing.expectEqual(@as(u32, 2), fg.calls);
 }
 
 test "apiKeyEnvName and googleOAuthClient" {

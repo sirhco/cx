@@ -6,6 +6,7 @@ const chat = shared.chat;
 const event = @import("../event.zig");
 const sse = @import("../sse.zig");
 const rawjson = @import("rawjson.zig");
+const recovery = @import("../recovery.zig");
 
 pub const Options = struct {
     /// The field that carries the output limit. OpenAI's reasoning models reject
@@ -138,7 +139,8 @@ const Wire = struct {
         completion_tokens: ?u64 = null,
         prompt_tokens_details: ?struct { cached_tokens: ?u64 = null } = null,
     } = null,
-    @"error": ?struct { message: []const u8 = "" } = null,
+    /// `code` and `type` count only as strings (C1 R14); any JSON is accepted for them.
+    @"error": ?struct { message: []const u8 = "", code: ?std.json.Value = null, type: ?std.json.Value = null } = null,
 };
 
 /// Most tool calls one response may open; more is treated as a malformed stream.
@@ -177,7 +179,11 @@ pub const Decoder = struct {
         _ = self.arena.reset(.retain_capacity);
         const w = std.json.parseFromSliceLeaky(Wire, self.arena.allocator(), payload, .{ .ignore_unknown_fields = true }) catch
             return malformed(sink, "malformed chat completions chunk");
-        if (w.@"error") |e| return sink.emit(.{ .failure = .{ .kind = .http_status, .status = 500, .message = e.message } });
+        if (w.@"error") |e| {
+            // C1 R14: a used-up quota is a client error, as an HTTP 429 with that code is.
+            const quota = quotaCode(e.code) or quotaCode(e.type);
+            return sink.emit(.{ .failure = .{ .kind = .http_status, .status = if (quota) 429 else 500, .quota = quota, .message = e.message } });
+        }
         for (w.choices orelse &.{}) |ch| {
             if (ch.delta) |d| {
                 if (d.content) |t| if (t.len > 0) {
@@ -266,6 +272,14 @@ fn mapFinish(r: []const u8) chat.FinishReason {
     if (std.mem.eql(u8, r, "length")) return .length;
     if (std.mem.eql(u8, r, "content_filter")) return .content_filter;
     return .other;
+}
+
+/// C1 R14: whether `v` is a string of `recovery.quota_codes`.
+fn quotaCode(v: ?std.json.Value) bool {
+    const x = v orelse return false;
+    if (x != .string) return false;
+    for (recovery.quota_codes) |q| if (std.mem.eql(u8, x.string, q)) return true;
+    return false;
 }
 
 fn feedAll(gpa: std.mem.Allocator, payloads: []const []const u8, acc: *event.Accumulator) !void {
@@ -469,6 +483,29 @@ test "buildRequest never sends empty or blank content (encoder contract)" {
     try std.testing.expectEqualStrings("next", m[3].object.get("content").?.string);
 }
 
+test "C1 R14: a quota code or type in a stream's error is a 429 quota failure; only strings count" {
+    const gpa = std.testing.allocator;
+    var acc = event.Accumulator.init(gpa);
+    defer acc.deinit();
+    try feedAll(gpa, &.{"{\"error\":{\"message\":\"m\",\"code\":\"insufficient_quota\"}}"}, &acc);
+    try std.testing.expect(acc.failure.?.quota);
+    try std.testing.expectEqual(event.ErrorKind.http_status, acc.failure.?.kind);
+    try std.testing.expectEqual(@as(u16, 429), acc.failure.?.status);
+    try std.testing.expectEqualStrings("m", acc.failure.?.message);
+    try feedAll(gpa, &.{"{\"error\":{\"message\":\"m\",\"type\":\"usage_limit_reached\"}}"}, &acc);
+    try std.testing.expect(acc.failure.?.quota);
+    try std.testing.expectEqual(@as(u16, 429), acc.failure.?.status);
+    // A number or a list is no code; the payload is still a plain stream error, not malformed.
+    try feedAll(gpa, &.{"{\"error\":{\"message\":\"m\",\"code\":429,\"type\":[\"insufficient_quota\"]}}"}, &acc);
+    try std.testing.expect(!acc.failure.?.quota);
+    try std.testing.expectEqual(event.ErrorKind.http_status, acc.failure.?.kind);
+    try std.testing.expectEqual(@as(u16, 500), acc.failure.?.status);
+    // A message that only mentions a code does not count.
+    try feedAll(gpa, &.{"{\"error\":{\"message\":\"insufficient_quota\",\"code\":\"server_error\"}}"}, &acc);
+    try std.testing.expect(!acc.failure.?.quota);
+    try std.testing.expectEqual(@as(u16, 500), acc.failure.?.status);
+}
+
 test "fuzz: openai_chat_decode" {
     const Probe = struct {
         fn run(_: void, smith: *std.testing.Smith) !void {
@@ -483,10 +520,14 @@ test "fuzz: openai_chat_decode" {
             while (it.next()) |p| d.feed(p, acc.sink()) catch return;
             d.finish(acc.sink()) catch return;
             _ = try acc.message();
+            // C1 R14: a quota failure is always a 429.
+            if (acc.failure) |f| if (f.quota) try std.testing.expectEqual(@as(u16, 429), f.status);
         }
     };
     try std.testing.fuzz({}, Probe.run, .{ .corpus = &(@import("fuzz_seed").slices(.{
         "{\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"x\",\"function\":{\"name\":\"n\",\"arguments\":\"{\"}}]}}]}",
         "[DONE]",
+        "{\"error\":{\"message\":\"m\",\"code\":\"insufficient_quota\"}}",
+        "{\"error\":{\"message\":\"m\",\"code\":7,\"type\":[\"usage_limit_reached\"]}}",
     }) ++ @import("fuzz_corpus").openai_chat_decode.*) });
 }

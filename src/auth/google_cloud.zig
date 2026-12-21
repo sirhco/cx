@@ -8,6 +8,7 @@
 //! that need a refresh at the same time cause exactly one. A failed refresh
 //! leaves nothing behind: the next call tries again. Every source is reached
 //! through `Deps`, so tests never touch a real endpoint, file, or binary.
+//! A 401 drops the cached token only when it is the one the server rejected (C1 R15).
 const std = @import("std");
 const oauth = @import("oauth.zig");
 const store = @import("store.zig");
@@ -77,9 +78,10 @@ pub const Tokens = struct {
     client_id: ?[]const u8,
     client_secret: ?[]const u8,
     mutex: std.Io.Mutex = .init,
-    /// Set by `invalidate` (which has no `io` to lock with); the next `bearer`
-    /// drops the cached token under the mutex.
-    stale: std.atomic.Value(bool) = .init(false),
+    /// C1 R15: the Wyhash of the token a server rejected, 0 for none. Set by `invalidate`
+    /// (which has no `io` to lock with); `bearer` takes it under the mutex and drops the cached
+    /// token only if that is the rejected one.
+    rejected: std.atomic.Value(u64) = .init(0),
     token_buf: [max_token_bytes]u8 = undefined,
     token_len: usize = 0,
     expires_ms: i64 = 0,
@@ -89,9 +91,12 @@ pub const Tokens = struct {
         return .{ .deps = deps, .client_id = client_id, .client_secret = client_secret };
     }
 
-    /// Forces the next `bearer` to refresh, e.g. after a 401.
-    pub fn invalidate(self: *Tokens) void {
-        self.stale.store(true, .release);
+    /// After a 401 for `token`: the next `bearer` refreshes if `token` is still the cached one.
+    /// A token that a refresh has already replaced leaves the fresh one; an empty token does
+    /// nothing. Lock-free.
+    pub fn invalidate(self: *Tokens, token: []const u8) void {
+        if (token.len == 0) return;
+        self.rejected.store(tokenHash(token), .release);
     }
 
     /// Wipes the cached token. Not safe while another caller is in `bearer`.
@@ -115,7 +120,8 @@ pub const Tokens = struct {
     pub fn bearer(self: *Tokens, io: std.Io, arena: std.mem.Allocator, now_ms: i64) ![]const u8 {
         try self.mutex.lock(io);
         defer self.mutex.unlock(io);
-        if (self.stale.swap(false, .acq_rel)) self.wipe();
+        const rejected = self.rejected.swap(0, .acq_rel);
+        if (rejected != 0 and self.token_len > 0 and rejected == tokenHash(self.token_buf[0..self.token_len])) self.wipe();
         if (self.token_len == 0 or now_ms >= self.expires_ms - refresh_margin_ms) {
             self.refresh(arena, now_ms) catch |e| {
                 if (e == error.Canceled or e == error.OutOfMemory) return e;
@@ -188,6 +194,12 @@ pub const Tokens = struct {
         return reason;
     }
 };
+
+/// C1 R15: what `Tokens.rejected` holds for `token`; never 0, which means none.
+fn tokenHash(token: []const u8) u64 {
+    const h = std.hash.Wyhash.hash(0, token);
+    return if (h == 0) 1 else h;
+}
 
 /// A source failed: cancellation and OOM stop the chain (cancellation is
 /// signalled once, so dropping it would let a cancelled turn run on);
@@ -324,15 +336,15 @@ test "source order: cx oauth, then ADC authorized_user, then gcloud" {
     try std.testing.expectEqualStrings("tok-cx", try t.bearer(io, arena.allocator(), 0));
     try std.testing.expectEqual(Source.cx_oauth, t.lastSource.?);
     f.stored = null;
-    t.invalidate();
+    t.invalidate("tok-cx");
     try std.testing.expectEqualStrings("tok-adc", try t.bearer(io, arena.allocator(), 0));
     try std.testing.expectEqual(Source.adc_file, t.lastSource.?);
     f.adc = null;
-    t.invalidate();
+    t.invalidate("tok-adc");
     try std.testing.expectEqualStrings("tok-gcloud", try t.bearer(io, arena.allocator(), 0));
     try std.testing.expectEqual(Source.gcloud_cli, t.lastSource.?);
     f.gcloud_ok = false;
-    t.invalidate();
+    t.invalidate("tok-gcloud");
     try std.testing.expectError(error.NoGoogleCredentials, t.bearer(io, arena.allocator(), 0));
 }
 
@@ -438,7 +450,7 @@ test "a failed refresh is retried on the next call, and invalidate forces a refr
     try std.testing.expectEqual(@as(u32, 3), s.calls.load(.acquire));
     // After a 401.
     s.reply = "tok-new";
-    t.invalidate();
+    t.invalidate("tok-slow");
     try std.testing.expectEqualStrings("tok-new", try t.bearer(io, arena.allocator(), 1000));
     try std.testing.expectEqual(@as(u32, 4), s.calls.load(.acquire));
     // A failed early refresh keeps serving the unexpired token; an expired one is an error.
@@ -449,8 +461,52 @@ test "a failed refresh is retried on the next call, and invalidate forces a refr
     s.fail = false;
     _ = try t.bearer(io, arena.allocator(), 0);
     s.fail = true;
-    t.invalidate();
+    t.invalidate("tok-new");
     try std.testing.expectError(error.NoGoogleCredentials, t.bearer(io, arena.allocator(), 0));
+}
+
+test "C1 R15: invalidate drops the cached token only when it is the rejected one" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+    var s: Slow = .{ .io = io, .reply = "tok-a" };
+    var t = Tokens.init(s.deps(), "cid", "csec");
+    try std.testing.expectEqualStrings("tok-a", try t.bearer(io, a, 0));
+    // A 401 for another token: the cached one stays, with no refresh.
+    t.invalidate("tok-b");
+    try std.testing.expectEqualStrings("tok-a", try t.bearer(io, a, 1000));
+    try std.testing.expectEqual(@as(u32, 1), s.calls.load(.acquire));
+    // A 401 without a token changes nothing.
+    t.invalidate("");
+    try std.testing.expectEqualStrings("tok-a", try t.bearer(io, a, 1000));
+    try std.testing.expectEqual(@as(u32, 1), s.calls.load(.acquire));
+    // A 401 for the cached token: refreshed.
+    s.reply = "tok-c";
+    t.invalidate("tok-a");
+    try std.testing.expectEqualStrings("tok-c", try t.bearer(io, a, 1000));
+    try std.testing.expectEqual(@as(u32, 2), s.calls.load(.acquire));
+    // A late 401 for the token that the refresh has replaced leaves the fresh one in place.
+    t.invalidate("tok-a");
+    try std.testing.expectEqualStrings("tok-c", try t.bearer(io, a, 2000));
+    try std.testing.expectEqual(@as(u32, 2), s.calls.load(.acquire));
+}
+
+test "C1 R15: a rejected token that is also due for a refresh costs one refresh" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+    var s: Slow = .{ .io = io, .reply = "tok-a" };
+    var t = Tokens.init(s.deps(), "cid", "csec");
+    try std.testing.expectEqualStrings("tok-a", try t.bearer(io, a, 0)); // expires at 3_600_000
+    t.invalidate("tok-a");
+    s.reply = "tok-c";
+    // Inside the 300 s margin as well: one refresh for both reasons.
+    try std.testing.expectEqualStrings("tok-c", try t.bearer(io, a, 3_300_000));
+    try std.testing.expectEqual(@as(u32, 2), s.calls.load(.acquire));
+    try std.testing.expectEqualStrings("tok-c", try t.bearer(io, a, 3_300_001));
+    try std.testing.expectEqual(@as(u32, 2), s.calls.load(.acquire));
 }
 
 /// Records which sources ran; any one of them can fail with a chosen error.
@@ -567,7 +623,7 @@ test "gcloud output is trimmed and must look like a token" {
     try std.testing.expectEqualStrings("ya29.abc-_.~", try t.bearer(io, arena.allocator(), 0));
     for ([_][]const u8{ "", "\n", "two words\n", "tok\x1b[31m\n", "tok\x00x" }) |bad| {
         g.out = bad;
-        t.invalidate();
+        t.invalidate("ya29.abc-_.~");
         try std.testing.expectError(error.NoGoogleCredentials, t.bearer(io, arena.allocator(), 0));
     }
 }
