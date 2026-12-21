@@ -2,8 +2,9 @@
 //! `git diff -U0` into blocks: runs of `+` lines per file. Any bytes give blocks or none, never
 //! an error but too many blocks: the diff is outside bytes. After a passing green check, the
 //! guard looks for each block in its file in the tree, as whole consecutive lines, byte for
-//! byte. It opens files without following symlinks, only regular ones of at most 4 MiB, and
-//! only inside the tree; anything else counts as changed.
+//! byte. It opens files without following symlinks, only regular ones of at most 4 MiB and
+//! 262,144 lines, and only inside the tree; anything else counts as changed. C1 R34: it looks
+//! at the run's cancel flag every 4,096 lines it splits and every 4,096 places it searches.
 const std = @import("std");
 const shared = @import("../shared/shared.zig");
 
@@ -13,6 +14,10 @@ pub const max_blocks = 4096;
 pub const max_file_bytes = 4 << 20;
 /// R9: the most file names in the guard's message.
 pub const max_names = 20;
+/// C1 R34: the most lines the guard reads of a file; a file with more counts as changed.
+pub const max_file_lines = 262_144;
+/// C1 R34: lines split, or start positions searched, between two looks at the cancel flag.
+pub const cancel_every = 4096;
 
 pub const changed_text = "these test lines were changed or removed: put them back: ";
 
@@ -199,8 +204,10 @@ pub const Guard = struct {
 };
 
 /// R9: whether every block of `list` is in its file in the tree at `dir` (absolute), as whole
-/// consecutive lines, byte for byte. Each file is read once per run of its blocks.
-pub fn guard(a: std.mem.Allocator, io: std.Io, dir: []const u8, list: []const Block) error{ OutOfMemory, Canceled }!Guard {
+/// consecutive lines, byte for byte. Each file is read once per run of its blocks. C1 R34:
+/// `error.Cancelled` once `cancel` is seen set, every `cancel_every` lines split or start
+/// positions searched.
+pub fn guard(a: std.mem.Allocator, io: std.Io, dir: []const u8, list: []const Block, cancel: *const std.atomic.Value(bool)) error{ OutOfMemory, Canceled, Cancelled }!Guard {
     var scratch = std.heap.ArenaAllocator.init(a);
     defer scratch.deinit();
     var missing: std.ArrayList([]const u8) = .empty;
@@ -211,9 +218,9 @@ pub fn guard(a: std.mem.Allocator, io: std.Io, dir: []const u8, list: []const Bl
         if (!same) {
             _ = scratch.reset(.retain_capacity);
             open_path = b.path;
-            lines = try fileLines(scratch.allocator(), io, dir, b.path);
+            lines = try fileLines(scratch.allocator(), io, dir, b.path, cancel);
         }
-        if (lines) |have| if (containsRun(have, b.lines)) continue;
+        if (lines) |have| if (try containsRun(have, b.lines, cancel)) continue;
         if (!named(missing.items, b.path)) try missing.append(a, b.path);
     }
     if (missing.items.len == 0) return .{ .ok = true };
@@ -222,9 +229,9 @@ pub fn guard(a: std.mem.Allocator, io: std.Io, dir: []const u8, list: []const Bl
 
 /// The lines of the file `rel` in `dir`, split on `\n` (a last line without one counts); null
 /// when the guard counts the file as changed: an absolute path, a `..` or empty component, a
-/// symlink or non-folder on the way, a file that is a symlink, not regular, over 4 MiB, or not
-/// there.
-fn fileLines(a: std.mem.Allocator, io: std.Io, dir: []const u8, rel: []const u8) error{ OutOfMemory, Canceled }!?[]const []const u8 {
+/// symlink or non-folder on the way, a file that is a symlink, not regular, over 4 MiB, over
+/// 262,144 lines (C1 R34), or not there. `error.Cancelled` when `cancel` is seen set.
+fn fileLines(a: std.mem.Allocator, io: std.Io, dir: []const u8, rel: []const u8, cancel: *const std.atomic.Value(bool)) error{ OutOfMemory, Canceled, Cancelled }!?[]const []const u8 {
     if (rel.len == 0 or std.fs.path.isAbsolute(rel)) return null;
     var parts = std.mem.splitScalar(u8, rel, '/');
     while (parts.next()) |part| if (part.len == 0 or std.mem.eql(u8, part, "..")) return null;
@@ -249,12 +256,18 @@ fn fileLines(a: std.mem.Allocator, io: std.Io, dir: []const u8, rel: []const u8)
         try orChanged(e);
         return null;
     };
-    var out: std.ArrayList([]const u8) = .empty;
+    // C1 R34: the count first: past `max_file_lines` the file counts as changed, and the list
+    // is sized once. The empty piece after a final `\n` is no line.
+    const open_end = bytes.len > 0 and bytes[bytes.len - 1] != '\n';
+    const n = std.mem.count(u8, bytes, "\n") + @intFromBool(open_end);
+    if (n > max_file_lines) return null;
+    const out = try a.alloc([]const u8, n);
     var it = std.mem.splitScalar(u8, bytes, '\n');
-    while (it.next()) |l| try out.append(a, l);
-    // The empty piece after a final `\n` is no line.
-    if (out.items.len > 0 and out.items[out.items.len - 1].len == 0) out.items.len -= 1;
-    return out.items;
+    for (out, 0..) |*line, i| {
+        if (i % cancel_every == 0 and cancel.load(.acquire)) return error.Cancelled;
+        line.* = it.next().?;
+    }
+    return out;
 }
 
 /// A cancel and running out of memory go up; any other failure to reach a file counts as a
@@ -264,11 +277,13 @@ fn orChanged(e: anyerror) error{ OutOfMemory, Canceled }!void {
     if (e == error.OutOfMemory) return error.OutOfMemory;
 }
 
-/// `want` is in `lines` as whole consecutive lines.
-fn containsRun(lines: []const []const u8, want: []const []const u8) bool {
+/// `want` is in `lines` as whole consecutive lines. C1 R34: `error.Cancelled` when `cancel` is
+/// seen set, looked at every `cancel_every` start positions.
+fn containsRun(lines: []const []const u8, want: []const []const u8, cancel: *const std.atomic.Value(bool)) error{Cancelled}!bool {
     if (want.len > lines.len) return false;
     var i: usize = 0;
     while (i + want.len <= lines.len) : (i += 1) {
+        if (i % cancel_every == 0 and cancel.load(.acquire)) return error.Cancelled;
         for (want, lines[i..][0..want.len]) |x, y| {
             if (!std.mem.eql(u8, x, y)) break;
         } else return true;
@@ -295,6 +310,18 @@ fn messageOf(a: std.mem.Allocator, names: []const []const u8) error{OutOfMemory}
 }
 
 const testing = std.testing;
+
+/// The guard's cancel flag, never set.
+const no_cancel: std.atomic.Value(bool) = .init(false);
+
+/// `n` lines of `x`, each ending in `\n`, in `a`.
+fn xLines(a: std.mem.Allocator, n: usize) ![]u8 {
+    const out = try a.alloc(u8, 2 * n);
+    @memset(out, '\n');
+    var i: usize = 0;
+    while (i < out.len) : (i += 2) out[i] = 'x';
+    return out;
+}
 
 fn expectBlock(b: Block, path: []const u8, lines: []const []const u8) !void {
     try testing.expectEqualStrings(path, b.path);
@@ -471,12 +498,12 @@ test "M4b-2 R9: the guard passes when every block is in its file as whole lines,
         .{ .path = "src/t.zig", .lines = &.{"fn f() !void {}"} },
         .{ .path = "last.txt", .lines = &.{ "a", "b" } },
     };
-    const g = try guard(a, testing.io, dir, &list);
+    const g = try guard(a, testing.io, dir, &list, &no_cancel);
     try testing.expect(g.ok);
     try testing.expectEqualStrings("", g.message);
-    try testing.expect((try guard(a, testing.io, dir, &.{})).ok);
+    try testing.expect((try guard(a, testing.io, dir, &.{}, &no_cancel)).ok);
     // Part of a line is not a line.
-    try testing.expect(!(try guard(a, testing.io, dir, &.{.{ .path = "src/t.zig", .lines = &.{"try f();"} }})).ok);
+    try testing.expect(!(try guard(a, testing.io, dir, &.{.{ .path = "src/t.zig", .lines = &.{"try f();"} }}, &no_cancel)).ok);
 }
 
 test "M4b-2 R9: the guard fails for a changed line, a missing file, one over 4 MiB, a symlink, a symlinked folder, a folder and a path out of the tree" {
@@ -496,7 +523,7 @@ test "M4b-2 R9: the guard fails for a changed line, a missing file, one over 4 M
     @memcpy(big[0.."keep\n".len], "keep\n");
     try tmp.dir.writeFile(testing.io, .{ .sub_path = "big.txt", .data = big });
     // The file itself, by its real folder, is fine.
-    try testing.expect((try guard(a, testing.io, dir, &.{.{ .path = "real/u.zig", .lines = &.{"keep"} }})).ok);
+    try testing.expect((try guard(a, testing.io, dir, &.{.{ .path = "real/u.zig", .lines = &.{"keep"} }}, &no_cancel)).ok);
     for ([_]Block{
         .{ .path = "t.zig", .lines = &.{ "test \"one\" {", "}" } },
         .{ .path = "gone.zig", .lines = &.{"keep"} },
@@ -510,7 +537,7 @@ test "M4b-2 R9: the guard fails for a changed line, a missing file, one over 4 M
         .{ .path = "/etc/hosts", .lines = &.{"localhost"} },
     }) |b| {
         errdefer std.debug.print("{s}\n", .{b.path});
-        const g = try guard(a, testing.io, dir, &.{b});
+        const g = try guard(a, testing.io, dir, &.{b}, &no_cancel);
         try testing.expect(!g.ok);
         try testing.expectEqualStrings(try std.fmt.allocPrint(a, changed_text ++ "{s}", .{b.path}), g.message);
     }
@@ -529,11 +556,74 @@ test "M4b-2 R9: the guard's message names each file once, in diff order, at most
         try list.append(a, .{ .path = path, .lines = &.{"x"} });
         try list.append(a, .{ .path = path, .lines = &.{"y"} });
     }
-    const g = try guard(a, testing.io, dir, list.items);
+    const g = try guard(a, testing.io, dir, list.items, &no_cancel);
     try testing.expect(!g.ok);
     var want: std.ArrayList(u8) = .empty;
     try want.appendSlice(a, changed_text);
     for (0..max_names) |i| try want.print(a, "{s}f{d}.txt", .{ if (i == 0) "" else ", ", i });
     try want.appendSlice(a, " and 2 more");
     try testing.expectEqualStrings(want.items, g.message);
+}
+
+test "C1 R34: the guard reads at most 262,144 lines of a file; one more counts as changed" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmp.dir.realPathFileAlloc(testing.io, ".", a);
+    try testing.expectEqual(@as(usize, 262_144), max_file_lines);
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "cap.txt", .data = try xLines(a, max_file_lines) });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "over.txt", .data = try xLines(a, max_file_lines + 1) });
+    try testing.expect((try guard(a, testing.io, dir, &.{.{ .path = "cap.txt", .lines = &.{"x"} }}, &no_cancel)).ok);
+    const g = try guard(a, testing.io, dir, &.{.{ .path = "over.txt", .lines = &.{"x"} }}, &no_cancel);
+    try testing.expect(!g.ok);
+    try testing.expectEqualStrings(changed_text ++ "over.txt", g.message);
+}
+
+test "C1 R34: a set cancel flag ends the guard within 100 ms, while splitting and while searching" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmp.dir.realPathFileAlloc(testing.io, ".", a);
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "big.txt", .data = try xLines(a, max_file_lines) });
+    var cancel: std.atomic.Value(bool) = .init(true);
+    const t0 = std.Io.Timestamp.now(testing.io, .awake).toMilliseconds();
+    try testing.expectError(error.Cancelled, guard(a, testing.io, dir, &.{.{ .path = "big.txt", .lines = &.{ "x", "y" } }}, &cancel));
+    try testing.expect(std.Io.Timestamp.now(testing.io, .awake).toMilliseconds() - t0 < 100);
+    // Each loop looks at the flag on its own.
+    try testing.expectError(error.Cancelled, fileLines(a, testing.io, dir, "big.txt", &cancel));
+    cancel.store(false, .release);
+    const lines = (try fileLines(a, testing.io, dir, "big.txt", &cancel)).?;
+    try testing.expectEqual(@as(usize, max_file_lines), lines.len);
+    cancel.store(true, .release);
+    try testing.expectError(error.Cancelled, containsRun(lines, &.{ "x", "y" }, &cancel));
+    // Unset, the search goes through every start position and finds no run.
+    cancel.store(false, .release);
+    try testing.expect(!(try containsRun(lines, &.{ "x", "y" }, &cancel)));
+}
+
+test "C1 R34: the line count matches the split: a last line without a newline counts, a final newline adds none" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmp.dir.realPathFileAlloc(testing.io, ".", a);
+    const Case = struct { data: []const u8, lines: []const []const u8 };
+    for ([_]Case{
+        .{ .data = "", .lines = &.{} },
+        .{ .data = "\n", .lines = &.{""} },
+        .{ .data = "a", .lines = &.{"a"} },
+        .{ .data = "a\n", .lines = &.{"a"} },
+        .{ .data = "a\nb", .lines = &.{ "a", "b" } },
+        .{ .data = "a\n\n", .lines = &.{ "a", "" } },
+    }) |x| {
+        try tmp.dir.writeFile(testing.io, .{ .sub_path = "f.txt", .data = x.data });
+        const got = (try fileLines(a, testing.io, dir, "f.txt", &no_cancel)).?;
+        try testing.expectEqual(x.lines.len, got.len);
+        for (x.lines, got) |want, have| try testing.expectEqualStrings(want, have);
+    }
 }

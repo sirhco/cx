@@ -370,3 +370,18 @@ test "M4b-2 R15: a std.Io cancel that ends tdd_steps.runTask is still pending wh
     try testing.expect(std.mem.endsWith(u8, r.stderr(), "task 1: checking\ntask 1: CANCELLED\n"));
     try testing.expect(!r.rt.cancel.load(.acquire));
 }
+
+test "C1 R34: a cancel during the test guard ends the task CANCELLED before its verdict" {
+    // The implement turn changes a test line, so a guard that ran to the end would say so.
+    const r = try Rig.init(.{ .script = test_turn ++ genuine ++
+        runs("Implement task 1 of", "printf changed > greet_test.txt && printf hello > greet.txt") ++ says("Implement task 1 of", "DONE") });
+    defer r.deinit();
+    try r.checkSequence("fp");
+    // Set as `check passed` is written, just before the guard runs.
+    r.cancelAt("task 1: check passed\n");
+    const tr = try runOne(r, try r.tree("wf-plan"));
+    errdefer std.debug.print("{s}\n", .{r.stderr()});
+    try testing.expectEqual(report.Status.cancelled, tr.status);
+    try testing.expectEqual(@as(u32, 1), tr.commits);
+    try testing.expect(std.mem.endsWith(u8, r.stderr(), "task 1: check passed\ntask 1: CANCELLED\n"));
+}

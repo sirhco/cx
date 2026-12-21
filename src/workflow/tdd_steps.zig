@@ -172,12 +172,14 @@ fn greenPhase(c: *Ctx, a: std.mem.Allocator, git: *vcs.Git, task: Task, tree: Tr
         var findings: []const []const u8 = &.{};
         if (r.passed) {
             c.report.step(n, "check passed", .{});
-            const g = red_diff.guard(a, c.io, path, list) catch |e| switch (e) {
+            const g = red_diff.guard(a, c.io, path, list, c.parts.cancel) catch |e| switch (e) {
                 error.OutOfMemory => return error.OutOfMemory,
                 error.Canceled => {
                     c.io.recancel();
                     return .cancelled;
                 },
+                // C1 R34: the run's cancel, seen while the guard split or searched a file.
+                error.Cancelled => return .cancelled,
             };
             if (g.ok) break;
             c.report.step(n, "test lines changed", .{});
