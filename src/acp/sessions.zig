@@ -458,47 +458,26 @@ pub const Sessions = struct {
         return runtime.conversation.sessionExists(gpa, x.o.io, home, root, id);
     }
 
-    /// R9: the built-in models of providers with a credential, then the models of the providers
-    /// the config names. Each once. Credential checks may read the Keychain (a `security`
-    /// process on macOS): once per provider, so a handler sweeps once and reuses the list. The
-    /// server calls it without its mutex: it reads only `s.project`, fixed for the session's
-    /// life, and the runtime's config and gateway, which turns read without the mutex too;
-    /// `s` and its runtime are closed only by the task that calls this.
+    /// R9 (ML R2): `runtime.model_list.catalog` of `s`'s runtime, counted in `sweeps`. A
+    /// credential check may read the Keychain (a `security` process on macOS): once per
+    /// provider, so a handler sweeps once and reuses the list. The server calls it without its
+    /// mutex: it reads only `s.project`, fixed for the session's life, and the runtime's config
+    /// and gateway, which turns read without the mutex too; `s` and its runtime are closed only
+    /// by the task that calls this.
     pub fn catalog(x: *Sessions, a: std.mem.Allocator, s: *AcpSession) error{ OutOfMemory, Canceled }![]const []const u8 {
         x.sweeps += 1;
         if (x.on_sweep) |f| f(x);
-        const rt = s.rt();
-        var out: std.ArrayList([]const u8) = .empty;
-        var checked: std.StringHashMapUnmanaged(bool) = .empty;
-        for (gateway.models.table) |m| {
-            const ref = try std.fmt.allocPrint(a, "{s}/{s}", .{ m.provider, m.id });
-            const got = try checked.getOrPut(a, m.provider);
-            if (!got.found_existing) got.value_ptr.* = try gateway.secrets.hasCredential(&rt.gw, ref);
-            if (got.value_ptr.*) try appendNew(a, &out, ref);
-        }
-        var it = rt.cfg.provider.map.iterator();
-        while (it.next()) |e| for (e.value_ptr.models orelse &.{}) |m| {
-            try appendNew(a, &out, try std.fmt.allocPrint(a, "{s}/{s}", .{ e.key_ptr.*, m }));
-        };
-        return out.items;
+        return runtime.model_list.catalog(a, s.rt());
     }
 
     /// R9: the model list: `current`, then `cat` (from `catalog`) without it.
     pub fn withCurrent(a: std.mem.Allocator, current: []const u8, cat: []const []const u8) error{OutOfMemory}![]const []const u8 {
-        var out: std.ArrayList([]const u8) = .empty;
-        try out.append(a, current);
-        for (cat) |m| try appendNew(a, &out, m);
-        return out.items;
+        return runtime.model_list.withCurrent(a, current, cat);
     }
 
     /// R9: `s`'s model list, with a sweep of its own.
     pub fn models(x: *Sessions, a: std.mem.Allocator, s: *AcpSession) error{ OutOfMemory, Canceled }![]const []const u8 {
         return withCurrent(a, s.model, try x.catalog(a, s));
-    }
-
-    fn appendNew(a: std.mem.Allocator, out: *std.ArrayList([]const u8), ref: []const u8) error{OutOfMemory}!void {
-        for (out.items) |m| if (std.mem.eql(u8, m, ref)) return;
-        try out.append(a, ref);
     }
 };
 

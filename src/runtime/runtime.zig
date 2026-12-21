@@ -23,6 +23,8 @@ pub const Conversation = conversation.Conversation;
 pub const Ledger = @import("ledger.zig").Ledger;
 pub const TurnRig = @import("turn_rig.zig").TurnRig;
 pub const TurnParts = @import("turn_rig.zig").Parts;
+/// ML R1: the model list of `/model` and of the editor's model picker.
+pub const model_list = @import("model_list.zig");
 /// What `/mcp` shows of a server (M3a R28), and its state.
 pub const McpView = mcp.manager.View;
 pub const McpState = mcp.manager.State;
@@ -543,6 +545,7 @@ test {
     _ = @import("ledger.zig");
     _ = @import("turn_rig.zig");
     _ = @import("tool_schemas_test.zig");
+    _ = @import("model_list.zig");
 }
 
 const McpRig = struct {
