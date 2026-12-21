@@ -6,6 +6,8 @@ The terminal UI's `/model` list shows the same models as the editor's (`cx acp`)
 
 ## Context
 
+Two small Vertex fixes come along (R13, R14): users reach the Gemini API's "no API key for google" error, or a custom provider, when they meant Vertex AI.
+
 - `src/ui/commands.zig` `modelItems(arena)` builds the `/model` picker from every row of `gateway.models.table`, for every provider, whether or not a credential exists. It ignores `provider.<id>.models`. It is called from `src/ui/app.zig` (the `.model` command with no name, about line 537). That code sets `app.list = .{ .picker = p, .of = .models }`. Choosing an item calls `app.setModel(label)`. While loading, `App.command` returns `cx is still loading` for `/model` with or without a name (`if (app.phase == .loading)`, about app.zig:520). `src/ui/commands.zig` tests that (about line 203) and checks `modelItems(a).len == gateway.models.table.len` (about line 162).
 - `src/acp/sessions.zig` `Sessions.catalog(a, s)` is ACP's M3c R9 list. It lists the built-in models of providers for which `gateway.secrets.hasCredential(&rt.gw, ref)` is true, checked once per provider through a `StringHashMapUnmanaged(bool)`. It then adds every `rt.cfg.provider.map` entry's `models` as `<provider>/<model>`, each once (`appendNew`). It counts calls in `x.sweeps` and calls the `x.on_sweep` test probe. `Sessions.withCurrent(a, current, cat)` puts the current model first; dispatch.zig (about :213, :399) and sessions.zig (about :495) call it. `src/acp/dispatch.zig` calls `catalog` without the server mutex (about lines 209–237). `Credentials.available` reads the secret store once per provider, so a sweep is up to one `security` run per built-in provider on macOS (anthropic, google-cloud, google, openai, chatgpt, copilot). Tests check `sweeps` (dispatch.zig about 879–950; sessions.zig "M3c R9: the model list…" about 754).
 - `gateway.secrets.hasCredential` (`src/gateway/secrets.zig:13`) returns false for a provider that is unknown or has no credential, and passes on `Canceled` and `OutOfMemory`. On macOS it can run `security`, the Keychain tool.
@@ -14,6 +16,7 @@ The terminal UI's `/model` list shows the same models as the editor's (`cx acp`)
 - `src/runtime/runtime.zig` is the runtime front door (946 lines). `Runtime` holds `cfg`, `creds` and `gw`.
 - Copilot (`src/gateway/providers.zig`): base URL `https://api.githubcopilot.com`, `.auth = .oauth_token`, bearer header; the copilot dialect adds `x-github-api-version` and other headers in `headers`. The GitHub OAuth token from `cx auth login copilot` is the bearer. All HTTP goes through `shared.net.Client` (`fetchAll(gpa, method, url, headers, body, limit)`, `src/shared/net.zig`).
 - `Runtime.shutdownServers` (`src/runtime/runtime.zig`) shuts MCP and LSP down before `deinit`; front ends call it, then check `leaked()`. MCP wakes the UI loop through `rt.mcp.wake` (set in `Load.run`).
+- `gateway.models.splitRef(ref)` (`src/gateway/models.zig`) splits `provider/model` at the first `/`; it has 11 non-test call sites. `auth.credentials.describe(buf, err, provider_id)` (`src/auth/credentials.zig`) gives `error.MissingApiKey` the text `no API key for <id>: set <ENV>, run \`cx auth login <id>\`, or set provider.<id>.apiKey in ~/.cx/config.jsonc`. `src/cli/auth_cmd.zig` handles `cx auth login|logout <provider>`. `config.load` collects `warnings` that front ends print.
 - `docs/ui.md` says `/model` shows "a list of models". `docs/acp.md` describes the editor list.
 
 ## Scope and Non-Goals
@@ -27,10 +30,11 @@ The terminal UI's `/model` list shows the same models as the editor's (`cx acp`)
   - refreshing the list during a run (a credential added in another terminal appears after a restart);
   - hiding the current model;
   - `/model provider/model` with a name, which still takes any model;
-  - `cx ask`;
+  - `cx ask`'s model list (`cx ask` has no picker; R14's `vertex` name does apply to it);
   - using the limits Copilot reports as the request's output cap (a Copilot model missing from the table keeps the 8,192-token cap);
   - choosing a protocol from Copilot's reply (the `claude-`/`gpt` rules stay);
-  - fetching model lists from other providers.
+  - fetching model lists from other providers;
+  - other provider aliases.
 
 ## Global Constraints
 
@@ -90,6 +94,14 @@ The terminal UI's `/model` list shows the same models as the editor's (`cx acp`)
 
   `deinit` cancels a request that is still running and then waits for both of its tasks with no bound, so nothing it may use is freed early. Front ends never reach `deinit` with a leaked request, because they check `leaked()` first; a test releases a stuck fetch before it calls `deinit`. Cancellation is never reported as an R11 failure.
 
+- **R13:** For provider `google`, the `error.MissingApiKey` message ends with ` (for Gemini on Vertex AI, use google-cloud/<model>)`. Other providers' messages are unchanged.
+- **R14:** `vertex` is another name for `google-cloud` in model refs and in `cx auth login|logout`.
+  - `vertex/<m>` works wherever a model ref is accepted: config `model`, `--model`, `/model`, an agent's `model`, `compaction.model`, and ACP's model option. It behaves exactly as `google-cloud/<m>`.
+  - cx stores and shows such a ref as `google-cloud/<m>`, so the session, the footer and the model lists name one provider.
+  - `cx auth login vertex` and `cx auth logout vertex` act on `google-cloud`.
+  - Config keys stay `provider.google-cloud`. In each config layer that has a `provider.vertex` block (user file, project file, `CX_CONFIG_CONTENT`), cx adds the warning `<path>: provider.vertex is not read: use provider.google-cloud`, in the same form as the other config warnings. So `vertex` can no longer name a custom provider, and the docs say so.
+  - This applies to `cx`, `cx ask`, `cx workflow` and `cx acp`, and to a model recorded in a resumed session: an old `vertex/<m>` there becomes `google-cloud/<m>`.
+
 ## Design
 
 1. **`src/runtime/model_list.zig` (new).** This holds ACP's catalog code, moved from `src/acp/sessions.zig`:
@@ -134,7 +146,21 @@ The terminal UI's `/model` list shows the same models as the editor's (`cx acp`)
    - **Items.** `modelItems` gets the fetched entries, so it can show Copilot's context windows (R10).
    - **Test helper.** `TestUi` gets `waitCopilotList(ms)`, which waits (bounded) for the state to leave `fetching` and then calls `pollCopilotList`.
 10. **ACP.** `Sessions.startProject` calls `rt.startCopilotList(null)` after the runtime starts. That call does no I/O, so holding the server mutex is fine. Nothing else changes: `catalog` reads the result.
-11. **Docs.** `docs/ui.md`'s `/model` row and `docs/providers.md` gain one paragraph each (R7). `docs/smoke.md`'s Copilot section documents the new smoke check (see Acceptance).
+11. **Vertex fixes.**
+    - **Error hint.** `describe` appends the R13 text when `id` is `google`.
+    - **`canonicalRef`.** `gateway.models` gains `pub fn canonicalRef(a: std.mem.Allocator, ref: []const u8) error{OutOfMemory}![]const u8`. It returns `google-cloud/<m>` (allocated in `a`) for `vertex/<m>`, and `ref` itself otherwise. The result may alias `ref`, so callers never free it, and `a` must outlive the stored ref. `splitRef` stays as it is.
+    - **Choke points.** Every model ref passes through `canonicalRef` once, at these places, before it is stored, compared or checked:
+      1. `config.load`, on `value.model` and `value.compaction.model` right after `parseFromValueLeaky` builds the `Config` (in the `Loaded` arena).
+      2. `subagent.discover`, before `Found.checkModels`, for agent models from both config `agent.*.model` and markdown front matter (in `f.a`).
+      3. The result of `startModel` at its callers (`src/ui/load.zig`, `src/cli/ask_cmd.zig`). This covers every `--model`, `CX_MODEL` and the model recorded in a resumed session (`cx -r`, `cx -c`, `cx ask` resume).
+      4. `src/cli/workflow_cmd.zig`, where `--model` and `CX_MODEL` are read.
+      5. ACP: `Sessions.defaultModel`, and `session/set_config_option`'s model value before it is compared with the list (in the request arena; `AcpSession.setModel` dupes).
+      6. The UI: `/model <ref>` (in the command arena; `App.setModel` dupes) and `App.sessionOpened` for a resumed session's model.
+
+      The task tool and workflow steps take their models from these sources and need nothing more.
+    - **Auth.** `auth_cmd` maps `vertex` to `google-cloud` before `checkProvider`, for both `login` and `logout`.
+    - **Config warning.** `config.load` adds the R14 warning per layer, through the path the other warnings use.
+12. **Docs.** `docs/ui.md`'s `/model` row and `docs/providers.md` gain one paragraph each (R7). `docs/providers.md` names `vertex` as another name for `google-cloud`, and says `vertex` can no longer name a custom provider (R14). `docs/smoke.md`'s Copilot section documents the new smoke check (see Acceptance).
 
 ## Acceptance Criteria
 
@@ -177,6 +203,19 @@ The terminal UI's `/model` list shows the same models as the editor's (`cx acp`)
   3. It repeats `session/new` once a second, for at most 15 s, until the list's `copilot/` rows differ from cx's built-in `copilot/` rows in members or order. It would fail only if GitHub's list matched cx's table exactly, which the docs mention.
 
   This confirms the reply's field names against GitHub. `docs/smoke.md` documents it.
+- **R13 →** A unit test in `src/auth/credentials.zig`: `describe(buf, error.MissingApiKey, "google")` ends with the R13 text, and the `my-llm` message has no such text.
+- **R14 →**
+  - Unit tests: `canonicalRef` maps `vertex/gemini-2.5-pro` to `google-cloud/gemini-2.5-pro` and leaves `google/x` and `vertexai/x` alone.
+  - Config tests:
+    - `{"model":"vertex/gemini-2.5-pro","compaction":{"model":"vertex/gemini-2.5-flash"}}` loads with both refs as `google-cloud/…`;
+    - `{"provider":{"vertex":{}}}` in `CX_CONFIG_CONTENT` gives exactly `CX_CONFIG_CONTENT: provider.vertex is not read: use provider.google-cloud`.
+  - A discover test: a markdown agent with `model: vertex/gemini-2.5-pro` keeps its model as `google-cloud/gemini-2.5-pro`, with no "not one cx knows" note.
+  - A `startModel`-caller test (UI load or `cx ask`): `CX_MODEL=vertex/x` gives `google-cloud/x`, and a resumed session that recorded `vertex/x` gives `google-cloud/x`.
+  - A UI test: `/model vertex/gemini-2.5-pro` sets `google-cloud/gemini-2.5-pro`.
+  - An ACP test: with config `provider.google-cloud.models: ["m"]`, `session/set_config_option` with `vertex/m` is accepted and stored as `google-cloud/m`.
+  - `auth_cmd` tests:
+    - `cx auth logout vertex` removes a stored `google-cloud` credential;
+    - `cx auth login vertex` without the OAuth client env prints the existing `google_client_missing` text.
 - **e2e (R3, R4) →** In a terminal session with `CX_CONFIG_CONTENT={"model":"fake/m","provider":{"fake":{"models":["extra"]}}}` (the harness gives no built-in provider a credential), `/model` lists `fake/m` then `fake/extra`, and no `anthropic/` row.
 
 ## Risks
