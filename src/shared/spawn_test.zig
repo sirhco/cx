@@ -9,7 +9,7 @@ const Child = std.process.Child;
 
 const io = std.testing.io;
 const gpa = std.testing.allocator;
-const new: Command.Extra = .{ .new_session = true };
+const new: Command.Extra = .{ .new_session = true, .gpa = std.testing.allocator };
 
 const darwin = struct {
     extern "c" fn getsid(pid: posix.pid_t) posix.pid_t;

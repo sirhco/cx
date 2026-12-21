@@ -164,6 +164,9 @@ pub const Command = struct {
         /// In a session of its own (`setsid`, `spawn.zig`): it has no controlling terminal, and
         /// its pid is its group's and its session's id. Else `std.process.spawn` starts it.
         new_session: bool = false,
+        /// For what `spawn.zig` makes before the fork (argv, envp, the cwd path); freed before
+        /// `spawn` returns. Required with `new_session`.
+        gpa: ?std.mem.Allocator = null,
     };
 
     /// `options.pgid` must be 0.
@@ -176,7 +179,7 @@ pub const Command = struct {
         _ = starting.fetchAdd(1, .seq_cst);
         defer started();
         if (closing.load(.seq_cst)) return error.Closing;
-        const child = if (extra.new_session) try session.spawn(io, options) else try std.process.spawn(io, options);
+        const child = if (extra.new_session) try session.spawn(extra.gpa.?, io, options) else try std.process.spawn(io, options);
         if (builtin.is_test) if (test_started) |f| f(child.id.?);
         group.store(child.id.?, .seq_cst);
         return .{ .child = child, .pid = child.id.?, .group = group };
@@ -475,7 +478,7 @@ fn runLimited(gpa: std.mem.Allocator, io: Io, opts: RunOptions, limits: Limits) 
         .stdout = .pipe,
         .stderr = .pipe,
         .pgid = 0,
-    }, .{ .new_session = opts.new_session });
+    }, .{ .new_session = opts.new_session, .gpa = gpa });
     const child = &cmd.child;
     // Own the pipe ends: `wait` would close them under in-flight reads.
     const stdin_file = child.stdin;

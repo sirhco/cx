@@ -50,8 +50,9 @@ const no_pipe: [2]posix.fd_t = .{ -1, -1 };
 /// `std.process.spawn` for `shared.process.Command` with `new_session`: the same `Child`, the
 /// same errors. Needs `options.environ_map`; `options.pgid` is not used (`setsid` makes the
 /// child the leader of its group and its session). The `PATH` of `environ_map` (else std's
-/// default) is searched for a name without a `/`.
-pub fn spawn(io: Io, options: std.process.SpawnOptions) SpawnError!Child {
+/// default) is searched for a name without a `/`. argv, envp and the cwd path are made in an
+/// arena over `gpa` and freed before it returns.
+pub fn spawn(gpa: std.mem.Allocator, io: Io, options: std.process.SpawnOptions) SpawnError!Child {
     // Only what `shared.process` uses.
     std.debug.assert(options.exe == .detect and options.expand_arg0 == .no_expand);
     std.debug.assert(options.progress_node.index == .none and !options.start_suspended);
@@ -60,9 +61,8 @@ pub fn spawn(io: Io, options: std.process.SpawnOptions) SpawnError!Child {
     std.debug.assert(options.argv.len > 0);
     const env = options.environ_map.?;
 
-    // Freed when `spawn` returns; the child uses its copy until `execve`. As std, which
-    // allocates these from its own allocator.
-    var arena_state: std.heap.ArenaAllocator = .init(std.heap.page_allocator);
+    // Freed when `spawn` returns; the child uses its copy until `execve`.
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const argv = try arena.allocSentinel(?[*:0]const u8, options.argv.len, null);

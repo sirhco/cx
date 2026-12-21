@@ -265,7 +265,7 @@ pub const ShellJobs = struct {
             .stderr = .{ .file = pipe_w },
             .pgid = 0,
             // C1 R7 (D4): a background job cannot reach the terminal (`/dev/tty`).
-        }, .{ .new_session = true });
+        }, .{ .new_session = true, .gpa = gpa });
         pipe_w.close(io);
         var cmd = try spawned;
 
