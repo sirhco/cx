@@ -47,5 +47,6 @@
   {"name": "workflow_status", "module": "cx", "test": "fuzz: workflow_status", "iterations": 200000},
   {"name": "workflow_red_diff", "module": "cx", "test": "fuzz: workflow_red_diff", "iterations": 200000},
   {"name": "lsp_frames", "module": "cx", "test": "fuzz: lsp_frames", "iterations": 300000},
-  {"name": "worktree_gitdir", "module": "cx", "test": "fuzz: worktree_gitdir", "iterations": 200000}
+  {"name": "worktree_gitdir", "module": "cx", "test": "fuzz: worktree_gitdir", "iterations": 200000},
+  {"name": "copilot_models", "module": "cx", "test": "fuzz: copilot_models (ML R9)", "iterations": 200000}
 ] }

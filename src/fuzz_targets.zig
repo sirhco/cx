@@ -24,6 +24,7 @@ test {
     _ = @import("hooks/verdict.zig");
     _ = @import("gateway/recovery.zig");
     _ = @import("gateway/fake.zig");
+    _ = @import("gateway/copilot_models.zig");
     _ = @import("gateway/protocols/anthropic.zig");
     _ = @import("gateway/protocols/openai_chat.zig");
     _ = @import("gateway/protocols/openai_responses.zig");
