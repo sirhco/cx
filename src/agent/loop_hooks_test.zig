@@ -613,3 +613,34 @@ test "M3b R26: continue false from SubagentStop ends the child" {
     try std.testing.expectEqual(@as(u32, 1), r.steps);
     try expectHas(h.surface_state.hookLines(), "stopped by hook: enough");
 }
+
+const block_with_message = "printf '%s\\n' '{\"decision\":\"block\",\"reason\":\"keep going\",\"systemMessage\":\"stopping now\"}'\n";
+
+test "C1 R20: a Stop block that comes after a cancel stores no feedback and does not continue the turn" {
+    // Without a cancel, the same hook continues the turn: the check below is not vacuous.
+    {
+        const h = try LoopHarness.init("", 10, &.{});
+        defer h.deinit();
+        try h.addHook(.Stop, "", block_with_message, false);
+        var arena = std.heap.ArenaAllocator.init(h.gpa);
+        defer arena.deinit();
+        try std.testing.expect(try hooks_glue.stopContinues(h.turn(), arena.allocator(), false));
+        try std.testing.expectEqual(@as(usize, 1), h.history.items.len);
+    }
+    const h = try LoopHarness.init("", 10, &.{});
+    defer h.deinit();
+    try h.addHook(.Stop, "", block_with_message, false);
+    // The cancel lands once the hook has run and blocked, while its system message is shown.
+    h.surface_state.cancel_on_hook_notice = &h.cancel;
+    const log_before = try h.sessionLog();
+    var arena = std.heap.ArenaAllocator.init(h.gpa);
+    defer arena.deinit();
+    const t = h.turn();
+    try std.testing.expect(!try hooks_glue.stopContinues(t, arena.allocator(), false));
+    try std.testing.expect(h.cancel.load(.acquire));
+    try expectHas(h.surface_state.hookLines(), "hook: stopping now");
+    try std.testing.expectEqual(@as(u32, 0), t.hook_turn.stop_continues);
+    try std.testing.expectEqual(@as(usize, 0), h.history.items.len);
+    try std.testing.expectEqualStrings(log_before, try h.sessionLog());
+    try expectLacks(try h.sessionLog(), "hook_output");
+}

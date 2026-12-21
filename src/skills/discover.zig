@@ -26,6 +26,9 @@ pub const Skill = struct {
     /// Its `SKILL.md`.
     file: []const u8,
     origin: Origin,
+    /// C1 R19: the real project root, for a project's skill: `load` checks that `SKILL.md` is
+    /// still inside it. Null for a user skill (`~/.cx/skills`), which may link anywhere.
+    inside: ?[]const u8 = null,
 };
 pub const Shadowed = struct { name: []const u8, dir: []const u8, origin: Origin, by: Origin };
 pub const Skipped = struct { dir: []const u8, origin: Origin, reason: []const u8 };
@@ -64,6 +67,7 @@ pub const max_listed = 4096;
 
 pub const outside_text = "links to a place outside the project";
 pub const too_large_text = "SKILL.md is larger than 256 KiB";
+pub const now_outside_text = "SKILL.md is now outside the project";
 
 const Found = struct {
     gpa: std.mem.Allocator,
@@ -173,7 +177,7 @@ fn one(f: *Found, dir: []const u8, origin: Origin, inside: ?[]const u8) !void {
         return;
     }
     const line = try shared.sanitize.line(a, front.description);
-    try f.skills.append(a, .{ .name = try a.dupe(u8, front.name), .description = line, .dir = dir, .file = file, .origin = origin });
+    try f.skills.append(a, .{ .name = try a.dupe(u8, front.name), .description = line, .dir = dir, .file = file, .origin = origin, .inside = inside });
     try f.dirs.append(a, real_dir);
 }
 
@@ -192,8 +196,12 @@ fn below(path: []const u8, folder_: []const u8) bool {
 
 pub const Loaded = union(enum) { body: []const u8, failed: []const u8 };
 
-/// R29: `SKILL.md` read again, the body without front matter.
+/// R29: `SKILL.md` read again, the body without front matter. C1 R19: a project skill's file is
+/// first resolved again and must still be inside the real project root, as discovery checked.
 pub fn load(a: std.mem.Allocator, io: std.Io, skill: Skill) error{ OutOfMemory, Canceled }!Loaded {
+    // A file that no longer resolves fails below, when it is read.
+    if (skill.inside) |root| if (try realPath(a, io, skill.file)) |real| if (!below(real, root))
+        return .{ .failed = now_outside_text };
     const text = shared.regular_file.readAlloc(io, skill.file, a, max_file_bytes + 1) catch |e| return switch (e) {
         error.Canceled => error.Canceled,
         error.OutOfMemory => error.OutOfMemory,
@@ -419,4 +427,31 @@ test "R29: load reads the file again and gives the body without front matter" {
     try std.testing.expectEqualStrings("Changed\n", (try load(arena.allocator(), std.testing.io, k)).body);
     try f.tmp.dir.deleteFile(std.testing.io, "home/skills/a/SKILL.md");
     try std.testing.expectEqualStrings("FileNotFound", (try load(arena.allocator(), std.testing.io, k)).failed);
+}
+
+test "C1 R19: a project skill whose SKILL.md now links outside the root fails to load; a user skill may link anywhere" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    const io = std.testing.io;
+    const a = f.arena.allocator();
+    try f.skill("repo/.cx/skills", "p", "p", "project");
+    try f.skill("home/skills", "u", "u", "user");
+    try f.skill("elsewhere", "x", "x", "outside");
+    var s = try f.find_();
+    defer s.deinit();
+    const p = s.get("p").?;
+    const u = s.get("u").?;
+    try std.testing.expect(p.inside != null);
+    try std.testing.expect(u.inside == null);
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    try std.testing.expectEqualStrings("Body of p\n", (try load(arena.allocator(), io, p)).body);
+    // After discovery, both files are swapped for links to a file outside the project.
+    const outside = try std.fs.path.join(a, &.{ f.base, "elsewhere/x/SKILL.md" });
+    for ([_][]const u8{ "repo/.cx/skills/p/SKILL.md", "home/skills/u/SKILL.md" }) |file| {
+        try f.tmp.dir.deleteFile(io, file);
+        try f.tmp.dir.symLink(io, outside, file, .{});
+    }
+    try std.testing.expectEqualStrings(now_outside_text, (try load(arena.allocator(), io, p)).failed);
+    try std.testing.expectEqualStrings("Body of x\n", (try load(arena.allocator(), io, u)).body);
 }

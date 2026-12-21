@@ -5,6 +5,7 @@ const tools = @import("../tools/tools.zig");
 const compactor = @import("../compactor/compactor.zig");
 const loop = @import("loop.zig");
 const compact = @import("compact.zig");
+const session = @import("../session/session.zig");
 const test_loop = @import("test_loop.zig");
 const chat = shared.chat;
 const LoopHarness = test_loop.LoopHarness;
@@ -208,4 +209,40 @@ test "R3, R13: an overflow that can be neither summarised nor stubbed fails the 
     try std.testing.expectEqualStrings("couldn't summarise: fake/m answered HTTP 400", h.surface_state.notice());
     try std.testing.expectEqualStrings("the conversation is too long for fake/m even after compacting; use /compact with a focus, or start a new session", h.surface_state.failure());
     try std.testing.expectEqual(@as(usize, 0), try count(h, "{\"compaction\":"));
+}
+
+test "C1 R18: a compaction cancelled after a request charges it to the turn and the ledger, and a replay counts it once" {
+    // The summary model answers with usage and no text ("the answer was empty"); the current
+    // model's retry then waits until the cancel.
+    const h = try LoopHarness.init(
+        "{\"text\":\"A\"}\n{\"text\":\"B\"}\n{\"text\":\"C\"}\n" ++
+            "{\"usage\":{\"input_tokens\":7,\"output_tokens\":3}}\n" ++
+            "{\"sleep_ms\":30000,\"text\":\"late\"}\n",
+        10,
+        &.{},
+    );
+    defer h.deinit();
+    h.cfg.compaction.auto = false;
+    h.cfg.compaction.model = "fake/small";
+    _ = try turns(h, &.{ "one", "two", "three" });
+    h.cancelAfterMs(300);
+    const r = try compact.compactNow(h.turn(), "");
+    try std.testing.expectEqual(loop.TurnResult.Status.cancelled, r.status);
+    // In the turn's usage and on the surface (the UI's ledger, so `/cost` shows it at once).
+    try std.testing.expectEqual(@as(u64, 7), r.usage.input_tokens);
+    try std.testing.expectEqual(@as(u64, 3), r.usage.output_tokens);
+    try std.testing.expectEqual(@as(u32, 1), h.surface_state.compaction_charges);
+    // The log holds the one usage record; a resume replays it once.
+    const log = try h.sessionLog();
+    try std.testing.expectEqual(@as(usize, 0), try count(h, "{\"compaction\":"));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, log, "\"model\":\"fake/small\"}}"));
+    var arena = std.heap.ArenaAllocator.init(h.gpa);
+    defer arena.deinit();
+    const replayed = try session.replay.load(arena.allocator(), log);
+    var small: usize = 0;
+    for (replayed.records) |rec| if (std.mem.eql(u8, rec.model, "fake/small")) {
+        small += 1;
+        try std.testing.expectEqual(@as(u64, 7), rec.usage.input_tokens);
+    };
+    try std.testing.expectEqual(@as(usize, 1), small);
 }

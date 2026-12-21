@@ -191,11 +191,12 @@ test "R14: a cancel leaves the history and the log as they were" {
     var arena = std.heap.ArenaAllocator.init(h.gpa);
     defer arena.deinit();
     h.cancelAfterMs(50);
-    try std.testing.expectEqual(run.Outcome.cancelled, try run.compact(ctxOf(h), arena.allocator(), ""));
+    // The request was cut off before its usage came: no charge.
+    try std.testing.expectEqual(@as(usize, 0), (try run.compact(ctxOf(h), arena.allocator(), "")).cancelled.len);
     try std.testing.expectEqual(three_turns.len, h.history.items.len);
     try std.testing.expectEqualStrings(log_before, try h.sessionLog());
     // Cancelled before it starts: no request at all.
-    try std.testing.expectEqual(run.Outcome.cancelled, try run.compact(ctxOf(h), arena.allocator(), ""));
+    try std.testing.expectEqual(@as(usize, 0), (try run.compact(ctxOf(h), arena.allocator(), "")).cancelled.len);
 }
 
 test "R15: credentials in the summary are redacted before the log" {
@@ -284,7 +285,9 @@ test "R14: a cancel after a failed attempt logs that attempt's charge, and nothi
     var arena = std.heap.ArenaAllocator.init(h.gpa);
     defer arena.deinit();
     h.cancelAfterMs(200);
-    try std.testing.expectEqual(run.Outcome.cancelled, try run.compact(ctxOf(h), arena.allocator(), ""));
+    const charges = (try run.compact(ctxOf(h), arena.allocator(), "")).cancelled;
+    try std.testing.expectEqual(@as(usize, 1), charges.len);
+    try std.testing.expectEqualStrings("fake/small", charges[0].model);
     try std.testing.expectEqual(three_turns.len, h.history.items.len);
     const log = try h.sessionLog();
     try std.testing.expect(std.mem.startsWith(u8, log, log_before));

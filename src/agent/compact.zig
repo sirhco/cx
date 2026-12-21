@@ -53,7 +53,9 @@ pub fn run(t: *Turn, result: *TurnResult, reason: Reason, focus: []const u8) !Ne
             try fail(t, result, try std.fmt.allocPrint(arena.allocator(), too_long_fmt, .{t.model_ref}));
             return .stop;
         },
-        .cancelled => {
+        .cancelled => |charges| {
+            // C1 R18: the requests made before the cancel are paid for; the log has them already.
+            charge(t, result, charges);
             result.status = .cancelled;
             return .stop;
         },

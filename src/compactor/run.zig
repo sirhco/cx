@@ -79,16 +79,18 @@ pub const Failed = struct {
     charges: []const Charge,
 };
 
-pub const Outcome = union(enum) { nothing, summarised: Done, stubbed: Done, failed: Failed, cancelled };
+/// `cancelled`: the requests made before the cancel; each is in the log already, as a usage
+/// record with its model (C1 R18). Empty when the cancel came before any request.
+pub const Outcome = union(enum) { nothing, summarised: Done, stubbed: Done, failed: Failed, cancelled: []const Charge };
 
 /// Compacts `ctx.history` for the limit of `ctx.model_ref`, with `focus` (the text of
 /// `/compact`) in the request. Strings of the outcome live in `arena`. History and log change
 /// only for `summarised` and `stubbed`; for `failed` and `cancelled` the log gains only the
-/// usage records of the requests made. Old outputs stored as blobs (R9) stay on disk whatever
-/// the outcome. Run it with the task's cancellation blocked: the summary request is the one
-/// wait that is unblocked, and a cancel there gives `.cancelled`.
+/// usage records of the requests made, and the outcome carries them. Old outputs stored as
+/// blobs (R9) stay on disk whatever the outcome. Run it with the task's cancellation blocked:
+/// the summary request is the one wait that is unblocked, and a cancel there gives `.cancelled`.
 pub fn compact(ctx: Ctx, arena: std.mem.Allocator, focus: []const u8) !Outcome {
-    if (ctx.cancel.load(.acquire)) return .cancelled;
+    if (ctx.cancel.load(.acquire)) return .{ .cancelled = &.{} };
     const lim = budget.limit(ctx.model_ref, ctx.cfg.compaction);
     const p = switch (try plan_mod.plan(arena, ctx.history.items, lim)) {
         .nothing => return .nothing,
@@ -110,7 +112,7 @@ pub fn compact(ctx: Ctx, arena: std.mem.Allocator, focus: []const u8) !Outcome {
         switch (try send(ctx, arena, m, text, &charges)) {
             .cancelled => {
                 try logCharges(ctx, charges.items);
-                return .cancelled;
+                return .{ .cancelled = charges.items };
             },
             .failed => |why| reason = why,
             .summary => |s| {

@@ -57,6 +57,9 @@ pub const RecordingSurface = struct {
     last_label_len: usize = 0,
     last_task_id: [64]u8 = undefined,
     last_task_id_len: usize = 0,
+    /// C1 R20: when set, the first hook line sets this flag, as Esc would while a hook's
+    /// system message is shown: after the hooks fired, before their outcome is used.
+    cancel_on_hook_notice: ?*std.atomic.Value(bool) = null,
     pub fn onChild(ctx: *anyopaque, _: []const u8, _: chat.ToolCall, _: chat.ToolStatus) void {
         _ = of(ctx).children.fetchAdd(1, .monotonic);
     }
@@ -86,6 +89,7 @@ pub const RecordingSurface = struct {
     }
     pub fn onHookNotice(ctx: *anyopaque, text: []const u8) void {
         const self = of(ctx);
+        if (self.cancel_on_hook_notice) |c| c.store(true, .release);
         const n = @min(text.len, self.hook_lines.len -| self.hook_lines_len -| 1);
         @memcpy(self.hook_lines[self.hook_lines_len..][0..n], text[0..n]);
         self.hook_lines_len += n;

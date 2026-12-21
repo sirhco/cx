@@ -158,8 +158,8 @@ pub fn userMessage(t: *Turn, a: std.mem.Allocator, typed: []const u8, shown: ?[]
 }
 
 /// R21: the model finished. True when a Stop hook's block continues the turn: its reason was
-/// stored as a user message of hook feedback, shown as nothing. On the `final` step a block
-/// stores nothing: no reply would follow its feedback.
+/// stored as a user message of hook feedback, shown as nothing. On the `final` step, or after a
+/// cancel while the hooks ran (C1 R20), a block stores nothing.
 pub fn stopContinues(t: *Turn, a: std.mem.Allocator, final: bool) !bool {
     if (!active(t) or t.hook_turn.end or t.cancel.load(.acquire)) return false;
     const st = &t.hook_turn;
@@ -171,6 +171,8 @@ pub fn stopContinues(t: *Turn, a: std.mem.Allocator, final: bool) !bool {
     else
         .{ .stop = .{ .stop_hook_active = again } };
     const out = try fireOrNote(t, a, specific, null);
+    // C1 R20: Esc while the hooks ran: the turn ends cancelled, so a block stores no feedback.
+    if (t.cancel.load(.acquire)) return false;
     if (out.stop) |r| {
         try stopTurn(t, a, r);
         return false;
