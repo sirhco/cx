@@ -111,6 +111,50 @@ pub fn projectPath(root: []const u8, abs: []const u8) []const u8 {
     return abs;
 }
 
+/// LA R2: the lines of `text`; a last one without a line break counts.
+pub fn lineCount(text: []const u8) usize {
+    return std.mem.countScalar(u8, text, '\n') + @intFromBool(text.len > 0 and text[text.len - 1] != '\n');
+}
+
+/// LA R2: `read_tool_result`'s page: `empty`, `binary` (it has a NUL byte), or its lines.
+pub fn ofPage(arena: std.mem.Allocator, text: []const u8) error{OutOfMemory}![]const u8 {
+    if (text.len == 0) return "empty";
+    if (std.mem.indexOfScalar(u8, text, 0) != null) return "binary";
+    return lines(arena, lineCount(text));
+}
+
+/// LA R2: `grep`'s `no matches`, `1 match`, `<n> matches`.
+pub fn grepped(arena: std.mem.Allocator, n: usize) error{OutOfMemory}![]const u8 {
+    if (n == 0) return "no matches";
+    return plural(arena, n, "match", "matches");
+}
+
+/// LA R2: `glob`'s `no files`, `1 file`, `<n> files`.
+pub fn globbed(arena: std.mem.Allocator, n: usize) error{OutOfMemory}![]const u8 {
+    if (n == 0) return "no files";
+    return plural(arena, n, "file", "files");
+}
+
+/// LA R2: a shell command's `exit <code>`.
+pub fn exited(arena: std.mem.Allocator, code: u8) error{OutOfMemory}![]const u8 {
+    return std.fmt.allocPrint(arena, "exit {d}", .{code});
+}
+
+/// LA R2: `job <id> <state>`; `state` is a fixed word (`started`, `running`, `stopped`, `killed`).
+pub fn job(arena: std.mem.Allocator, id: u32, comptime state: []const u8) error{OutOfMemory}![]const u8 {
+    return std.fmt.allocPrint(arena, "job {d} " ++ state, .{id});
+}
+
+/// LA R2: `job <id> exit <code>`.
+pub fn jobExited(arena: std.mem.Allocator, id: u32, code: u8) error{OutOfMemory}![]const u8 {
+    return std.fmt.allocPrint(arena, "job {d} exit {d}", .{ id, code });
+}
+
+/// LA R2: `web_fetch`'s `<http status> · <size>`.
+pub fn fetched(arena: std.mem.Allocator, status: u16, bytes: u64) error{OutOfMemory}![]const u8 {
+    return std.fmt.allocPrint(arena, "{d} \u{00b7} {s}", .{ status, try size(arena, bytes) });
+}
+
 const T = std.testing;
 
 test "LA R2: the summary helpers write counts, plurals and sizes" {
@@ -158,4 +202,26 @@ test "LA R2: a comparison over its budget gives changed, with the paths and no c
     // With the whole budget: the counts.
     try T.expectEqualStrings("+1 \u{2212}1", ofChange(&t.ctx, &files, .edit).summary);
     try T.expectEqualStrings("/elsewhere/b.zig", projectPath(t.root, "/elsewhere/b.zig"));
+}
+
+test "LA R2: the words of read, grep, glob, shell and web_fetch" {
+    var arena = std.heap.ArenaAllocator.init(T.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try T.expectEqual(@as(usize, 0), lineCount(""));
+    try T.expectEqual(@as(usize, 2), lineCount("a\nb"));
+    try T.expectEqual(@as(usize, 2), lineCount("a\nb\n"));
+    try T.expectEqualStrings("empty", try ofPage(a, ""));
+    try T.expectEqualStrings("binary", try ofPage(a, "a\x00b"));
+    try T.expectEqualStrings("1 line", try ofPage(a, "a\n"));
+    try T.expectEqualStrings("no matches", try grepped(a, 0));
+    try T.expectEqualStrings("1 match", try grepped(a, 1));
+    try T.expectEqualStrings("12 matches", try grepped(a, 12));
+    try T.expectEqualStrings("no files", try globbed(a, 0));
+    try T.expectEqualStrings("1 file", try globbed(a, 1));
+    try T.expectEqualStrings("7 files", try globbed(a, 7));
+    try T.expectEqualStrings("exit 0", try exited(a, 0));
+    try T.expectEqualStrings("job 2 started", try job(a, 2, "started"));
+    try T.expectEqualStrings("job 2 exit 3", try jobExited(a, 2, 3));
+    try T.expectEqualStrings("200 \u{00b7} 34 KB", try fetched(a, 200, 34_500));
 }

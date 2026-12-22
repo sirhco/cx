@@ -9,6 +9,7 @@ const std = @import("std");
 const shared = @import("../shared/shared.zig");
 const tool_mod = @import("tool.zig");
 const html_md = @import("html_md.zig");
+const summary = @import("summary.zig");
 const net = shared.net;
 
 const Context = tool_mod.Context;
@@ -57,7 +58,8 @@ fn runFetch(ctx: *Context, args: std.json.Value) anyerror!Output {
             url = to;
             continue;
         }
-        return .{ .text = try render(ctx, url, &res, limit) };
+        // LA R2: the status and the bytes received, before any conversion.
+        return .{ .text = try render(ctx, url, &res, limit), .shown = .{ .summary = summary.fetched(ctx.arena, res.status, res.body.len) catch "" } };
     }
 }
 
@@ -297,6 +299,36 @@ test "non-HTML bodies: text, binary, truncated" {
     const a2 = try std.fmt.allocPrint(t.ctx.arena, "{{\"url\":\"http://127.0.0.1:{d}/t\",\"max_bytes\":4}}", .{lb.port()});
     const r2 = reg.execute(&t.ctx, .{ .id = "2", .name = "web_fetch", .args_json = a2 });
     try std.testing.expect(std.mem.indexOf(u8, r2.content, "Status: 404\n\n\xc3\xa9t\n[response truncated at 4 bytes]") != null);
+}
+
+test "LA R2: web_fetch's summary is the HTTP status and the body's size" {
+    const t = try TestEnv.init(32768);
+    defer t.deinit();
+    t.cfg.web_fetch.allow_private = true;
+    const io = t.ctx.io;
+    var dog = try io.concurrent(watchdog, .{io});
+    defer dog.cancel(io);
+    var lb = try shared.net.Loopback.listen(io);
+    defer lb.deinit(io);
+    var targets: [8]?[]u8 = @splat(null);
+    defer for (targets) |tg| if (tg) |x| std.testing.allocator.free(x);
+    var fut = try io.concurrent(Script.serve, .{ &lb, io, &[_][]const u8{
+        "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 11\r\nConnection: close\r\n\r\n<h1>Hi</h1>",
+        "HTTP/1.1 404 Not Found\r\nContent-Type: text/plain\r\nContent-Length: 7\r\nConnection: close\r\n\r\nmissing",
+    }, &targets });
+    defer fut.cancel(io);
+    const reg = Registry.init(&.{web_fetch});
+    for ([_][]const u8{ "/", "/gone" }, [_][]const u8{ "200 \u{00b7} 11 B", "404 \u{00b7} 7 B" }) |path, want| {
+        const args = try std.fmt.allocPrint(t.ctx.arena, "{{\"url\":\"http://127.0.0.1:{d}{s}\"}}", .{ lb.port(), path });
+        const e = reg.executeShown(&t.ctx, .{ .id = "1", .name = "web_fetch", .args_json = args });
+        try std.testing.expectEqual(chat.ToolStatus.ok, e.result.status);
+        try std.testing.expectEqualStrings(want, e.shown.summary);
+    }
+    // A refused fetch has none.
+    t.cfg.web_fetch.allow_private = false;
+    const f = reg.executeShown(&t.ctx, .{ .id = "2", .name = "web_fetch", .args_json = "{\"url\":\"http://127.0.0.1:1/\"}" });
+    try std.testing.expectEqual(chat.ToolStatus.failed, f.result.status);
+    try std.testing.expectEqualStrings("", f.shown.summary);
 }
 
 test "R24: a redirect to another site is not followed" {

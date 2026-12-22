@@ -12,6 +12,7 @@ const regex = shared.regex;
 const wildmatch = shared.wildmatch;
 const walk = @import("search/walk.zig");
 const state_guard = @import("state_guard.zig");
+const summary = @import("summary.zig");
 const chat = shared.chat;
 
 const Context = tool.Context;
@@ -209,7 +210,7 @@ fn globWith(ctx: *Context, args: std.json.Value, limits: Limits) anyerror!Output
     try rules.note(&out.writer);
     try walkNotes(&out.writer, &w);
     if (w.cancelled) return .{ .text = out.written(), .status = .cancelled };
-    return .{ .text = out.written() };
+    return .{ .text = out.written(), .shown = .{ .summary = summary.globbed(ctx.arena, hits.items.len) catch "" } };
 }
 
 fn walkNotes(wr: *std.Io.Writer, w: *const walk.Walker) !void {
@@ -438,7 +439,7 @@ fn grepWith(ctx: *Context, args: std.json.Value, limits: Limits) anyerror!Output
         try out.writer.writeAll("[cancelled]\n");
         return .{ .text = out.written(), .status = .cancelled };
     }
-    return .{ .text = out.written() };
+    return .{ .text = out.written(), .shown = .{ .summary = summary.grepped(ctx.arena, s.results) catch "" } };
 }
 
 // ---------------------------------------------------------------- tests

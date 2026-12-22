@@ -7,6 +7,7 @@ const tool_mod = @import("tool.zig");
 const shell_jobs = @import("shell_jobs.zig");
 const git_files = @import("git_files.zig");
 const state_guard = @import("state_guard.zig");
+const summary = @import("summary.zig");
 const chat = shared.chat;
 
 const Context = tool_mod.Context;
@@ -54,7 +55,7 @@ fn run(ctx: *Context, args: std.json.Value) anyerror!Output {
                 error.UnknownJob => return failed(ctx, "no background job with id {d}", .{id}),
                 else => return e,
             };
-            return .{ .text = try std.fmt.allocPrint(ctx.arena, "stopped job {d}", .{id}) };
+            return .{ .text = try std.fmt.allocPrint(ctx.arena, "stopped job {d}", .{id}), .shown = .{ .summary = summary.job(ctx.arena, id, "stopped") catch "" } };
         }
         const s = ctx.shells.status(ctx.io, ctx.arena, id, status_tail_bytes) catch |e| switch (e) {
             error.UnknownJob => return failed(ctx, "no background job with id {d}", .{id}),
@@ -66,7 +67,13 @@ fn run(ctx: *Context, args: std.json.Value) anyerror!Output {
             try std.fmt.allocPrint(ctx.arena, "exited (exit code {d})", .{c})
         else
             "exited (killed by a signal)";
-        return .{ .text = try std.fmt.allocPrint(ctx.arena, "job {d}: {s}\n{s}", .{ id, state, s.output_tail }) };
+        const job_shown = if (s.running)
+            summary.job(ctx.arena, id, "running")
+        else if (s.exit_code) |c|
+            summary.jobExited(ctx.arena, id, c)
+        else
+            summary.job(ctx.arena, id, "killed");
+        return .{ .text = try std.fmt.allocPrint(ctx.arena, "job {d}: {s}\n{s}", .{ id, state, s.output_tail }), .shown = .{ .summary = job_shown catch "" } };
     }
     if (!std.mem.eql(u8, a.action, "run"))
         return tool_mod.invalid(ctx, "invalid arguments: action must be run, status or stop", .{});
@@ -83,7 +90,10 @@ fn run(ctx: *Context, args: std.json.Value) anyerror!Output {
             error.TooManyJobs => return failed(ctx, "{d} background jobs are already running; stop one first", .{shell_jobs.max_jobs}),
             else => return e,
         };
-        return .{ .text = try std.fmt.allocPrint(ctx.arena, "started job {d}; use shell action=status id={d} to see its output, action=stop id={d} to end it", .{ id, id, id }) };
+        return .{
+            .text = try std.fmt.allocPrint(ctx.arena, "started job {d}; use shell action=status id={d} to see its output, action=stop id={d} to end it", .{ id, id, id }),
+            .shown = .{ .summary = summary.job(ctx.arena, id, "started") catch "" },
+        };
     }
 
     var git_env: ?std.process.Environ.Map = if (ctx.git_dir) |d| try gitEnv(ctx, d) else null;
@@ -108,9 +118,19 @@ fn run(ctx: *Context, args: std.json.Value) anyerror!Output {
         try std.fmt.allocPrint(ctx.arena, "\n[exit code {d}]", .{c})
     else
         "\n[killed by a signal]";
+    // LA R2: a cancelled run has none (the registry drops it too).
+    const shown: []const u8 = if (r.cancelled)
+        ""
+    else if (r.timed_out)
+        "timed out"
+    else if (r.exit_code) |c|
+        summary.exited(ctx.arena, c) catch ""
+    else
+        "killed";
     return .{
         .text = try std.mem.concat(ctx.arena, u8, &.{ r.output, if (r.truncated) "\n[output capped at 1 MiB]" else "", tail }),
         .status = if (r.cancelled) .cancelled else .ok,
+        .shown = .{ .summary = shown },
     };
 }
 

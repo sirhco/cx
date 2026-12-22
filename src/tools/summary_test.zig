@@ -4,6 +4,9 @@ const shared = @import("../shared/shared.zig");
 const tool = @import("tool.zig");
 const registry = @import("registry.zig");
 const file_tools = @import("file_tools.zig");
+const meta_tools = @import("meta_tools.zig");
+const search_tools = @import("search_tools.zig");
+const shell_tool = @import("shell_tool.zig");
 const chat = shared.chat;
 
 const T = std.testing;
@@ -103,4 +106,69 @@ test "LA R2: apply_patch's delete of a symlink removes no lines, as its card sho
     try read(t, &reg, "link.txt");
     try expectShown(t, &reg, "apply_patch", "{\"patch\":\"*** Begin Patch\\n*** Delete File: link.txt\\n*** End Patch\"}", .ok, "1 file +0 \u{2212}0");
     try T.expectEqualStrings("a\nb\n", try t.readProjectFile("target.txt"));
+}
+
+test "LA R2: read and read_tool_result count the lines they return, or say binary or empty" {
+    const t = try TestEnv.init(32768);
+    defer t.deinit();
+    const list = file_tools.list ++ meta_tools.list;
+    const reg = Registry.init(&list);
+    try t.writeProjectFile("three.txt", "a\nb\nc");
+    try t.writeProjectFile("one.txt", "a\n");
+    try t.writeProjectFile("bin", "ab\x00cd");
+    try t.writeProjectFile("empty", "");
+    try expectShown(t, &reg, "read", "{\"path\":\"three.txt\"}", .ok, "3 lines");
+    try expectShown(t, &reg, "read", "{\"path\":\"three.txt\",\"offset\":2,\"limit\":1}", .ok, "1 line");
+    try expectShown(t, &reg, "read", "{\"path\":\"one.txt\"}", .ok, "1 line");
+    try expectShown(t, &reg, "read", "{\"path\":\"bin\"}", .ok, "binary");
+    try expectShown(t, &reg, "read", "{\"path\":\"empty\"}", .ok, "empty");
+    try expectShown(t, &reg, "read", "{\"path\":\"missing\"}", .failed, "");
+    const h = try t.sess.putBlob("x\ny\nz\n");
+    try expectShown(t, &reg, "read_tool_result", try std.fmt.allocPrint(t.ctx.arena, "{{\"handle\":\"{s}\"}}", .{h}), .ok, "3 lines");
+    try expectShown(t, &reg, "read_tool_result", try std.fmt.allocPrint(t.ctx.arena, "{{\"handle\":\"{s}\",\"offset\":6}}", .{h}), .ok, "empty");
+    const bin = try t.sess.putBlob("a\x00b");
+    try expectShown(t, &reg, "read_tool_result", try std.fmt.allocPrint(t.ctx.arena, "{{\"handle\":\"{s}\"}}", .{bin}), .ok, "binary");
+    try expectShown(t, &reg, "read_tool_result", "{\"handle\":\"b0123456789abcdef\"}", .failed, "");
+}
+
+test "LA R2: grep counts its matches and glob its files" {
+    const t = try TestEnv.init(32768);
+    defer t.deinit();
+    const reg = Registry.init(&search_tools.list);
+    try t.writeProjectFile("a.txt", "main\nmain\nother\n");
+    try t.writeProjectFile("b.txt", "main\n");
+    try expectShown(t, &reg, "grep", "{\"pattern\":\"main\"}", .ok, "3 matches");
+    try expectShown(t, &reg, "grep", "{\"pattern\":\"other\"}", .ok, "1 match");
+    try expectShown(t, &reg, "grep", "{\"pattern\":\"absent\"}", .ok, "no matches");
+    try expectShown(t, &reg, "grep", "{\"pattern\":\"a{2}\"}", .failed, "");
+    try expectShown(t, &reg, "glob", "{\"pattern\":\"*.txt\"}", .ok, "2 files");
+    try expectShown(t, &reg, "glob", "{\"pattern\":\"a.*\"}", .ok, "1 file");
+    try expectShown(t, &reg, "glob", "{\"pattern\":\"*.zig\"}", .ok, "no files");
+    try expectShown(t, &reg, "glob", "{\"pattern\":\"*\",\"path\":\"missing\"}", .failed, "");
+}
+
+test "LA R2: shell says how a command ended and what a background job does; denied and cancelled calls say nothing" {
+    const t = try TestEnv.init(32768);
+    defer t.deinit();
+    const reg = Registry.init(&.{shell_tool.tool});
+    try expectShown(t, &reg, "shell", "{\"command\":\"exit 4\"}", .ok, "exit 4");
+    try expectShown(t, &reg, "shell", "{\"command\":\"true\"}", .ok, "exit 0");
+    try expectShown(t, &reg, "shell", "{\"command\":\"sleep 30\",\"timeout_ms\":200}", .ok, "timed out");
+    try expectShown(t, &reg, "shell", "{\"command\":\"kill -9 $$\"}", .ok, "killed");
+    try expectShown(t, &reg, "shell", "{\"command\":\"sleep 30\",\"background\":true}", .ok, "job 1 started");
+    try expectShown(t, &reg, "shell", "{\"action\":\"status\",\"id\":1}", .ok, "job 1 running");
+    try expectShown(t, &reg, "shell", "{\"action\":\"stop\",\"id\":1}", .ok, "job 1 stopped");
+    try expectShown(t, &reg, "shell", "{\"command\":\"exit 3\",\"background\":true}", .ok, "job 2 started");
+    for (0..500) |_| {
+        const e = reg.executeShown(&t.ctx, .{ .id = "s", .name = "shell", .args_json = "{\"action\":\"status\",\"id\":2}" });
+        if (!std.mem.eql(u8, e.shown.summary, "job 2 running")) break;
+        try t.ctx.io.sleep(.fromMilliseconds(10), .awake);
+    }
+    try expectShown(t, &reg, "shell", "{\"action\":\"status\",\"id\":2}", .ok, "job 2 exit 3");
+    try expectShown(t, &reg, "shell", "{\"action\":\"status\",\"id\":9}", .failed, "");
+    t.ctx.refused = true;
+    try expectShown(t, &reg, "shell", "{\"command\":\"true\"}", .denied, "");
+    t.ctx.refused = false;
+    t.cancel.store(true, .release);
+    try expectShown(t, &reg, "shell", "{\"command\":\"sleep 30\"}", .cancelled, "");
 }

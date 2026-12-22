@@ -244,8 +244,8 @@ fn runRead(ctx: *Context, args: std.json.Value) anyerror!Output {
     try ctx.reads.record(ctx.io, abs, bytes);
 
     if (std.mem.indexOfScalar(u8, bytes[0..@min(bytes.len, binary_probe_bytes)], 0) != null)
-        return .{ .text = try std.fmt.allocPrint(ctx.arena, "binary file ({d} bytes)", .{bytes.len}) };
-    if (bytes.len == 0) return .{ .text = "(empty file)" };
+        return .{ .text = try std.fmt.allocPrint(ctx.arena, "binary file ({d} bytes)", .{bytes.len}), .shown = .{ .summary = "binary" } };
+    if (bytes.len == 0) return .{ .text = "(empty file)", .shown = .{ .summary = "empty" } };
 
     const total = std.mem.countScalar(u8, bytes, '\n') + @intFromBool(bytes[bytes.len - 1] != '\n');
     const first: usize = @intCast(offset);
@@ -262,7 +262,8 @@ fn runRead(ctx: *Context, args: std.json.Value) anyerror!Output {
         try out.writer.print("{d:>6}\t{s}\n", .{ n, line });
     }
     if (first > 1 or last < total) try out.writer.print("[lines {d}-{d} of {d}]", .{ first, last, total });
-    return .{ .text = out.written() };
+    // LA R2: the lines it returns.
+    return .{ .text = out.written(), .shown = .{ .summary = summary.lines(ctx.arena, last - first + 1) catch "" } };
 }
 
 // ---------------------------------------------------------------- write

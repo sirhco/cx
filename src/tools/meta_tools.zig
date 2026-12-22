@@ -4,6 +4,7 @@
 const std = @import("std");
 const session = @import("../session/session.zig");
 const tool = @import("tool.zig");
+const summary = @import("summary.zig");
 
 const Context = tool.Context;
 const Output = tool.Output;
@@ -189,7 +190,11 @@ fn runReadToolResult(ctx: *Context, args: std.json.Value) anyerror!Output {
     const page_out = try tool.sanitizedPrefix(ctx.arena, bytes, budget, more_follows);
     const end = start + page_out.consumed;
     const more = if (end < total) " Read more with the next offset." else "";
-    return .{ .text = try std.fmt.allocPrint(ctx.arena, "{s}\n[bytes {d}-{d} of {d}]{s}", .{ page_out.text, start, end, total, more }) };
+    return .{
+        .text = try std.fmt.allocPrint(ctx.arena, "{s}\n[bytes {d}-{d} of {d}]{s}", .{ page_out.text, start, end, total, more }),
+        // LA R2: of the page, not of its footer.
+        .shown = .{ .summary = summary.ofPage(ctx.arena, page_out.text) catch "" },
+    };
 }
 
 test "todo enforces caps and keeps one item per line" {
