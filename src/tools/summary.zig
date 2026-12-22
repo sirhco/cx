@@ -4,6 +4,7 @@
 //! session log.
 const std = @import("std");
 const tool = @import("tool.zig");
+const line_diff = @import("../shared/shared.zig").line_diff;
 
 /// `1 line`, `<n> lines`.
 pub fn lines(arena: std.mem.Allocator, n: usize) error{OutOfMemory}![]const u8 {
@@ -38,6 +39,78 @@ pub fn cut(s: []const u8) []const u8 {
     return s[0..n];
 }
 
+/// LA R2: a file that a call changed, with its text before and after ("" for none). `old` is
+/// null when it could not be had (unreadable, or past a cap): the call's summary is `changed`.
+pub const File = struct { abs: []const u8, old: ?[]const u8, new: []const u8 };
+
+/// LA R2: which words the summary uses.
+pub const How = enum { edit, created, patch };
+
+/// LA R2: the `Shown` of an `ok` call that changed `files`: `+<a> −<r>` for `edit` (and a
+/// `write` that replaced its file), `new, +<lines>` for a `write` that created it, `<n> files
+/// +<a> −<r>` for `apply_patch`. The lines are those `line_diff.compare` finds, as for the
+/// card's diff, under one budget for the call. Over the budget, or with an old text not known:
+/// `changed`, with the paths and no counts. Out of memory: nothing (the result stands).
+pub fn ofChange(ctx: *tool.Context, files: []const File, how: How) tool.Shown {
+    var budget: line_diff.Budget = .{};
+    return ofChangeWith(ctx, files, how, &budget);
+}
+
+/// `ofChange` with the caller's budget.
+pub fn ofChangeWith(ctx: *tool.Context, files: []const File, how: How, budget: *line_diff.Budget) tool.Shown {
+    return changeOf(ctx, files, how, budget) catch .{};
+}
+
+fn changeOf(ctx: *tool.Context, files: []const File, how: How, budget: *line_diff.Budget) error{OutOfMemory}!tool.Shown {
+    const paths = try ctx.arena.alloc([]const u8, @min(files.len, tool.max_change_paths));
+    for (paths, files[0..paths.len]) |*p, f| p.* = projectPath(ctx.root, f.abs);
+    // A text that is not known cannot be counted: then the call's counts are not known either.
+    for (files) |f| if (f.old == null) {
+        budget.left = 0;
+    };
+    var added: u32 = 0;
+    var removed: u32 = 0;
+    for (files) |f| {
+        if (budget.left == 0) break;
+        const c = try count(ctx.gpa, f.old.?, f.new, budget);
+        added +|= c.added;
+        removed +|= c.removed;
+    }
+    if (budget.left == 0) return .{ .summary = "changed", .change = .{ .paths = paths } };
+    const counts = try addedRemoved(ctx.arena, added, removed);
+    return .{
+        .summary = switch (how) {
+            .edit => counts,
+            .created => try std.fmt.allocPrint(ctx.arena, "new, +{d}", .{added}),
+            .patch => try std.fmt.allocPrint(ctx.arena, "{s} {s}", .{ try plural(ctx.arena, files.len, "file", "files"), counts }),
+        },
+        .change = .{ .added = added, .removed = removed, .paths = paths },
+    };
+}
+
+const Counts = struct { added: u32 = 0, removed: u32 = 0 };
+
+/// The added and removed lines between `old` and `new`. The comparison's memory (up to about
+/// 10 MB) is `gpa`'s and is given back.
+fn count(gpa: std.mem.Allocator, old: []const u8, new: []const u8, budget: *line_diff.Budget) error{OutOfMemory}!Counts {
+    var scratch = std.heap.ArenaAllocator.init(gpa);
+    defer scratch.deinit();
+    var walk = try line_diff.compare(scratch.allocator(), old, new, budget);
+    var c: Counts = .{};
+    while (walk.next()) |l| switch (l.kind) {
+        .added => c.added +|= 1,
+        .removed => c.removed +|= 1,
+        .same, .gap => {},
+    };
+    return c;
+}
+
+/// `abs` from `root` when it is below it, else `abs`.
+pub fn projectPath(root: []const u8, abs: []const u8) []const u8 {
+    if (abs.len > root.len + 1 and std.mem.startsWith(u8, abs, root) and abs[root.len] == '/') return abs[root.len + 1 ..];
+    return abs;
+}
+
 const T = std.testing;
 
 test "LA R2: the summary helpers write counts, plurals and sizes" {
@@ -69,4 +142,20 @@ test "LA R1: a summary is cut to 64 bytes, never inside a character" {
     try T.expectEqual(@as(usize, 63), c.len);
     try T.expectEqualStrings("short", cut("short"));
     try T.expectEqual(@as(usize, 64), cut(&@as([70]u8, @splat('x'))).len);
+}
+
+test "LA R2: a comparison over its budget gives changed, with the paths and no counts" {
+    const t = try @import("registry.zig").TestEnv.init(32768);
+    defer t.deinit();
+    const abs = try std.fs.path.join(t.ctx.arena, &.{ t.root, "src/a.zig" });
+    const files = [_]File{.{ .abs = abs, .old = "a\nb\nc\n", .new = "a\nx\nc\n" }};
+    var small: line_diff.Budget = .{ .left = 10 };
+    const over = ofChangeWith(&t.ctx, &files, .edit, &small);
+    try T.expectEqualStrings("changed", over.summary);
+    try T.expectEqual(@as(u32, 0), over.change.?.added);
+    try T.expectEqual(@as(u32, 0), over.change.?.removed);
+    try T.expectEqualStrings("src/a.zig", over.change.?.paths[0]);
+    // With the whole budget: the counts.
+    try T.expectEqualStrings("+1 \u{2212}1", ofChange(&t.ctx, &files, .edit).summary);
+    try T.expectEqualStrings("/elsewhere/b.zig", projectPath(t.root, "/elsewhere/b.zig"));
 }

@@ -25,6 +25,7 @@ const builtin = @import("builtin");
 const tool = @import("tool.zig");
 const file_tools = @import("file_tools.zig");
 const diagnose = @import("diagnose.zig");
+const summary_mod = @import("summary.zig");
 
 const Allocator = std.mem.Allocator;
 const Context = tool.Context;
@@ -672,6 +673,8 @@ fn runApplyPatch(ctx: *Context, args: std.json.Value) anyerror!Output {
         .ok => |x| x,
     };
     defer freeSteps(ctx, steps);
+    // LA R2: before the writes, while every old text can be had.
+    const changed = try changedFiles(ctx, steps);
 
     var out: std.Io.Writer.Allocating = .init(ctx.arena);
     for (steps, 0..) |*s, i| {
@@ -684,8 +687,57 @@ fn runApplyPatch(ctx: *Context, args: std.json.Value) anyerror!Output {
     // M4a R21: every step was written. Before the deferred `freeSteps`.
     var files: std.ArrayList(tool.WrittenFile) = .empty;
     var gone: std.ArrayList([]const u8) = .empty;
-    patchWritten(ctx.arena, steps, &files, &gone) catch return .{ .text = out.written() };
-    return diagnose.append(ctx, out.written(), files.items, gone.items, true);
+    patchWritten(ctx.arena, steps, &files, &gone) catch return .{ .text = out.written(), .shown = shownOf(ctx, changed) };
+    var result = diagnose.append(ctx, out.written(), files.items, gone.items, true);
+    result.shown = shownOf(ctx, changed);
+    return result;
+}
+
+/// LA R2: the most bytes one call holds for its counts: the plan's texts and the files its Adds
+/// replace, together. The same cap as the plan's.
+pub const max_replaced_bytes = max_plan_bytes;
+
+/// LA R2: each step's file with its text before and after, as the card's diff has them (a
+/// move: its source, with the text it gets; a deleted symlink: no lines). Null when out of
+/// memory.
+fn changedFiles(ctx: *Context, steps: []const Step) error{Canceled}!?[]const summary_mod.File {
+    return changedFilesWith(ctx, steps, max_replaced_bytes);
+}
+
+/// `changedFiles` under `limit` bytes. The plan does not hold the text of a file that an Add
+/// replaces, so that one is read here, but only while the plan's bytes and those read stay
+/// within `limit`; past it, and for a file that cannot be read, `old` is null (the summary
+/// is then `changed`).
+pub fn changedFilesWith(ctx: *Context, steps: []const Step, limit: usize) error{Canceled}!?[]const summary_mod.File {
+    var held: usize = 0;
+    for (steps) |s| held +|= s.read_len + s.content.len;
+    const files = ctx.arena.alloc(summary_mod.File, steps.len) catch return null;
+    for (steps, files) |s, *f| {
+        const old: ?[]const u8 = switch (s.op) {
+            .add => if (!s.replaces) "" else if (held >= limit) null else try file_tools.replacedText(ctx, s.abs, opPath(s.op), limit - held),
+            .delete => if (try removesLinkOnly(ctx, s.abs)) "" else s.old,
+            .update => s.old,
+        };
+        if (s.op == .add) if (old) |o| {
+            held += o.len;
+        };
+        f.* = .{ .abs = s.abs, .old = old, .new = s.content };
+    }
+    return files;
+}
+
+/// A Delete of a symlink removes the link, not the file it leads to (as `preview.ofStep`).
+fn removesLinkOnly(ctx: *Context, abs: []const u8) error{Canceled}!bool {
+    const st = std.Io.Dir.cwd().statFile(ctx.io, abs, .{ .follow_symlinks = false }) catch |e| {
+        if (e == error.Canceled) return error.Canceled;
+        return false;
+    };
+    return st.kind == .sym_link;
+}
+
+/// LA R2: `<n> files +a −r` for the written steps; nothing when they could not be listed.
+fn shownOf(ctx: *Context, changed: ?[]const summary_mod.File) tool.Shown {
+    return summary_mod.ofChange(ctx, changed orelse return .{}, .patch);
 }
 
 /// M4a R21: the files `steps` wrote, in order (a move's destination with its text), and the
@@ -1253,4 +1305,31 @@ test "a cancel in the middle of a move finishes the move, then stops the patch" 
     try std.testing.expectEqualStrings("two\n", try t.readProjectFile("b.txt"));
     try std.testing.expectError(error.FileNotFound, t.readProjectFile("a.txt"));
     try std.testing.expectError(error.FileNotFound, t.readProjectFile("c.txt"));
+}
+
+test "LA R2: apply_patch reads replaced files only within its byte cap; past it the summary is changed" {
+    const t = try TestEnv.init(32768);
+    defer t.deinit();
+    const reg = Registry.init(&file_tools.list);
+    try t.writeProjectFile("a.txt", "1\n2\n");
+    try t.writeProjectFile("b.txt", "3\n");
+    _ = reg.execute(&t.ctx, .{ .id = "1", .name = "read", .args_json = "{\"path\":\"a.txt\"}" });
+    _ = reg.execute(&t.ctx, .{ .id = "2", .name = "read", .args_json = "{\"path\":\"b.txt\"}" });
+    const args = try std.json.parseFromSliceLeaky(std.json.Value, t.ctx.arena, "{\"patch\":\"*** Begin Patch\\n*** Add File: a.txt\\n+x\\n*** Add File: b.txt\\n+y\\n*** End Patch\"}", .{});
+    const steps = switch (try plan(&t.ctx, args)) {
+        .failed => return error.PlanFailed,
+        .ok => |x| x,
+    };
+    defer freeSteps(&t.ctx, steps);
+    try std.testing.expect(steps[0].replaces and steps[1].replaces);
+    // The plan holds 4 bytes (the two new texts); a.txt's 4 fit in 9, b.txt's 2 do not.
+    const cut_off = (try changedFilesWith(&t.ctx, steps, 9)).?;
+    try std.testing.expect(cut_off[0].old != null and cut_off[1].old == null);
+    const over = shownOf(&t.ctx, cut_off);
+    try std.testing.expectEqualStrings("changed", over.summary);
+    try std.testing.expectEqual(@as(u32, 0), over.change.?.added);
+    try std.testing.expectEqualStrings("a.txt", over.change.?.paths[0]);
+    try std.testing.expectEqualStrings("b.txt", over.change.?.paths[1]);
+    // Within the cap: a.txt −2 +1, b.txt −1 +1.
+    try std.testing.expectEqualStrings("2 files +2 \u{2212}3", shownOf(&t.ctx, try changedFiles(&t.ctx, steps)).summary);
 }

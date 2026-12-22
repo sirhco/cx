@@ -11,6 +11,7 @@ const patch = @import("patch.zig");
 const diagnose = @import("diagnose.zig");
 const regular_file = @import("../shared/shared.zig").regular_file;
 const state_guard = @import("state_guard.zig");
+const summary = @import("summary.zig");
 
 const Context = tool.Context;
 const Output = tool.Output;
@@ -88,6 +89,24 @@ pub fn readAlloc(ctx: *Context, abs: []const u8, path: []const u8) ![]u8 {
     const file = try open(ctx, abs, path);
     defer file.close(ctx.io);
     return regular_file.readOpenAlloc(ctx.io, file, ctx.arena, max_file_bytes);
+}
+
+/// LA R2: the text that a `write` or an `apply_patch` Add replaces, for the card's counts, in
+/// `ctx.arena`; null when it cannot be read or is larger than `limit` bytes (then the summary is
+/// `changed`). Only a cancel fails: the call's own checks come after.
+pub fn replacedText(ctx: *Context, abs: []const u8, path: []const u8, limit: usize) error{Canceled}!?[]const u8 {
+    // A refusal here is not the call's: its message must not stand for a later one.
+    const kept = ctx.arg_error;
+    defer ctx.arg_error = kept;
+    const file = open(ctx, abs, path) catch |e| {
+        if (e == error.Canceled) return error.Canceled;
+        return null;
+    };
+    defer file.close(ctx.io);
+    return regular_file.readOpenAlloc(ctx.io, file, ctx.arena, limit) catch |e| {
+        if (e == error.Canceled) return error.Canceled;
+        return null;
+    };
 }
 
 pub fn failed(ctx: *Context, comptime fmt: []const u8, args: anytype) !Output {
@@ -320,6 +339,8 @@ fn runWrite(ctx: *Context, args: std.json.Value) anyerror!Output {
         .failed => |o| return o,
         .ok => |p| p,
     };
+    // LA R2: what it replaces, read before the write.
+    const old: ?[]const u8 = if (a.exists) try replacedText(ctx, a.abs, a.path, max_file_bytes) else "";
     writeFileAtomic(ctx, a.abs, a.content) catch |e| switch (e) {
         error.DanglingSymlink => return failed(ctx, "refusing to write {s}: it is a symlink to a missing file", .{a.path}),
         error.NotRegularFile => return notRegular(ctx, a.path),
@@ -327,7 +348,9 @@ fn runWrite(ctx: *Context, args: std.json.Value) anyerror!Output {
     };
     try ctx.reads.record(ctx.io, a.abs, a.content);
     const text = try std.fmt.allocPrint(ctx.arena, "wrote {d} bytes to {s}", .{ a.content.len, a.path });
-    return diagnose.append(ctx, text, &.{.{ .abs = a.abs, .text = a.content }}, &.{}, false);
+    var out = diagnose.append(ctx, text, &.{.{ .abs = a.abs, .text = a.content }}, &.{}, false);
+    out.shown = summary.ofChange(ctx, &.{.{ .abs = a.abs, .old = old, .new = a.content }}, if (a.exists) .edit else .created);
+    return out;
 }
 
 // ---------------------------------------------------------------- edit
@@ -399,7 +422,9 @@ fn runEdit(ctx: *Context, args: std.json.Value) anyerror!Output {
     try ctx.reads.record(ctx.io, a.abs, applied.text);
     const text = try std.fmt.allocPrint(ctx.arena, "edited {s} ({t}, {d} replacement(s))", .{ a.path, applied.strategy, applied.count });
     // Before the deferred free of `applied.text`.
-    return diagnose.append(ctx, text, &.{.{ .abs = a.abs, .text = applied.text }}, &.{}, false);
+    var out = diagnose.append(ctx, text, &.{.{ .abs = a.abs, .text = applied.text }}, &.{}, false);
+    out.shown = summary.ofChange(ctx, &.{.{ .abs = a.abs, .old = a.old, .new = applied.text }}, .edit);
+    return out;
 }
 
 fn ambiguous(ctx: *Context, path: []const u8, diag: *const edit_apply.Diagnostics) !Output {

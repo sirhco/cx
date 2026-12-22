@@ -198,3 +198,31 @@ test "LA R1: a tool's Shown reaches the card through the loop, LockedSurface and
     try T.expectEqual(@as(usize, 4), names.len);
     inline for (names, [_][]const u8{ "call_id", "name", "content", "status" }) |n, want| try T.expectEqualStrings(want, n);
 }
+
+test "LA R2: an edit that asked shows the same added and removed lines in its diff as in its summary" {
+    const r = try Rig.init(
+        \\{"tool_calls":[{"name":"read","args":{"path":"f.txt"}}]}
+        \\{"tool_calls":[{"name":"edit","args":{"path":"f.txt","old_string":"b\nc\n","new_string":"B\nC\nD\n"}}]}
+        \\{"text":"done"}
+        \\
+    , &tools.file_tools.list);
+    defer r.deinit();
+    try r.tmp.dir.writeFile(T.io, .{ .sub_path = "repo/f.txt", .data = "a\nb\nc\nd\n" });
+    // The read runs without a question; the edit asks once.
+    try T.expectEqual(agent.TurnResult.Status.done, try r.run(1));
+    const end = try r.toolEnd("edit");
+    try T.expectEqual(chat.ToolStatus.ok, end.card.status);
+    var added: u32 = 0;
+    var removed: u32 = 0;
+    for (end.card.changes.?.files) |f| for (f.lines) |l| switch (l.kind) {
+        .added => added += 1,
+        .removed => removed += 1,
+        .same, .gap => {},
+    };
+    try T.expectEqual(@as(u32, 3), added);
+    try T.expectEqual(@as(u32, 2), removed);
+    try T.expectEqual(added, end.card.change.?.added);
+    try T.expectEqual(removed, end.card.change.?.removed);
+    try T.expectEqualStrings("+3 \u{2212}2", end.card.summary);
+    try T.expectEqualStrings("f.txt", end.card.change.?.paths[0]);
+}

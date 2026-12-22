@@ -208,6 +208,7 @@ test {
     std.testing.refAllDecls(@This());
     _ = @import("tool.zig");
     _ = @import("summary.zig");
+    _ = @import("summary_test.zig");
     _ = @import("registry.zig");
     _ = @import("offered.zig");
     _ = @import("meta_tools.zig");
