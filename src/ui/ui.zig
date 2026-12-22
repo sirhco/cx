@@ -23,6 +23,7 @@ test {
     _ = @import("diff.zig");
     _ = @import("cards.zig");
     _ = @import("task_cards.zig");
+    _ = @import("turn_stats.zig");
     _ = @import("bridge.zig");
     _ = @import("shown_test.zig");
     _ = @import("footer.zig");

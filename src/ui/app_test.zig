@@ -139,24 +139,26 @@ test "R21: progress counts whole seconds; a reply that starts over says so" {
     try h.app.loaded("fake/m", h.now);
     try h.typed("go\r");
     try h.sent("go");
-    try h.has("waiting for the model  0 s");
+    // LA R4: the turn's time, not the activity's.
+    try h.has("• waiting for the model · 0 s");
     try std.testing.expectEqual(@as(?u32, 1000), h.app.nextChange(h.now));
     h.now += 999;
-    try h.has("waiting for the model  0 s");
+    try h.has("• waiting for the model · 0 s");
     try std.testing.expectEqual(@as(?u32, 1), h.app.nextChange(h.now));
     h.now += 1;
-    try h.has("waiting for the model  1 s");
+    try h.has("• waiting for the model · 1 s");
     try h.event(.thinking);
-    try h.has("thinking  0 s");
+    try h.has("• thinking · 1 s");
     try h.text("First block.\n\nSecond");
-    try h.has("Second\n\n• writing  0 s");
+    try h.has("Second\n\n• writing · 1 s");
     try h.event(.{ .retry = .{ .attempt = 1, .delay_ms = 1500, .reason = "transport" } });
-    try h.has("• retry 1 in 1.5 s: transport  0 s");
+    try h.has("• retry 1 in 1.5 s: transport · 1 s");
     try h.text("All of it.");
     try h.event(.{ .reply_end = null });
     try h.event(.{ .tool_start = .{ .id = "1", .name = "shell", .arg = "sleep 9" } });
     h.now += 3000;
-    try h.has("• shell  sleep 9  3 s");
+    // LA R4, R5: the status row stays while a tool runs; the tool's row is under it, with its own seconds.
+    try h.has("• waiting for the model · 4 s\n  • shell  sleep 9  3 s\n");
     try h.event(.{ .tool_end = .{ .id = "1", .handle = null, .card = .{ .name = "shell", .arg = "sleep 9", .status = .ok, .elapsed_ms = 3000, .content = "" } } });
     try h.event(.{ .failure = "no\x1b[2J more" });
     try h.app.turnEnded(.{ .status = .failed }, h.now);
@@ -193,7 +195,7 @@ test "R8: pieces of one reply are one text, and cut messages are made whole" {
     for ([_][]const u8{ "One caf\xc3", "\xa9, \x1b[3", "1mno colour", ", one\n", "block.\n\nNext" }) |piece| try h.text(piece);
     try h.has("Next\n\n• writing");
     try h.event(.{ .retry = .{ .attempt = 2, .delay_ms = 61_000, .reason = "a\nb\x1b[2J caf\xc3" } });
-    try h.has("• retry 2 in 1 min 01 s: a b caf\u{fffd}  0 s\n");
+    try h.has("• retry 2 in 1 min 01 s: a b caf\u{fffd} · 0 s\n");
     try h.event(.{ .failure = "no caf\xc3" });
     _ = try h.screen();
     try std.testing.expectEqualStrings("> go\n\nOne café, no colour, one block.\n\nthe reply starts over\nerror: no caf\u{fffd}\n", h.transcript.items);
@@ -693,4 +695,25 @@ test "C1 R11: a cut inside a UTF-8 character moves back to its start" {
     _ = try h.screen();
     try std.testing.expect(std.mem.endsWith(u8, h.transcript.items, "only the first 262143 of 262145 bytes are shown\n"));
     try std.testing.expect(std.mem.indexOf(u8, h.transcript.items, "é") == null);
+}
+
+test "LA R4, R6: the status row stays while tools run; in 8 rows each tool gets one row, then + 2 more running" {
+    var h = Harness.init();
+    defer h.deinit();
+    try h.app.loaded("fake/m", h.now);
+    try h.typed("go\r");
+    try h.sent("go");
+    for ([_][]const u8{ "1", "2", "3", "4" }, [_][]const u8{ "a", "b", "c", "d" }) |id, arg| try h.event(.{ .tool_start = .{ .id = id, .name = "read", .arg = arg } });
+    h.now += 2000;
+    try h.has("• waiting for the model · 2 s\n  • read  a  2 s\n  • read  b  2 s\n  • read  c  2 s\n  • read  d  2 s\n");
+    // A composer of three lines, and 8 rows for the region.
+    try h.typed("\x1b[200~x\ry\rz\x1b[201~");
+    h.app.size = .{ .cols = 60, .rows = 9 };
+    const s = try h.screen();
+    errdefer std.debug.print("{s}", .{s});
+    try std.testing.expect(std.mem.startsWith(u8, s, "• waiting for the model · 2 s\n  • read  a  2 s\n  • read  b  2 s\n  + 2 more running\n> x\n  y\n  z\nfake/m"));
+    // The turn's end ends its rows.
+    try h.app.turnEnded(.{ .status = .done }, h.now);
+    try std.testing.expect(h.app.turn == null);
+    try std.testing.expectEqual(null, h.app.nextChange(h.now));
 }

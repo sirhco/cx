@@ -7,8 +7,9 @@ pub const Heights = struct {
     reply: usize = 0,
     /// An empty row under the transcript.
     space: usize = 0,
-    tools: usize = 0,
+    /// LA R4: the turn's status row, with the running tools' rows under it (R5).
     status: usize = 0,
+    tools: usize = 0,
     queued: usize = 0,
     notice: usize = 0,
     /// What a permission or question prompt says, and the row or rows that take the answer.
@@ -54,4 +55,9 @@ test "R6: parts shrink in order and the composer and footer stay" {
     const prompt: Heights = .{ .reply = 4, .space = 1, .tools = 1, .status = 1, .queued = 1, .notice = 1, .prompt = 60, .answer = 2, .footer = 1 };
     try std.testing.expectEqual(Heights{ .prompt = 1, .answer = 2, .status = 1, .footer = 1 }, fit(prompt, 5));
     for (2..70) |max| try std.testing.expect(fit(prompt, max).total() <= max and fit(want, max).total() <= max);
+}
+
+test "LA R6: four tools in eight rows: the composer and the footer keep theirs, the status row stays, the tools get three" {
+    const want: Heights = .{ .space = 1, .status = 1, .tools = 4, .composer = 3, .footer = 1 };
+    try std.testing.expectEqual(Heights{ .status = 1, .tools = 3, .composer = 3, .footer = 1 }, fit(want, 8));
 }

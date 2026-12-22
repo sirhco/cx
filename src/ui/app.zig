@@ -14,6 +14,7 @@ const extension_commands = @import("extension_commands.zig");
 const mcp_commands = @import("mcp_commands.zig");
 const cards = @import("cards.zig");
 const task_cards = @import("task_cards.zig");
+const turn_stats = @import("turn_stats.zig");
 const commands = @import("commands.zig");
 const editor_mod = @import("editor.zig");
 const footer = @import("footer.zig");
@@ -152,6 +153,9 @@ pub const App = struct {
     since: i64 = 0,
     /// Why and how the model request is tried again; owned.
     retry: ?[]u8 = null,
+    /// LA R4: the turn (or `/compact`) that runs; null while none does. Its `since` is the turn's
+    /// start; `since` above is the activity's.
+    turn: ?turn_stats.Turn = null,
 
     editor: editor_mod.Editor,
     complete: Complete = .{},
@@ -266,6 +270,7 @@ pub const App = struct {
         app.clearTools();
         app.tools.deinit(app.gpa);
         app.setRetry(null);
+        app.endTurn();
         app.editor.deinit();
         app.closePrompt();
         app.closeList();
@@ -578,6 +583,7 @@ pub const App = struct {
                 app.stopping = null;
                 app.saw_leave = false;
                 app.step_written = false;
+                app.newTurn(now);
                 app.working(.compacting, now);
             },
             .cost => try app.note(try commands.costText(a, app.ledger), .{}),
@@ -866,6 +872,7 @@ pub const App = struct {
         app.stopping = null;
         app.saw_leave = false;
         app.step_written = false;
+        app.newTurn(now);
         app.working(.waiting, now);
     }
 
@@ -1059,7 +1066,11 @@ pub const App = struct {
                 try app.rememberCall(t);
             },
             .child => |c| try app.task_lines.add(app.gpa, c.task_id, c.line),
-            .usage => |u| if (app.ledger) |l| try l.add(u.model orelse app.model.?, u.record, u.context_tokens),
+            .usage => |u| {
+                // LA R4, R8: a compaction's usage (with its own model) counts toward the turn.
+                if (app.turn) |*turn| turn.usage(u.model orelse app.model.?, u.record);
+                if (app.ledger) |l| try l.add(u.model orelse app.model.?, u.record, u.context_tokens);
+            },
             .compacting => app.working(.compacting, now),
             .compacted => |c| {
                 // R18: until the next response says otherwise.
@@ -1080,6 +1091,7 @@ pub const App = struct {
 
     pub fn turnEnded(app: *App, o: bridge.Outcome, now: i64) !void {
         try app.endReply();
+        app.endTurn();
         app.clearTools();
         app.setRetry(null);
         app.closePrompt();
@@ -1100,6 +1112,17 @@ pub const App = struct {
         if (app.doing == doing and doing != .waiting) return;
         app.doing = doing;
         app.since = now;
+    }
+
+    /// LA R4: a turn, or a compaction, starts now.
+    fn newTurn(app: *App, now: i64) void {
+        app.endTurn();
+        app.turn = turn_stats.Turn.start(app.gpa, now);
+    }
+
+    fn endTurn(app: *App) void {
+        if (app.turn) |*turn| turn.deinit();
+        app.turn = null;
     }
 
     fn setRetry(app: *App, text: ?[]u8) void {
@@ -1205,13 +1228,9 @@ pub const App = struct {
             reply = try app.md.open(arena, w);
             if (reply.len > 0 and app.last != .none and app.last != .reply) reply = try std.mem.concat(arena, Row, &.{ &.{blank}, reply });
         }
-        var live: std.ArrayList(Row) = .empty;
-        for (app.tools.items) |t| {
-            try live.append(arena, try progress(arena, t.label, t.since, now, w));
-            // M3b R24: a running task's last finished call, under its row.
-            if (app.task_lines.last(t.id)) |line| try live.append(arena, try task_cards.liveRow(arena, line, w));
-        }
-        const tools = live.items;
+        // LA R5: the running tools, a task with its last finished call (M3b R24).
+        const tools = try arena.alloc(turn_stats.Running, app.tools.items.len);
+        for (app.tools.items, tools) |t, *r| r.* = .{ .label = t.label, .since = t.since, .line = app.task_lines.last(t.id) };
         const composer = try app.editor.view(arena, w, max_composer_rows);
         const notice = app.noticeText(now);
         const open = app.prompt != null or app.list != null;
@@ -1221,8 +1240,9 @@ pub const App = struct {
         const h = view.fit(.{
             .reply = @min(reply.len, app.size.rows / 2),
             .space = @intFromBool(app.last != .none or reply.len > 0),
-            .tools = if (open) 0 else tools.len, // the question itself
-            .status = @intFromBool(!open and app.phase == .running and (tools.len == 0 or (app.retry != null and !crowded))),
+            .tools = if (open) 0 else turn_stats.toolRowsWanted(tools, now, w, max_rows), // the question itself
+            // LA R4: always while a turn runs; only a stuck turn with tools in few rows leaves the room to the notice.
+            .status = @intFromBool(!open and app.phase == .running and app.turn != null and !(crowded and tools.len > 0)),
             .queued = @intFromBool(!open and app.queued != null and !crowded),
             .notice = @intFromBool(app.prompt == null and notice != null),
             .prompt = if (app.prompt) |*p| (try p.rowsFor(w)).len else 0,
@@ -1235,13 +1255,14 @@ pub const App = struct {
         var rows: std.ArrayList(Row) = .empty;
         try rows.appendSlice(arena, reply[reply.len - h.reply ..]);
         if (h.space > 0) try rows.append(arena, blank);
-        try rows.appendSlice(arena, tools[0..h.tools]);
-        if (h.status > 0) try rows.append(arena, try progress(arena, app.retry orelse switch (app.doing) {
+        if (h.status > 0) try rows.append(arena, try turn_stats.statusRow(arena, &app.turn.?, app.retry orelse switch (app.doing) {
             .waiting => "waiting for the model",
             .thinking => "thinking",
             .writing => "writing",
             .compacting => "compacting…",
-        }, app.since, now, w));
+        }, now, w));
+        // LA R5, R6: under the status row.
+        try rows.appendSlice(arena, try turn_stats.toolRows(arena, tools, now, w, max_rows, h.tools));
         if (h.queued > 0) try rows.append(arena, try picker.cut(arena, &.{ .{ .text = "queued: ", .style = .{ .fg = .yellow } }, .{ .text = try picker.oneLine(arena, app.queued.?), .style = faint } }, w));
         if (h.notice > 0) try rows.append(arena, try picker.cut(arena, &.{.{ .text = notice.?, .style = .{ .fg = .yellow } }}, w));
         if (app.prompt) |*p| {
@@ -1318,6 +1339,8 @@ pub const App = struct {
         };
         if (app.phase == .running) {
             at = @min(at orelse std.math.maxInt(i64), nextSecond(app.since, now));
+            // LA R4: the turn's seconds, once a second as the others.
+            if (app.turn) |turn| at = @min(at.?, nextSecond(turn.since, now));
             for (app.tools.items) |t| at = @min(at.?, nextSecond(t.since, now));
             if (app.stopping) |since| if (!app.stuck(now)) {
                 at = @min(at.?, since + stuck_ms);
@@ -1329,11 +1352,4 @@ pub const App = struct {
 
 fn nextSecond(since: i64, now: i64) i64 {
     return since + (@divFloor(now - since, 1000) + 1) * 1000;
-}
-
-/// `label` and the whole seconds since `since`; the seconds are never cut off.
-fn progress(arena: std.mem.Allocator, label: []const u8, since: i64, now: i64, width: usize) !Row {
-    const time = try std.fmt.allocPrint(arena, "  {d} s", .{@divFloor(@max(now - since, 0), 1000)});
-    const left = try picker.cut(arena, &.{ .{ .text = "• ", .style = .{ .fg = .cyan } }, .{ .text = label, .style = faint } }, width - time.len);
-    return picker.cut(arena, try std.mem.concat(arena, Span, &.{ left.spans, &.{.{ .text = time, .style = faint }} }), width);
 }
