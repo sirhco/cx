@@ -255,12 +255,17 @@ pub fn card(arena: std.mem.Allocator, f: Finished, width: usize) ![]const Row {
     };
     const name = try picker.oneLine(arena, f.name);
     const time = try std.fmt.allocPrint(arena, "  ({s}{s})", .{ mark[2], try duration(arena, f.elapsed_ms) });
-    // The status and time stay, the argument is cut.
+    // The mark, the name and the time stay; the argument is cut first, then the summary (LA R3).
     const fixed = width_mod.columns(mark[0]) + width_mod.columns(name) + width_mod.columns(time);
-    const arg = try cutMarked(arena, &.{ .{ .text = "  " }, .{ .text = try arena.dupe(u8, f.arg) } }, width -| fixed);
+    const sum_spans = [_]Span{ .{ .text = "  " }, .{ .text = try arena.dupe(u8, f.summary) } };
+    const sum_in: []const Span = if (f.summary.len > 0) &sum_spans else &.{};
+    const sum_cols: usize = if (f.summary.len > 0) width_mod.columns("  ") + width_mod.columns(f.summary) else 0;
+    const arg = try cutMarked(arena, &.{ .{ .text = "  " }, .{ .text = try arena.dupe(u8, f.arg) } }, width -| (fixed + sum_cols));
+    const sum = try cutMarked(arena, sum_in, width -| (fixed + arg.cols));
     const head = try std.mem.concat(arena, Span, &.{
         &.{ .{ .text = mark[0], .style = .{ .fg = mark[1] } }, .{ .text = name, .style = .{ .bold = true } } },
         arg.spans,
+        sum.spans,
         &.{.{ .text = time, .style = faint }},
     });
     try rows.append(arena, try cutMarked(arena, head, width));
@@ -667,6 +672,36 @@ test "R20: cards say how a call went, with five lines of output at most" {
     try std.testing.expectEqualStrings("a, b", try mainArg(a, .{ .id = "", .name = "apply_patch", .args_json = "{\"patch\":\"*** Begin Patch\\n*** Add File: a\\n+x\\n*** Delete File: b\\n*** End Patch\"}" }));
     try std.testing.expectEqualStrings("stop job 2", try mainArg(a, .{ .id = "", .name = "shell", .args_json = "{\"action\":\"stop\",\"id\":2}" }));
     try std.testing.expectEqualStrings("", try mainArg(a, .{ .id = "", .name = "x", .args_json = "[1" }));
+}
+
+test "LA R3: a card's summary sits between the argument and the time; the argument is cut first, then the summary" {
+    const a = TestArena.init();
+    defer TestArena.arena.deinit();
+    const f: Finished = .{ .name = "edit", .arg = "src/foo.zig", .status = .ok, .elapsed_ms = 12, .content = "", .summary = "+42 \u{2212}7" };
+    try std.testing.expectEqualStrings("✓ edit  src/foo.zig  +42 −7  (12 ms)\n", try shown(a, try card(a, f, 80)));
+    // 30 columns: the argument is cut, the summary is whole.
+    try std.testing.expectEqualStrings("✓ edit  src/…  +42 −7  (12 ms)\n", try shown(a, try card(a, f, 30)));
+    // No room for the argument: then the summary is cut; the mark, the name and the time stay.
+    try std.testing.expectEqualStrings("✓ edit  +4…  (12 ms)\n", try shown(a, try card(a, f, 20)));
+    for ([_]usize{ 80, 30, 20, 15, 10 }) |w| for (try card(a, f, w)) |r| try std.testing.expect(r.cols <= w);
+
+    // Without a summary the card is as it was.
+    var plain = f;
+    plain.summary = "";
+    try std.testing.expectEqualStrings("✓ edit  src/foo.zig  (12 ms)\n", try shown(a, try card(a, plain, 80)));
+    try std.testing.expectEqualStrings("✓ edit  src/foo.zig  (12 ms)\n", try shown(a, try card(a, plain, 30)));
+    try std.testing.expectEqualStrings("✓ edit  sr…  (12 ms)\n", try shown(a, try card(a, plain, 20)));
+
+    // A shell card keeps its output under the line with the summary.
+    const shell = try card(a, .{ .name = "shell", .arg = "make", .status = .ok, .elapsed_ms = 1234, .content = "built\n[exit code 0]", .summary = "exit 0" }, 80);
+    try std.testing.expectEqualStrings("✓ shell  make  exit 0  (1.2 s)\n    built\n    [exit code 0]\n", try shown(a, shell));
+
+    // The rows do not point into the summary they were made from.
+    var from = try doomed(a);
+    const d = from.allocator();
+    const rows = try card(a, .{ .name = "read", .arg = "a.zig", .status = .ok, .elapsed_ms = 3, .content = "", .summary = try d.dupe(u8, "120 lines") }, 80);
+    @memset(from.buffer, 'U');
+    try std.testing.expectEqualStrings("✓ read  a.zig  120 lines  (3 ms)\n", try shown(a, rows));
 }
 
 test "R19: diffs on cards: signs, colours, several files, and forty lines at most" {
