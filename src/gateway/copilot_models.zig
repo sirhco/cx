@@ -20,7 +20,9 @@ pub const Entry = struct {
 /// R9: the kept models, in the reply's order, each id once (the first wins), at most
 /// `max_models`. A model is kept when its `id` is valid (`validId`), `capabilities.type` is
 /// `chat` when present, `model_picker_enabled` is not `false` when present, and `policy.state`
-/// is `enabled` when present. Of a key that appears twice in one object, the first counts.
+/// is `enabled` when present. When no model passes because of `model_picker_enabled` alone —
+/// some business accounts mark every model `false` — that rule is dropped: the models the
+/// other rules keep are the list. Of a key that appears twice in one object, the first counts.
 /// Anything that is not one well-formed object with a `data` array, or that nests deeper than
 /// `max_depth`, gives an empty list. The reply is read as a stream of tokens, never as a tree,
 /// so memory is a small multiple of the input's size at most. Everything is allocated in `a`:
@@ -63,24 +65,32 @@ fn readRoot(a: std.mem.Allocator, s: *Scanner, out: *std.ArrayList(Entry)) Fail!
     if (try next(s) != .end_of_document) return error.Bad;
 }
 
+/// Picker-enabled models go to `out`, picker-hidden ones to a second list, each capped at
+/// `max_models` with each id once. The second list is used only when `out` stays empty.
 fn readData(a: std.mem.Allocator, s: *Scanner, out: *std.ArrayList(Entry)) Fail!void {
     if (try peek(s) != .array_begin) return error.Bad;
     _ = try next(s);
+    var hidden: std.ArrayList(Entry) = .empty;
     while (try peek(s) != .array_end) {
         if (out.items.len == max_models) {
             try skip(s);
             continue;
         }
-        const e = try readModel(a, s) orelse continue;
-        if (has(out.items, e.id)) continue;
-        try out.append(a, .{ .id = try a.dupe(u8, e.id), .context_window = e.context_window });
+        const m = try readModel(a, s) orelse continue;
+        const list = if (m.hidden) &hidden else out;
+        if (list.items.len == max_models or has(list.items, m.entry.id)) continue;
+        try list.append(a, .{ .id = try a.dupe(u8, m.entry.id), .context_window = m.entry.context_window });
     }
     _ = try next(s);
+    if (out.items.len == 0) out.* = hidden;
 }
+
+/// A model `readModel` keeps. `hidden`: its `model_picker_enabled` is `false`.
+const Model = struct { entry: Entry, hidden: bool };
 
 /// One element of `data`: its entry, or null when a rule drops it. `id` may point into the
 /// input or a scratch copy; `readData` copies the ones it keeps.
-fn readModel(a: std.mem.Allocator, s: *Scanner) Fail!?Entry {
+fn readModel(a: std.mem.Allocator, s: *Scanner) Fail!?Model {
     if (try peek(s) != .object_begin) {
         try skip(s);
         return null;
@@ -88,6 +98,7 @@ fn readModel(a: std.mem.Allocator, s: *Scanner) Fail!?Entry {
     _ = try next(s);
     var id: ?[]const u8 = null;
     var drop = false;
+    var hidden = false;
     var context: ?u64 = null;
     var seen: struct { id: bool = false, caps: bool = false, picker: bool = false, policy: bool = false } = .{};
     while (try key(a, s)) |k| {
@@ -99,7 +110,7 @@ fn readModel(a: std.mem.Allocator, s: *Scanner) Fail!?Entry {
             try readCapabilities(a, s, &drop, &context);
         } else if (!seen.picker and eql(k, "model_picker_enabled")) {
             seen.picker = true;
-            if (try peek(s) == .false) drop = true;
+            if (try peek(s) == .false) hidden = true;
             try skip(s);
         } else if (!seen.policy and eql(k, "policy")) {
             seen.policy = true;
@@ -108,7 +119,7 @@ fn readModel(a: std.mem.Allocator, s: *Scanner) Fail!?Entry {
     }
     const i = id orelse return null;
     if (drop or !validId(i)) return null;
-    return .{ .id = i, .context_window = context };
+    return .{ .entry = .{ .id = i, .context_window = context }, .hidden = hidden };
 }
 
 /// `capabilities`: `type` must be the string `chat`; `limits.max_context_window_tokens` is
@@ -279,7 +290,7 @@ test "ML R9: each rule drops a model; a field that is absent keeps it" {
         .{ "{\"data\":[{\"id\":\"m\",\"capabilities\":{\"type\":\"chat\"}}]}", "m" },
         .{ "{\"data\":[{\"id\":\"m\",\"capabilities\":{\"type\":\"completion\"}}]}", "" },
         .{ "{\"data\":[{\"id\":\"m\",\"capabilities\":{\"type\":1}}]}", "" },
-        .{ "{\"data\":[{\"id\":\"m\",\"model_picker_enabled\":false}]}", "" },
+        .{ "{\"data\":[{\"id\":\"m\",\"model_picker_enabled\":false},{\"id\":\"n\",\"model_picker_enabled\":true}]}", "n" },
         .{ "{\"data\":[{\"id\":\"m\",\"model_picker_enabled\":true}]}", "m" },
         .{ "{\"data\":[{\"id\":\"m\",\"model_picker_enabled\":null}]}", "m" },
         .{ "{\"data\":[{\"id\":\"m\",\"policy\":{\"state\":\"disabled\"}}]}", "" },
@@ -287,6 +298,29 @@ test "ML R9: each rule drops a model; a field that is absent keeps it" {
         .{ "{\"data\":[{\"id\":\"m\",\"policy\":{\"state\":\"enabled\"}}]}", "m" },
         .{ "{\"data\":[{\"id\":\"m\",\"policy\":{}}]}", "m" },
     }) |c| try T.expectEqualStrings(c[1], try ids(a, c[0]));
+}
+
+test "ML R9: when no model is picker-enabled, as for some business accounts, the picker flag is ignored" {
+    var arena = std.heap.ArenaAllocator.init(T.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // A business account's reply: every model has the picker flag off; policy still decides.
+    try T.expectEqualStrings("gpt-4.1 claude-haiku-4.5", try ids(a,
+        \\{"data":[
+        \\ {"id":"gpt-4.1","capabilities":{"type":"chat"},"model_picker_enabled":false,"policy":{"state":"enabled"}},
+        \\ {"id":"claude-opus-4.6","capabilities":{"type":"chat"},"model_picker_enabled":false,"policy":{"state":"disabled"}},
+        \\ {"id":"text-embedding-3-small","capabilities":{"type":"embeddings"},"model_picker_enabled":false},
+        \\ {"id":"claude-haiku-4.5","capabilities":{"type":"chat"},"model_picker_enabled":false,"policy":{"state":"enabled"}}
+        \\]}
+    ));
+    // One picker-enabled model anywhere, even last: only the picker-enabled ones are kept.
+    try T.expectEqualStrings("b", try ids(a,
+        \\{"data":[{"id":"a","model_picker_enabled":false},{"id":"b"},{"id":"c","model_picker_enabled":false}]}
+    ));
+    // An id hidden first and shown later is kept once, in its shown place.
+    try T.expectEqualStrings("b a", try ids(a,
+        \\{"data":[{"id":"a","model_picker_enabled":false},{"id":"b"},{"id":"a"}]}
+    ));
 }
 
 test "ML R9: only a positive integer is a context window" {
