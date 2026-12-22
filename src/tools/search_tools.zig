@@ -210,12 +210,17 @@ fn globWith(ctx: *Context, args: std.json.Value, limits: Limits) anyerror!Output
     try rules.note(&out.writer);
     try walkNotes(&out.writer, &w);
     if (w.cancelled) return .{ .text = out.written(), .status = .cancelled };
-    return .{ .text = out.written(), .shown = .{ .summary = summary.globbed(ctx.arena, hits.items.len) catch "" } };
+    return .{ .text = out.written(), .shown = .{ .summary = summary.globbed(ctx.arena, hits.items.len, gm.over or walkStopped(&w)) catch "" } };
 }
 
 fn walkNotes(wr: *std.Io.Writer, w: *const walk.Walker) !void {
     try limitNotes(wr, w);
     if (w.cancelled) try wr.writeAll("[cancelled]\n");
+}
+
+/// LA R2: the walk ended before it saw every entry (`limitNotes` says why).
+fn walkStopped(w: *const walk.Walker) bool {
+    return w.ignore_limit or w.truncated;
 }
 
 /// Why a walk ended early or left entries out, if it did.
@@ -439,7 +444,8 @@ fn grepWith(ctx: *Context, args: std.json.Value, limits: Limits) anyerror!Output
         try out.writer.writeAll("[cancelled]\n");
         return .{ .text = out.written(), .status = .cancelled };
     }
-    return .{ .text = out.written(), .shown = .{ .summary = summary.grepped(ctx.arena, s.results) catch "" } };
+    const stopped = gm.over or s.out_of_budget or s.results >= s.max_results or (if (w) |*wk| walkStopped(wk) else false);
+    return .{ .text = out.written(), .shown = .{ .summary = summary.grepped(ctx.arena, s.results, stopped) catch "" } };
 }
 
 // ---------------------------------------------------------------- tests
@@ -536,6 +542,7 @@ test "grep honors include, max_results, a file path, long lines, and case foldin
     try std.testing.expectEqualStrings("b.txt:1:hit b\n", inc.content);
     const capped = reg.execute(&t.ctx, .{ .id = "2", .name = "grep", .args_json = "{\"pattern\":\"hit \\\\d\",\"max_results\":2}" });
     try std.testing.expect(std.mem.startsWith(u8, capped.content, "a.zig:1:hit 1\na.zig:2:hit 2\n[stopped at 2 results;"));
+    try std.testing.expectEqualStrings("2 matches, stopped", reg.executeShown(&t.ctx, .{ .id = "2", .name = "grep", .args_json = "{\"pattern\":\"hit \\\\d\",\"max_results\":2}" }).shown.summary);
     const one = reg.execute(&t.ctx, .{ .id = "3", .name = "grep", .args_json = "{\"pattern\":\"y$\",\"path\":\"long.md\"}" });
     try std.testing.expectEqual(@as(usize, "long.md:1:".len + max_line_bytes + 1), one.content.len);
     // `\D` must stay a class (non-digit), not become `\d`.
@@ -584,6 +591,11 @@ test "a hostile .gitignore stops the walk with a visible note" {
     var out: std.Io.Writer.Allocating = .init(t.ctx.arena);
     try walkNotes(&out.writer, &w);
     try std.testing.expectEqualStrings("[stopped: .gitignore matching limit reached; narrow the path]\n", out.written());
+    // The tools' summaries say the walk stopped, too.
+    const g = try globWith(&t.ctx, try testArgs(t, "{\"pattern\":\"**/x\"}"), .{ .ignore_work = 5_000_000 });
+    try std.testing.expect(std.mem.endsWith(u8, g.shown.summary, ", stopped"));
+    const r = try grepWith(&t.ctx, try testArgs(t, "{\"pattern\":\"x\"}"), .{ .ignore_work = 5_000_000 });
+    try std.testing.expect(std.mem.endsWith(u8, r.shown.summary, ", stopped"));
 }
 
 fn testArgs(t: *TestEnv, json: []const u8) !std.json.Value {
@@ -608,8 +620,10 @@ test "a hostile glob or include stops at the glob work limit with a visible note
 
     const g = try globWith(&t.ctx, try testArgs(t, try std.fmt.allocPrint(t.ctx.arena, "{{\"pattern\":\"{s}\"}}", .{pattern.items})), limits);
     try std.testing.expectEqualStrings(glob_limit_note, g.text);
+    try std.testing.expectEqualStrings("no files, stopped", g.shown.summary);
     const r = try grepWith(&t.ctx, try testArgs(t, try std.fmt.allocPrint(t.ctx.arena, "{{\"pattern\":\"x\",\"include\":\"{s}\"}}", .{pattern.items})), limits);
     try std.testing.expectEqualStrings(glob_limit_note, r.text);
+    try std.testing.expectEqualStrings("no matches, stopped", r.shown.summary);
 }
 
 test "grep charges empty lines, so an epsilon-heavy pattern over many empty lines hits the regex limit" {
@@ -624,6 +638,7 @@ test "grep charges empty lines, so an epsilon-heavy pattern over many empty line
     const args = try std.fmt.allocPrint(t.ctx.arena, "{{\"pattern\":\"{s}\"}}", .{&pattern});
     const r = try grepWith(&t.ctx, try testArgs(t, args), .{ .regex_work = 10_000_000 });
     try std.testing.expect(std.mem.indexOf(u8, r.text, "regex work limit reached") != null);
+    try std.testing.expectEqualStrings("no matches, stopped", r.shown.summary);
 }
 
 test "a cancel that meets a file does not skip it" {

@@ -40,8 +40,8 @@ Make a running turn in the terminal UI easier to follow: one status row with the
   - `write`: `new, +<lines>` for a new file, else `+<added> −<removed>`;
   - `apply_patch`: `<n> files +<added> −<removed>` (`1 file` for one);
   - `read` and `read_tool_result`: `<n> lines` (`1 line`; lines returned), `binary`, or `empty`;
-  - `grep`: `<n> matches` (`1 match`), or `no matches`;
-  - `glob`: `<n> files` (`1 file`), or `no files`;
+  - `grep`: `<n> matches` (`1 match`), or `no matches`; `, stopped` follows when a limit cut the search short;
+  - `glob`: `<n> files` (`1 file`), or `no files`; `, stopped` follows when a limit cut the search short;
   - `shell` run: `exit <code>`, `killed`, or `timed out`; with `background`: `job <id> started`; `action` `status`: `job <id> running` or `job <id> exit <code>`; `action` `stop`: `job <id> stopped`;
   - `web_fetch`: `<http status> · <size>` with size as `950 B`, `34 KB`, `1.2 MB`.
     The added and removed lines are those of `line_diff.compare` between the file's text before and after the call, the same comparison the card's diff uses, so a card's diff and its summary agree. When the comparison runs out of its budget, the summary is `changed` and the call adds its paths but no line counts to the turn.

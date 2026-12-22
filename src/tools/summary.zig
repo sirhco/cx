@@ -123,16 +123,22 @@ pub fn ofPage(arena: std.mem.Allocator, text: []const u8) error{OutOfMemory}![]c
     return lines(arena, lineCount(text));
 }
 
-/// LA R2: `grep`'s `no matches`, `1 match`, `<n> matches`.
-pub fn grepped(arena: std.mem.Allocator, n: usize) error{OutOfMemory}![]const u8 {
-    if (n == 0) return "no matches";
-    return plural(arena, n, "match", "matches");
+/// LA R2: `grep`'s `no matches`, `1 match`, `<n> matches`; `stopped` (a limit cut the
+/// search short, as its output says) adds `, stopped`.
+pub fn grepped(arena: std.mem.Allocator, n: usize, stopped: bool) error{OutOfMemory}![]const u8 {
+    const found = if (n == 0) "no matches" else try plural(arena, n, "match", "matches");
+    return cutShort(arena, found, stopped);
 }
 
-/// LA R2: `glob`'s `no files`, `1 file`, `<n> files`.
-pub fn globbed(arena: std.mem.Allocator, n: usize) error{OutOfMemory}![]const u8 {
-    if (n == 0) return "no files";
-    return plural(arena, n, "file", "files");
+/// LA R2: `glob`'s `no files`, `1 file`, `<n> files`; `stopped` adds `, stopped`.
+pub fn globbed(arena: std.mem.Allocator, n: usize, stopped: bool) error{OutOfMemory}![]const u8 {
+    const found = if (n == 0) "no files" else try plural(arena, n, "file", "files");
+    return cutShort(arena, found, stopped);
+}
+
+fn cutShort(arena: std.mem.Allocator, found: []const u8, stopped: bool) error{OutOfMemory}![]const u8 {
+    if (!stopped) return found;
+    return std.fmt.allocPrint(arena, "{s}, stopped", .{found});
 }
 
 /// LA R2: a shell command's `exit <code>`.
@@ -214,12 +220,16 @@ test "LA R2: the words of read, grep, glob, shell and web_fetch" {
     try T.expectEqualStrings("empty", try ofPage(a, ""));
     try T.expectEqualStrings("binary", try ofPage(a, "a\x00b"));
     try T.expectEqualStrings("1 line", try ofPage(a, "a\n"));
-    try T.expectEqualStrings("no matches", try grepped(a, 0));
-    try T.expectEqualStrings("1 match", try grepped(a, 1));
-    try T.expectEqualStrings("12 matches", try grepped(a, 12));
-    try T.expectEqualStrings("no files", try globbed(a, 0));
-    try T.expectEqualStrings("1 file", try globbed(a, 1));
-    try T.expectEqualStrings("7 files", try globbed(a, 7));
+    try T.expectEqualStrings("no matches", try grepped(a, 0, false));
+    try T.expectEqualStrings("1 match", try grepped(a, 1, false));
+    try T.expectEqualStrings("12 matches", try grepped(a, 12, false));
+    try T.expectEqualStrings("no matches, stopped", try grepped(a, 0, true));
+    try T.expectEqualStrings("200 matches, stopped", try grepped(a, 200, true));
+    try T.expectEqualStrings("no files", try globbed(a, 0, false));
+    try T.expectEqualStrings("1 file", try globbed(a, 1, false));
+    try T.expectEqualStrings("7 files", try globbed(a, 7, false));
+    try T.expectEqualStrings("no files, stopped", try globbed(a, 0, true));
+    try T.expectEqualStrings("1 file, stopped", try globbed(a, 1, true));
     try T.expectEqualStrings("exit 0", try exited(a, 0));
     try T.expectEqualStrings("job 2 started", try job(a, 2, "started"));
     try T.expectEqualStrings("job 2 exit 3", try jobExited(a, 2, 3));
