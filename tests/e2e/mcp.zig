@@ -179,7 +179,7 @@ test "M3a R20, R29: a server that crashes is a warning, and the next call says i
 }
 
 test "M3a R18: Esc stops a call that hangs, and the server is told" {
-    const p = try H.Project.init("{\"tool_calls\":[{\"name\":\"mcp__fake__slow\",\"args\":{}}]}\n{\"text\":\"after\"}\n");
+    const p = try H.Project.init("{\"tool_calls\":[{\"name\":\"mcp__fake__slow\",\"args\":{}}]}\n{\"text\":\"resumed\"}\n");
     defer p.deinit();
     const script = try std.fmt.allocPrint(p.arena.allocator(), "{{\"log\":{f},\"hang_tool\":\"slow\",\"tools\":[{{\"name\":\"slow\"}}]}}", .{std.json.fmt(try basePath(p, "mcp.log"), .{})});
     try p.tmp.dir.writeFile(io, .{ .sub_path = "home/config.jsonc", .data = try std.fmt.allocPrint(p.arena.allocator(), "{{\"mcp\":{{{s}}}}}", .{try entry(p, "fake", script, "")}) });
@@ -194,7 +194,8 @@ test "M3a R18: Esc stops a call that hangs, and the server is told" {
     try ui.idle(t);
     // The next request carries the call's `[cancelled]` result.
     try t.send("next\r");
-    try t.see("after");
+    // Not `after`: the stopped turn's last line (LA R7) says `stopped after`.
+    try t.see("resumed");
     try expectHas(try p.fakeLog(), "[cancelled]");
     try ui.quit(t);
 }

@@ -1060,6 +1060,8 @@ pub const App = struct {
                     break;
                 };
                 if (app.tools.items.len == 0) app.working(.waiting, now);
+                // LA R8: every finished call; a task's children come as `.child`, not here.
+                if (app.turn) |*turn| try turn.toolEnded(t.card);
                 const is_task = std.mem.eql(u8, t.card.name, "task");
                 try app.add(.card, if (is_task) try task_cards.card(app.out.allocator(), &app.task_lines, t.id, t.card, app.width()) else try cards.card(app.out.allocator(), t.card, app.width()));
                 if (is_task) app.task_lines.drop(app.gpa, t.id);
@@ -1091,7 +1093,7 @@ pub const App = struct {
 
     pub fn turnEnded(app: *App, o: bridge.Outcome, now: i64) !void {
         try app.endReply();
-        app.endTurn();
+        try app.closeTurn(o, now);
         app.clearTools();
         app.setRetry(null);
         app.closePrompt();
@@ -1123,6 +1125,18 @@ pub const App = struct {
     fn endTurn(app: *App) void {
         if (app.turn) |*turn| turn.deinit();
         app.turn = null;
+    }
+
+    /// LA R7: after the turn's last output, one dim line when it ran a tool; the turn is over
+    /// either way. Before the queued message starts the next turn, and before cx's own
+    /// `cancelled` or error line.
+    fn closeTurn(app: *App, o: bridge.Outcome, now: i64) !void {
+        var turn = app.turn orelse return;
+        app.turn = null;
+        defer turn.deinit();
+        var arena = std.heap.ArenaAllocator.init(app.gpa);
+        defer arena.deinit();
+        if (try turn_stats.doneLine(arena.allocator(), &turn, turn_stats.endOf(o), now)) |text| try app.note(text, faint);
     }
 
     fn setRetry(app: *App, text: ?[]u8) void {

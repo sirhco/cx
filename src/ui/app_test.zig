@@ -164,7 +164,8 @@ test "R21: progress counts whole seconds; a reply that starts over says so" {
     try h.app.turnEnded(.{ .status = .failed }, h.now);
     try std.testing.expectEqual(null, h.app.nextChange(h.now));
     _ = try h.screen();
-    try std.testing.expectEqualStrings("> go\n\nFirst block.\n\nthe reply starts over\n\nAll of it.\n\n✓ shell  sleep 9  (3.0 s)\n\nerror: no more\n", h.transcript.items);
+    // LA R7: the turn ran a tool, so its last line says how long it took and how it ended.
+    try std.testing.expectEqualStrings("> go\n\nFirst block.\n\nthe reply starts over\n\nAll of it.\n\n✓ shell  sleep 9  (3.0 s)\n\nerror: no more\nfailed after 4 s · 1 tool\n", h.transcript.items);
 }
 
 test "R10, R11: Esc keeps the queued message back, also when the turn was done by then" {
@@ -716,4 +717,76 @@ test "LA R4, R6: the status row stays while tools run; in 8 rows each tool gets 
     try h.app.turnEnded(.{ .status = .done }, h.now);
     try std.testing.expect(h.app.turn == null);
     try std.testing.expectEqual(null, h.app.nextChange(h.now));
+}
+
+test "LA R7, R8: a turn with tools ends with one dim line: a task as one, two files, a compaction's tokens; without tools, none" {
+    var h = Harness.init();
+    defer h.deinit();
+    // Wide enough for the line in one row.
+    h.app.size = .{ .cols = 100, .rows = 20 };
+    try h.app.loaded("fake/m", h.now);
+    // No tool: no line, also when the turn is stopped.
+    try h.typed("one\r");
+    try h.sent("one");
+    try h.text("Hi.");
+    try h.event(.{ .usage = .{ .record = .{ .input_tokens = 100, .output_tokens = 5 }, .context_tokens = 105 } });
+    try h.app.turnEnded(.{ .status = .done }, h.now);
+    try h.typed("two\r");
+    try h.sent("two");
+    try h.app.turnEnded(.{ .status = .cancelled }, h.now);
+    _ = try h.screen();
+    try std.testing.expect(std.mem.indexOf(u8, h.transcript.items, "done in") == null);
+    try std.testing.expect(std.mem.indexOf(u8, h.transcript.items, "stopped after") == null);
+
+    try h.typed("three\r");
+    try h.sent("three");
+    try h.event(.{ .tool_start = .{ .id = "t1", .name = "task", .arg = "Find · explore" } });
+    try h.event(.{ .child = .{ .task_id = "t1", .line = "✓ edit  x.zig" } });
+    try h.event(.{ .tool_end = .{ .id = "t1", .handle = null, .card = .{ .name = "task", .arg = "Find · explore", .status = .ok, .elapsed_ms = 5, .content = "task_id: 0123456789abcdef0123\nagent: explore\nstatus: done\n\nDone." } } });
+    try h.event(.{ .tool_end = .{ .id = "e1", .handle = null, .card = .{ .name = "edit", .arg = "a.zig", .status = .ok, .elapsed_ms = 1, .content = "", .summary = "+2 \u{2212}1", .change = .{ .added = 2, .removed = 1, .paths = &.{"a.zig"} } } } });
+    try h.event(.{ .tool_end = .{ .id = "e2", .handle = null, .card = .{ .name = "edit", .arg = "a.zig", .status = .ok, .elapsed_ms = 1, .content = "", .summary = "+1 \u{2212}0", .change = .{ .added = 1, .paths = &.{"a.zig"} } } } });
+    try h.event(.{ .tool_end = .{ .id = "w1", .handle = null, .card = .{ .name = "write", .arg = "b.zig", .status = .ok, .elapsed_ms = 1, .content = "", .summary = "new, +3", .change = .{ .added = 3, .paths = &.{"b.zig"} } } } });
+    try h.event(.{ .tool_end = .{ .id = "e3", .handle = null, .card = .{ .name = "edit", .arg = "c.zig", .status = .failed, .elapsed_ms = 1, .content = "no match", .change = .{ .added = 9, .removed = 9, .paths = &.{"c.zig"} } } } });
+    // A compaction in the turn: its usage counts.
+    try h.event(.compacting);
+    try h.event(.{ .usage = .{ .record = .{ .input_tokens = 2_000, .output_tokens = 100 }, .context_tokens = 0, .model = "fake/small" } });
+    try h.event(.{ .compacted = .{ .before = 2_000, .after = 500, .model = "fake/small", .fallback = null } });
+    try h.event(.{ .usage = .{ .record = .{ .input_tokens = 900, .output_tokens = 100 }, .context_tokens = 1_000 } });
+    h.now += 12_000;
+    try h.app.turnEnded(.{ .status = .done }, h.now);
+    // Dim, as cx's other lines about a turn.
+    const last = h.app.finished.items[h.app.finished.items.len - 1];
+    try std.testing.expect(last.spans[0].style.fg == .gray);
+    _ = try h.screen();
+    try std.testing.expect(std.mem.endsWith(u8, h.transcript.items, "\ndone in 12 s · 5 tools · 2 files changed +6 \u{2212}1 · 3.1k tokens\n"));
+    try std.testing.expect(h.app.turn == null);
+}
+
+test "LA R8: quitting in the middle of a turn that changed files frees the turn" {
+    var h = Harness.init();
+    defer h.deinit();
+    try h.app.loaded("fake/m", h.now);
+    try h.typed("go\r");
+    try h.sent("go");
+    try h.event(.{ .tool_end = .{ .id = "e1", .handle = null, .card = .{ .name = "edit", .arg = "a.zig", .status = .ok, .elapsed_ms = 1, .content = "", .change = .{ .added = 2, .paths = &.{ "a.zig", "b.zig" } } } } });
+    try std.testing.expectEqual(@as(u32, 2), h.app.turn.?.paths.count());
+    // `Harness.deinit` is App.deinit with the turn still open: the testing allocator finds a leak.
+}
+
+test "LA R8: a /compact turn starts a turn, counts its usage, and ends it" {
+    var h = Harness.init();
+    defer h.deinit();
+    try h.app.loaded("fake/m", h.now);
+    try h.typed("/compact\r");
+    std.testing.allocator.free(h.action().?.compact);
+    try std.testing.expect(h.app.turn != null);
+    try h.event(.{ .usage = .{ .record = .{ .input_tokens = 900, .output_tokens = 100 }, .context_tokens = 0, .model = "fake/small" } });
+    try std.testing.expectEqual(@as(u64, 1_000), h.app.turn.?.tokens);
+    try h.event(.{ .compacted = .{ .before = 2_000, .after = 500, .model = "fake/small", .fallback = null } });
+    h.now += 3_000;
+    try h.app.turnEnded(.{ .status = .done }, h.now);
+    try std.testing.expect(h.app.turn == null);
+    _ = try h.screen();
+    // No tool ran: no last line.
+    try std.testing.expect(std.mem.indexOf(u8, h.transcript.items, "done in") == null);
 }

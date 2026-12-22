@@ -1,8 +1,12 @@
-//! LA: the turn that runs, for the live region. Its time and tokens make the status row (R4); the
-//! running tools get their rows here (R5, R6). No I/O; rows live in the caller's arena.
+//! LA: the turn that runs. Its time and tokens make the status row (R4); the running tools get
+//! their rows here (R5, R6); what it did makes its last line (R7, R8). No I/O; rows and text live
+//! in the caller's arena.
 const std = @import("std");
 const shared = @import("../shared/shared.zig");
 const footer = @import("footer.zig");
+const gateway = @import("../gateway/gateway.zig");
+const bridge = @import("bridge.zig");
+const cards = @import("cards.zig");
 const picker = @import("picker.zig");
 const style = @import("style.zig");
 const task_cards = @import("task_cards.zig");
@@ -16,6 +20,9 @@ const bullet: style.Style = .{ .fg = .cyan };
 
 /// R6: in a live region of fewer rows, each running tool gets one row.
 pub const min_wide_rows = 10;
+
+/// R8: changed paths that the turn names; more are counted in `more_paths`.
+pub const max_paths = 4096;
 
 /// R5: in front of a tool's row, and of the row that goes on with its argument.
 const head = "  ";
@@ -31,23 +38,101 @@ pub const Turn = struct {
     /// `App.since` is the activity's.
     since: i64,
     /// Input plus output tokens of the turn's usage reports, a compaction's too (R4, R8). While
-    /// 0 the status row has no tokens part: a provider that reports none sends zeros.
+    /// 0 the status row and the last line have no tokens part, and the last line no cost.
     tokens: u64 = 0,
+    /// R8: finished calls; a task is one, its children are not added.
+    tools: u32 = 0,
+    /// R8: the distinct paths that `ok` edits, writes and patches changed; keys owned by `gpa`.
+    /// At most `max_paths`; a path past them is counted in `more_paths` each time it comes.
+    paths: std.StringHashMapUnmanaged(void) = .empty,
+    more_paths: u32 = 0,
+    added: u64 = 0,
+    removed: u64 = 0,
+    /// 10^-12 dollars, from `gateway.prices.cost` as `runtime.Ledger.add` has it.
+    cost: u64 = 0,
+    /// A report had no price: the last line leaves the cost out.
+    unpriced: bool = false,
 
     pub fn start(gpa: std.mem.Allocator, now: i64) Turn {
         return .{ .gpa = gpa, .since = now };
     }
 
     pub fn deinit(t: *Turn) void {
+        var it = t.paths.keyIterator();
+        while (it.next()) |k| t.gpa.free(k.*);
+        t.paths.deinit(t.gpa);
         t.* = undefined;
     }
 
     /// One `usage` item of the turn; `model_ref` is the model it was for.
     pub fn usage(t: *Turn, model_ref: []const u8, u: chat.Usage) void {
-        _ = model_ref; // the cost comes with LA R8
         t.tokens +|= u.input_tokens +| u.output_tokens;
+        if (gateway.prices.cost(model_ref, u)) |c| t.cost +|= c else t.unpriced = true;
+    }
+
+    /// R8: one finished call. An `ok` edit, write or patch adds its paths and its lines; the
+    /// summary text is never read.
+    pub fn toolEnded(t: *Turn, f: cards.Finished) !void {
+        t.tools +|= 1;
+        if (f.status != .ok or !changesFiles(f.name)) return;
+        const c = f.change orelse return;
+        t.added +|= c.added;
+        t.removed +|= c.removed;
+        for (c.paths) |p| try t.addPath(p);
+    }
+
+    fn addPath(t: *Turn, p: []const u8) !void {
+        if (t.paths.contains(p)) return;
+        if (t.paths.count() >= max_paths) {
+            t.more_paths +|= 1;
+            return;
+        }
+        try t.paths.ensureUnusedCapacity(t.gpa, 1);
+        const key = try t.gpa.dupe(u8, p);
+        t.paths.putAssumeCapacityNoClobber(key, {});
     }
 };
+
+/// R8: the tools whose `ok` calls change files.
+fn changesFiles(name: []const u8) bool {
+    for ([_][]const u8{ "edit", "write", "apply_patch" }) |n| if (std.mem.eql(u8, n, name)) return true;
+    return false;
+}
+
+/// R7: how the line starts.
+pub const End = enum { done, stopped, failed };
+
+pub fn endOf(o: bridge.Outcome) End {
+    return switch (o) {
+        .status => |s| switch (s) {
+            .done => .done,
+            .cancelled => .stopped,
+            .failed, .denied_noninteractive, .blocked => .failed,
+        },
+        .err => .failed,
+    };
+}
+
+/// R7: `done in 1m 12s · 3 tools · 2 files changed +12 −3 · 4.5k tokens · $0.0400`; a part
+/// with nothing to count is left out, the cost also when a report had no price. Null for a turn
+/// that ran no tool.
+pub fn doneLine(arena: std.mem.Allocator, t: *const Turn, end: End, now: i64) !?[]const u8 {
+    if (t.tools == 0) return null;
+    var out: std.ArrayList(u8) = .empty;
+    const lead = switch (end) {
+        .done => "done in",
+        .stopped => "stopped after",
+        .failed => "failed after",
+    };
+    try out.print(arena, "{s} {s} · {d} {s}", .{ lead, try duration(arena, now - t.since), t.tools, if (t.tools == 1) "tool" else "tools" });
+    const files = t.paths.count() +| t.more_paths;
+    if (files > 0) try out.print(arena, " · {d} {s} +{d} \u{2212}{d}", .{ files, if (files == 1) "file changed" else "files changed", t.added, t.removed });
+    if (t.tokens > 0) {
+        try out.print(arena, " · {s} tokens", .{try footer.tokens(arena, t.tokens)});
+        if (!t.unpriced) try out.print(arena, " · {s}", .{try footer.money(arena, t.cost)});
+    }
+    return out.items;
+}
 
 /// One running tool, as `App` has it; borrowed.
 pub const Running = struct {
@@ -256,4 +341,83 @@ test "LA R6: fewer than 10 rows give each tool one row; tools that do not fit ar
     try std.testing.expectEqualStrings("  + 4 more running\n", try shown(a, try toolRows(a, &running, 0, 60, 9, 1)));
     try std.testing.expectEqual(@as(usize, 0), (try toolRows(a, &running, 0, 60, 9, 0)).len);
     try std.testing.expectEqual(@as(usize, 0), (try toolRows(a, &.{}, 0, 60, 9, 3)).len);
+}
+
+fn finished(name: []const u8, status: chat.ToolStatus, change: @FieldType(cards.Finished, "change")) cards.Finished {
+    return .{ .name = name, .arg = "", .status = status, .elapsed_ms = 1, .content = "", .change = change };
+}
+
+test "LA R7, R8: the line at the end, with each part only when it has something" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var t = Turn.start(std.testing.allocator, 0);
+    defer t.deinit();
+    // No tool: no line.
+    t.usage("fake/m", .{ .input_tokens = 10 });
+    try std.testing.expectEqual(null, try doneLine(a, &t, .done, 5_000));
+
+    var one = Turn.start(std.testing.allocator, 0);
+    defer one.deinit();
+    try one.toolEnded(finished("shell", .ok, null));
+    try std.testing.expectEqualStrings("done in 5 s · 1 tool", (try doneLine(a, &one, .done, 5_000)).?);
+    // An all-zero report (the provider reported none): no tokens part, and no cost either.
+    one.usage("anthropic/claude-sonnet-5-5", .{});
+    try std.testing.expectEqualStrings("done in 5 s · 1 tool", (try doneLine(a, &one, .done, 5_000)).?);
+    try one.toolEnded(finished("write", .ok, .{ .added = 3, .paths = &.{"new.zig"} }));
+    try std.testing.expectEqualStrings("done in 5 s · 2 tools · 1 file changed +3 \u{2212}0", (try doneLine(a, &one, .done, 5_000)).?);
+
+    var all = Turn.start(std.testing.allocator, 0);
+    defer all.deinit();
+    try all.toolEnded(finished("edit", .ok, .{ .added = 10, .removed = 2, .paths = &.{"src/a.zig"} }));
+    try all.toolEnded(finished("edit", .ok, .{ .added = 4, .removed = 1, .paths = &.{"src/a.zig"} }));
+    try all.toolEnded(finished("write", .ok, .{ .added = 3, .paths = &.{"src/b.zig"} }));
+    // Counted as tools, not as changes: a failed edit, a tool that writes no files, a task.
+    try all.toolEnded(finished("edit", .failed, .{ .added = 99, .removed = 99, .paths = &.{"src/c.zig"} }));
+    try all.toolEnded(finished("mcp_x", .ok, .{ .added = 99, .removed = 99, .paths = &.{"src/d.zig"} }));
+    try all.toolEnded(finished("task", .ok, null));
+    try std.testing.expectEqualStrings("done in 1m 12s · 6 tools · 2 files changed +17 \u{2212}3", (try doneLine(a, &all, .done, 72_000)).?);
+    all.usage("anthropic/claude-sonnet-5-5", .{ .input_tokens = 10_000, .output_tokens = 2_000 });
+    const line = "6 tools · 2 files changed +17 \u{2212}3 · 12.0k tokens · $0.0400";
+    try std.testing.expectEqualStrings("done in 1m 12s · " ++ line, (try doneLine(a, &all, .done, 72_000)).?);
+    try std.testing.expectEqualStrings("stopped after 3 s · " ++ line, (try doneLine(a, &all, .stopped, 3_000)).?);
+    try std.testing.expectEqualStrings("failed after 1h 02m · " ++ line, (try doneLine(a, &all, .failed, 3_725_000)).?);
+    // A report without a price, such as a compaction's by another model: the tokens stay, the cost goes.
+    all.usage("fake/small", .{ .input_tokens = 900, .output_tokens = 100 });
+    try std.testing.expectEqualStrings("done in 1m 12s · 6 tools · 2 files changed +17 \u{2212}3 · 13.0k tokens", (try doneLine(a, &all, .done, 72_000)).?);
+    try std.testing.expect(all.unpriced);
+}
+
+test "LA R8: at most 4096 paths are kept; more are counted, not named" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var t = Turn.start(std.testing.allocator, 0);
+    defer t.deinit();
+    const paths = try a.alloc([]const u8, max_paths + 2);
+    for (paths, 0..) |*p, i| p.* = try std.fmt.allocPrint(a, "f{d}", .{i});
+    try t.toolEnded(finished("apply_patch", .ok, .{ .added = 1, .paths = paths }));
+    // A path that is kept is not counted again.
+    try t.toolEnded(finished("edit", .ok, .{ .added = 1, .paths = paths[0..1] }));
+    try std.testing.expectEqual(@as(u32, max_paths), t.paths.count());
+    try std.testing.expectEqual(@as(u32, 2), t.more_paths);
+    try std.testing.expectEqualStrings("done in 0 s · 2 tools · 4098 files changed +2 \u{2212}0", (try doneLine(a, &t, .done, 0)).?);
+}
+
+test "LA R8: out of memory while paths are added leaks nothing" {
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, struct {
+        fn run(gpa: std.mem.Allocator) !void {
+            var t = Turn.start(gpa, 0);
+            defer t.deinit();
+            try t.toolEnded(finished("apply_patch", .ok, .{ .added = 2, .paths = &.{ "a", "b", "a" } }));
+            try std.testing.expectEqual(@as(u32, 2), t.paths.count());
+        }
+    }.run, .{});
+}
+
+test "LA R7: how the turn ended names its line" {
+    try std.testing.expectEqual(End.done, endOf(.{ .status = .done }));
+    try std.testing.expectEqual(End.stopped, endOf(.{ .status = .cancelled }));
+    for ([_]bridge.Outcome{ .{ .status = .failed }, .{ .status = .blocked }, .{ .status = .denied_noninteractive }, .{ .err = error.OutOfMemory } }) |o|
+        try std.testing.expectEqual(End.failed, endOf(o));
 }

@@ -1110,3 +1110,32 @@ test "ML R3, R4: /model lists the current model, then the config's models, and n
     try t.gone("fake/extra");
     try quit(t);
 }
+
+test "LA: a turn with a shell command and an edit shows the counts and the done line" {
+    const read = "{\"sleep_ms\":1000,\"usage\":{\"input_tokens\":1000,\"output_tokens\":200},\"tool_calls\":[{\"name\":\"read\",\"args\":{\"path\":\"a.txt\"}}]}\n";
+    const shell = "{\"sleep_ms\":1500,\"tool_calls\":[{\"name\":\"shell\",\"args\":{\"command\":\"ls\"}}]}\n";
+    const edit = "{\"tool_calls\":[{\"name\":\"edit\",\"args\":{\"path\":\"a.txt\",\"old_string\":\"two\",\"new_string\":\"2\"}}]}\n";
+    const p = try H.Project.init(read ++ shell ++ edit ++ "{\"text\":\"Finished.\",\"usage\":{\"input_tokens\":1500,\"output_tokens\":300}}\n");
+    defer p.deinit();
+    try p.writeFile("a.txt", "one\ntwo\nthree\n");
+    // `auto`: reading, `ls` and an edit in the project run without a question.
+    const t = try Term.startSized(p, &.{ "--mode", "auto" }, 100, 40);
+    defer t.deinit();
+    try t.see("fake/m · build · auto");
+    try t.send("go\r");
+    // LA R4: the turn's time; its tokens once the first step has reported them (the footer has
+    // `% · 1.2k tokens`, so `s · ` is the status row's).
+    try t.see("• waiting for the model · ");
+    try t.see("s · 1.2k tokens");
+    try t.see("Finished.");
+    // LA R3: each card's summary between its argument and its time.
+    try t.see("✓ read  a.txt  3 lines  (");
+    try t.see("✓ shell  ls  exit 0  (");
+    try t.see("✓ edit  a.txt  +1 \u{2212}1  (");
+    // LA R7, R8: three tools, one file, both steps' tokens; fake/m has no price, so no cost.
+    try t.see("done in ");
+    try t.see(" · 3 tools · 1 file changed +1 \u{2212}1 · 3.0k tokens");
+    try t.count("done in ", 1);
+    try std.testing.expectEqualStrings("one\n2\nthree\n", try p.readFile("a.txt"));
+    try quit(t);
+}

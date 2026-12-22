@@ -167,3 +167,20 @@ test "ML R14: docs/providers.md names vertex as google-cloud and ends it as a cu
     try std.testing.expect(std.mem.indexOf(u8, doc, "`vertex` is another name for `google-cloud`") != null);
     try std.testing.expect(std.mem.indexOf(u8, doc, "so `vertex` can no longer name a custom provider") != null);
 }
+
+test "LA R9: docs/ui.md describes the status row, the running tools, the card summary and the turn's last line" {
+    const gpa = std.testing.allocator;
+    const doc = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, "docs/ui.md", gpa, .limited(1 << 20));
+    defer gpa.free(doc);
+    for ([_][]const u8{
+        "## While a turn runs",
+        "`• thinking · 1m 12s · 4.5k tokens`",
+        "continues on a second row that starts with `↳`",
+        "the last row says `+ 2 more running`",
+        "`✓ edit  src/foo.zig  +42 −7  (12 ms)`",
+        "`done in 1m 12s · 3 tools · 2 files changed +12 −3 · 4.5k tokens · $0.0400`",
+    }) |want| {
+        errdefer std.debug.print("docs/ui.md does not say: {s}\n", .{want});
+        try std.testing.expect(std.mem.indexOf(u8, doc, want) != null);
+    }
+}
