@@ -7,6 +7,7 @@ const file_tools = @import("file_tools.zig");
 const meta_tools = @import("meta_tools.zig");
 const search_tools = @import("search_tools.zig");
 const shell_tool = @import("shell_tool.zig");
+const summary = @import("summary.zig");
 const chat = shared.chat;
 
 const T = std.testing;
@@ -80,8 +81,9 @@ test "LA R2: apply_patch counts every file: <n> files +a −r, 1 file for one" {
     const c = e.shown.change.?;
     try T.expectEqual(@as(u32, 3), c.added);
     try T.expectEqual(@as(u32, 3), c.removed);
-    try T.expectEqual(@as(usize, 4), c.paths.len);
-    for ([_][]const u8{ "d/new.txt", "old.txt", "m.txt", "src.txt" }, c.paths) |want, got| try T.expectEqualStrings(want, got);
+    // A move changes two paths: the source it removes, then the destination it writes.
+    try T.expectEqual(@as(usize, 5), c.paths.len);
+    for ([_][]const u8{ "d/new.txt", "old.txt", "m.txt", "src.txt", "dst/moved.txt" }, c.paths) |want, got| try T.expectEqualStrings(want, got);
     try expectShown(t, &reg, "apply_patch", "{\"patch\":\"*** Begin Patch\\n*** Update File: d/new.txt\\n@@\\n-hi\\n+ho\\n*** End Patch\"}", .ok, "1 file +1 \u{2212}1");
 }
 
@@ -171,4 +173,49 @@ test "LA R2: shell says how a command ended and what a background job does; deni
     t.ctx.refused = false;
     t.cancel.store(true, .release);
     try expectShown(t, &reg, "shell", "{\"command\":\"sleep 30\"}", .cancelled, "");
+}
+
+test "LA R2: a change lists at most 64 paths, a move's destination after its source" {
+    const t = try TestEnv.init(32768);
+    defer t.deinit();
+    const a = t.ctx.arena;
+    var files: [40]summary.File = undefined;
+    for (&files, 0..) |*f, i| f.* = .{
+        .abs = try std.fmt.allocPrint(a, "{s}/s{d}", .{ t.ctx.root, i }),
+        .old = "",
+        .new = "",
+        .moved_to = try std.fmt.allocPrint(a, "{s}/d{d}", .{ t.ctx.root, i }),
+    };
+    const c = summary.ofChange(&t.ctx, &files, .patch).change.?;
+    try T.expectEqual(@as(usize, tool.max_change_paths), c.paths.len);
+    try T.expectEqualStrings("s0", c.paths[0]);
+    try T.expectEqualStrings("d0", c.paths[1]);
+    try T.expectEqualStrings("d31", c.paths[63]);
+}
+
+test "LA R2: reading the replaced text keeps the call's error message, also when the read is refused" {
+    const t = try TestEnv.init(32768);
+    defer t.deinit();
+    // A file closed to the tools: `open` refuses it and writes its own message.
+    try t.tmp.dir.writeFile(std.testing.io, .{ .sub_path = "home/auth.json", .data = "{}" });
+    const auth = try std.fs.path.join(t.ctx.arena, &.{ t.base, "home", "auth.json" });
+    for ([_][]const u8{ "", "the call's own message" }) |before| {
+        t.ctx.arg_error = before;
+        try T.expectEqual(@as(?[]const u8, null), try file_tools.replacedText(&t.ctx, auth, "auth.json", 1024));
+        try T.expectEqualStrings(before, t.ctx.arg_error);
+    }
+}
+
+test "LA R2: a cancel while reading the text that a write replaces is not swallowed" {
+    const t = try TestEnv.init(32768);
+    defer t.deinit();
+    try t.writeProjectFile("a.txt", "keep\n");
+    const S = struct {
+        fn go(ctx: *tool.Context, abs: []const u8) anyerror!void {
+            _ = try file_tools.replacedText(ctx, abs, "a.txt", 1024);
+        }
+    };
+    const abs = try std.fs.path.join(t.ctx.arena, &.{ t.root, "a.txt" });
+    try T.expectError(error.Canceled, registry.runCanceled(S.go, .{ &t.ctx, abs }));
+    try T.expectEqualStrings("keep\n", try t.readProjectFile("a.txt"));
 }

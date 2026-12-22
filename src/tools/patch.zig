@@ -721,7 +721,7 @@ pub fn changedFilesWith(ctx: *Context, steps: []const Step, limit: usize) error{
         if (s.op == .add) if (old) |o| {
             held += o.len;
         };
-        f.* = .{ .abs = s.abs, .old = old, .new = s.content };
+        f.* = .{ .abs = s.abs, .old = old, .new = s.content, .moved_to = if (s.abs_dest.len > 0) s.abs_dest else null };
     }
     return files;
 }

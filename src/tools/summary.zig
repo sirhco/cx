@@ -41,7 +41,9 @@ pub fn cut(s: []const u8) []const u8 {
 
 /// LA R2: a file that a call changed, with its text before and after ("" for none). `old` is
 /// null when it could not be had (unreadable, or past a cap): the call's summary is `changed`.
-pub const File = struct { abs: []const u8, old: ?[]const u8, new: []const u8 };
+/// `moved_to`: a move's destination; the move changes both paths. Its lines are those of the
+/// card's diff: the source's old text against the new one.
+pub const File = struct { abs: []const u8, old: ?[]const u8, new: []const u8, moved_to: ?[]const u8 = null };
 
 /// LA R2: which words the summary uses.
 pub const How = enum { edit, created, patch };
@@ -62,8 +64,12 @@ pub fn ofChangeWith(ctx: *tool.Context, files: []const File, how: How, budget: *
 }
 
 fn changeOf(ctx: *tool.Context, files: []const File, how: How, budget: *line_diff.Budget) error{OutOfMemory}!tool.Shown {
-    const paths = try ctx.arena.alloc([]const u8, @min(files.len, tool.max_change_paths));
-    for (paths, files[0..paths.len]) |*p, f| p.* = projectPath(ctx.root, f.abs);
+    var paths: std.ArrayList([]const u8) = .empty;
+    for (files) |f| for ([_]?[]const u8{ f.abs, f.moved_to }) |path| {
+        const abs = path orelse continue;
+        if (paths.items.len == tool.max_change_paths) break;
+        try paths.append(ctx.arena, projectPath(ctx.root, abs));
+    };
     // A text that is not known cannot be counted: then the call's counts are not known either.
     for (files) |f| if (f.old == null) {
         budget.left = 0;
@@ -76,7 +82,7 @@ fn changeOf(ctx: *tool.Context, files: []const File, how: How, budget: *line_dif
         added +|= c.added;
         removed +|= c.removed;
     }
-    if (budget.left == 0) return .{ .summary = "changed", .change = .{ .paths = paths } };
+    if (budget.left == 0) return .{ .summary = "changed", .change = .{ .paths = paths.items } };
     const counts = try addedRemoved(ctx.arena, added, removed);
     return .{
         .summary = switch (how) {
@@ -84,7 +90,7 @@ fn changeOf(ctx: *tool.Context, files: []const File, how: How, budget: *line_dif
             .created => try std.fmt.allocPrint(ctx.arena, "new, +{d}", .{added}),
             .patch => try std.fmt.allocPrint(ctx.arena, "{s} {s}", .{ try plural(ctx.arena, files.len, "file", "files"), counts }),
         },
-        .change = .{ .added = added, .removed = removed, .paths = paths },
+        .change = .{ .added = added, .removed = removed, .paths = paths.items },
     };
 }
 
@@ -105,8 +111,9 @@ fn count(gpa: std.mem.Allocator, old: []const u8, new: []const u8, budget: *line
     return c;
 }
 
-/// `abs` from `root` when it is below it, else `abs`.
-pub fn projectPath(root: []const u8, abs: []const u8) []const u8 {
+/// `abs` from `root` when it is below it, else `abs`. A trailing `/` on `root` does not count.
+pub fn projectPath(root_in: []const u8, abs: []const u8) []const u8 {
+    const root = std.mem.trimEnd(u8, root_in, "/");
     if (abs.len > root.len + 1 and std.mem.startsWith(u8, abs, root) and abs[root.len] == '/') return abs[root.len + 1 ..];
     return abs;
 }
@@ -208,6 +215,11 @@ test "LA R2: a comparison over its budget gives changed, with the paths and no c
     // With the whole budget: the counts.
     try T.expectEqualStrings("+1 \u{2212}1", ofChange(&t.ctx, &files, .edit).summary);
     try T.expectEqualStrings("/elsewhere/b.zig", projectPath(t.root, "/elsewhere/b.zig"));
+    // A root given with a trailing slash names the same paths.
+    try T.expectEqualStrings("src/a.zig", projectPath("/p/", "/p/src/a.zig"));
+    try T.expectEqualStrings("src/a.zig", projectPath("/p", "/p/src/a.zig"));
+    try T.expectEqualStrings("/pq/a.zig", projectPath("/p/", "/pq/a.zig"));
+    try T.expectEqualStrings("etc/x", projectPath("/", "/etc/x"));
 }
 
 test "LA R2: the words of read, grep, glob, shell and web_fetch" {

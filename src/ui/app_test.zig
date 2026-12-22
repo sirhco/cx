@@ -133,6 +133,21 @@ test "R11: the notice about a stuck turn is in every frame, and Ctrl-C leaves on
     }
 }
 
+test "LA R4: while a turn runs cx wakes once a second, on the turn's seconds, not also on the activity's" {
+    var h = Harness.init();
+    defer h.deinit();
+    try h.app.loaded("fake/m", h.now);
+    try h.typed("go\r");
+    try h.sent("go");
+    h.now += 400;
+    // The activity changes 400 ms into the turn; no row shows its own seconds.
+    try h.event(.thinking);
+    try std.testing.expectEqual(@as(?u32, 600), h.app.nextChange(h.now));
+    h.now += 600;
+    try h.has("• thinking · 1 s");
+    try std.testing.expectEqual(@as(?u32, 1000), h.app.nextChange(h.now));
+}
+
 test "R21: progress counts whole seconds; a reply that starts over says so" {
     var h = Harness.init();
     defer h.deinit();

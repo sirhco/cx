@@ -175,7 +175,7 @@ test "LA R9: docs/ui.md describes the status row, the running tools, the card su
     for ([_][]const u8{
         "## While a turn runs",
         "`• thinking · 1m 12s · 4.5k tokens`",
-        "continues on a second row that starts with `↳`",
+        "continues on a second, indented row that starts with `↳`",
         "the last row says `+ 2 more running`",
         "`✓ edit  src/foo.zig  +42 −7  (12 ms)`",
         "`done in 1m 12s · 3 tools · 2 files changed +12 −3 · 4.5k tokens · $0.0400`",

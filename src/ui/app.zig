@@ -1352,9 +1352,9 @@ pub const App = struct {
             at = n.until;
         };
         if (app.phase == .running) {
-            at = @min(at orelse std.math.maxInt(i64), nextSecond(app.since, now));
-            // LA R4: the turn's seconds, once a second as the others.
-            if (app.turn) |turn| at = @min(at.?, nextSecond(turn.since, now));
+            // LA R4: the status row shows the turn's seconds, not the activity's.
+            const shown_since = if (app.turn) |turn| turn.since else app.since;
+            at = @min(at orelse std.math.maxInt(i64), nextSecond(shown_since, now));
             for (app.tools.items) |t| at = @min(at.?, nextSecond(t.since, now));
             if (app.stopping) |since| if (!app.stuck(now)) {
                 at = @min(at.?, since + stuck_ms);
