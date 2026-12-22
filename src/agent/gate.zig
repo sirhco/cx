@@ -698,7 +698,7 @@ test "R8: without memory for the decision the call does not run, and the model i
     const S = struct {
         var failing: std.testing.FailingAllocator = undefined;
         /// From the end of the first call to that of the second one there is no memory.
-        fn finish(_: *anyopaque, call: chat.ToolCall, _: chat.ToolResult, _: u64) void {
+        fn finish(_: *anyopaque, call: chat.ToolCall, _: chat.ToolResult, _: u64, _: tools.Shown) void {
             failing.fail_index = if (std.mem.eql(u8, call.name, "nope")) failing.alloc_index else std.math.maxInt(usize);
         }
     };

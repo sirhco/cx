@@ -16,6 +16,8 @@ pub const git_env = @import("git_env.zig");
 pub const jsonrpc = @import("jsonrpc.zig");
 pub const tail = @import("tail.zig");
 pub const model_ref = @import("model_ref.zig");
+/// Which lines changed between two texts: the cards' diff and the tools' counts (LA R1).
+pub const line_diff = @import("line_diff.zig");
 
 test {
     std.testing.refAllDecls(@This());
@@ -39,4 +41,5 @@ test {
     _ = @import("jsonrpc.zig");
     _ = @import("tail.zig");
     _ = @import("model_ref.zig");
+    _ = @import("line_diff.zig");
 }

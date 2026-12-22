@@ -236,6 +236,11 @@ pub const Finished = struct {
     content: []const u8,
     /// Shown when the call is `ok`.
     changes: ?Changes = null,
+    /// LA R1: the tool's summary: one printable line of at most `tools.max_summary_bytes`; ""
+    /// for none.
+    summary: []const u8 = "",
+    /// LA R1: the files the call changed, with its added and removed lines; null for none.
+    change: ?tools.Change = null,
 };
 
 /// One finished call: a line with its status, then its diff or the output worth seeing. The

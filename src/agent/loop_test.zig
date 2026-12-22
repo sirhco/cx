@@ -690,7 +690,7 @@ test "R20: a call reports its end while a slower one of the same step still runs
     const Seen = struct {
         var order: [4][]const u8 = undefined;
         var n: std.atomic.Value(u32) = .init(0);
-        fn finish(_: *anyopaque, call: chat.ToolCall, r: chat.ToolResult, _: u64) void {
+        fn finish(_: *anyopaque, call: chat.ToolCall, r: chat.ToolResult, _: u64, _: tools.Shown) void {
             std.debug.assert(std.mem.eql(u8, call.id, r.call_id));
             order[n.fetchAdd(1, .acq_rel)] = switch (r.status) {
                 .ok => if (std.mem.eql(u8, r.name, "slow")) "slow" else "fast",
@@ -726,7 +726,7 @@ test "R20: a call reports its end while a slower one of the same step still runs
 test "R20: calls of a reply that was cut off report their end" {
     const Seen = struct {
         var n: usize = 0;
-        fn finish(_: *anyopaque, _: chat.ToolCall, r: chat.ToolResult, _: u64) void {
+        fn finish(_: *anyopaque, _: chat.ToolCall, r: chat.ToolResult, _: u64, _: tools.Shown) void {
             if (r.status == .failed) n += 1;
         }
     };

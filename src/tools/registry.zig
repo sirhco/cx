@@ -18,6 +18,9 @@ const ReadTracker = tool_mod.ReadTracker;
 const ShellJobs = tool_mod.ShellJobs;
 const FetchJobs = tool_mod.FetchJobs;
 
+/// LA R1: a call's result, and what its tool gave the terminal alone.
+pub const Executed = struct { result: chat.ToolResult, shown: tool_mod.Shown = .{} };
+
 pub const Registry = struct {
     list: []const Tool,
 
@@ -45,6 +48,20 @@ pub const Registry = struct {
     /// The tool runs with task cancellation unblocked whatever the caller's setting; a tool
     /// that ends with `error.Canceled` gives a `.cancelled` result and `ctx.task_canceled`.
     pub fn execute(self: *const Registry, ctx: *Context, call: chat.ToolCall) chat.ToolResult {
+        var shown: tool_mod.Shown = .{};
+        return self.executeInto(ctx, call, &shown);
+    }
+
+    /// LA R1: `execute`, with the `Shown` of an `ok` call (in `ctx.arena`) beside the result. A
+    /// call that is not `ok` has none, whatever its tool set. The `Shown` is not in the result,
+    /// so neither the model nor the session gets it.
+    pub fn executeShown(self: *const Registry, ctx: *Context, call: chat.ToolCall) Executed {
+        var shown: tool_mod.Shown = .{};
+        const result = self.executeInto(ctx, call, &shown);
+        return .{ .result = result, .shown = shown };
+    }
+
+    fn executeInto(self: *const Registry, ctx: *Context, call: chat.ToolCall, shown: *tool_mod.Shown) chat.ToolResult {
         const tool = self.find(call.name) orelse {
             const name = tool_mod.sanitized(ctx.arena, call.name, max_name_in_message);
             return fail(ctx, call, std.fmt.allocPrint(ctx.arena, "unknown tool '{s}'", .{name}) catch "unknown tool");
@@ -76,6 +93,8 @@ pub const Registry = struct {
             return fail(ctx, call, std.fmt.allocPrint(ctx.arena, "{s} failed: {t}", .{ call.name, e }) catch "tool failed");
         };
         const content = capOutput(ctx, out.text) catch |e| unstoredPreview(ctx, out.text, e);
+        // LA R2: a failed, denied or cancelled call has no summary.
+        if (out.status == .ok) shown.* = out.shown;
         return .{ .call_id = call.id, .name = call.name, .content = content, .status = out.status };
     }
 };
@@ -410,4 +429,38 @@ test "M3b R16: execute gives the tool the call's id" {
     const reg = Registry.init(&list);
     const r = reg.execute(&t.ctx, .{ .id = "call_7", .name = "probe", .args_json = "{}" });
     try std.testing.expectEqualStrings("call_7", r.content);
+}
+
+test "LA R1: executeShown gives an ok call's Shown beside its result, and nothing for another call" {
+    const Probe = struct {
+        fn ok(_: *Context, _: std.json.Value) anyerror!Output {
+            return .{ .text = "done", .shown = .{ .summary = "2 lines", .change = .{ .added = 1, .paths = &.{"a.zig"} } } };
+        }
+        fn failed(_: *Context, _: std.json.Value) anyerror!Output {
+            return .{ .text = "no", .status = .failed, .shown = .{ .summary = "2 lines" } };
+        }
+    };
+    const t = try TestEnv.init(1024);
+    defer t.deinit();
+    const list = [_]Tool{
+        .{ .name = "ok", .description = "", .schema_json = "{}", .effect = .read, .run = Probe.ok },
+        .{ .name = "no", .description = "", .schema_json = "{}", .effect = .read, .run = Probe.failed },
+        .{ .name = "boom", .description = "", .schema_json = "{}", .effect = .read, .run = failingTool },
+    };
+    const reg = Registry.init(&list);
+    const e = reg.executeShown(&t.ctx, .{ .id = "1", .name = "ok", .args_json = "{}" });
+    try std.testing.expectEqual(chat.ToolStatus.ok, e.result.status);
+    try std.testing.expectEqualStrings("done", e.result.content);
+    try std.testing.expectEqualStrings("2 lines", e.shown.summary);
+    try std.testing.expectEqual(@as(u32, 1), e.shown.change.?.added);
+    try std.testing.expectEqualStrings("a.zig", e.shown.change.?.paths[0]);
+    // `execute` gives the same result.
+    try std.testing.expectEqualStrings("done", reg.execute(&t.ctx, .{ .id = "2", .name = "ok", .args_json = "{}" }).content);
+    // A failed result, a tool error and an unknown tool: no summary, whatever the tool set.
+    for ([_][]const u8{ "no", "boom", "missing" }) |name| {
+        const x = reg.executeShown(&t.ctx, .{ .id = "3", .name = name, .args_json = "{}" });
+        try std.testing.expectEqual(chat.ToolStatus.failed, x.result.status);
+        try std.testing.expectEqualStrings("", x.shown.summary);
+        try std.testing.expect(x.shown.change == null);
+    }
 }

@@ -148,7 +148,7 @@ pub const ChildSurface = struct {
     fn onToolStart(_: *anyopaque, _: chat.ToolCall) anyerror!void {}
     fn onToolResult(_: *anyopaque, _: chat.ToolResult) anyerror!void {}
 
-    fn onToolFinish(ctx: *anyopaque, call: chat.ToolCall, result: chat.ToolResult, _: u64) void {
+    fn onToolFinish(ctx: *anyopaque, call: chat.ToolCall, result: chat.ToolResult, _: u64, _: tools.Shown) void {
         const c = of(ctx);
         _ = c.calls.fetchAdd(1, .monotonic);
         c.shared.notice_mutex.lockUncancelable(c.io);
@@ -303,9 +303,10 @@ pub const LockedSurface = struct {
         defer l.done();
         return l.shared.parent.onToolResult(r);
     }
-    fn onToolFinish(ctx: *anyopaque, call: chat.ToolCall, r: chat.ToolResult, elapsed_ms: u64) void {
+    fn onToolFinish(ctx: *anyopaque, call: chat.ToolCall, r: chat.ToolResult, elapsed_ms: u64, shown: tools.Shown) void {
         const l: *LockedSurface = @ptrCast(@alignCast(ctx));
-        l.shared.parent.onToolFinish(call, r, elapsed_ms);
+        // LA R1: the terminal's turns report through here; `shown` goes on as it is.
+        l.shared.parent.onToolFinish(call, r, elapsed_ms, shown);
     }
     fn onUsage(ctx: *anyopaque, record: chat.Usage, context_tokens: u64) void {
         const l = hold(ctx);
@@ -398,7 +399,7 @@ test "M3b R24: a child's text is not shown; its failure is kept; its finished ca
     try T.expectEqual(@as(u32, 0), f.rec.events);
     try T.expectEqualStrings("HTTP 500: down", c.failure());
     try s.onToolStart(.{ .id = "x", .name = "read", .args_json = "{}" });
-    s.onToolFinish(.{ .id = "x", .name = "read", .args_json = "{}" }, .{ .call_id = "x", .name = "read", .content = "", .status = .ok }, 3);
+    s.onToolFinish(.{ .id = "x", .name = "read", .args_json = "{}" }, .{ .call_id = "x", .name = "read", .content = "", .status = .ok }, 3, .{});
     try T.expectEqual(@as(u32, 1), f.rec.children.load(.monotonic));
     try T.expectEqual(@as(u32, 1), c.callCount());
     try T.expectEqual(@as(usize, 0), f.rec.started_name_len);

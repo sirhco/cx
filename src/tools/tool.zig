@@ -166,9 +166,32 @@ pub const Decided = struct {
     place: ?[]const u8,
 };
 
+/// LA R1: what a finished call changed in files, for the terminal.
+pub const Change = struct {
+    added: u32 = 0,
+    removed: u32 = 0,
+    /// From the project's root when below it, else absolute; at most `max_change_paths` (the
+    /// lines of more are counted in `added` and `removed`, their paths not named).
+    paths: []const []const u8 = &.{},
+};
+
+/// LA R1: what the terminal shows of a call besides its result. It never reaches the model or
+/// the session log: `chat.ToolResult` does not hold it.
+pub const Shown = struct {
+    /// Numbers and fixed words only (`summary.zig`), at most `max_summary_bytes`; "" for none.
+    summary: []const u8 = "",
+    change: ?Change = null,
+};
+
+pub const max_summary_bytes = 64;
+pub const max_change_paths = 64;
+
 pub const Output = struct {
     text: []const u8,
     status: chat.ToolStatus = .ok,
+    /// LA R1: for the terminal only, in `Context.arena`. The registry drops it from a call that
+    /// is not `ok`.
+    shown: Shown = .{},
 };
 
 pub const Tool = struct {

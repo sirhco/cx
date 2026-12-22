@@ -24,6 +24,7 @@ test {
     _ = @import("cards.zig");
     _ = @import("task_cards.zig");
     _ = @import("bridge.zig");
+    _ = @import("shown_test.zig");
     _ = @import("footer.zig");
     _ = @import("view.zig");
     _ = @import("prompt.zig");

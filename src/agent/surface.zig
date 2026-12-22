@@ -54,7 +54,9 @@ pub const Surface = struct {
     /// Optional. Called once for every call of a step as soon as it has its result, also when
     /// it did not run (`elapsed_ms` 0). Calls that run together report from their own tasks,
     /// so unlike the others this one must be thread-safe. `result` is valid during the call.
-    onToolFinishFn: ?*const fn (*anyopaque, call: chat.ToolCall, result: chat.ToolResult, elapsed_ms: u64) void = null,
+    /// `shown` (LA R1): what the tool gave the terminal besides its result, valid during the
+    /// call; empty for a call that did not run or is not `ok`. It is for the user's eyes only.
+    onToolFinishFn: ?*const fn (*anyopaque, call: chat.ToolCall, result: chat.ToolResult, elapsed_ms: u64, shown: tools.Shown) void = null,
     /// Optional. Called after each usage record that the turn logs. `context_tokens`: input plus
     /// output of the step's last attempt, or 0 for a step that was cut off. Runs on the turn's task.
     onUsageFn: ?*const fn (*anyopaque, record: chat.Usage, context_tokens: u64) void = null,
@@ -100,8 +102,8 @@ pub const Surface = struct {
     pub fn onToolResult(self: Surface, result: chat.ToolResult) !void {
         return self.onToolResultFn(self.ctx, result);
     }
-    pub fn onToolFinish(self: Surface, call: chat.ToolCall, result: chat.ToolResult, elapsed_ms: u64) void {
-        if (self.onToolFinishFn) |f| f(self.ctx, call, result, elapsed_ms);
+    pub fn onToolFinish(self: Surface, call: chat.ToolCall, result: chat.ToolResult, elapsed_ms: u64, shown: tools.Shown) void {
+        if (self.onToolFinishFn) |f| f(self.ctx, call, result, elapsed_ms, shown);
     }
     pub fn onUsage(self: Surface, record: chat.Usage, context_tokens: u64) void {
         if (self.onUsageFn) |f| f(self.ctx, record, context_tokens);

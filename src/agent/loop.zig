@@ -382,6 +382,8 @@ const Slot = struct {
     /// For `judged`, which can be megabytes: freed when the call has its result.
     facts: std.heap.ArenaAllocator,
     result: chat.ToolResult = undefined,
+    /// LA R1: what the tool gave the terminal, in `arena`; never in the history or the session.
+    shown: tools.Shown = .{},
     /// Set when a call that runs in the group has ended.
     ended: std.Io.Event = .unset,
     in_group: bool = false,
@@ -545,7 +547,7 @@ fn runInGroup(t: *Turn, call: chat.ToolCall, slot: *Slot) void {
 fn settle(t: *Turn, call: chat.ToolCall, slot: *Slot, status: chat.ToolStatus, text: []const u8) void {
     slot.freeFacts();
     slot.result = fixed(call, status, text);
-    t.surface.onToolFinish(call, slot.result, 0);
+    t.surface.onToolFinish(call, slot.result, 0, .{});
 }
 
 /// Read and bookkeeping tools may overlap. `question` talks to the user, so it runs alone.
@@ -633,13 +635,15 @@ fn runOne(t: *Turn, call: chat.ToolCall, slot: *Slot) void {
     var ctx = context(t, slot.arena.allocator());
     if (slot.judged) |*j| j.apply(&ctx);
     const start = nowMs(t.io);
-    slot.result = t.registry.execute(&ctx, call);
+    const ran = t.registry.executeShown(&ctx, call);
+    slot.result = ran.result;
+    slot.shown = ran.shown;
     // M3b R22: a prepared task that the registry refused before `run` gives back its ticket here.
     if (t.spawner) |s| if (std.mem.eql(u8, call.name, "task")) s.finished(call.id);
     // `ctx` points into them, the result does not.
     slot.freeFacts();
     if (ctx.task_canceled) t.cancel.store(true, .release);
-    t.surface.onToolFinish(call, slot.result, @intCast(@max(0, nowMs(t.io) - start)));
+    t.surface.onToolFinish(call, slot.result, @intCast(@max(0, nowMs(t.io) - start)), slot.shown);
 }
 
 pub fn context(t: *Turn, arena: std.mem.Allocator) tools.Context {
@@ -679,7 +683,7 @@ fn fixedResults(t: *Turn, calls: []const chat.ToolCall, status: chat.ToolStatus,
     const out = try t.history_arena.alloc(chat.ToolResult, calls.len);
     for (calls, out) |c, *r| {
         r.* = fixed(c, status, text);
-        t.surface.onToolFinish(c, r.*, 0);
+        t.surface.onToolFinish(c, r.*, 0, .{});
     }
     return out;
 }

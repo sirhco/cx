@@ -13,6 +13,7 @@ const permissions = @import("../permissions/permissions.zig");
 const tools = @import("../tools/tools.zig");
 const cards = @import("cards.zig");
 const task_cards = @import("task_cards.zig");
+const picker = @import("picker.zig");
 const chat = shared.chat;
 
 pub const max_items = 1024;
@@ -230,31 +231,36 @@ pub const Bridge = struct {
     fn onToolResult(_: *anyopaque, _: chat.ToolResult) anyerror!void {}
 
     /// May run on several tasks at once. Out of memory, the card is missing; the result is safe.
-    fn onToolFinish(ctx: *anyopaque, call: chat.ToolCall, r: chat.ToolResult, elapsed_ms: u64) void {
+    fn onToolFinish(ctx: *anyopaque, call: chat.ToolCall, r: chat.ToolResult, elapsed_ms: u64, shown: tools.Shown) void {
         const b = of(ctx);
         // Only calls that ask have changes, and those run alone. A later call may have the same
         // id, so they go with the first one that ends.
         const own = if (b.allowed) |x| std.mem.eql(u8, x.id, call.id) else false;
         defer if (own) b.forgetAllowed();
         var item = b.new();
-        b.toolEnd(&item, call, r, elapsed_ms) catch item.deinit();
+        b.toolEnd(&item, call, r, elapsed_ms, shown) catch item.deinit();
     }
 
-    fn toolEnd(b: *Bridge, item: *Item, call: chat.ToolCall, r: chat.ToolResult, elapsed_ms: u64) !void {
+    fn toolEnd(b: *Bridge, item: *Item, call: chat.ToolCall, r: chat.ToolResult, elapsed_ms: u64, shown: tools.Shown) !void {
         const a = item.arena.allocator();
         const handle = tools.outputHandle(r.content);
         const most: usize = if (handle == null) max_output_bytes else max_stored_output_bytes;
-        item.what = .{ .tool_end = .{
-            .id = try a.dupe(u8, call.id),
-            .handle = if (handle) |h| try a.dupe(u8, h) else null,
-            .card = .{
-                .name = try dupeCut(a, call.name),
-                .arg = try mainArg(b, a, call),
-                .status = r.status,
-                .elapsed_ms = elapsed_ms,
-                .content = try a.dupe(u8, r.content[0..@min(r.content.len, most)]),
+        item.what = .{
+            .tool_end = .{
+                .id = try a.dupe(u8, call.id),
+                .handle = if (handle) |h| try a.dupe(u8, h) else null,
+                .card = .{
+                    .name = try dupeCut(a, call.name),
+                    .arg = try mainArg(b, a, call),
+                    .status = r.status,
+                    .elapsed_ms = elapsed_ms,
+                    .content = try a.dupe(u8, r.content[0..@min(r.content.len, most)]),
+                    // LA R1: one printable line of at most 64 bytes, and the paths, in the item.
+                    .summary = try picker.oneLine(a, tools.summary.cut(shown.summary)),
+                    .change = try dupeChange(a, shown.change),
+                },
             },
-        } };
+        };
         if (b.allowed) |x| if (std.mem.eql(u8, x.id, call.id)) {
             const files = try a.alloc(cards.Changes.File, x.changes.files.len);
             for (files, x.changes.files) |*to, f| {
@@ -542,6 +548,14 @@ fn dupeCut(a: std.mem.Allocator, text: []const u8) ![]const u8 {
     return a.dupe(u8, text[0..@min(text.len, max_message_bytes)]);
 }
 
+/// LA R1: `c` with at most `tools.max_change_paths` paths, each in `a`.
+fn dupeChange(a: std.mem.Allocator, c: ?tools.Change) !?tools.Change {
+    const x = c orelse return null;
+    const paths = try a.alloc([]const u8, @min(x.paths.len, tools.max_change_paths));
+    for (paths, x.paths[0..paths.len]) |*to, p| to.* = try a.dupe(u8, p);
+    return .{ .added = x.added, .removed = x.removed, .paths = paths };
+}
+
 /// Parses the arguments outside the item: they can be a whole file.
 fn mainArg(b: *Bridge, a: std.mem.Allocator, call: chat.ToolCall) ![]const u8 {
     var scratch = std.heap.ArenaAllocator.init(b.gpa);
@@ -635,7 +649,7 @@ test "reports come in order; text and reasoning are joined; the end comes last" 
     const long = try std.testing.allocator.alloc(u8, max_stored_output_bytes + 10);
     defer std.testing.allocator.free(long);
     @memset(long, 'a');
-    s.onToolFinish(.{ .id = "1", .name = "read", .args_json = "{\"path\":\"p\"}" }, .{ .call_id = "1", .name = "read", .content = long, .status = .ok }, 7);
+    s.onToolFinish(.{ .id = "1", .name = "read", .args_json = "{\"path\":\"p\"}" }, .{ .call_id = "1", .name = "read", .content = long, .status = .ok }, 7, .{});
     h.b.turnEnded(.{ .status = .done });
     const end = try h.b.drain(&h.got);
     try std.testing.expectEqual(agent.TurnResult.Status.done, end.?.status);
@@ -707,7 +721,7 @@ test "R14, R16: answers reach the one that asked, and only that one" {
     try std.testing.expect(try h.b.answer(p.seq, .allow));
     try std.testing.expectEqual(agent.Decision.allow, ask.await(io));
     try std.testing.expect(!try h.b.answer(p.seq, .deny)); // too late
-    s.onToolFinish(call, .{ .call_id = "7", .name = "edit", .content = "ok", .status = .ok }, 1);
+    s.onToolFinish(call, .{ .call_id = "7", .name = "edit", .content = "ok", .status = .ok }, 1, .{});
     try h.until(2);
     try std.testing.expectEqual(@as(usize, 2), h.got.items[1].what.tool_end.card.changes.?.files[0].lines.len);
 
@@ -883,12 +897,12 @@ test "a call that uses an earlier call's id does not get its diff" {
         try std.testing.expect(try h.b.answer(1, .allow));
         try std.testing.expectEqual(agent.Decision.allow, ask.await(io));
         switch (end) {
-            .done => s.onToolFinish(edit, .{ .call_id = "call_0", .name = "edit", .content = "ok", .status = .ok }, 1),
-            .cancelled => s.onToolFinish(edit, .{ .call_id = "call_0", .name = "edit", .content = "", .status = .cancelled }, 0),
+            .done => s.onToolFinish(edit, .{ .call_id = "call_0", .name = "edit", .content = "ok", .status = .ok }, 1, .{}),
+            .cancelled => s.onToolFinish(edit, .{ .call_id = "call_0", .name = "edit", .content = "", .status = .cancelled }, 0, .{}),
             // The allowed call never reports its end.
             .turn_failed => h.b.turnEnded(.{ .err = error.OutOfMemory }),
         }
-        s.onToolFinish(read, .{ .call_id = "call_0", .name = "read", .content = "text", .status = .ok }, 1);
+        s.onToolFinish(read, .{ .call_id = "call_0", .name = "read", .content = "text", .status = .ok }, 1, .{});
         _ = try h.b.drain(&h.got);
         const last = h.got.items[h.got.items.len - 1].what.tool_end.card;
         try std.testing.expectEqualStrings("read", last.name);

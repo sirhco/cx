@@ -201,7 +201,7 @@ pub const TurnSurface = struct {
         return if (st == .ok) .completed else .failed;
     }
 
-    fn onToolFinish(ctx: *anyopaque, call: chat.ToolCall, result: chat.ToolResult, _: u64) void {
+    fn onToolFinish(ctx: *anyopaque, call: chat.ToolCall, result: chat.ToolResult, _: u64, _: tools.Shown) void {
         const s = of(ctx);
         var tmp = std.heap.ArenaAllocator.init(s.o.gpa);
         defer tmp.deinit();
@@ -470,9 +470,9 @@ test "M3c R6: a call is announced once, then in progress, then finished with its
     const s = f.s.get();
     const call: chat.ToolCall = .{ .id = "c1", .name = "read", .args_json = "{\"path\":\"a.txt\"}" };
     try s.onToolStart(call);
-    s.onToolFinish(call, .{ .call_id = "c1", .name = "read", .content = "hello" }, 3);
+    s.onToolFinish(call, .{ .call_id = "c1", .name = "read", .content = "hello" }, 3, .{});
     const bad: chat.ToolCall = .{ .id = "c2", .name = "shell", .args_json = "{\"command\":\"false\"}" };
-    s.onToolFinish(bad, .{ .call_id = "c2", .name = "shell", .content = "x", .status = .denied }, 0);
+    s.onToolFinish(bad, .{ .call_id = "c2", .name = "shell", .content = "x", .status = .denied }, 0, .{});
     var arena = std.heap.ArenaAllocator.init(T.allocator);
     defer arena.deinit();
     const u = try f.updates(arena.allocator());
@@ -500,7 +500,7 @@ test "M3c R6: output is capped at 64 KiB" {
     defer T.allocator.free(big);
     @memset(big, 'x');
     const call: chat.ToolCall = .{ .id = "c", .name = "read", .args_json = "{}" };
-    f.s.get().onToolFinish(call, .{ .call_id = "c", .name = "read", .content = big }, 1);
+    f.s.get().onToolFinish(call, .{ .call_id = "c", .name = "read", .content = big }, 1, .{});
     var arena = std.heap.ArenaAllocator.init(T.allocator);
     defer arena.deinit();
     const u = try f.updates(arena.allocator());
@@ -516,8 +516,8 @@ test "M3c R6: a successful todo sends the session's whole plan" {
     try f.todos.items.append(ta, .{ .content = "two", .status = "in_progress" });
     try f.todos.items.append(ta, .{ .content = "three", .status = "pending" });
     const call: chat.ToolCall = .{ .id = "t", .name = "todo", .args_json = "{\"todos\":[]}" };
-    f.s.get().onToolFinish(call, .{ .call_id = "t", .name = "todo", .content = "ok" }, 1);
-    f.s.get().onToolFinish(call, .{ .call_id = "t", .name = "todo", .content = "bad", .status = .failed }, 1);
+    f.s.get().onToolFinish(call, .{ .call_id = "t", .name = "todo", .content = "ok" }, 1, .{});
+    f.s.get().onToolFinish(call, .{ .call_id = "t", .name = "todo", .content = "bad", .status = .failed }, 1, .{});
     var arena = std.heap.ArenaAllocator.init(T.allocator);
     defer arena.deinit();
     const u = try f.updates(arena.allocator());
@@ -616,7 +616,7 @@ test "M3c R6, R7: a question announces the card, carries the reason and the diff
     editor.await(T.io);
     try T.expectEqual(agent.Decision.allow, d);
     try s.onToolStart(call);
-    s.onToolFinish(call, .{ .call_id = "w", .name = "write", .content = "wrote a.txt" }, 1);
+    s.onToolFinish(call, .{ .call_id = "w", .name = "write", .content = "wrote a.txt" }, 1, .{});
     var arena = std.heap.ArenaAllocator.init(T.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -678,7 +678,7 @@ test "M3c R11: the asker shows choices on the running question's card; it takes 
     const tc = (try asked(&f, arena.allocator())).get("toolCall").?.object;
     try T.expectEqualStrings("3-q", tc.get("toolCallId").?.string);
     try T.expectEqualStrings("Which?", tc.get("title").?.string);
-    s.onToolFinish(q, .{ .call_id = "q", .name = "question", .content = "b" }, 1);
+    s.onToolFinish(q, .{ .call_id = "q", .name = "question", .content = "b" }, 1, .{});
     var e2 = try T.io.concurrent(answerFirst, .{ &f.pending, "{\"outcome\":{\"outcome\":\"cancelled\"}}" });
     try T.expectEqualStrings(permission.skipped_text, try s.asker.?.ask("Child asks", &.{"x"}));
     e2.await(T.io);
@@ -689,7 +689,7 @@ test "M3c R6, R13: a tool result with invalid UTF-8 goes out as a valid UTF-8 li
     f.init();
     defer f.deinit();
     const call: chat.ToolCall = .{ .id = "h", .name = "shell", .args_json = "{\"command\":\"ls\"}" };
-    f.s.get().onToolFinish(call, .{ .call_id = "h", .name = "shell", .content = "denied by hook: \xff no", .status = .denied }, 0);
+    f.s.get().onToolFinish(call, .{ .call_id = "h", .name = "shell", .content = "denied by hook: \xff no", .status = .denied }, 0, .{});
     try T.expect(std.unicode.utf8ValidateSlice(f.w.written()));
     var arena = std.heap.ArenaAllocator.init(T.allocator);
     defer arena.deinit();
@@ -731,7 +731,7 @@ test "M3c R6 (M7): remembered diffs are capped in all and released by the final 
     try T.expectEqual(@as(u32, 1), f.s.diffs.count());
     try T.expectEqual(@as(usize, "3-a".len + "/p/a.txt".len + 6), f.s.diff_bytes);
     const call: chat.ToolCall = .{ .id = "a", .name = "write", .args_json = "{}" };
-    f.s.get().onToolFinish(call, .{ .call_id = "a", .name = "write", .content = "ok" }, 1);
+    f.s.get().onToolFinish(call, .{ .call_id = "a", .name = "write", .content = "ok" }, 1, .{});
     try T.expectEqual(@as(u32, 0), f.s.diffs.count());
     try T.expectEqual(@as(usize, 0), f.s.diff_bytes);
     var arena = std.heap.ArenaAllocator.init(T.allocator);

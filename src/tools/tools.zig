@@ -42,6 +42,13 @@ pub const diagnose = @import("diagnose.zig");
 /// The registry refuses larger arguments before `run` (the `task` tool checks first, M3b R22).
 pub const max_args_bytes = registry.max_args_bytes;
 pub const Output = tool.Output;
+/// LA R1: what a tool gives the terminal beside its result, and the helpers that write it.
+pub const Shown = tool.Shown;
+pub const Change = tool.Change;
+pub const max_summary_bytes = tool.max_summary_bytes;
+pub const max_change_paths = tool.max_change_paths;
+pub const summary = @import("summary.zig");
+pub const Executed = registry.Executed;
 pub const Tool = tool.Tool;
 pub const TodoList = tool.TodoList;
 pub const ReadTracker = tool.ReadTracker;
@@ -200,6 +207,7 @@ test "builtin list hides web_search and includes core tools" {
 test {
     std.testing.refAllDecls(@This());
     _ = @import("tool.zig");
+    _ = @import("summary.zig");
     _ = @import("registry.zig");
     _ = @import("offered.zig");
     _ = @import("meta_tools.zig");
