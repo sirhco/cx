@@ -233,18 +233,23 @@ fn keysThatAnswerNothing() !bool {
         try t.send("y");
         try t.send("es");
         if (term.nowMs() - sent_at >= 40) return false;
+        // Only then has cx read it: the question was on the screen all the time.
+        try t.see("y went to the draft");
         try t.see(question);
         // Held down: a pause, then 30 times a second. In the question it opens the second step.
         try ui.quiet();
         try t.send("p");
         try t.see("Allow from now on in this project?");
+        // So that the notice below is the one about the last `y`.
+        try t.gone("y went to the draft");
         try std.testing.io.sleep(.fromMilliseconds(400), .awake);
         for (0..40) |_| {
             try t.send("p");
             try std.testing.io.sleep(.fromMilliseconds(30), .awake);
         }
         try t.send("y");
-        try std.testing.io.sleep(.fromMilliseconds(30), .awake);
+        // cx has read the last key: the pause before the next one starts no sooner than here.
+        try t.see("y went to the draft");
         try t.see("y remember and run · n back");
         try expect(!try p.fileExists("made"));
         try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(p.io, store, .{}));

@@ -99,7 +99,7 @@ pub fn build(b: *std.Build) void {
     b.step("bench-startup", "Build the startup timer as zig-out/bin/cx-bench-startup").dependOn(&b.addInstallArtifact(bench_exe, .{}).step);
 
     const test_filter = b.option([]const u8, "test-filter", "Run only unit or e2e tests whose name contains this text, every time");
-    const unit_tests = b.addTest(.{ .root_module = test_mod, .filters = if (test_filter) |f| b.allocator.dupe([]const u8, &.{f}) catch @panic("OOM") else &.{} });
+    const unit_tests = b.addTest(.{ .root_module = test_mod, .test_runner = testRunner(b), .filters = if (test_filter) |f| b.allocator.dupe([]const u8, &.{f}) catch @panic("OOM") else &.{} });
     const test_step = b.step("test", "Run unit tests");
     const run_unit = b.addRunArtifact(unit_tests);
     // A filtered run is for repeating a test; never answer it from the cache.
@@ -160,6 +160,22 @@ pub fn build(b: *std.Build) void {
 
         smoke_step.dependOn(&run_smoke.step);
     } else smoke_step.dependOn(&b.addSystemCommand(&.{ "echo", "skipped" }).step);
+}
+
+/// Zig's own test runner, with the `std.debug` I/O of `src/shared/debug_io.zig`: only the root
+/// file of a program can set that, and in a test it is the runner.
+fn testRunner(b: *std.Build) std.Build.Step.Compile.TestRunner {
+    const files = b.addWriteFiles();
+    _ = files.addCopyFile(std.Build.LazyPath.zig_lib.path(b, "compiler/test_runner.zig"), "std_runner.zig");
+    _ = files.addCopyFile(b.path("src/shared/debug_io.zig"), "debug_io.zig");
+    return .{ .mode = .server, .path = files.add("runner.zig",
+        \\const std_runner = @import("std_runner.zig");
+        \\pub const main = std_runner.main;
+        \\pub const std_options = std_runner.std_options;
+        \\pub const fuzz = std_runner.fuzz;
+        \\pub const std_options_debug_io = @import("debug_io.zig").io;
+        \\
+    ) };
 }
 
 fn fileExists(b: *std.Build, path: []const u8) bool {

@@ -4,6 +4,8 @@ const ui = @import("ui/ui.zig");
 const shared = @import("shared/shared.zig");
 
 pub const panic = std.debug.FullPanic(onPanic);
+/// So that an allocation in a Debug build does not take a cancel away.
+pub const std_options_debug_io = shared.debug_io.io;
 
 /// Puts the terminal back first, so that the message can be read. Nothing else would end the
 /// commands that run, which have process groups of their own.

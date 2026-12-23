@@ -190,7 +190,7 @@ test "R14: a cancel leaves the history and the log as they were" {
     const log_before = try h.sessionLog();
     var arena = std.heap.ArenaAllocator.init(h.gpa);
     defer arena.deinit();
-    h.cancelAfterMs(50);
+    h.cancelAtRequest(1);
     // The request was cut off before its usage came: no charge.
     try std.testing.expectEqual(@as(usize, 0), (try run.compact(ctxOf(h), arena.allocator(), "")).cancelled.len);
     try std.testing.expectEqual(three_turns.len, h.history.items.len);
@@ -284,7 +284,7 @@ test "R14: a cancel after a failed attempt logs that attempt's charge, and nothi
     const log_before = try h.sessionLog();
     var arena = std.heap.ArenaAllocator.init(h.gpa);
     defer arena.deinit();
-    h.cancelAfterMs(200);
+    h.cancelAtRequest(2);
     const charges = (try run.compact(ctxOf(h), arena.allocator(), "")).cancelled;
     try std.testing.expectEqual(@as(usize, 1), charges.len);
     try std.testing.expectEqualStrings("fake/small", charges[0].model);

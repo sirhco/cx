@@ -136,7 +136,7 @@ test "cancel during a step yields cancelled results for unstarted calls" {
     const h = try LoopHarness.init("{\"tool_calls\":[{\"name\":\"se\"},{\"name\":\"se\"}]}\n", 10, &test_tools);
     defer h.deinit();
     h.yes = true;
-    h.cancelAfterMs(100);
+    h.surface_state.cancel_on_tool_start = &h.cancel;
     const r = try runTurn(h.turn(), "go");
     try std.testing.expectEqual(TurnResult.Status.cancelled, r.status);
     try std.testing.expect(std.mem.indexOf(u8, try h.sessionLog(), "cancelled before start") != null);
@@ -180,7 +180,7 @@ test "cancel before the model answers leaves no tool call in the log" {
     const h = try LoopHarness.init("{\"text\":\"partial\",\"tool_calls\":[{\"name\":\"se\"}],\"sleep_ms\":2000}\n", 10, &test_tools);
     defer h.deinit();
     h.yes = true;
-    h.cancelAfterMs(50);
+    h.cancelAtRequest(1);
     const r = try runTurn(h.turn(), "go");
     try std.testing.expectEqual(TurnResult.Status.cancelled, r.status);
     try std.testing.expectEqual(@as(u32, 0), h.surface_state.tool_results);

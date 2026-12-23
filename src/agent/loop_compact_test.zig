@@ -137,7 +137,7 @@ test "R14: Esc during a turn's compaction ends the turn cancelled and changes no
     defer h.deinit();
     h.cfg.compaction.max_tokens = 20_000;
     _ = try turns(h, &.{ "one", "two" });
-    h.cancelAfterMs(100);
+    h.cancelAtRequest(3); // two turns, the summary
     const r = try runTurn(h.turn(), "three");
     try std.testing.expectEqual(loop.TurnResult.Status.cancelled, r.status);
     try std.testing.expectEqual(@as(usize, 5), h.history.items.len);
@@ -225,7 +225,7 @@ test "C1 R18: a compaction cancelled after a request charges it to the turn and 
     h.cfg.compaction.auto = false;
     h.cfg.compaction.model = "fake/small";
     _ = try turns(h, &.{ "one", "two", "three" });
-    h.cancelAfterMs(300);
+    h.cancelAtRequest(5); // three turns, the summary model, the retry
     const r = try compact.compactNow(h.turn(), "");
     try std.testing.expectEqual(loop.TurnResult.Status.cancelled, r.status);
     // In the turn's usage and on the surface (the UI's ledger, so `/cost` shows it at once).

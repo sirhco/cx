@@ -200,3 +200,83 @@ test "M4b-2 R17: a task not approved on its only review, because the check used 
     try testing.expectEqual(@as(usize, 1), (try r.requests("Review task 1 of")).len);
     try testing.expect(has(r.stdout(), " 1  DONE_WITH_CONCERNS  1 commit(s)  One — not approved after 1 reviews\n"));
 }
+
+/// Tasks 1 and 2, each with a file of its own, reviewed and approved.
+const both = writes("Implement task 1 of", "one.txt", "1") ++ says("Implement task 1 of", "DONE") ++ approves("Review task 1 of") ++
+    writes("Implement task 2 of", "two.txt", "2") ++ says("Implement task 2 of", "DONE") ++ approves("Review task 2 of");
+const two = "### Task 1: One\nWrite one.txt.\n### Task 2: Two\nWrite two.txt.\n";
+
+test "M4b-1 R17, R20: a cancel between two merges: the first stays merged, the second is NOT_MERGED, no tree is removed, no check, exit 1" {
+    const r = try Rig.init(.{ .script = both, .check = "true" });
+    defer r.deinit();
+    r.cancelAt("task 1: merged\n");
+    try testing.expectEqual(@as(u8, 1), try r.run(.sdd, two));
+    errdefer std.debug.print("{s}\n{s}\n", .{ r.stdout(), r.stderr() });
+    const wf = try r.repo.path("repo/.worktrees/wf-plan");
+    try testing.expect(std.mem.endsWith(u8, r.stdout(), try std.fmt.allocPrint(r.a(),
+        \\ 1  DONE                1 commit(s)  One
+        \\ 2  NOT_MERGED          1 commit(s)  Two — the run was cancelled
+        \\kept: cx/wf-plan ({s})
+        \\kept: cx/wf-plan-t1 ({s}-t1)
+        \\kept: cx/wf-plan-t2 ({s}-t2)
+        \\
+    , .{ wf, wf, wf })));
+    try testing.expectEqualStrings("merge task 1: One\n", try r.repo.shOut(wf, "git log --merges --format=%s"));
+    try testing.expectEqualStrings("cx/wf-plan\ncx/wf-plan-t1\ncx/wf-plan-t2\n", try branches(r));
+    try testing.expect(r.repo.exists("repo/.worktrees/wf-plan-t2/two.txt"));
+    try testing.expect(!has(r.stderr(), "checking the merged branch"));
+}
+
+test "M4b-1 R17: a merge that git refuses without a conflict is FAILED with git's reason; the file in its way is untouched, the later task NOT_MERGED, all kept" {
+    // Task 1's check leaves a file that is not committed where its merge would write.
+    const r = try Rig.init(.{ .script = both, .check = "case $(pwd -P) in */wf-plan-t1) printf mine > ../wf-plan/one.txt;; esac" });
+    defer r.deinit();
+    try testing.expectEqual(@as(u8, 1), try r.run(.sdd, two));
+    errdefer std.debug.print("{s}\n{s}\n", .{ r.stdout(), r.stderr() });
+    const wf = try r.repo.path("repo/.worktrees/wf-plan");
+    try testing.expect(has(r.stderr(), "task 1: FAILED\n"));
+    try testing.expect(!has(r.stderr(), "merged\n"));
+    try testing.expect(has(r.stdout(), " 1  FAILED              1 commit(s)  One — "));
+    try testing.expect(has(r.stdout(), "would be overwritten by merge"));
+    try testing.expect(has(r.stdout(), " 2  NOT_MERGED          1 commit(s)  Two — an earlier task did not merge\n"));
+    try testing.expectEqualStrings("mine", try r.repo.shOut(wf, "cat one.txt"));
+    try testing.expectEqualStrings("one\n", try r.repo.shOut(wf, "git log --format=%s"));
+    try testing.expectEqualStrings("cx/wf-plan\ncx/wf-plan-t1\ncx/wf-plan-t2\n", try branches(r));
+    try testing.expect(!has(r.stderr(), "checking the merged branch"));
+}
+
+test "M4b-1 R16: a task's tree that cannot be made: no task starts, what was made is kept and named, exit 1" {
+    const r = try Rig.init(.{ .script = both });
+    defer r.deinit();
+    try r.repo.sh(r.repo.root, "git branch cx/wf-plan-t2");
+    try testing.expectEqual(@as(u8, 1), try r.run(.sdd, two));
+    errdefer std.debug.print("{s}\n{s}\n", .{ r.stdout(), r.stderr() });
+    const wf = try r.repo.path("repo/.worktrees/wf-plan");
+    try testing.expect(has(r.stderr(), "cx: the worktree wf-plan-t2 could not be made: the name or its branch is taken\n"));
+    try testing.expect(!has(r.stderr(), "implementing"));
+    try testing.expect(std.mem.endsWith(u8, r.stdout(), try std.fmt.allocPrint(r.a(),
+        \\ 1  NOT_RUN             0 commit(s)  One
+        \\ 2  NOT_RUN             0 commit(s)  Two
+        \\kept: cx/wf-plan ({s})
+        \\kept: cx/wf-plan-t1 ({s}-t1)
+        \\
+    , .{ wf, wf })));
+}
+
+test "M4b-1 R16, R20: a cancel before a task's review or its fix turn ends it CANCELLED; nothing is merged and its tree is kept" {
+    const Case = struct { at: []const u8, script: []const u8, check: ?[]const u8 = null, commits: []const u8, never: []const u8 };
+    for ([_]Case{
+        .{ .at = "task 1: reviewing\n", .script = both, .commits = "1 commit(s)", .never = "review approved" },
+        .{ .at = "task 1: fixing (1/2)\n", .script = both ++ says("Fix task 1 of", "DONE"), .check = "false", .commits = "0 commit(s)", .never = "fixing (2/2)" },
+    }) |case| {
+        const r = try Rig.init(.{ .script = case.script, .check = case.check });
+        defer r.deinit();
+        r.cancelAt(case.at);
+        try testing.expectEqual(@as(u8, 1), try r.run(.sdd, "### Task 1: One\nWrite one.txt.\n"));
+        errdefer std.debug.print("{s}\n{s}\n", .{ r.stdout(), r.stderr() });
+        try testing.expect(has(r.stdout(), try std.fmt.allocPrint(r.a(), " 1  CANCELLED           {s}  One\n", .{case.commits})));
+        try testing.expect(!has(r.stderr(), case.never));
+        try testing.expect(!has(r.stderr(), "merged"));
+        try testing.expect(r.repo.exists("repo/.worktrees/wf-plan-t1/one.txt"));
+    }
+}

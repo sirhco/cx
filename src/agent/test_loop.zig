@@ -60,6 +60,8 @@ pub const RecordingSurface = struct {
     /// C1 R20: when set, the first hook line sets this flag, as Esc would while a hook's
     /// system message is shown: after the hooks fired, before their outcome is used.
     cancel_on_hook_notice: ?*std.atomic.Value(bool) = null,
+    /// When set, the first call that starts sets this flag: the cancel lands during that call.
+    cancel_on_tool_start: ?*std.atomic.Value(bool) = null,
     pub fn onChild(ctx: *anyopaque, _: []const u8, _: chat.ToolCall, _: chat.ToolStatus) void {
         _ = of(ctx).children.fetchAdd(1, .monotonic);
     }
@@ -125,6 +127,7 @@ pub const RecordingSurface = struct {
         }
     }
     pub fn onToolStart(ctx: *anyopaque, call: chat.ToolCall) anyerror!void {
+        if (of(ctx).cancel_on_tool_start) |c| c.store(true, .release);
         of(ctx).started_name_len = @min(call.name.len, of(ctx).started_name.len);
         @memcpy(of(ctx).started_name[0..of(ctx).started_name_len], call.name[0..of(ctx).started_name_len]);
     }
@@ -322,15 +325,21 @@ pub const LoopHarness = struct {
         return h.history_arena.allocator().dupe(u8, bytes);
     }
 
-    /// Sets the cancel flag after `ms` milliseconds, from a concurrent task.
-    pub fn cancelAfterMs(h: *LoopHarness, ms: u64) void {
+    /// Sets the cancel flag once the fake provider has logged `n` requests, or after 30 s: the
+    /// cancel lands while the n-th is answered, however slow the machine is.
+    pub fn cancelAtRequest(h: *LoopHarness, n: usize) void {
         const Flip = struct {
-            fn go(c: *std.atomic.Value(bool), i: std.Io, delay: u64) void {
-                i.sleep(.fromMilliseconds(@intCast(delay)), .awake) catch return;
+            fn go(c: *std.atomic.Value(bool), dir: std.Io.Dir, i: std.Io, want: usize) void {
+                var buf: [64 << 10]u8 = undefined;
+                for (0..3000) |_| {
+                    const log = dir.readFile(i, "fake.log", &buf) catch "";
+                    if (std.mem.count(u8, log, "\n") >= want) break;
+                    i.sleep(.fromMilliseconds(10), .awake) catch return;
+                }
                 c.store(true, .release);
             }
         };
-        h.canceller = h.io.concurrent(Flip.go, .{ &h.cancel, h.io, ms }) catch null;
+        h.canceller = h.io.concurrent(Flip.go, .{ &h.cancel, h.tmp.dir, h.io, n }) catch null;
     }
 
     /// The session log replays to the in-memory history with nothing to repair.
